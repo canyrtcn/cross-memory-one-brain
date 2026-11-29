@@ -33,6 +33,12 @@ Include your MCP client if it differs from the agent you're asking. For a Hermes
 
 Each client launches CM1B as a local subprocess with the same vault path. The server reads and writes Markdown and searches note text and aliases, including Unicode text. Obsidian opens those same files. [Model Context Protocol transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
 
+### Example Obsidian graph
+
+![Purple, cyan, and amber nodes linked into the shape of a brain](docs/assets/obsidian-graph-example.svg)
+
+Each dot represents a fictional note, and each line represents a link between notes.
+
 ## Everyday workflows
 
 - **Weekly planning.** Review unfinished tasks, plan recurring errands, and save your priorities for the week.

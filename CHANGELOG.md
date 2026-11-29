@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added a brain-shaped Obsidian graph with fictional notes to the README.
 - Organized user guides, tests and release tools into dedicated folders and removed unused branding files.
 - Added a copyable installation prompt and an agent guide for the existing quick-start flow and stdio MCP clients.
 - Added a desktop demo that runs quick start and a two-process MCP note handoff in a fresh temporary workspace.

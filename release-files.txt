@@ -14,6 +14,7 @@ docs/assets/badges/platforms.svg
 docs/assets/badges/python.svg
 docs/assets/cm1b-brand-hero.svg
 docs/assets/cm1b-system-map.svg
+docs/assets/obsidian-graph-example.svg
 docs/platform-support.md
 docs/upgrading.md
 payload/cron/maintenance_prompt.txt
