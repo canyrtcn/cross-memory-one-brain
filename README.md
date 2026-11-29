@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/brand/cm1b-brand-hero.svg" alt="CM1B · Cross Memory One Brain. Many minds, one memory." width="896">
+  <img src="docs/assets/cm1b-brand-hero.svg" alt="CM1B · Cross Memory One Brain. Many minds, one memory." width="896">
 </p>
 
 <p align="center">
-  <a href="#platform-support"><img src="docs/badges/platforms.svg" alt="Windows, Linux, and Apple Silicon macOS"></a>
-  <a href="#quick-start"><img src="docs/badges/python.svg" alt="Python 3.10 and later"></a>
-  <a href="#connect-a-client"><img src="docs/badges/mcp.svg" alt="MCP over stdio"></a>
-  <a href="LICENSE"><img src="docs/badges/license.svg" alt="MIT license"></a>
+  <a href="#platform-support"><img src="docs/assets/badges/platforms.svg" alt="Windows, Linux, and Apple Silicon macOS"></a>
+  <a href="#quick-start"><img src="docs/assets/badges/python.svg" alt="Python 3.10 and later"></a>
+  <a href="#connect-a-client"><img src="docs/assets/badges/mcp.svg" alt="MCP over stdio"></a>
+  <a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="MIT license"></a>
 </p>
 
 <h1 align="center">Cross Memory One Brain (CM1B)</h1>
@@ -29,7 +29,7 @@ Include your MCP client if it differs from the agent you're asking. For a Hermes
 
 ## How it works
 
-[![Four clients connect to a local MCP server and share an Obsidian vault. Hermes saves a decision that Codex reads in a later session.](docs/brand/cm1b-system-map.svg)](docs/brand/cm1b-system-map.svg)
+[![Four clients connect to a local MCP server and share an Obsidian vault. Hermes saves a decision that Codex reads in a later session.](docs/assets/cm1b-system-map.svg)](docs/assets/cm1b-system-map.svg)
 
 Each client launches CM1B as a local subprocess with the same vault path. The server reads and writes Markdown and searches note text and aliases, including Unicode text. Obsidian opens those same files. [Model Context Protocol transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
 
@@ -103,7 +103,7 @@ uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --print-mcp-
 | Linux | Bash | `~/.hermes` | `fcntl.flock` |
 | macOS (Apple Silicon) | zsh or Bash | `~/.hermes` | `fcntl.flock` |
 
-`uv sync --locked` installs the dependencies from `uv.lock`. The Python installer resolves native filesystem paths and emits an absolute executable path and a separate argument array for each client to launch the server. In WSL, run the client and Python in the same OS environment. [Platform details](PORTABILITY.md)
+`uv sync --locked` installs the dependencies from `uv.lock`. The Python installer resolves native filesystem paths and emits an absolute executable path and a separate argument array for each client to launch the server. In WSL, run the client and Python in the same OS environment. [Platform details](docs/platform-support.md)
 
 CI runs on Windows, Ubuntu, and Apple Silicon macOS with Python 3.10 and 3.14. Intel macOS needs a different dependency stack and separate verification because the locked `cryptography` release ships only Apple Silicon wheels for macOS. [CI workflow](.github/workflows/ci.yml) · [Cryptography platform changes](https://cryptography.io/en/50.0.2/changelog/#v49-0-0)
 
@@ -181,7 +181,7 @@ Ask one client to save a test note to `Inbox/cm1b-test.md` using its MCP tools. 
 | Claude Code | Toggle the server off in `/mcp` for the current project. | From the project, run `claude mcp remove cm1b --scope local`, or use `--scope user` for a user entry. |
 | Hermes | Set `enabled: false` under `mcp_servers.obsidian` and reload MCP or restart the profile session and gateway. Pause the CM1B jobs by ID if you enabled scheduling. | Remove the CM1B server entry and the installed block between the `OBSIDIAN-BRAIN` markers in `SOUL.md`, if present. Remove the CM1B jobs by ID if you enabled scheduling. |
 
-For a full Hermes uninstall, close the selected profile's sessions and gateway. Find the integration files under `skills/obsidian-brain/` and `scripts/` using the installer’s `payload_mapping` as a reference. Compare the profile's timestamped backups and remove only files created for this integration. Retain any backup settings needed to locate your archives. [Installer file mapping](setup.py) · [Upgrade and rollback guide](UPGRADING.md)
+For a full Hermes uninstall, close the selected profile's sessions and gateway. Find the integration files under `skills/obsidian-brain/` and `scripts/` using the installer’s `payload_mapping` as a reference. Compare the profile's timestamped backups and remove only files created for this integration. Retain any backup settings needed to locate your archives. [Installer file mapping](setup.py) · [Upgrade and rollback guide](docs/upgrading.md)
 
 After disconnecting clients and stopping any scheduled jobs, close their sessions. Remove the source directory and its `.venv` when no client or job needs them. Keep the vault and backups.
 
@@ -194,7 +194,7 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 | Tools absent or disabled | Confirm the config scope, selected profile, and project trust state. Start a fresh session when the client reads config at startup. |
 | Agents see different notes | Compare the resolved vault path in each connection. Confirm the client and the server use the same operating-system environment, especially with WSL or a remote workspace. |
 | No semantic results | Text search is available immediately. Semantic search needs a compatible existing index and a reachable embedding endpoint. Set `OBSIDIAN_SEARCH_SEMANTIC=0` in the server's environment for text-only search. |
-| Write or lock error | Check permissions on the vault and lock location. Retry on a local filesystem with support for locking, atomic replacement, and hard links. [Platform support](PORTABILITY.md) |
+| Write or lock error | Check permissions on the vault and lock location. Retry on a local filesystem with support for locking, atomic replacement, and hard links. [Platform support](docs/platform-support.md) |
 
 ## Data and backups
 
@@ -205,9 +205,10 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 ## Further reading
 
-[Changelog](CHANGELOG.md) · [Upgrade and rollback](UPGRADING.md) · [Contributing](CONTRIBUTING.md) · [Release checklist](RELEASING.md)
-
-Related installation guides cover Python tool runners, platform-specific installers, and containerized services. [Basic Memory local install](https://docs.basicmemory.com/local/local-install) · [Hermes installation](https://hermes-agent.nousresearch.com/docs/getting-started/installation) · [Mem0 self-hosted setup](https://docs.mem0.ai/open-source/setup)
+- [Platform support](docs/platform-support.md)
+- [Upgrade and rollback](docs/upgrading.md)
+- [Changelog](CHANGELOG.md)
+- [Contributing](.github/CONTRIBUTING.md)
 
 ## License and credits
 

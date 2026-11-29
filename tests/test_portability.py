@@ -15,7 +15,7 @@ import setup
 from payload.scripts.osb_platform import file_lock
 from try_setup import DemoWorkspace
 
-ROOT = Path(__file__).resolve().parent
+ROOT = setup.PKG
 
 
 class PlatformIntegration(unittest.TestCase):

@@ -2,14 +2,14 @@
 
 1. Choose a SemVer version. Update `pyproject.toml`, refresh the lock with `uv lock` and add the version heading to `CHANGELOG.md`. Update the display and package names after the name is selected.
 2. Maintain `release-files.txt`, regenerate the manifest and run the tests and upgrade rehearsal in a temporary vault and profile.
-3. Create a clean export. Run the manifest check, Gitleaks and the project privacy scanner against that export. Record the file count, size and manifest digest.
+3. Create a clean export. Run the commands from the repository root. Record the file count, size and manifest digest.
 
 ~~~text
-python -B release_manifest.py --write
-python -B release_manifest.py --check
-python -B release_manifest.py --export "../release-candidate"
+python -B -m tools.release_manifest --write
+python -B -m tools.release_manifest --check
+python -B -m tools.release_manifest --export "../release-candidate"
 gitleaks dir --redact=100 --ignore-gitleaks-allow "../release-candidate"
-python -B privacy_check.py "../release-candidate"
+python -B -m tools.privacy_check "../release-candidate"
 ~~~
 
 Pass `--terms-file` for environment-specific terms. Use an external JSON object mapping categories to lists of terms. Scanner output reports categories and locations with values redacted.

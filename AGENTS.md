@@ -6,7 +6,7 @@ Follow this guide when the user asks you to install CM1B. Use the terminal on th
 
 1. Use the client the user names or the current client if it supports local stdio MCP. If you cannot identify a compatible client, ask which one to connect.
 2. Use the vault path the user provides. For a new vault, choose an unused directory such as `../CM1B Example Vault`. Keep the vault, source checkout, and any Hermes profile in separate directories. Keep the checkout in a stable location because the client settings contain absolute paths.
-3. Run the setup commands from the checkout containing `setup.py` and `uv.lock`. Use uv and 64-bit Python 3.10 or later on Windows, Linux, or Apple Silicon macOS. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Platform details](PORTABILITY.md)
+3. Run the setup commands from the checkout containing `setup.py` and `uv.lock`. Use uv and 64-bit Python 3.10 or later on Windows, Linux, or Apple Silicon macOS. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Platform details](docs/platform-support.md)
 
 ## Install for Codex, Claude Code, Antigravity, or another stdio client
 
@@ -28,7 +28,7 @@ Merge the entry into the intended project, workspace, or user configuration. Reu
 
 ## Install for Hermes
 
-Use the selected Hermes profile directory containing `config.yaml`. If the user asks to connect their current profile, use its resolved `HERMES_HOME` or [platform default](PORTABILITY.md). Ask which profile to connect if the target is ambiguous. If `mcp_servers.obsidian` already points to a different vault, confirm the intended vault before changing it.
+Use the selected Hermes profile directory containing `config.yaml`. If the user asks to connect their current profile, use its resolved `HERMES_HOME` or [platform default](docs/platform-support.md). Ask which profile to connect if the target is ambiguous. If `mcp_servers.obsidian` already points to a different vault, confirm the intended vault before changing it.
 
 Replace `VAULT_PATH` and `PROFILE_PATH`, then check both resolved paths in the preview. Apply while the selected profile's sessions and gateway are stopped.
 
@@ -37,7 +37,7 @@ uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-h
 uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --skip-soul --apply
 ```
 
-The installer registers the MCP server as `obsidian` and verifies the selected profile. To install the managed `SOUL.md` block, omit `--skip-soul` from both commands. For optional maintenance jobs, see the [Hermes setup instructions](README.md#hermes). Follow the [upgrade guide](UPGRADING.md) when updating an existing managed installation.
+The installer registers the MCP server as `obsidian` and verifies the selected profile. To install the managed `SOUL.md` block, omit `--skip-soul` from both commands. For optional maintenance jobs, see the [Hermes setup instructions](README.md#hermes). Follow the [upgrade guide](docs/upgrading.md) when updating an existing managed installation.
 
 ## Confirm the connection
 

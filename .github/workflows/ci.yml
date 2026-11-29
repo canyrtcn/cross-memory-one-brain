@@ -29,15 +29,13 @@ jobs:
       - name: Verify automatic setup from a clean checkout
         run: uv run --locked python -B setup.py --quick-start --vault "../CM1B Example Vault" --apply
       - name: Verify the core installation
-        run: uv run --no-sync python -B -m unittest -v test_portability
+        run: uv run --no-sync python -B -m unittest -v tests.test_portability
       - name: Install optional Drive dependencies
         run: uv sync --locked --extra drive
-      - name: Run release and portability tests
+      - name: Run the full test suite
         run: uv run --no-sync python -B -m unittest discover -v
-      - name: Run MCP and maintenance tests
-        run: uv run --no-sync python -B payload/mcp/tests_p1_fixes.py
       - name: Check the clean release export
         run: |
-          uv run --no-sync python -B release_manifest.py --check
-          uv run --no-sync python -B release_manifest.py --export ../public-release-check
-          uv run --no-sync python -B privacy_check.py ../public-release-check
+          uv run --no-sync python -B -m tools.release_manifest --check
+          uv run --no-sync python -B -m tools.release_manifest --export ../release-export-check
+          uv run --no-sync python -B -m tools.privacy_check ../release-export-check

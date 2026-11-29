@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 
-from release_manifest import check_manifest
+from .release_manifest import check_manifest
 
 RULES = {
     "email": r"(?i)(?<![\w+.-])[\w.+%-]+@[a-z\d.-]+\.[a-z]{2,}\b",
@@ -37,11 +37,10 @@ BLOCKED_FILE = re.compile(
     r"id_(?:rsa|ed25519).*|.*\.(?:log(?:\..*)?|bak|backup|tmp|py[cod]|jsonl|db(?:-.*)?|sqlite.*|"
     r"pem|key|p12|pfx|zip|tar(?:\..*)?|whl|building|quarantine)|.*(?:token|credential|secret).*\.json)$"
 )
+FIXTURE_PATHS = {"payload/mcp/tests_p1_fixes.py", "tests/test_vault_maintenance.py"}
 FIXTURE_DIGESTS = {
-    ("payload/mcp/tests_p1_fixes.py", "windows_absolute_path"):
-        "dd83f4938ee894bd8e7ec6d44a1b96357d6b3fa2e96a3eb91e93b305dff1b5fc",
-    ("payload/mcp/tests_p1_fixes.py", "machine_name"):
-        "7afc0fae1ba6e4f412891052bddfbdaf86dc9eaf4966c8bf8e5abdcc7e105d02",
+    "windows_absolute_path": "dd83f4938ee894bd8e7ec6d44a1b96357d6b3fa2e96a3eb91e93b305dff1b5fc",
+    "machine_name": "7afc0fae1ba6e4f412891052bddfbdaf86dc9eaf4966c8bf8e5abdcc7e105d02",
 }
 
 
@@ -99,7 +98,7 @@ def scan(root: Path, terms: dict[str, list[str]]) -> dict:
             for index, line in enumerate([rel, *content.splitlines()]):
                 for rule, pattern in patterns.items():
                     if pattern.search(line):
-                        fingerprint = FIXTURE_DIGESTS.get((rel, rule))
+                        fingerprint = FIXTURE_DIGESTS.get(rule) if rel in FIXTURE_PATHS else None
                         target = (synthetic if fingerprint == hashlib.sha256(line.strip().encode()).hexdigest()
                                   else found)
                         target.append({"rule": rule, "file": rel if index else "<path redacted>", "line": index})

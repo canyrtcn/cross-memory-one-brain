@@ -15,8 +15,8 @@ from mcp.client.stdio import stdio_client
 import yaml
 
 import setup
-from release_manifest import check_manifest
 from payload.scripts import vault_backup
+from tools.release_manifest import check_manifest
 
 results: list[bool] = []
 

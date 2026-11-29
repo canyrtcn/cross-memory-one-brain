@@ -22,7 +22,7 @@ import yaml
 
 from payload.scripts import vault_backup
 from payload.scripts.osb_platform import file_lock, hermes_cli, hermes_home
-from release_manifest import check_manifest
+from tools.release_manifest import check_manifest
 
 PKG = Path(__file__).resolve().parent
 PAYLOAD = PKG / "payload"

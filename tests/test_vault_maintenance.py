@@ -14,12 +14,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-import vault_ops as V
+from payload.mcp import vault_ops as V
 
 
-HERE = Path(__file__).resolve().parent
-DEDUPE = HERE.parent / "scripts" / "session_dedupe.py"
-sys.path.insert(0, str(HERE.parents[1]))
+DEDUPE = Path(__file__).resolve().parents[1] / "payload" / "scripts" / "session_dedupe.py"
 
 
 class VaultP1(unittest.TestCase):
