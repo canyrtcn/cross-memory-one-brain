@@ -74,6 +74,55 @@ class PlatformIntegration(unittest.TestCase):
         with zipfile.ZipFile(archives[0]) as archive:
             self.assertEqual(archive.read(note.relative_to(self.vault).as_posix()), content)
 
+    def test_quick_start_verifies_the_vault_before_printing_client_settings(self):
+        default_profile = Path(self.env["HERMES_HOME"])
+        default_profile.mkdir()
+        config = default_profile / "config.yaml"
+        original = b"model: example\n"
+        config.write_bytes(original)
+
+        args = ("--quick-start", "--vault", self.vault)
+        preview = self.run_script("setup.py", *args)
+        self.assertIn(f"Preview | vault: {self.vault}", preview)
+        self.assertNotIn("MCP client settings", preview)
+        self.assertFalse(self.vault.exists())
+
+        output = self.run_script("setup.py", *args, "--apply")
+        report, settings = output.split("\nMCP client settings\n")
+        self.assertIn("0 failed", report)
+        self.assertIn("A second MCP process read the note", report)
+        self.assertEqual(json.loads(settings), json.loads(
+            self.run_script("setup.py", "--vault", self.vault, "--print-mcp-config")))
+        self.assertEqual({path.name for path in self.vault.iterdir()}, set(setup.VAULT_DIRS))
+
+        note = self.vault / "Inbox" / "Existing note \u00e9.md"
+        content = "Existing note \u00e9.\n".encode()
+        note.write_bytes(content)
+        repeated = self.run_script("setup.py", *args, "--apply")
+        self.assertIn("0 failed", repeated)
+        self.assertNotIn("Directory:", repeated)
+        self.assertEqual(note.read_bytes(), content)
+        self.assertEqual(list(default_profile.iterdir()), [config])
+        self.assertEqual(config.read_bytes(), original)
+
+    def test_quick_start_verifies_an_explicit_hermes_profile(self):
+        config = self.profile / "config.yaml"
+        original = b"model: example\r\n# Keep this comment\r\nmcp_servers: {}\r\n"
+        config.write_bytes(original)
+        args = ("--quick-start", "--vault", self.vault, "--hermes-home", self.profile)
+        preview = self.run_script("setup.py", *args)
+        self.assertIn(f"Hermes profile: {self.profile}", preview)
+        self.assertFalse(self.vault.exists())
+        self.assertEqual(list(self.profile.iterdir()), [config])
+        self.assertEqual(config.read_bytes(), original)
+
+        output = self.run_script("setup.py", *args, "--apply")
+        self.assertIn("0 failed", output)
+        self.assertNotIn("MCP client settings", output)
+        self.assertIn(b"# Keep this comment\r\n", config.read_bytes())
+        self.assertEqual([path.read_bytes() for path in self.profile.glob("config.yaml.*.bak")], [original])
+        self.assertFalse(Path(self.env["HERMES_HOME"]).exists())
+
     def test_lock_contends_between_real_processes_and_releases(self):
         path = self.root / "lock with spaces"
         snippet = (

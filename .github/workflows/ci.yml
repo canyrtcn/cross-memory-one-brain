@@ -26,8 +26,8 @@ jobs:
           version: "0.12.17"
           python-version: "${{ matrix.python }}"
           enable-cache: false
-      - name: Install the core environment
-        run: uv sync --locked
+      - name: Verify automatic setup from a clean checkout
+        run: uv run --locked python -B setup.py --quick-start --vault "../CM1B Example Vault" --apply
       - name: Verify the core installation
         run: uv run --no-sync python -B -m unittest -v test_portability
       - name: Install optional Drive dependencies

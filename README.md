@@ -23,28 +23,49 @@ Each client launches CM1B as a local subprocess with the same vault path. The se
 
 ## Quick start
 
-Install uv and a 64-bit build of Python 3.10 or later. Run these commands from the source directory containing `setup.py` and `uv.lock`. The same commands work in PowerShell, Bash, and zsh. Keep that directory in a stable location, with the vault, client profiles, and backups in separate directories. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Download Obsidian](https://obsidian.md/download)
+Clone the repository with an account that has access. Install uv and a 64-bit build of Python 3.10 or later. Run the commands from the source directory containing `setup.py` and `uv.lock`. They work in PowerShell, Bash, and zsh. Keep the source in a stable location, with the vault, client profiles, and backups in separate directories. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Download Obsidian](https://obsidian.md/download)
 
-### 1. Preview the vault setup
+Both routes use `../CM1B Example Vault` as a new vault beside the source directory. Supply your vault's path to reuse it. After setup, use **Open folder as vault** in Obsidian and follow [Connect a client](#connect-a-client) for your client.
 
-This example creates a vault beside the source directory. Replace `../CM1B Example Vault` with your vault path to reuse an existing vault.
+### Automatic setup (prototype)
+
+Preview the resolved vault path and the folders the installer would create. The command first syncs the project's Python environment from `uv.lock`. [uv locking and syncing](https://docs.astral.sh/uv/concepts/projects/sync/#automatic-lock-and-sync)
+
+```text
+uv run --locked python -B setup.py --quick-start --vault "../CM1B Example Vault"
+```
+
+Apply after reviewing the preview.
+
+```text
+uv run --locked python -B setup.py --quick-start --vault "../CM1B Example Vault" --apply
+```
+
+The installer creates any missing `Inbox/`, `wiki/`, `boards/`, and `Logs/` directories. It checks those directories, saves a test note in a temporary vault, and searches for and reads the note from a second MCP process. It prints the client settings after the checks pass. If verification fails, it rolls back the empty directories created during that run.
+
+Use these settings to register Codex, Antigravity, or Claude Code in the client. For an automatic install into a selected Hermes profile, see [Hermes](#hermes).
+
+### Manual setup
+
+Install the locked dependencies and preview the vault setup.
 
 ```text
 uv sync --locked
 uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --vault-only --dry-run
 ```
 
-### 2. Apply, verify, and get the client settings
-
-Check the resolved path in the preview before applying.
+Review the resolved path, apply, and run verification.
 
 ```text
 uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --vault-only --apply
 uv run --no-sync python -B verify.py --vault "../CM1B Example Vault" --vault-only
-uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --print-mcp-config
 ```
 
-The vault-only setup creates missing `Inbox/`, `wiki/`, `boards/`, and `Logs/` directories. The verifier checks those directories and runs a note read and write over MCP in a temporary vault. In Obsidian, use **Open folder as vault** to open the vault directory.
+When verification passes, print the client settings.
+
+```text
+uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --print-mcp-config
+```
 
 ## Platform support
 
@@ -60,7 +81,7 @@ CI runs on Windows, Ubuntu, and Apple Silicon macOS with Python 3.10 and 3.14. I
 
 ## Connect a client
 
-The last quick-start command prints an `obsidian` entry under `mcpServers`. For the commands below, take `PYTHON_PATH` from `command` and take `SERVER_PATH` and `VAULT_PATH` from `args`. Use the literal paths in your shell and preserve the generated escaping when editing JSON. The manual examples call the connection `cm1b`. Hermes uses the installer-managed name `obsidian`.
+Both vault setup routes print an `obsidian` entry under `mcpServers`. For the commands below, take `PYTHON_PATH` from `command` and take `SERVER_PATH` and `VAULT_PATH` from `args`. Use the literal paths in your shell and preserve the generated escaping when editing JSON. The client examples call the connection `cm1b`. Hermes uses the installer-managed name `obsidian`.
 
 [Codex CLI](#codex-cli) · [Google Antigravity](#google-antigravity-cli-and-ide) · [Claude Code](#claude-code) · [Hermes](#hermes)
 
@@ -93,14 +114,27 @@ Use `--scope user` to share the connection across your projects on this machine.
 
 ### Hermes
 
-Initialize a Hermes profile. Close its sessions and gateway before applying the setup. Replace `PROFILE_PATH` with the profile directory containing `config.yaml` and `VAULT_PATH` with the selected vault path. If you omit `--hermes-home`, the installer uses `HERMES_HOME` or the platform default, `%LOCALAPPDATA%\hermes` on Windows and `~/.hermes` on Linux and macOS. [Hermes installation and paths](https://hermes-agent.nousresearch.com/docs/getting-started/installation)
+Initialize a Hermes profile. Close that profile's sessions and gateway before applying the setup. Replace `PROFILE_PATH` with the profile directory containing `config.yaml` and `VAULT_PATH` with the selected vault path. [Hermes installation and paths](https://hermes-agent.nousresearch.com/docs/getting-started/installation)
+
+#### Automatic Hermes setup (prototype)
+
+The profile path selects Hermes setup in the automatic flow. Run the first command to review the vault and profile paths, then run the second to install and verify the integration.
+
+```text
+uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH"
+uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --apply
+```
+
+#### Manual Hermes setup
+
+Install the dependencies described in [Manual setup](#manual-setup), then preview and apply. When `--hermes-home` is omitted in this flow, the installer uses `HERMES_HOME` or the platform default, `%LOCALAPPDATA%\hermes` on Windows and `~/.hermes` on Linux and macOS.
 
 ```text
 uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --dry-run
 uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --apply
 ```
 
-Setup installs the integration files, adds the `obsidian` server to `config.yaml`, and adds a managed block to `SOUL.md`. It backs up changed profile files. Add `--skip-soul` to both commands to skip installing the block. Add `--with-cron` to both commands if you want Hermes to schedule maintenance and backups. Open a new session after applying. [Hermes MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) · [Hermes scheduled tasks](https://hermes-agent.nousresearch.com/docs/user-guide/features/cron)
+Both flows install the integration files, add the `obsidian` server to `config.yaml`, and add a managed block to `SOUL.md`. The installer backs up changed profile files and verifies the installed integration. Add `--skip-soul` to both commands to skip installing the block. Add `--with-cron` to both commands if you want Hermes to schedule maintenance and backups. Open a new session after applying. [Hermes MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) · [Hermes scheduled tasks](https://hermes-agent.nousresearch.com/docs/user-guide/features/cron)
 
 ## Verify the handoff
 

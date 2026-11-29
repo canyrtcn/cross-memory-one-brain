@@ -202,6 +202,24 @@ class HermesTransaction(unittest.TestCase):
         self.assertEqual(before, self.tree())
         self.assertIn("verification failed", self.log.getvalue())
 
+    def test_failed_quick_start_preserves_existing_notes_and_rolls_back_new_directories(self):
+        inbox = self.vault / "Inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "existing.md").write_bytes(b"An existing note.\n")
+        before = self.tree()
+        cmd = ["setup.py", "--vault", str(self.vault), "--quick-start", "--apply"]
+        failure = subprocess.CompletedProcess([], 1, "Verification: 0 passed, 1 failed", "")
+        with patch("sys.argv", cmd), patch.object(setup, "command_output", return_value=failure) as verify, \
+                redirect_stdout(self.cli_output), redirect_stderr(self.log):
+            self.assertEqual(setup.main(), 1)
+        verify.assert_called_once_with([
+            sys.executable, "-B", str(setup.PKG / "verify.py"), "--vault", str(self.vault), "--vault-only",
+        ])
+        self.assertEqual(before, self.tree())
+        self.assertIn("were rolled back", self.log.getvalue())
+        self.assertNotIn("Installation verified", self.cli_output.getvalue())
+        self.assertNotIn("MCP client settings", self.cli_output.getvalue())
+
     def test_preview_is_read_only(self):
         before = self.tree()
         self.assertEqual(self.run_setup(), 0)

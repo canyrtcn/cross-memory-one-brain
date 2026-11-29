@@ -45,34 +45,38 @@ async def smoke(exe: str, server: Path, root: Path, env: dict[str, str]) -> None
     vault = root / "example vault"
     vault.mkdir()
     params = StdioServerParameters(command=exe, args=["-B", str(server), "--vault", str(vault)], env=env)
+    path = "Inbox/example.md"
+    alias = "İstanbul şehir belleği"
+    content = "Example content from İstanbul."
+    note = {"title": "Temporary test note", "content": f"- {content}",
+            "aliases": [alias], "path": path}
+
+    async def call(client: ClientSession, name: str, arguments: dict) -> dict:
+        result = await client.call_tool(name, arguments)
+        if result.isError:
+            raise RuntimeError(f"MCP tool error: {name}")
+        return json.loads(result.content[0].text)
+
     with anyio.fail_after(45):
-        async with stdio_client(params) as (reader, writer):
-            async with ClientSession(reader, writer) as client:
-                await client.initialize()
-                tools = {tool.name for tool in (await client.list_tools()).tools}
-                check({"obsidian_save_note", "obsidian_search", "obsidian_read_note"} <= tools,
-                      f"MCP stdio tools ({len(tools)})")
+        async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
+            await client.initialize()
+            tools = {tool.name for tool in (await client.list_tools()).tools}
+            check({"obsidian_save_note", "obsidian_search", "obsidian_read_note"} <= tools,
+                  f"MCP stdio tools ({len(tools)})")
+            saved = await call(client, "obsidian_save_note", note)
+            check(saved.get("saved") == path, "save_note wrote to the test vault")
 
-                async def call(name: str, params: dict) -> dict:
-                    result = await client.call_tool(name, params)
-                    if result.isError:
-                        raise RuntimeError(f"MCP tool error: {name}")
-                    return json.loads(result.content[0].text)
-
-                path = "Inbox/example.md"
-                note = {"title": "Temporary test note", "content": "- Example content.",
-                        "aliases": ["unique example search term"], "path": path}
-                saved = await call("obsidian_save_note", note)
-                check(saved.get("saved") == path, "save_note wrote to the test vault")
-                search = await call("obsidian_search", {"query": "unique example search term", "limit": 5})
-                check(any(hit["path"] == path for hit in search["results"]), "Search by alias")
-                read = await call("obsidian_read_note", {"path": path})
-                check("Example content" in read.get("content", "") and bool(read.get("rev")),
-                      "Read the note and revision back over stdio")
-                duplicate_path = "Inbox/duplicate.md"
-                duplicate = await call("obsidian_save_note", {**note, "path": duplicate_path})
-                check(duplicate.get("blocked") is True and not (vault / duplicate_path).exists(),
-                      "Duplicate detection blocked a second note")
+        async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
+            await client.initialize()
+            search = await call(client, "obsidian_search", {"query": alias, "limit": 5})
+            check(any(hit["path"] == path for hit in search["results"]), "A second MCP process found the note by alias")
+            read = await call(client, "obsidian_read_note", {"path": path})
+            check(content in read.get("content", "") and bool(read.get("rev")),
+                  "A second MCP process read the note and revision")
+            duplicate_path = "Inbox/duplicate.md"
+            duplicate = await call(client, "obsidian_save_note", {**note, "path": duplicate_path})
+            check(duplicate.get("blocked") is True and not (vault / duplicate_path).exists(),
+                  "Duplicate detection blocked a second note")
 
 
 def smoke_runtime(exe: str, server: Path, session_script: Path | None = None) -> None:

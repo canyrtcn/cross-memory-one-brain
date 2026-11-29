@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import ExitStack
 import datetime as dt
 import hashlib
 import json
@@ -449,6 +449,11 @@ def apply_install(home: Path | None, folders: list[Path], changes: list[FileChan
         print(f"Backup: {path}")
 
 
+def print_mcp_config(vault: Path) -> None:
+    entry = {"command": sys.executable, "args": ["-B", str(PAYLOAD / "mcp/server.py"), "--vault", str(vault)]}
+    print(json.dumps({"mcpServers": {"obsidian": entry}}, indent=2, ensure_ascii=False))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Set up an Obsidian vault and the Hermes MCP integration")
     ap.add_argument("--vault", required=True, type=Path)
@@ -459,6 +464,8 @@ def main() -> int:
     target = ap.add_mutually_exclusive_group()
     target.add_argument("--vault-only", action="store_true", help="Prepare the vault directories only")
     target.add_argument("--print-mcp-config", action="store_true", help="Print stdio client settings as JSON")
+    target.add_argument("--quick-start", action="store_true",
+                        help="Prepare and verify the vault, or install into an explicit Hermes profile")
     ap.add_argument("--hermes-home", type=Path)
     ap.add_argument("--hermes-cli", type=Path, help="Hermes executable to use for cron")
     ap.add_argument("--upgrade", "--force", action="store_true", help="Back up and update installer-managed files")
@@ -471,27 +478,49 @@ def main() -> int:
     args = ap.parse_args()
     if args.print_mcp_config and args.apply:
         ap.error("--print-mcp-config cannot be combined with --apply")
+    if args.quick_start and args.hermes_home is None and (
+        args.hermes_cli is not None or args.upgrade or args.with_cron or args.skip_soul or args.deliver != "local"
+    ):
+        ap.error("Hermes options in quick start require --hermes-home")
     try:
         check_manifest(PKG)
         vault = args.vault.expanduser().resolve()
         if args.print_mcp_config:
-            entry = {"command": sys.executable, "args": ["-B", str(PAYLOAD / "mcp/server.py"), "--vault", str(vault)]}
-            print(json.dumps({"mcpServers": {"obsidian": entry}}, indent=2, ensure_ascii=False))
+            print_mcp_config(vault)
             return 0
         folders = [vault / name for name in VAULT_DIRS]
-        home = None if args.vault_only else (args.hermes_home or hermes_home()).expanduser().resolve()
-        scope = os.path.normcase(str(home or vault))
-        token = hashlib.sha256(scope.encode("utf-8")).hexdigest()
-        lock = file_lock(Path(tempfile.gettempdir()) / f"obsidian-setup-{token}.lock") if args.apply else nullcontext()
-        with lock:
-            changes, cli, prior_ids, commands, verifier = [], None, set(), [], None
+        profile = None
+        if args.quick_start:
+            profile = args.hermes_home
+        elif not args.vault_only:
+            profile = args.hermes_home or hermes_home()
+        home = profile.expanduser().resolve() if profile is not None else None
+        if args.quick_start and any(
+            left.is_relative_to(right) or right.is_relative_to(left)
+            for left, right in ((PKG, vault), (PKG, home), (vault, home)) if right is not None
+        ):
+            raise ValueError("Choose separate directories for the CM1B source, vault, and Hermes profile")
+        with ExitStack() as locks:
+            if args.apply:
+                # A standalone install and a profile install can prepare the same vault.
+                scopes = {os.path.normcase(str(path)) for path in (vault, home) if path is not None}
+                for scope in sorted(scopes):
+                    token = hashlib.sha256(scope.encode("utf-8")).hexdigest()
+                    locks.enter_context(file_lock(Path(tempfile.gettempdir()) / f"obsidian-setup-{token}.lock"))
+            if args.quick_start:
+                for folder in folders:
+                    if folder.is_symlink() or folder.resolve() != folder:
+                        raise ValueError(f"Choose vault directories without links: {folder}")
+            changes, cli, prior_ids, commands = [], None, set(), []
+            verifier = ([sys.executable, "-B", str(PKG / "verify.py"), "--vault", str(vault)]
+                        if args.quick_start or home is not None else None)
             if home is not None:
                 if not mcp_runtime(sys.executable)[0]:
                     raise ValueError("Install Python dependencies with uv sync --locked")
                 changes, backup = plan_files(home, vault, sys.executable,
                                              upgrade=args.upgrade, skip_soul=args.skip_soul)
                 folders.append(backup)
-                verifier = [sys.executable, "-B", str(PKG / "verify.py"), "--vault", str(vault), "--hermes", str(home)]
+                verifier.extend(["--hermes", str(home)])
                 if args.with_cron:
                     soul = home / "SOUL.md"
                     has_soul = not args.skip_soul or (soul.is_file() and MARK_BEGIN in soul.read_text(encoding="utf-8"))
@@ -500,11 +529,15 @@ def main() -> int:
                     verifier.append("--with-cron")
                 if args.skip_soul:
                     verifier.append("--skip-soul")
+            elif verifier is not None:
+                verifier.append("--vault-only")
             for path in [*folders, *(change.path.parent for change in changes)]:
                 invalid = next((part for part in (path, *path.parents) if part.exists() and not part.is_dir()), None)
                 if invalid is not None:
                     raise ValueError(f"Expected a directory but found a file: {invalid}")
             print(f"{'Apply' if args.apply else 'Preview'} | vault: {vault}")
+            if home is not None:
+                print(f"Hermes profile: {home}")
             for path in folders:
                 if not path.is_dir():
                     print(f"Directory: {path}")
@@ -514,7 +547,15 @@ def main() -> int:
                 print(f"Cron: {name}")
             if args.apply:
                 apply_install(home, folders, changes, cli, prior_ids, commands, verifier)
-            print("Installation verified." if args.apply else "Preview complete. Add --apply to install.")
+        if not args.apply:
+            print("Preview complete. Add --apply to install.")
+        elif verifier is None:
+            print("Vault directories prepared. Run verify.py with --vault-only to test the MCP server.")
+        else:
+            print("Installation verified.")
+            if args.quick_start and home is None:
+                print("\nMCP client settings")
+                print_mcp_config(vault)
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
