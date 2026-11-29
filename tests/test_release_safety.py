@@ -212,9 +212,20 @@ class HermesTransaction(unittest.TestCase):
     def test_failed_post_install_verification_restores_existing_files(self):
         before = self.tree()
         with patch.object(setup, "command_output", return_value=subprocess.CompletedProcess([], 1, "", "")):
-            self.assertEqual(self.run_setup("--apply"), 1)
-        self.assertEqual(before, self.tree())
+            for flags in ((), ("--hermes-direct-tools", "--skip-soul")):
+                with self.subTest(flags=flags):
+                    self.assertEqual(self.run_setup("--apply", *flags), 1)
+                    self.assertEqual(before, self.tree())
         self.assertIn("verification failed", self.log.getvalue())
+
+    def test_profile_wide_direct_loading_accepts_a_legacy_boolean(self):
+        original = "tools: {tool_search: true, connectors: {enabled: false}} # own comment\n"
+        updated = setup.config_with_direct_tools(original, "all")
+        expected = yaml.safe_load(original)
+        expected["tools"]["tool_search"] = {"enabled": "off"}
+        self.assertEqual(yaml.safe_load(updated), expected)
+        self.assertIn("# own comment\n", updated)
+        self.assertEqual(setup.config_with_direct_tools(updated, "all"), updated)
 
     def test_failed_quick_start_preserves_existing_notes_and_rolls_back_new_directories(self):
         inbox = self.vault / "Inbox"

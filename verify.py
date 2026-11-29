@@ -62,7 +62,7 @@ async def smoke(exe: str, server: Path, root: Path, env: dict[str, str]) -> None
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
             await client.initialize()
             tools = {tool.name for tool in (await client.list_tools()).tools}
-            check({"obsidian_save_note", "obsidian_search", "obsidian_read_note"} <= tools,
+            check(set(setup.CORE_MCP_TOOLS) <= tools,
                   f"MCP stdio tools ({len(tools)})")
             saved = await call_tool(client, "obsidian_save_note", note)
             check(saved.get("saved") == path, "save_note wrote to the test vault")
@@ -112,7 +112,11 @@ def main() -> int:
     scope.add_argument("--vault-only", action="store_true", help="Verify the vault skeleton and standalone MCP server")
     parser.add_argument("--with-cron", action="store_true")
     parser.add_argument("--skip-soul", action="store_true")
+    parser.add_argument("--hermes-direct-tools", nargs="?", const="core", choices=("core", "all"),
+                        help="Verify the Hermes Tool Search settings for direct loading")
     args = parser.parse_args()
+    if args.hermes_direct_tools and args.vault_only:
+        parser.error("--hermes-direct-tools requires verifying a Hermes profile")
     home = (args.hermes or setup.hermes_home()).expanduser().resolve() if not args.vault_only else None
     vault = args.vault.expanduser().resolve()
 
@@ -132,6 +136,13 @@ def main() -> int:
         config = yaml.safe_load((home / "config.yaml").read_bytes())
         entry = setup.config_entry(config, vault, mapping[0][1])
         check(entry is not None, "The Hermes MCP entry points to the vault and installed server")
+        if args.hermes_direct_tools:
+            settings = setup.tool_search_settings(config)
+            direct = setup.tool_search_is_off(settings)
+            if not direct and args.hermes_direct_tools == "core":
+                keep = settings.get("keep")
+                direct = keep is not None and not setup.direct_tools_missing(keep)
+            check(direct, "Hermes Tool Search settings for direct loading")
         exe = setup.resolve_python(entry.get("command")) if entry else None
         check(bool(exe), "MCP Python executable is available")
 

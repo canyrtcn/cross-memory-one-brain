@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added opt-in direct loading of the core CM1B tools in Hermes builds with Tool Search `keep` support, plus a profile-wide mode for older builds.
 - Added a brain-shaped Obsidian graph with fictional notes to the README.
 - Organized user guides, tests and release tools into dedicated folders and removed unused branding files.
 - Added a copyable installation prompt and an agent guide for the existing quick-start flow and stdio MCP clients.

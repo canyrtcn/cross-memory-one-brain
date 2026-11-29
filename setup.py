@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 import datetime as dt
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -29,6 +30,8 @@ PAYLOAD = PKG / "payload"
 MARK_BEGIN = "<!-- BEGIN OBSIDIAN-BRAIN -->"
 MARK_END = "<!-- END OBSIDIAN-BRAIN -->"
 VAULT_DIRS = ("Inbox", "wiki", "boards", "Logs")
+CORE_MCP_TOOLS = ("obsidian_search", "obsidian_read_note", "obsidian_save_note")
+HERMES_DIRECT_TOOL_NAMES = tuple(f"mcp__obsidian__{name}" for name in CORE_MCP_TOOLS)
 CRON_JOBS = (
     ("Obsidian daily maintenance", "30 22 * * *", "agent", "maintenance_prompt.txt"),
     ("Obsidian vault backup", "15 23 * * *", "script", "vault_backup.py"),
@@ -213,6 +216,107 @@ def config_with_server(text: str, vault: Path, python_exe: str, server: Path, *,
     return updated
 
 
+def tool_search_settings(config: dict) -> dict:
+    tools = config.get("tools")
+    if tools is None:
+        return {}
+    if not isinstance(tools, dict):
+        raise ValueError("tools must be a YAML mapping")
+    search = tools.get("tool_search")
+    if search is None:
+        return {}
+    if isinstance(search, bool):
+        return {"enabled": search}
+    if not isinstance(search, dict):
+        raise ValueError("tools.tool_search must be a YAML mapping or boolean")
+    return search
+
+
+def tool_search_is_off(settings: dict) -> bool:
+    return str(settings.get("enabled", "auto")).strip().lower() in {"off", "false", "no", "0"}
+
+
+def direct_tools_missing(keep: list[str]) -> list[str]:
+    if not isinstance(keep, list) or not all(isinstance(pattern, str) for pattern in keep):
+        raise ValueError("tools.tool_search.keep must be a YAML list of tool names or patterns")
+    return [name for name in HERMES_DIRECT_TOOL_NAMES
+            if not any(fnmatchcase(name, pattern.strip()) for pattern in keep)]
+
+
+def yaml_with_key(text: str, mapping: yaml.MappingNode, key: str, value) -> str:
+    """Edit one mapping field while retaining the surrounding YAML."""
+    existing = yaml_child(mapping, key)
+    if existing is not None:
+        start, end = existing.start_mark.index, existing.end_mark.index
+        leading_space = " " if start == end else ""
+        return text[:start] + leading_space + json.dumps(value, ensure_ascii=False) + text[end:]
+    if mapping.flow_style:
+        start = text.index("{", mapping.start_mark.index, mapping.end_mark.index) + 1
+        insertion = f"{key}: {json.dumps(value, ensure_ascii=False)}"
+        return text[:start] + insertion + (", " if mapping.value else " ") + text[start:]
+    first = mapping.value[0][0].start_mark
+    start = first.index - first.column
+    # A byte order mark may precede the first key in a profile.
+    if start == 0 and text.startswith("\ufeff"):
+        start = 1
+    newline = "\r\n" if "\r\n" in text else "\n"
+    block = indent(yaml.safe_dump({key: value}, allow_unicode=True, sort_keys=False), " " * first.column)
+    return text[:start] + block.replace("\n", newline) + text[start:]
+
+
+def yaml_with_tool_patterns(text: str, sequence: yaml.SequenceNode, patterns: list[str]) -> str:
+    """Insert missing patterns without rewriting the existing list or its comments."""
+    start, end = sequence.start_mark.index, sequence.end_mark.index
+    token_type = yaml.FlowSequenceStartToken if sequence.flow_style else yaml.BlockEntryToken
+    token = next(token for token in yaml.scan(text)
+                 if isinstance(token, token_type) and start <= token.start_mark.index < end)
+    if sequence.flow_style:
+        start = token.end_mark.index
+        block = ", ".join(json.dumps(pattern) for pattern in patterns)
+        block += ", " if sequence.value else " "
+    else:
+        start = token.start_mark.index
+        newline = "\r\n" if "\r\n" in text else "\n"
+        padding = " " * token.start_mark.column
+        block = "".join(f"- {json.dumps(pattern)}{newline}{padding}" for pattern in patterns)
+    return text[:start] + block + text[start:]
+
+
+def config_with_direct_tools(text: str, mode: str) -> str:
+    config = yaml.safe_load(text)
+    settings = tool_search_settings(config)
+    if tool_search_is_off(settings):
+        return text
+
+    field, value, missing = "enabled", "off", []
+    if mode == "core":
+        keep = settings.get("keep")
+        keep = [] if keep is None else keep
+        missing = direct_tools_missing(keep)
+        if not missing:
+            return text
+        field, value = "keep", [*missing, *keep]
+
+    root = yaml.compose(text)
+    tools = yaml_child(root, "tools")
+    search = yaml_child(tools, "tool_search")
+    new_search = {**settings, field: value}
+    new_tools = {**(config.get("tools") or {}), "tool_search": new_search}
+    if not isinstance(tools, yaml.MappingNode):
+        updated = yaml_with_key(text, root, "tools", new_tools)
+    elif not isinstance(search, yaml.MappingNode):
+        updated = yaml_with_key(text, tools, "tool_search", new_search)
+    else:
+        keep_node = yaml_child(search, "keep")
+        updated = (yaml_with_tool_patterns(text, keep_node, missing)
+                   if missing and isinstance(keep_node, yaml.SequenceNode)
+                   else yaml_with_key(text, search, field, value))
+    expected = {**config, "tools": new_tools}
+    if yaml.safe_load(updated) != expected:
+        raise ValueError("The proposed Tool Search edit changed other YAML values")
+    return updated
+
+
 def soul_with_block(text: str) -> str:
     snippet = (PAYLOAD / "soul/soul_snippet.md").read_text(encoding="utf-8").strip()
     newline = "\r\n" if "\r\n" in text else "\n"
@@ -225,7 +329,8 @@ def soul_with_block(text: str) -> str:
     return text + (newline if text.endswith("\n") else newline * 2 if text else "") + snippet + newline
 
 
-def plan_files(home: Path, vault: Path, python_exe: str, *, upgrade: bool, skip_soul: bool):
+def plan_files(home: Path, vault: Path, python_exe: str, *, upgrade: bool, skip_soul: bool,
+               direct_tools: str | None = None):
     changes: list[FileChange] = []
 
     def add(path: Path, before: bytes | None, after: bytes) -> None:
@@ -238,6 +343,8 @@ def plan_files(home: Path, vault: Path, python_exe: str, *, upgrade: bool, skip_
         raise ValueError("Hermes config.yaml not found. Initialize the Hermes profile first")
     server = payload_mapping(home)[0][1]
     updated = config_with_server(original.decode("utf-8"), vault, python_exe, server, upgrade=upgrade)
+    if direct_tools is not None:
+        updated = config_with_direct_tools(updated, direct_tools)
     for source, dest in payload_mapping(home):
         previous, incoming = read_existing(dest), source.read_bytes()
         if previous is not None and previous != incoming and not upgrade:
@@ -477,11 +584,17 @@ def main() -> int:
     ap.set_defaults(with_cron=False)
     ap.add_argument("--deliver", default="local", help="Delivery target for new cron jobs")
     ap.add_argument("--skip-soul", action="store_true")
+    ap.add_argument("--hermes-direct-tools", nargs="?", const="core", choices=("core", "all"),
+                    help="Load core CM1B tools directly using Hermes Tool Search keep. "
+                         "Use all to turn off Tool Search for this profile.")
     args = ap.parse_args()
     if args.print_mcp_config and args.apply:
         ap.error("--print-mcp-config cannot be combined with --apply")
+    if args.hermes_direct_tools and (args.vault_only or args.print_mcp_config):
+        ap.error("--hermes-direct-tools requires a Hermes profile installation")
     if args.quick_start and args.hermes_home is None and (
-        args.hermes_cli is not None or args.upgrade or args.with_cron or args.skip_soul or args.deliver != "local"
+        args.hermes_cli is not None or args.upgrade or args.with_cron or args.skip_soul
+        or args.hermes_direct_tools or args.deliver != "local"
     ):
         ap.error("Hermes options in quick start require --hermes-home")
     try:
@@ -519,8 +632,8 @@ def main() -> int:
             if home is not None:
                 if not mcp_runtime(sys.executable)[0]:
                     raise ValueError("Install Python dependencies with uv sync --locked")
-                changes, backup = plan_files(home, vault, sys.executable,
-                                             upgrade=args.upgrade, skip_soul=args.skip_soul)
+                changes, backup = plan_files(home, vault, sys.executable, upgrade=args.upgrade,
+                                             skip_soul=args.skip_soul, direct_tools=args.hermes_direct_tools)
                 folders.append(backup)
                 verifier.extend(["--hermes", str(home)])
                 if args.with_cron:
@@ -531,6 +644,8 @@ def main() -> int:
                     verifier.append("--with-cron")
                 if args.skip_soul:
                     verifier.append("--skip-soul")
+                if args.hermes_direct_tools:
+                    verifier.extend(["--hermes-direct-tools", args.hermes_direct_tools])
             elif verifier is not None:
                 verifier.append("--vault-only")
             for path in [*folders, *(change.path.parent for change in changes)]:
@@ -540,6 +655,11 @@ def main() -> int:
             print(f"{'Apply' if args.apply else 'Preview'} | vault: {vault}")
             if home is not None:
                 print(f"Hermes profile: {home}")
+            if args.hermes_direct_tools == "core":
+                print("Direct Hermes tools | " + ", ".join(CORE_MCP_TOOLS))
+                print("Selective loading with Tool Search on requires Hermes support for tools.tool_search.keep.")
+            elif args.hermes_direct_tools == "all":
+                print("Direct Hermes tools | Tool Search off for this profile")
             for path in folders:
                 if not path.is_dir():
                     print(f"Directory: {path}")

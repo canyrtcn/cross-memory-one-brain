@@ -39,6 +39,8 @@ uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-h
 
 The installer registers the MCP server as `obsidian` and verifies the selected profile. To install the managed `SOUL.md` block, omit `--skip-soul` from both commands. For optional maintenance jobs, see the [Hermes setup instructions](README.md#hermes). Follow the [upgrade guide](docs/upgrading.md) when updating an existing managed installation.
 
+If the user asks for direct tool loading, add `--hermes-direct-tools` to both commands. This gives the model the full schemas for search, read, and save without a skill on Hermes builds that support `tools.tool_search.keep`. Use `--hermes-direct-tools=all` for profile-wide direct loading when requested. [Direct tool loading](README.md#direct-tool-loading)
+
 ## Confirm the connection
 
 Reload MCP or open a fresh session in the configured client and check for tools such as `obsidian_search` and `obsidian_read_note`. The installer checks MCP in a temporary vault. Use an example vault for the [cross-client note test](README.md#verify-the-handoff).

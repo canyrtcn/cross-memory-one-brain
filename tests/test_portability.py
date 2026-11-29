@@ -11,6 +11,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import yaml
+
 import setup
 from payload.scripts.osb_platform import file_lock
 from try_setup import DemoWorkspace
@@ -124,6 +126,43 @@ class PlatformIntegration(unittest.TestCase):
         self.assertIn(b"# Keep this comment\r\n", config.read_bytes())
         self.assertEqual([path.read_bytes() for path in self.profile.glob("config.yaml.*.bak")], [original])
         self.assertFalse(Path(self.env["HERMES_HOME"]).exists())
+
+    def test_quick_start_loads_core_hermes_tools_without_a_prompt_block(self):
+        config = self.profile / "config.yaml"
+        original = (
+            b"tools:\r\n"
+            b"  tool_search:\r\n"
+            b"    enabled: auto # Keep Tool Search active\r\n"
+            b"    keep:\r\n"
+            b"      - user_tool # Keep my tool\r\n"
+            b"      - 'mcp__obsidian__obsidian_read*'\r\n"
+            b"mcp_servers: {}\r\n"
+        )
+        config.write_bytes(original)
+        args = ("--quick-start", "--vault", self.vault, "--hermes-home", self.profile,
+                "--hermes-direct-tools", "--skip-soul")
+        self.assertIn("Direct Hermes tools", self.run_script("setup.py", *args, "--dry-run"))
+        self.assertEqual(config.read_bytes(), original)
+        self.assertFalse(self.vault.exists())
+
+        output = self.run_script("setup.py", *args, "--apply")
+        self.assertIn("PASS Hermes Tool Search settings for direct loading", output)
+        self.assertIn("Installation verified.", output)
+        updated = config.read_bytes()
+        search = yaml.safe_load(updated)["tools"]["tool_search"]
+        self.assertEqual(search["enabled"], "auto")
+        self.assertCountEqual(search["keep"], (
+            "user_tool", "mcp__obsidian__obsidian_read*",
+            "mcp__obsidian__obsidian_search", "mcp__obsidian__obsidian_save_note",
+        ))
+        self.assertIn(b"user_tool # Keep my tool\r\n", updated)
+        self.assertNotIn(b"\n", updated.replace(b"\r\n", b""))
+        self.assertFalse((self.profile / "SOUL.md").exists())
+        self.assertFalse((self.profile / "skills/obsidian-brain/SKILL.md").exists())
+
+        self.assertIn("Installation verified.", self.run_script("setup.py", *args, "--apply"))
+        self.assertEqual(config.read_bytes(), updated)
+        self.assertEqual([path.read_bytes() for path in self.profile.glob("config.yaml.*.bak")], [original])
 
     def test_desktop_demo_uses_generated_settings_for_a_note_handoff(self):
         untouched_note = self.root / "unrelated note.md"

@@ -13,6 +13,8 @@
 
 CM1B is a shared **second brain** for project decisions and the plans, routines, and commitments of everyday life. Hermes, Codex, Google Antigravity, and Claude Code connect to one Obsidian vault. Save a note in one client, find it in another, and edit the same Markdown file in Obsidian.
 
+**Fast, accurate recall is central to CM1B.** Local search caches unchanged notes between queries and prioritizes strong matches in note titles and aliases. Each result points to the source note so agents can verify what they retrieve.
+
 [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Troubleshooting](#troubleshooting)
 
 ## Install with an agent
@@ -25,7 +27,7 @@ connect my MCP client, and verify the connection. Use the vault path I give
 you, or create a new local example vault.
 ```
 
-Include your MCP client if it differs from the agent you're asking. For a Hermes install, include the path to your initialized Hermes profile.
+Include your MCP client if it differs from the agent you're asking. For a Hermes install, include the path to your initialized Hermes profile. To make the core vault tools immediately available to the model, ask the agent to use `--hermes-direct-tools`. [Direct tool loading](#direct-tool-loading)
 
 ## How it works
 
@@ -170,6 +172,17 @@ uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_
 
 Both flows install the integration files, add the `obsidian` server to `config.yaml`, and add a managed block to `SOUL.md`. The installer backs up changed profile files and verifies the installed integration. Add `--skip-soul` to both commands to skip installing the block. Add `--with-cron` to both commands if you want Hermes to schedule maintenance and backups. Open a new session after applying. [Hermes MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) · [Hermes scheduled tasks](https://hermes-agent.nousresearch.com/docs/user-guide/features/cron)
 
+#### Direct tool loading
+
+Add `--hermes-direct-tools` to either setup flow to give the model the full schemas for `obsidian_search`, `obsidian_read_note`, and `obsidian_save_note` as soon as the session starts. The model can call them directly without loading a skill or discovering them through Tool Search. Use `--skip-soul` as shown to skip the managed prompt block.
+
+```text
+uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --hermes-direct-tools --skip-soul --dry-run
+uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --hermes-direct-tools --skip-soul --apply
+```
+
+Selective loading with Tool Search active requires a Hermes build that supports `tools.tool_search.keep`. The installer adds any missing entries to that list. For earlier Hermes builds, `--hermes-direct-tools=all` turns off Tool Search for the selected profile and sends the full schemas of all enabled tools. Open a fresh Hermes session after applying. [Hermes Tool Search](https://hermes-agent.nousresearch.com/docs/user-guide/features/tool-search)
+
 ### Other stdio MCP clients
 
 Add a local stdio server in your client's MCP settings. Use the generated `command` as the executable and pass `args` as separate arguments. If the client uses `mcpServers` JSON, merge the generated entry alongside your existing servers. Reload MCP or open a new session to check that the Obsidian tools are available.
@@ -197,7 +210,7 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 | --- | --- |
 | `FastMCP` import error or missing Python modules | Run `uv sync --locked` from the source directory again. Regenerate the config so the client uses that environment's Python. CM1B currently expects MCP 1.x. |
 | Server fails to start | Confirm the absolute Python and script paths still exist. Regenerate the configuration if you moved the source or its environment. Review the client's MCP logs and restart or reload the client. |
-| Tools absent or disabled | Confirm the config scope, selected profile, and project trust state. Start a fresh session when the client reads config at startup. |
+| Tools absent or disabled | Confirm the config scope, selected profile, and project trust state. Start a fresh session when the client reads config at startup. For direct loading in Hermes, check the profile's Tool Search settings and whether your build supports the selected mode. |
 | Agents see different notes | Compare the resolved vault path in each connection. Confirm the client and the server use the same operating-system environment, especially with WSL or a remote workspace. |
 | No semantic results | Text search is available immediately. Semantic search needs a compatible existing index and a reachable embedding endpoint. Set `OBSIDIAN_SEARCH_SEMANTIC=0` in the server's environment for text-only search. |
 | Write or lock error | Check permissions on the vault and lock location. Retry on a local filesystem with support for locking, atomic replacement, and hard links. [Platform support](docs/platform-support.md) |

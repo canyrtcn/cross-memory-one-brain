@@ -4,7 +4,7 @@
 
 1. Back up the vault and Hermes profile. Close client sessions and the profile's gateway. Check the incoming source manifest.
 2. Keep the previous package separately. Place the new package in a stable location and run `uv sync --locked`. If the project moved, use `setup.py --print-mcp-config` to get updated paths for non-Hermes clients.
-3. Preview and apply with the same vault and profile. Include the original installation flags, such as `--with-cron` or `--skip-soul`, on both invocations.
+3. Preview and apply with the same vault and profile. Include the original installation flags, such as `--with-cron`, `--skip-soul`, or `--hermes-direct-tools`, on both invocations.
 
 ~~~text
 uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --upgrade
@@ -25,3 +25,5 @@ Compatible cron jobs retain their names, IDs, schedules, delivery settings and e
 ## Roll back
 
 If verification fails during installation, the installer attempts to revert changes from that run and reports conflicts. To roll back a completed upgrade, use the previous source package and its locked environment. Compare the timestamped profile backups and restore the installer-managed files and relevant configuration fields. If the upgrade added a cron job, check its ID in Hermes before removing it. Rehearse archive restoration in a temporary vault before using the archive on the original vault.
+
+To undo direct tool loading, compare the `config.yaml` backup from that run and restore the previous `tools.tool_search.keep` entries. For `--hermes-direct-tools=all`, restore the previous Tool Search mode. Start a fresh Hermes session to pick up the restored settings.
