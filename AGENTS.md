@@ -1,0 +1,46 @@
+# Install CM1B for a user
+
+Follow this guide when the user asks you to install CM1B. Use the terminal on the machine that runs the selected MCP client so it can launch Python and access the vault. If the repository is private, use an authorized checkout or clone the link the user shared with existing GitHub credentials. If access is missing, ask for an authorized checkout.
+
+## Prepare the install
+
+1. Use the client the user names or the current client if it supports local stdio MCP. If you cannot identify a compatible client, ask which one to connect.
+2. Use the vault path the user provides. For a new vault, choose an unused directory such as `../CM1B Example Vault`. Keep the vault, source checkout, and any Hermes profile in separate directories. Keep the checkout in a stable location because the client settings contain absolute paths.
+3. Run the setup commands from the checkout containing `setup.py` and `uv.lock`. Use uv and 64-bit Python 3.10 or later on Windows, Linux, or Apple Silicon macOS. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Platform details](PORTABILITY.md)
+
+## Install for Codex, Claude Code, Antigravity, or another stdio client
+
+Replace `VAULT_PATH` with the selected path. Run the preview first. If it resolves to the intended vault, run the apply command. It installs the locked dependencies, prepares the vault directories, verifies the server, and prints the client settings.
+
+```text
+uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --dry-run
+uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --apply
+```
+
+After `Installation verified.`, register the generated server as `cm1b`. Use the exact executable and argument list from the output. To get JSON without the install summary, run `uv run --locked python -B setup.py --vault "VAULT_PATH" --print-mcp-config`.
+
+- [Codex CLI](README.md#codex-cli)
+- [Claude Code](README.md#claude-code)
+- [Google Antigravity CLI and IDE](README.md#google-antigravity-cli-and-ide)
+- [Other stdio MCP clients](README.md#other-stdio-mcp-clients)
+
+Merge the entry into the intended project, workspace, or user configuration. Reuse an existing CM1B entry if it already points to the chosen vault. If an entry with the same name belongs to another setup, use a distinct name for the new connection or ask the user which entry to update.
+
+## Install for Hermes
+
+Use the selected Hermes profile directory containing `config.yaml`. If the user asks to connect their current profile, use its resolved `HERMES_HOME` or [platform default](PORTABILITY.md). Ask which profile to connect if the target is ambiguous. If `mcp_servers.obsidian` already points to a different vault, confirm the intended vault before changing it.
+
+Replace `VAULT_PATH` and `PROFILE_PATH`, then check both resolved paths in the preview. Apply while the selected profile's sessions and gateway are stopped.
+
+```text
+uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --skip-soul --dry-run
+uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --skip-soul --apply
+```
+
+The installer registers the MCP server as `obsidian` and verifies the selected profile. To install the managed `SOUL.md` block, omit `--skip-soul` from both commands. For optional maintenance jobs, see the [Hermes setup instructions](README.md#hermes). Follow the [upgrade guide](UPGRADING.md) when updating an existing managed installation.
+
+## Confirm the connection
+
+Reload MCP or open a fresh session in the configured client and check for tools such as `obsidian_search` and `obsidian_read_note`. The installer checks MCP in a temporary vault. Use an example vault for the [cross-client note test](README.md#verify-the-handoff).
+
+Report the client and configuration scope, the resolved vault path, and the verification result. If you cannot access the client or its host, report which step is pending and share the generated settings if they were produced on that host.

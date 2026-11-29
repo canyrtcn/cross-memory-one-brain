@@ -9,11 +9,23 @@
   <a href="LICENSE"><img src="docs/badges/license.svg" alt="MIT license"></a>
 </p>
 
-# Cross Memory One Brain (CM1B)
+<h1 align="center">Cross Memory One Brain (CM1B)</h1>
 
 CM1B is a shared **second brain** for project decisions and the plans, routines, and commitments of everyday life. Hermes, Codex, Google Antigravity, and Claude Code connect to one Obsidian vault. Save a note in one client, find it in another, and edit the same Markdown file in Obsidian.
 
-[Everyday workflows](#everyday-workflows) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Troubleshooting](#troubleshooting)
+[Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Troubleshooting](#troubleshooting)
+
+## Install with an agent
+
+Open this repository in Hermes, Codex, Claude Code, Google Antigravity, or another agent with terminal access. You can also send the repository link with the request below. The agent needs access to the private repository and a terminal on the machine that runs your MCP client. [Agent installation instructions](AGENTS.md)
+
+```text
+Install CM1B from this repository. Follow AGENTS.md to preview the setup,
+connect my MCP client, and verify the connection. Use the vault path I give
+you, or create a new local example vault.
+```
+
+Include your MCP client if it differs from the agent you're asking. For a Hermes install, include the path to your initialized Hermes profile.
 
 ## How it works
 
@@ -151,6 +163,10 @@ uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_
 ```
 
 Both flows install the integration files, add the `obsidian` server to `config.yaml`, and add a managed block to `SOUL.md`. The installer backs up changed profile files and verifies the installed integration. Add `--skip-soul` to both commands to skip installing the block. Add `--with-cron` to both commands if you want Hermes to schedule maintenance and backups. Open a new session after applying. [Hermes MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) · [Hermes scheduled tasks](https://hermes-agent.nousresearch.com/docs/user-guide/features/cron)
+
+### Other stdio MCP clients
+
+Add a local stdio server in your client's MCP settings. Use the generated `command` as the executable and pass `args` as separate arguments. If the client uses `mcpServers` JSON, merge the generated entry alongside your existing servers. Reload MCP or open a new session to check that the Obsidian tools are available.
 
 ## Verify the handoff
 
