@@ -9,6 +9,12 @@ PORTABILITY.md
 README.md
 RELEASING.md
 UPGRADING.md
+docs/badges/license.svg
+docs/badges/mcp.svg
+docs/badges/platforms.svg
+docs/badges/python.svg
+docs/brand/cm1b-brand-hero.svg
+docs/brand/cm1b-system-map.svg
 payload/cron/maintenance_prompt.txt
 payload/mcp/server.py
 payload/mcp/tests_p1_fixes.py

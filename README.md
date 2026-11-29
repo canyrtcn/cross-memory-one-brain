@@ -1,61 +1,68 @@
-<!-- Draft for the repository root. -->
+<p align="center">
+  <img src="docs/brand/cm1b-brand-hero.svg" alt="CM1B · Cross Memory One Brain. Many minds, one memory." width="896">
+</p>
+
+<p align="center">
+  <a href="#platform-support"><img src="docs/badges/platforms.svg" alt="Windows, Linux, and Apple Silicon macOS"></a>
+  <a href="#quick-start"><img src="docs/badges/python.svg" alt="Python 3.10 and later"></a>
+  <a href="#connect-a-client"><img src="docs/badges/mcp.svg" alt="MCP over stdio"></a>
+  <a href="LICENSE"><img src="docs/badges/license.svg" alt="MIT license"></a>
+</p>
 
 # Cross Memory One Brain (CM1B)
 
-Connect your AI agents to one Obsidian vault. Save a decision with Hermes, find it later in Codex, and edit the same Markdown note in Obsidian. CM1B exposes note search, reading, and writing through a local [Model Context Protocol (MCP) server](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
+Connect Hermes, Codex, Google Antigravity, and Claude Code to one Obsidian vault. Save a decision with Hermes, find it later in Codex, and edit the same Markdown note in Obsidian.
+
+[Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Troubleshooting](#troubleshooting)
 
 ## How it works
 
-```mermaid
-flowchart LR
-    O[Obsidian] <--> V[Markdown vault]
-    A[Hermes, Codex, Antigravity, Claude Code] <-->|MCP over stdio| S[CM1B server]
-    S <--> V
-```
+[![Four clients connect to a local MCP server and share an Obsidian vault. Hermes saves a decision that Codex reads in a later session.](docs/brand/cm1b-system-map.svg)](docs/brand/cm1b-system-map.svg)
 
-Each connected client starts CM1B as a local subprocess and passes it the vault path. You can open the vault in Obsidian at any time. Text search includes aliases and Unicode. The Hermes integration also offers optional scheduled maintenance and backups.
+Each client launches CM1B as a local subprocess with the same vault path. The server reads and writes Markdown and searches note text and aliases, including Unicode text. Obsidian opens those same files. [Model Context Protocol transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
 
-## Quick start from source
+## Quick start
 
-Install Python 3.10 or later, uv, and an MCP client that can launch a local stdio server. Open a terminal in the directory containing `setup.py` and `uv.lock`. Keep this directory in a stable location and keep the vault, profiles, and backups in separate directories. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Download Obsidian](https://obsidian.md/download)
+Install uv and a 64-bit build of Python 3.10 or later. Run these commands from the source directory containing `setup.py` and `uv.lock`. The same commands work in PowerShell, Bash, and zsh. Keep that directory in a stable location, with the vault, client profiles, and backups in separate directories. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Download Obsidian](https://obsidian.md/download)
 
-The source package targets Windows, Linux, and Apple Silicon macOS. Its CI matrix includes Python 3.10 and 3.14. Intel macOS needs a separate dependency and runtime check because the locked dependency stack lacks an Intel macOS wheel for `cryptography`. For WSL, run the client and Python in the same environment. [Platform support](PORTABILITY.md)
+### 1. Preview the vault setup
 
-Start with the preview for your shell. Check that dependency sync succeeds and that the preview points to the intended vault, then run the apply and verify commands.
+This example creates a vault beside the source directory. Replace `../CM1B Example Vault` with your vault path to reuse an existing vault.
 
-### Windows PowerShell
-
-```powershell
-$vaultPath = Join-Path $HOME 'CM1B Example Vault'
+```text
 uv sync --locked
-uv run --no-sync python -B setup.py --vault "$vaultPath" --vault-only --dry-run
+uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --vault-only --dry-run
 ```
 
-```powershell
-uv run --no-sync python -B setup.py --vault "$vaultPath" --vault-only --apply
-uv run --no-sync python -B verify.py --vault "$vaultPath" --vault-only
-uv run --no-sync python -B setup.py --vault "$vaultPath" --print-mcp-config
+### 2. Apply, verify, and get the client settings
+
+Check the resolved path in the preview before applying.
+
+```text
+uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --vault-only --apply
+uv run --no-sync python -B verify.py --vault "../CM1B Example Vault" --vault-only
+uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --print-mcp-config
 ```
 
-### Linux and macOS
+The vault-only setup creates missing `Inbox/`, `wiki/`, `boards/`, and `Logs/` directories. The verifier checks those directories and runs a note read and write over MCP in a temporary vault. In Obsidian, use **Open folder as vault** to open the vault directory.
 
-```bash
-vault_path="$HOME/CM1B Example Vault"
-uv sync --locked
-uv run --no-sync python -B setup.py --vault "$vault_path" --vault-only --dry-run
-```
+## Platform support
 
-```bash
-uv run --no-sync python -B setup.py --vault "$vault_path" --vault-only --apply
-uv run --no-sync python -B verify.py --vault "$vault_path" --vault-only
-uv run --no-sync python -B setup.py --vault "$vault_path" --print-mcp-config
-```
+| Operating system | Terminal for setup | Default Hermes profile | File locking |
+| --- | --- | --- | --- |
+| Windows | PowerShell | `%LOCALAPPDATA%\hermes` | `msvcrt` |
+| Linux | Bash | `~/.hermes` | `fcntl.flock` |
+| macOS (Apple Silicon) | zsh or Bash | `~/.hermes` | `fcntl.flock` |
 
-To use an existing vault, set the shell variable to its path before running the commands. The vault-only setup creates any missing `Inbox/`, `wiki/`, `boards/`, and `Logs/` directories. In Obsidian, choose **Open folder as vault**. The verifier checks those directories and runs a separate note read and write test in a temporary vault.
+`uv sync --locked` installs the dependencies from `uv.lock`. The Python installer resolves native filesystem paths and emits an absolute executable path and a separate argument array for each client to launch the server. In WSL, run the client and Python in the same OS environment. [Platform details](PORTABILITY.md)
+
+CI runs on Windows, Ubuntu, and Apple Silicon macOS with Python 3.10 and 3.14. Intel macOS needs a different dependency stack and separate verification because the locked `cryptography` release ships only Apple Silicon wheels for macOS. [CI workflow](.github/workflows/ci.yml) · [Cryptography platform changes](https://cryptography.io/en/50.0.2/changelog/#v49-0-0)
 
 ## Connect a client
 
-The last quick-start command prints an `obsidian` entry with an absolute Python executable and an `args` array. Replace `PYTHON_PATH` with the value of `command`, `SERVER_PATH` with the path to `server.py`, and `VAULT_PATH` with the vault path. Use literal paths in the terminal and preserve the generated escaping when editing JSON. The examples use `cm1b` as the server name for separately configured clients. Choose another name if `cm1b` is already in use, and use that name throughout.
+The last quick-start command prints an `obsidian` entry under `mcpServers`. For the commands below, take `PYTHON_PATH` from `command` and take `SERVER_PATH` and `VAULT_PATH` from `args`. Use the literal paths in your shell and preserve the generated escaping when editing JSON. The manual examples call the connection `cm1b`. Hermes uses the installer-managed name `obsidian`.
+
+[Codex CLI](#codex-cli) · [Google Antigravity](#google-antigravity-cli-and-ide) · [Claude Code](#claude-code) · [Hermes](#hermes)
 
 ### Codex CLI
 
@@ -68,9 +75,10 @@ Open a new session and check `/mcp`. The command writes a user-level entry. For 
 
 ### Google Antigravity CLI and IDE
 
-Merge the generated entry into the `mcpServers` object in `.agents/mcp_config.json` at the workspace root. Rename the entry to `cm1b` and keep its generated `command` and `args`. Preserve other entries and settings. The documented global config is `~/.gemini/config/mcp_config.json`.
+Merge the generated entry into `mcpServers`. Rename the entry to `cm1b` and keep its generated `command` and `args` alongside existing entries.
 
-In the CLI, open `/mcp` and reload the configuration. In the IDE, open **MCP Servers → Manage MCP Servers** to find the config and check the connection. [Antigravity MCP setup](https://antigravity.google/docs/mcp?tab=cli)
+- **CLI** uses `.agents/mcp_config.json` in the workspace or `~/.gemini/config/mcp_config.json` for all workspaces. Open `/mcp` to reload and check the connection.
+- **IDE** opens the config from **MCP Servers → Manage MCP Servers → View raw config**. Check the connection in the MCP server list. [Antigravity MCP setup](https://antigravity.google/docs/mcp?tab=cli)
 
 ### Claude Code
 
@@ -94,7 +102,9 @@ uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_
 
 Setup installs the integration files, adds the `obsidian` server to `config.yaml`, and adds a managed block to `SOUL.md`. It backs up changed profile files. Add `--skip-soul` to both commands to skip installing the block. Add `--with-cron` to both commands if you want Hermes to schedule maintenance and backups. Open a new session after applying. [Hermes MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) · [Hermes scheduled tasks](https://hermes-agent.nousresearch.com/docs/user-guide/features/cron)
 
-To check that memory is shared, ask one client to save a test note to `Inbox/cm1b-test.md`. Ask another connected client to find it by title and read it back. Both clients must point to the same vault.
+## Verify the handoff
+
+Ask one client to save a test note to `Inbox/cm1b-test.md` using its MCP tools. In another connected client, search for the note by title and read it back. Both clients must point to the same vault. You can also open the file directly in Obsidian.
 
 ## Disable or uninstall
 
@@ -127,9 +137,11 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 - Create a local backup with `uv run --no-sync python -B payload/scripts/vault_backup.py --vault "VAULT_PATH"`. Repeat with `--verify` to check the latest archive. The default destination is a vault-specific folder under `Backups/auto/` alongside the vault. Store these unencrypted ZIPs in a private location.
 - Drive backup is optional. Install its dependencies with `uv sync --locked --extra drive`. Use `uv run --no-sync python -B payload/scripts/vault_drive_backup.py --vault "VAULT_PATH" --dry-run` to review the archive before supplying a private Drive folder and an authorized-user OAuth file.
 
-## Installation references
+## Further reading
 
-CM1B starts with a locked source install, a preview, and an explicit client connection. Basic Memory illustrates launching a local MCP server with a Python tool runner. Hermes illustrates platform-specific installers, and Mem0 documents a separate path for a containerized service. [Basic Memory local install](https://docs.basicmemory.com/local/local-install) · [Hermes installation](https://hermes-agent.nousresearch.com/docs/getting-started/installation) · [Mem0 self-hosted setup](https://docs.mem0.ai/open-source/setup)
+[Changelog](CHANGELOG.md) · [Upgrade and rollback](UPGRADING.md) · [Contributing](CONTRIBUTING.md) · [Release checklist](RELEASING.md)
+
+Related installation guides cover Python tool runners, platform-specific installers, and containerized services. [Basic Memory local install](https://docs.basicmemory.com/local/local-install) · [Hermes installation](https://hermes-agent.nousresearch.com/docs/getting-started/installation) · [Mem0 self-hosted setup](https://docs.mem0.ai/open-source/setup)
 
 ## License and credits
 

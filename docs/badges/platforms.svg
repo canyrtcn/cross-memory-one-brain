@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="218" height="24" viewBox="0 0 218 24" role="img" aria-labelledby="title">
+  <title id="title">Windows, Linux, and Apple Silicon macOS</title>
+  <rect width="218" height="24" rx="4" fill="#934a2f"/>
+  <path d="M4 0h28v24H4a4 4 0 0 1-4-4V4a4 4 0 0 1 4-4Z" fill="#232429"/>
+  <g fill="#f5f1e9" font-family="system-ui, sans-serif" font-size="11" font-weight="600" text-anchor="middle">
+    <text x="16" y="16">OS</text>
+    <text x="125" y="16">Windows · Linux · macOS arm64</text>
+  </g>
+</svg>

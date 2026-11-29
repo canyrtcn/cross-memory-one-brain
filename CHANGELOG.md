@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added CM1B artwork, compatibility badges, and a platform and client setup guide to the README.
 - Added shell-independent setup and MCP configuration output, a standalone stdio verification mode, and Windows, Linux and macOS CI jobs.
 - Centralized profile paths and cross-process locks. Added JSON argv support for post-write hooks.
 - Switched public documentation, CLI messages and new maintenance prompts to English. Existing recognized Hermes cron jobs keep their original names and schedules.
