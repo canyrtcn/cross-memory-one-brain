@@ -11,15 +11,21 @@
 
 # Cross Memory One Brain (CM1B)
 
-Connect Hermes, Codex, Google Antigravity, and Claude Code to one Obsidian vault. Save a decision with Hermes, find it later in Codex, and edit the same Markdown note in Obsidian.
+CM1B is a shared **second brain** for project decisions and the plans, routines, and commitments of everyday life. Hermes, Codex, Google Antigravity, and Claude Code connect to one Obsidian vault. Save a note in one client, find it in another, and edit the same Markdown file in Obsidian.
 
-[Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Troubleshooting](#troubleshooting)
+[Everyday workflows](#everyday-workflows) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Troubleshooting](#troubleshooting)
 
 ## How it works
 
 [![Four clients connect to a local MCP server and share an Obsidian vault. Hermes saves a decision that Codex reads in a later session.](docs/brand/cm1b-system-map.svg)](docs/brand/cm1b-system-map.svg)
 
 Each client launches CM1B as a local subprocess with the same vault path. The server reads and writes Markdown and searches note text and aliases, including Unicode text. Obsidian opens those same files. [Model Context Protocol transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
+
+## Everyday workflows
+
+- **Weekly planning.** Review unfinished tasks, plan recurring errands, and save your priorities for the week.
+- **Appointments and follow-ups.** Save prep notes and questions with Hermes, then find them in Codex before the appointment. Record follow-up actions in the same note afterward.
+- **Trip planning.** Keep itinerary ideas, booking details, and open tasks together so you can pick up where you left off.
 
 ## Quick start
 
