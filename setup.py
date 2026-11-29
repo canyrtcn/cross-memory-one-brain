@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""Prepare a vault or install the MCP integration in an existing Hermes profile."""
+from __future__ import annotations
+
+import argparse
+from contextlib import nullcontext
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from textwrap import indent
+from typing import NamedTuple
+
+import yaml
+
+from payload.scripts import vault_backup
+from payload.scripts.osb_platform import file_lock, hermes_cli, hermes_home
+from release_manifest import check_manifest
+
+PKG = Path(__file__).resolve().parent
+PAYLOAD = PKG / "payload"
+MARK_BEGIN = "<!-- BEGIN OBSIDIAN-BRAIN -->"
+MARK_END = "<!-- END OBSIDIAN-BRAIN -->"
+VAULT_DIRS = ("Inbox", "wiki", "boards", "Logs")
+CRON_JOBS = (
+    ("Obsidian daily maintenance", "30 22 * * *", "agent", "maintenance_prompt.txt"),
+    ("Obsidian vault backup", "15 23 * * *", "script", "vault_backup.py"),
+)
+# Existing job names are persistent identifiers in older profiles.
+LEGACY_CRON_NAMES = {
+    "Obsidian daily maintenance": "Obsidian gunluk hafiza bakimi",
+    "Obsidian vault backup": "Vault otomatik yedek",
+}
+LEGACY_PROMPT_DIGESTS = {
+    "2208cf0f20cee68ec1071820822b3bea76d12ad25d5fb6c804e0dedaf2d07fc8": "1.2.1",
+    "15697ae249e5f7d713659428735ba43c482275c78c85b81d5476ac40d6a85a09": "v11",
+    "16eb0e0e38f66e253a682c5ddf9fae8d29e4a135569664e67d9d4cb8e382a29d": "v12",
+}
+SESSION_SCRIPT = "scripts/session_dedupe.py"
+COMMAND_PREFIX = "Session command (JSON): "
+# PowerShell treats straight and typographic apostrophes as string delimiters.
+POWERSHELL_APOSTROPHES = str.maketrans({quote: quote * 2 for quote in "'\u2018\u2019\u201a\u201b"})
+
+
+class FileChange(NamedTuple):
+    path: Path
+    before: bytes | None
+    after: bytes
+
+
+def payload_mapping(home: Path) -> list[tuple[Path, Path]]:
+    skill = home / "skills/obsidian-brain"
+    server = skill / "integrations/obsidian-mcp-server"
+    return [
+        *((PAYLOAD / "mcp" / name, server / name) for name in
+          ("server.py", "vault_ops.py", "write_history.py")),
+        (PAYLOAD / "skills/scripts/osb_env.py", skill / "scripts/osb_env.py"),
+        (PAYLOAD / "scripts/osb_platform.py", skill / "scripts/osb_platform.py"),
+        *((PAYLOAD / "scripts" / name, home / "scripts" / name)
+          for name in ("coverage_gate.py", "osb_platform.py", "session_dedupe.py",
+                       "vault_backup.py", "vault_drive_backup.py")),
+    ]
+
+
+def read_existing(path: Path) -> bytes | None:
+    if path.resolve() != path or path.is_symlink():
+        raise ValueError(f"Writing through a link is unsupported: {path}")
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def backup_file(path: Path, content: bytes) -> Path:
+    stamp = dt.datetime.now()
+    while True:
+        backup = path.with_name(path.name + stamp.strftime(".%Y%m%d_%H%M%S.bak"))
+        try:
+            with backup.open("xb") as stream:
+                stream.write(content)
+            break
+        except FileExistsError:
+            stamp += dt.timedelta(seconds=1)
+    shutil.copystat(path, backup)
+    return backup
+
+
+def atomic_write(path: Path, content: bytes) -> None:
+    fd, temp_name = tempfile.mkstemp(prefix=".install-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.is_file():
+            shutil.copymode(path, temp_name)
+        os.replace(temp_name, path)
+    finally:
+        Path(temp_name).unlink(missing_ok=True)
+
+
+def add_directory(path: Path, created: list[Path]) -> None:
+    if not path.is_dir():
+        add_directory(path.parent, created)
+        path.mkdir()
+        created.append(path)
+
+
+def command_output(cmd: list[str], home: Path | None = None, *, overrides: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    if home is not None:
+        env["HERMES_HOME"] = str(home)
+    if overrides:
+        env.update(overrides)
+    return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=90)
+
+
+def resolve_python(command: str) -> str | None:
+    return shutil.which(os.path.expanduser(command)) if isinstance(command, str) else None
+
+
+def mcp_runtime(command: str) -> tuple[bool, str]:
+    exe = resolve_python(command)
+    if not exe:
+        return False, "Python executable not found"
+    result = command_output([exe, "-B", "-c", "import yaml; from mcp.server.fastmcp import FastMCP"])
+    return result.returncode == 0, f"Python dependency check (exit {result.returncode})"
+
+
+def config_entry(config: dict, vault: Path, server: Path) -> dict | None:
+    servers = config.get("mcp_servers")
+    if servers is None:
+        return None
+    if not isinstance(servers, dict):
+        raise ValueError("mcp_servers must be a YAML mapping")
+    if "obsidian" not in servers:
+        return None
+    entry = servers["obsidian"]
+    if not isinstance(entry, dict) or not isinstance(entry.get("env"), dict):
+        raise ValueError("Check the existing obsidian entry")
+    path = entry["env"].get("OBSIDIAN_VAULT_PATH")
+    if not isinstance(path, str) or Path(path).expanduser().resolve() != vault:
+        raise ValueError("The existing obsidian entry is linked to another vault")
+    args = entry.get("args")
+    if not isinstance(args, list) or not all(isinstance(part, str) for part in args):
+        raise ValueError("The existing obsidian entry requires a list of strings in args")
+    script_index = next((i for i, item in enumerate(args) if not item.startswith("-")), None)
+    if script_index is None or Path(args[script_index]).expanduser().resolve() != server:
+        raise ValueError("The existing obsidian entry does not point to the managed MCP server")
+    rest = args[script_index + 1:]
+    if rest and (len(rest) != 2 or rest[0] != "--vault" or Path(rest[1]).expanduser().resolve() != vault):
+        raise ValueError("Check the arguments in the existing obsidian entry")
+    return entry
+
+
+def yaml_child(node, key: str):
+    if isinstance(node, yaml.MappingNode):
+        return next((value for name, value in node.value if name.value == key), None)
+    return None
+
+
+def config_with_server(text: str, vault: Path, python_exe: str, server: Path, *, upgrade: bool = False) -> str:
+    config = yaml.safe_load(text)
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise ValueError("config.yaml must be a YAML mapping")
+    existing = config_entry(config, vault, server)
+    if existing is not None:
+        previous = existing.get("command")
+        if previous == python_exe:
+            return text
+        if not upgrade:
+            if not mcp_runtime(previous)[0]:
+                raise ValueError("The existing MCP Python command failed. Use --upgrade to update it")
+            return text
+        node = yaml_child(yaml_child(yaml_child(yaml.compose(text), "mcp_servers"), "obsidian"), "command")
+        if not isinstance(node, yaml.ScalarNode):
+            raise ValueError("Set the MCP command field to a single YAML value")
+        replacement = json.dumps(python_exe, ensure_ascii=False)
+        updated = text[:node.start_mark.index] + replacement + text[node.end_mark.index:]
+        entry = {**existing, "command": python_exe}
+    else:
+        entry = {"command": python_exe, "args": [str(server)],
+                 "env": {"OBSIDIAN_VAULT_PATH": str(vault)}, "timeout": 120}
+        newline = "\r\n" if "\r\n" in text else "\n"
+        block = indent(yaml.safe_dump({"obsidian": entry}, allow_unicode=True, sort_keys=False), "  ")
+        block = block.replace("\n", newline)
+        header = re.search(r"(?m)^(?:\ufeff)?mcp_servers:[ \t]*(\{\}|null|~)?[ \t]*(?:#[^\r\n]*)?(?=\r?$)", text)
+        if header:
+            line = header[0]
+            if header[1]:
+                start, stop = header.span(1)
+                line = text[header.start():start] + text[stop:header.end()]
+            rest = text[header.end():].removeprefix(newline)
+            updated = text[:header.start()] + line + newline + block + rest
+        elif "mcp_servers" not in config:
+            gap = newline if text and not text.endswith("\n") else ""
+            updated = text + gap + "mcp_servers:" + newline + block
+        else:
+            raise ValueError("Convert mcp_servers to a block mapping")
+    expected = {**config, "mcp_servers": {**(config.get("mcp_servers") or {}), "obsidian": entry}}
+    if yaml.safe_load(updated) != expected:
+        raise ValueError("The proposed MCP edit changed other YAML values")
+    return updated
+
+
+def soul_with_block(text: str) -> str:
+    snippet = (PAYLOAD / "soul/soul_snippet.md").read_text(encoding="utf-8").strip()
+    newline = "\r\n" if "\r\n" in text else "\n"
+    snippet = snippet.replace("\n", newline)
+    if MARK_BEGIN in text or MARK_END in text:
+        if text.count(MARK_BEGIN) != 1 or text.count(MARK_END) != 1 or text.index(MARK_BEGIN) > text.index(MARK_END):
+            raise ValueError("Invalid Obsidian block markers in SOUL.md")
+        start, end = text.index(MARK_BEGIN), text.index(MARK_END) + len(MARK_END)
+        return text[:start] + snippet + text[end:]
+    return text + (newline if text.endswith("\n") else newline * 2 if text else "") + snippet + newline
+
+
+def plan_files(home: Path, vault: Path, python_exe: str, *, upgrade: bool, skip_soul: bool):
+    changes: list[FileChange] = []
+
+    def add(path: Path, before: bytes | None, after: bytes) -> None:
+        if before != after:
+            changes.append(FileChange(path, before, after))
+
+    config = home / "config.yaml"
+    original = read_existing(config)
+    if original is None:
+        raise ValueError("Hermes config.yaml not found. Initialize the Hermes profile first")
+    server = payload_mapping(home)[0][1]
+    updated = config_with_server(original.decode("utf-8"), vault, python_exe, server, upgrade=upgrade)
+    for source, dest in payload_mapping(home):
+        previous, incoming = read_existing(dest), source.read_bytes()
+        if previous is not None and previous != incoming and not upgrade:
+            raise ValueError(f"Installed file differs: {dest.name}. Preview changes with --upgrade.")
+        add(dest, previous, incoming)
+
+    settings_path = home / "scripts" / vault_backup.SETTINGS_NAME
+    previous = read_existing(settings_path)
+    settings = vault_backup.read_settings(settings_path)
+    if settings and vault_backup.vault_id(Path(settings["vault"])) != vault_backup.vault_id(vault):
+        raise ValueError("The backup settings are linked to another vault")
+    if previous is None:
+        add(settings_path, None, (json.dumps({"vault": str(vault)}, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    custom_base = settings.get("backup_dir")
+    backup = vault_backup.backup_destination(vault, Path(custom_base) if custom_base else None)
+    if not skip_soul:
+        soul = home / "SOUL.md"
+        previous = read_existing(soul)
+        add(soul, previous, soul_with_block((previous or b"").decode("utf-8")).encode("utf-8"))
+    add(config, original, updated.encode("utf-8"))
+    return changes, backup
+
+
+def cron_jobs(home: Path) -> list[dict]:
+    raw = read_existing(home / "cron/jobs.json")
+    if raw is None:
+        return []
+    data = json.loads(raw.decode("utf-8-sig"))
+    jobs = data.get("jobs") if isinstance(data, dict) else data
+    if not isinstance(jobs, list) or any(not isinstance(job, dict) or not isinstance(job.get("id"), str)
+                                         or not job["id"] for job in jobs):
+        raise ValueError("Check the format of Hermes cron/jobs.json")
+    if len({job["id"] for job in jobs}) != len(jobs):
+        raise ValueError("Hermes cron/jobs.json contains duplicate job IDs")
+    return jobs
+
+
+def render_prompt(home: Path, python_exe: str, payload: Path = PAYLOAD) -> str:
+    template = (payload / "cron/maintenance_prompt.txt").read_text(encoding="utf-8")
+    argv = [Path(python_exe).as_posix(), "-B", (home / SESSION_SCRIPT).as_posix(),
+            "--hermes-home", home.as_posix()]
+    powershell = "& " + " ".join(f"'{arg.translate(POWERSHELL_APOSTROPHES)}'" for arg in argv)
+    command = {"argv": argv, "bash": shlex.join(argv), "powershell": powershell}
+    return template.replace("__SESSION_COMMAND__", json.dumps(command, ensure_ascii=False))
+
+
+def maintenance_prompt_matches(payload: Path, home: Path, prompt: str, *, has_soul: bool = True) -> tuple[bool, str]:
+    if not isinstance(prompt, str):
+        return False, "Maintenance prompt must be text"
+    prompt = prompt.strip()
+    for line in prompt.split("\n"):
+        if line.startswith(COMMAND_PREFIX):
+            try:
+                python = json.loads(line.removeprefix(COMMAND_PREFIX))["argv"][0]
+                if isinstance(python, str) and prompt == render_prompt(home, python, payload).strip():
+                    return mcp_runtime(python)
+            except (ValueError, TypeError, KeyError, IndexError):
+                break
+    # Verify historical templates after restoring their two path placeholders.
+    script = (home / SESSION_SCRIPT).as_posix()
+    match = re.search(r'"([^"\r\n]+)" "' + re.escape(script) + r'" candidates\b', prompt)
+    if match:
+        python = match[1]
+        normalized = prompt.replace(f'"{python}" "{script}"',
+                                    '"__PYTHON_EXE__" "__HERMES_HOME__/scripts/session_dedupe.py"')
+        legacy = LEGACY_PROMPT_DIGESTS.get(hashlib.sha256(normalized.encode("utf-8")).hexdigest())
+        if legacy:
+            if legacy == "v11" and not has_soul:
+                return False, "The v11 cron requires the managed SOUL block"
+            ok, detail = mcp_runtime(python)
+            return ok, legacy if ok else detail
+    return False, "Check the maintenance prompt and its Python executable"
+
+
+def cron_job_matches(home: Path, job: dict, kind: str, payload: str, *, has_soul: bool) -> tuple[bool, str]:
+    schedule = job.get("schedule")
+    if not isinstance(schedule, dict) or schedule.get("kind") != "cron" or not isinstance(job.get("enabled"), bool):
+        return False, "Invalid cron schedule or enabled state"
+    if kind == "agent":
+        if job.get("no_agent") or job.get("script") or job.get("monitor_script") or job.get("monitor_url"):
+            return False, "The maintenance job must run in agent mode"
+        return maintenance_prompt_matches(PAYLOAD, home, job.get("prompt"), has_soul=has_soul)
+    script = job.get("script")
+    scripts = home / "scripts"
+    if (job.get("no_agent") is not True or not isinstance(script, str)
+            or (scripts / script).resolve() != scripts / payload
+            or job.get("monitor_script") or job.get("monitor_url")):
+        return False, "The backup job must run the installed script in no-agent mode"
+    return True, ""
+
+
+def matching_cron_jobs(jobs: list[dict], name: str) -> list[dict]:
+    return [job for job in jobs if job.get("name") in (name, LEGACY_CRON_NAMES[name])]
+
+
+def plan_crons(home: Path, python_exe: str, deliver: str, *, has_soul: bool, executable: Path | None):
+    existing = cron_jobs(home)
+    commands = []
+    for name, schedule, kind, payload in CRON_JOBS:
+        matches = matching_cron_jobs(existing, name)
+        if matches:
+            if len(matches) != 1:
+                raise ValueError(f"Duplicate cron name: {name}")
+            valid, detail = cron_job_matches(home, matches[0], kind, payload, has_soul=has_soul)
+            if not valid:
+                raise ValueError(f"{name}: {detail}")
+            continue
+        args = ["create", schedule]
+        if kind == "agent":
+            args.append(render_prompt(home, python_exe))
+        else:
+            args.extend(["--no-agent", "--script", payload])
+        commands.append((name, args + ["--name", name, "--catch-up", "on", "--deliver", deliver]))
+
+    if not commands:
+        return None, {job["id"] for job in existing}, commands
+    candidates = hermes_cli(home, executable)
+    if not candidates:
+        raise ValueError("Hermes CLI not found. Check PATH before configuring cron")
+    with tempfile.TemporaryDirectory(prefix="obsidian-cron-probe-") as isolated:
+        flags = ("--name", "--catch-up", "--deliver", "--script", "--no-agent")
+        for cli in candidates:
+            try:
+                create = command_output([cli, "cron", "create", "--help"], Path(isolated))
+                if create.returncode or any(flag not in create.stdout for flag in flags):
+                    continue
+                remove = command_output([cli, "cron", "remove", "--help"], Path(isolated))
+                if remove.returncode == 0:
+                    return cli, {job["id"] for job in existing}, commands
+            except (OSError, subprocess.SubprocessError):
+                continue
+    raise ValueError("No compatible Hermes cron CLI found. Choose the executable with --hermes-cli")
+
+
+def apply_install(home: Path | None, folders: list[Path], changes: list[FileChange], cli: str | None,
+                  old_job_ids: set[str], cron_commands: list, verify_cmd: list[str] | None) -> None:
+    created_dirs: list[Path] = []
+    applied: list[FileChange] = []
+    snapshots: list[Path] = []
+    attempted: set[str] = set()
+    try:
+        for folder in folders:
+            add_directory(folder, created_dirs)
+        for change in changes:
+            if read_existing(change.path) != change.before:
+                raise RuntimeError(f"Changed after planning: {change.path}")
+            add_directory(change.path.parent, created_dirs)
+            if change.before is not None:
+                snapshots.append(backup_file(change.path, change.before))
+            atomic_write(change.path, change.after)
+            applied.append(change)
+        if cron_commands:
+            store = home / "cron/jobs.json"
+            original_jobs = read_existing(store)
+            if original_jobs is not None:
+                snapshots.append(backup_file(store, original_jobs))
+        for name, args in cron_commands:
+            attempted.add(name)
+            result = command_output([cli, "cron", *args], home)
+            saved = [job for job in cron_jobs(home) if job.get("name") == name and job["id"] not in old_job_ids]
+            if (result.returncode or len(saved) != 1 or saved[0].get("enabled") is not True
+                    or saved[0].get("schedule", {}).get("expr") != args[1]):
+                raise RuntimeError(f"Could not verify cron job: {name} (exit {result.returncode})")
+        if verify_cmd:
+            result = command_output(verify_cmd)
+            print(result.stdout.strip() or result.stderr.strip())
+            if result.returncode:
+                raise RuntimeError("Installation verification failed")
+    except (Exception, KeyboardInterrupt) as error:
+        remaining = []
+        if attempted:
+            try:
+                added = [job for job in cron_jobs(home)
+                         if job["id"] not in old_job_ids and job.get("name") in attempted]
+                for job in reversed(added):
+                    try:
+                        command_output([cli, "cron", "remove", job["id"]], home)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                active = {job["id"] for job in cron_jobs(home)}
+                remaining.extend(f"cron {job['id']}" for job in added if job["id"] in active)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                remaining.append("cron/jobs.json")
+        for change in reversed(applied):
+            try:
+                if read_existing(change.path) != change.after:
+                    raise RuntimeError("Another process changed the file")
+                if change.before is None:
+                    change.path.unlink()
+                else:
+                    atomic_write(change.path, change.before)
+            except (OSError, ValueError, RuntimeError):
+                remaining.append(str(change.path))
+        if not remaining:
+            for path in snapshots:
+                try:
+                    path.unlink()
+                except OSError:
+                    remaining.append(str(path))
+        for directory in reversed(created_dirs):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        if remaining:
+            raise RuntimeError(f"{error}. Review these items to finish rollback: " + ", ".join(remaining)) from error
+        raise RuntimeError(f"{error}. Installation changes were rolled back.") from error
+    for path in snapshots:
+        print(f"Backup: {path}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Set up an Obsidian vault and the Hermes MCP integration")
+    ap.add_argument("--vault", required=True, type=Path)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="Apply the installation")
+    mode.add_argument("--dry-run", dest="apply", action="store_false", help="Preview the installation (default)")
+    ap.set_defaults(apply=False)
+    target = ap.add_mutually_exclusive_group()
+    target.add_argument("--vault-only", action="store_true", help="Prepare the vault directories only")
+    target.add_argument("--print-mcp-config", action="store_true", help="Print stdio client settings as JSON")
+    ap.add_argument("--hermes-home", type=Path)
+    ap.add_argument("--hermes-cli", type=Path, help="Hermes executable to use for cron")
+    ap.add_argument("--upgrade", "--force", action="store_true", help="Back up and update installer-managed files")
+    cron = ap.add_mutually_exclusive_group()
+    cron.add_argument("--with-cron", action="store_true", help="Schedule Hermes maintenance and local backups")
+    cron.add_argument("--skip-cron", dest="with_cron", action="store_false")
+    ap.set_defaults(with_cron=False)
+    ap.add_argument("--deliver", default="local", help="Delivery target for new cron jobs")
+    ap.add_argument("--skip-soul", action="store_true")
+    args = ap.parse_args()
+    if args.print_mcp_config and args.apply:
+        ap.error("--print-mcp-config cannot be combined with --apply")
+    try:
+        check_manifest(PKG)
+        vault = args.vault.expanduser().resolve()
+        if args.print_mcp_config:
+            entry = {"command": sys.executable, "args": ["-B", str(PAYLOAD / "mcp/server.py"), "--vault", str(vault)]}
+            print(json.dumps({"mcpServers": {"obsidian": entry}}, indent=2, ensure_ascii=False))
+            return 0
+        folders = [vault / name for name in VAULT_DIRS]
+        home = None if args.vault_only else (args.hermes_home or hermes_home()).expanduser().resolve()
+        scope = os.path.normcase(str(home or vault))
+        token = hashlib.sha256(scope.encode("utf-8")).hexdigest()
+        lock = file_lock(Path(tempfile.gettempdir()) / f"obsidian-setup-{token}.lock") if args.apply else nullcontext()
+        with lock:
+            changes, cli, prior_ids, commands, verifier = [], None, set(), [], None
+            if home is not None:
+                if not mcp_runtime(sys.executable)[0]:
+                    raise ValueError("Install Python dependencies with uv sync --locked")
+                changes, backup = plan_files(home, vault, sys.executable,
+                                             upgrade=args.upgrade, skip_soul=args.skip_soul)
+                folders.append(backup)
+                verifier = [sys.executable, "-B", str(PKG / "verify.py"), "--vault", str(vault), "--hermes", str(home)]
+                if args.with_cron:
+                    soul = home / "SOUL.md"
+                    has_soul = not args.skip_soul or (soul.is_file() and MARK_BEGIN in soul.read_text(encoding="utf-8"))
+                    cli, prior_ids, commands = plan_crons(
+                        home, sys.executable, args.deliver, has_soul=has_soul, executable=args.hermes_cli)
+                    verifier.append("--with-cron")
+                if args.skip_soul:
+                    verifier.append("--skip-soul")
+            for path in [*folders, *(change.path.parent for change in changes)]:
+                invalid = next((part for part in (path, *path.parents) if part.exists() and not part.is_dir()), None)
+                if invalid is not None:
+                    raise ValueError(f"Expected a directory but found a file: {invalid}")
+            print(f"{'Apply' if args.apply else 'Preview'} | vault: {vault}")
+            for path in folders:
+                if not path.is_dir():
+                    print(f"Directory: {path}")
+            for change in changes:
+                print(f"{'Update' if change.before is not None else 'Create'}: {change.path}")
+            for name, _ in commands:
+                print(f"Cron: {name}")
+            if args.apply:
+                apply_install(home, folders, changes, cli, prior_ids, commands, verifier)
+            print("Installation verified." if args.apply else "Preview complete. Add --apply to install.")
+        return 0
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    raise SystemExit(main())

@@ -1,0 +1,27 @@
+# Upgrading and rolling back
+
+## Upgrade the package
+
+1. Back up the vault and Hermes profile. Close client sessions and the profile's gateway. Check the incoming source manifest.
+2. Keep the previous package separately. Place the new package in a stable location and run `uv sync --locked`. If the project moved, use `setup.py --print-mcp-config` to get updated paths for non-Hermes clients.
+3. Preview and apply with the same vault and profile. Include the original installation flags, such as `--with-cron` or `--skip-soul`, on both invocations.
+
+~~~text
+uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --upgrade
+uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --upgrade --apply
+~~~
+
+The installer backs up and refreshes its managed files and SOUL block. It can update the Python command for an MCP entry that points to the same installed server and vault. Other YAML settings and MCP environment variables are retained. The `--force` alias still works. Review the timestamped `.bak` copies when you have customized an installed file.
+
+Compatible cron jobs retain their names, IDs, schedules, delivery settings and enabled states. Older maintenance prompts can still point to a previous Python environment. Keep that environment available or update the job with the new launcher before moving it. Preview reports unrecognized or conflicting cron jobs for review.
+
+## Legacy archives and state
+
+- New local backups use `Backups/auto/vault-<id>/`. Set `OBSIDIAN_BACKUP_DIR` to choose a different backup parent. Moving a vault to another location or operating system can change its identity and start a new archive series.
+- Old shared local archives stay where they were created. When a legacy ZIP manifest includes the original vault path, use `vault_backup.py --vault "OLD_VAULT_PATH" --verify --zip "OLD_ARCHIVE_PATH"`. For archives whose original vault cannot be confirmed, inspect their sources separately and rehearse restoration into a temporary vault.
+- Drive retention applies to uploads associated with the current vault identity. Keep older unscoped uploads as manual archives.
+- Maintenance watermarks, queue and operation journal keep their existing profile paths. The installed backup script includes them only for its configured vault. For a standalone backup, you can explicitly supply `OBSIDIAN_SESSION_STATE` for that vault.
+
+## Roll back
+
+If verification fails during installation, the installer attempts to revert changes from that run and reports conflicts. To roll back a completed upgrade, use the previous source package and its locked environment. Compare the timestamped profile backups and restore the installer-managed files and relevant configuration fields. If the upgrade added a cron job, check its ID in Hermes before removing it. Rehearse archive restoration in a temporary vault before using the archive on the original vault.

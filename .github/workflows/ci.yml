@@ -1,0 +1,43 @@
+name: Platform tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.12.17"
+          python-version: "${{ matrix.python }}"
+          enable-cache: false
+      - name: Install the core environment
+        run: uv sync --locked
+      - name: Verify the core installation
+        run: uv run --no-sync python -B -m unittest -v test_portability
+      - name: Install optional Drive dependencies
+        run: uv sync --locked --extra drive
+      - name: Run release and portability tests
+        run: uv run --no-sync python -B -m unittest discover -v
+      - name: Run MCP and maintenance tests
+        run: uv run --no-sync python -B payload/mcp/tests_p1_fixes.py
+      - name: Check the clean release export
+        run: |
+          uv run --no-sync python -B release_manifest.py --check
+          uv run --no-sync python -B release_manifest.py --export ../public-release-check
+          uv run --no-sync python -B privacy_check.py ../public-release-check

@@ -1,0 +1,2882 @@
+"""Vault operations for the Obsidian Second Brain MCP server.
+
+Pure stdlib, no MCP dependency, so the logic is unit-testable on its own. The
+MCP wiring in `server.py` is a thin layer over these functions.
+
+Every write follows the AI-first rule (references/ai-first-rules.md): frontmatter
+with type/date/tags/ai-first, a `## For future agent` preamble, and a
+`source: mcp` marker so notes added through the connector are distinguishable.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import unicodedata
+import urllib.request
+from collections import OrderedDict
+from functools import lru_cache
+from datetime import datetime
+import difflib
+from pathlib import Path, PurePosixPath
+import importlib.util as _history_importlib
+
+# Also supports verify.py's file-based import without changing sys.path.
+_history_spec = _history_importlib.spec_from_file_location(
+    "obsidian_write_history", Path(__file__).with_name("write_history.py"))
+_write_history = _history_importlib.module_from_spec(_history_spec)
+_history_spec.loader.exec_module(_write_history)
+from typing import Any, Dict, List, Optional
+
+_VAULT_ENV = "OBSIDIAN_VAULT_PATH"
+
+# Notes added via the connector land here, separate from hand-authored notes.
+_NOTES_DIR = "Inbox"
+
+# Never scanned during search (config, vcs, immutable sources, exports). `.claude`
+# is a vault-local agent config dir (CLAUDE.md, commands, settings) - its markdown
+# is not vault content and would inflate every result (see issue #80).
+# Canonical skip set for the WHOLE search stack: semantic_search.py imports it
+# and retrieval_eval.py consults it, so lexical scan, semantic index, and eval
+# all search the same universe (stress-test fix 10/24).
+# Mirrors scripts/vault_scan.BASE_EXCLUDE_DIRS. Kept as a literal because this
+# module ships standalone in the MCP server and must not import from scripts/.
+# tests/test_exclude_policy.py pins the two together so they cannot drift again.
+_SKIP_DIRS = {".obsidian", ".git", ".trash", "_trash", ".claude", "_export",
+              "templates", "node_modules", ".agents", ".codex", ".gemini",
+              ".opencode", "__pycache__"}
+
+# Directories no write tool may touch. `raw/` holds original sources the skill
+# treats as immutable, and `templates` needs to match the conventional capital-T
+# `Templates/` a bootstrapped vault actually creates - the old guard compared a
+# lowercase set against un-lowercased path parts, so it never matched.
+_PROTECTED_WRITE_DIRS = _SKIP_DIRS | {"raw"}
+
+# Operational logs and immutable raw sources are rarely the *answer* to a query:
+# they are long and term-dense, so without a penalty they dominate term-frequency
+# ranking and bury short canonical notes (measured: 0% recall@10 before this - see
+# scripts/eval/retrieval_eval.py). De-weight them so they stay findable but cannot
+# outrank a real wiki note on equal terms.
+# Common function words carry no retrieval signal but recur thousands of times in
+# long notes, so without filtering they let any long note outscore the right one on
+# "the/what/status" alone (measured: a query like "what is the status of X" returned
+# 10 meeting notes, none the target). Drop them from query terms before scoring.
+# Synonyms bridge vocabulary differences between queries and notes.
+# Down-weight expansion terms to keep direct matches ahead.
+_SYNONYMS = {
+    "ampul": ["lamba", "ışık", "aydınlatma"], "lamba": ["ampul", "ışık"],
+    "ışık": ["ampul", "lamba", "aydınlatma"], "aydınlatma": ["ışık", "ampul"],
+    "araba": ["otomobil", "araç", "motorlu"], "otomobil": ["araba", "araç"],
+    "araç": ["araba", "otomobil"], "motor": ["motorlu", "araba"],
+    "mülakat": ["görüşme", "interview"],
+    "doktor": ["hekim"], "hekim": ["doktor"],
+    "ilaç": ["tedavi", "reçete"], "hastane": ["klinik", "sağlık"],
+    "para": ["bütçe", "finans", "tasarruf"], "bütçe": ["para", "harcama", "finans"],
+    "finans": ["para", "bütçe", "yatırım"], "yatırım": ["finans", "borsa"],
+    "yedek": ["backup", "arşiv", "kopya"], "backup": ["yedek", "arşiv"],
+    "hata": ["error", "bug", "arıza"], "arıza": ["hata", "bozuk"],
+    "toplantı": ["meeting", "görüşme"], "görüşme": ["toplantı", "mülakat"],
+    "telefon": ["cep", "mobil"], "bilgisayar": ["dizüstü"],
+"kahve": ["espresso"],
+    "bisiklet": ["vites", "pedal"], "fotoğraf": ["lens", "kamera"],
+    "müzik": ["gitar", "şarkı"], "bahçe": ["bitki", "sulama"],
+"yemek": ["tarif", "mutfak"],
+    "spor": ["antrenman", "egzersiz"], "proje": ["plan", "görev"],
+    "sunucu": ["server", "servis"], "şifre": ["parola", "password"],
+    "güvenlik": ["security", "koruma"], "takvim": ["randevu", "plan"],
+    "veri": ["data", "veritabanı"], "sorgu": ["query", "sql"],
+    "öğrenme": ["eğitim", "çalışma"], "hafıza": ["bellek", "hatırlama"],
+}
+
+_STOPWORDS = frozenset(
+    "the a an and or but of to for in on at by with from as is are was were be been "
+    "being do does did doing have has had this that these those it its their there here "
+    "what when where who whom which why how whose will would can could should may might "
+    "i you he she we they me him her us them my your his our about into over under than "
+    "then so if not no yes all any some more most other into out up down off again "
+    # Turkish stopwords after _query_terms applies _fold.
+    "ve ile icin olan nasil gibi kadar sonra once veya ama cok daha bir bu su ne ki ya en "
+    "her sey zaman kendi olarak var yok ise ancak fakat burada".split()
+)
+
+# CJK ideographs and kana/hangul are all Python `\w`, so `\W+` never splits a
+# Chinese/Japanese/Korean phrase and the English `len > 2` noise filter then
+# discards the result - a 2-char CJK word is a full word, not noise (issue #159).
+# Match CJK runs explicitly so they can be indexed as overlapping character
+# bigrams (unigram when the run is a single char) instead of being dropped.
+_CJK_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff66-\uff9d]+"
+)
+
+
+def _build_fold_map() -> Dict[int, Optional[str]]:
+    table: Dict[int, Optional[str]] = {c: None for c in range(0x0300, 0x0370)}
+    for cp in range(0x00C0, 0x0250):
+        ch = chr(cp)
+        base = "".join(
+            c for c in unicodedata.normalize("NFD", ch)
+            if unicodedata.category(c) != "Mn"
+        )
+        if base and base != ch:
+            table[cp] = base.lower()
+    table.update({
+        ord("İ"): "i", ord("I"): "i", ord("ı"): "i",
+        ord("Ş"): "s", ord("ş"): "s",
+        ord("Ğ"): "g", ord("ğ"): "g",
+        ord("Ü"): "u", ord("ü"): "u",
+        ord("Ö"): "o", ord("ö"): "o",
+        ord("Ç"): "c", ord("ç"): "c",
+    })
+    return table
+
+
+_FOLD_MAP = _build_fold_map()
+_TR_LOWER_MAP = str.maketrans({"İ": "i", "I": "ı", "\u0307": None})
+_ASCII_LOWER_MAP = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
+)
+
+
+def _fold(s: str) -> str:
+    """Fold Turkish and Latin diacritics to lowercase ASCII for search."""
+    return s.translate(_FOLD_MAP).lower()
+
+
+_TR_SUFFIXES = tuple(sorted({
+    # Try combined plural, possessive, and case suffixes first.
+    "larinda", "lerinde", "larindan", "lerinden", "sindan", "sinden",
+    "larin", "lerin", "sinde", "sinda", "sini", "sine", "sina", "sinden",
+    "lari", "leri", "lar", "ler", "nin", "nun", "nda", "nde", "ndan", "nden",
+    "dan", "den", "tan", "ten", "da", "de", "ta", "te",
+    "ya", "ye", "yi", "yu", "na", "ne", "miz", "muz", "niz", "nuz",
+    "si", "su", "im", "um", "in", "un", "la", "le", "ki", "a", "e", "i", "u",
+}, key=len, reverse=True))
+
+_SOFTEN = {"b": "p", "d": "t", "g": "k", "ğ": "g"}
+
+
+_SYN_FOLDED_CACHE: Optional[Dict[str, tuple]] = None
+
+
+def _syn_lookup(term: str) -> tuple:
+    """Return synonyms indexed by folded search terms."""
+    global _SYN_FOLDED_CACHE
+    if _SYN_FOLDED_CACHE is None:
+        _SYN_FOLDED_CACHE = {
+            _fold(k): tuple(_fold(x) for x in v) for k, v in _SYNONYMS.items()
+        }
+    return _SYN_FOLDED_CACHE.get(term, ())
+
+
+@lru_cache(maxsize=32768)
+def _tr_stems(word: str, depth: int = 3) -> frozenset:
+    """Return immutable candidate stems after up to three suffix passes.
+
+    Preserve at least four letters and cache repeated requests for the same term."""
+    out = {word}
+    frontier = {word}
+    for _ in range(depth):
+        nxt = set()
+        for w in frontier:
+            for suf in _TR_SUFFIXES:
+                if w.endswith(suf) and len(w) - len(suf) >= 4:
+                    cand = w[: -len(suf)]
+                    if cand not in out:
+                        out.add(cand)
+                        nxt.add(cand)
+        frontier = nxt
+        if not frontier:
+            break
+    return frozenset(out)
+
+
+def _tr_stem(word: str) -> str:
+    """Approximate a Turkish stem using up to two suffix passes.
+
+    Preserve short roots and keep at least four letters."""
+    w = word
+    for _ in range(2):
+        for suf in _TR_SUFFIXES:
+            if w.endswith(suf) and len(w) - len(suf) >= 4:
+                w = w[: -len(suf)]
+                break
+        else:
+            break
+    return w
+
+
+def _stems_equal(a: str, b: str, depth: int = 3) -> bool:
+    if a == b:
+        return True
+    sa, sb = _tr_stems(a, depth), _tr_stems(b, depth)
+    # Accept a four-letter shared stem only when it is one of the original words.
+    if any(len(c) >= 5 or c == a or c == b for c in (sa & sb)):
+        return True
+    # Handle common Turkish consonant softening before a suffix.
+    for x in sa:
+        for y in sb:
+            if x == y:
+                continue          # The earlier rule already rejected this shared stem.
+            if len(x) >= 4 and len(y) >= 4 and x[:-1] == y[:-1]:
+                if _SOFTEN.get(x[-1], x[-1]) == _SOFTEN.get(y[-1], y[-1]):
+                    return True
+    return False
+
+
+def _match_kind(haystack: str, term: str) -> str:
+    """Classify a term match as a whole word, prefix, stem or no match."""
+    if not term:
+        return "none"
+    start = 0
+    best = "none"
+    while True:
+        i = haystack.find(term, start)
+        if i < 0:
+            break
+        if i == 0 or not haystack[i - 1].isalnum():
+            end = i + len(term)
+            nxt = haystack[end:end + 1]
+            if not nxt or not (nxt.isalnum() or nxt == "_"):
+                return "exact"          # whole-word match
+            best = "prefix"             # Keep looking for a whole-word match.
+        start = i + 1
+    return best if best != "none" else "stem"
+
+
+def _exact_hit(haystack: str, term: str) -> bool:
+    """Check for a whole-word match, including the trailing boundary."""
+    return _match_kind(haystack, term) == "exact"
+
+
+@lru_cache(maxsize=512)
+def _unique_tokens(text: str) -> tuple:
+    """Return each word once, in first appearance order."""
+    return tuple(dict.fromkeys(re.findall(r"[^\W_]+", text)))
+
+
+def _count_term(haystack: str, term: str) -> int:
+    """Count a folded term only at word starts (Turkish suffixes still match).
+
+    A match must begin a word. Terms under four characters must match
+    a whole word.
+    """
+    if not term:
+        return 0
+    n = 0
+    start = 0
+    while True:
+        i = haystack.find(term, start)
+        if i < 0:
+            break
+        if i == 0 or not haystack[i - 1].isalnum():
+            # Require stem equality for short terms to avoid unrelated prefix matches.
+            if len(term) >= 6:
+                n += 1
+            else:
+                end = i + len(term)
+                rest = re.match(r"[^\W_]*", haystack[end:]).group(0)
+                # Limit short-term matching to one suffix rule to avoid spurious compounds.
+                if _stems_equal(term, term + rest, depth=1):
+                    n += 1
+        start = i + 1
+    if n:
+        return n
+    # Try Turkish inflection matches when direct matches are absent.
+    if len(term) >= 3:
+        depth = 1 if len(term) < 6 else 3
+        for tok in _unique_tokens(haystack):
+            if tok in (term + "s", term + "es"):   # English plural suffixes.
+                return 1
+            if len(term) >= 4 and _stems_equal(tok, term, depth=depth):
+                return 1
+    return n
+
+
+def _tr_lower(s: str) -> str:
+    """Case-fold with Turkish dotted/dotless-I rules while keeping diacritics."""
+    return (
+        unicodedata.normalize("NFC", s)
+        .replace("I\u0307", "i")
+        .replace("i\u0307", "i")
+        .translate(_TR_LOWER_MAP)
+        .lower()
+    )
+
+
+def _query_terms(query: str, *, drop_stopwords: bool = True) -> List[str]:
+    """Split a query into search terms, CJK-aware and Turkish/diacritic-folded.
+
+    Latin/ASCII tokens keep the English rule (len > 2, minus stopwords) - two
+    letters there is noise. CJK runs are indexed as overlapping character bigrams
+    (`知識管理` -> 知識, 識管, 管理), with a lone character kept as a unigram, so a
+    2-char word like 系統 survives and a reordered phrase still overlaps. Order is
+    preserved and duplicates removed so scoring is stable."""
+    q = _fold(query)
+    terms: List[str] = []
+    for run in _CJK_RE.findall(q):
+        if len(run) == 1:
+            terms.append(run)
+        else:
+            terms.extend(run[i:i + 2] for i in range(len(run) - 1))
+    non_cjk = _CJK_RE.sub(" ", q)
+    for t in re.split(r"[\W_]+", non_cjk):
+        if len(t) > 2 and (not drop_stopwords or t not in _STOPWORDS):
+            terms.append(t)
+    seen: set = set()
+    out: List[str] = []
+    for t in terms:
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+_SEARCH_DEWEIGHT_PREFIXES = ("raw/",)
+_SEARCH_DEWEIGHT_FILES = {"log.md"}
+# Tunable so retrieval changes can be A/B-measured (set to 1.0 to disable the penalty).
+_SEARCH_DEWEIGHT_FACTOR = float(os.environ.get("OBSIDIAN_SEARCH_DEWEIGHT") or "0.15")
+# Type-aware volume (stress-test fix 13/24): term-dense operational logs took #1
+# on 7 of 12 audit queries, burying canonical notes. Log-ish notes fade to 0.5 -
+# a moderator, not a mute: they lose ties against canon but still win when they
+# are genuinely the best match. Entity dossiers (person, company, tool) get a
+# modest boost (#302).
+_SEARCH_LOG_WEIGHT = float(os.environ.get("OBSIDIAN_SEARCH_LOG_WEIGHT") or "0.5")
+_SEARCH_ENTITY_BOOST = float(os.environ.get("OBSIDIAN_SEARCH_ENTITY_BOOST") or "1.5")
+_LOG_TYPES = {"log", "dev-log", "daily", "worklog"}
+_ENTITY_TYPES = {"person", "company", "tool", "entity"}
+_LOG_FOLDERS = {"logs", "daily", "dev logs"}
+# Freshness (stress-test fix 15/24): a "what is CURRENT" query ranked a
+# superseded/declined note above the one that still holds. Two levers, lexical arm only (the
+# semantic arm rejected additive nudges by measurement in fix 13):
+# - a recency band: old notes lose near-ties, gently always, strongly when the
+#   query itself asks about the present (current/now/still/today/latest)
+# - a status fade: notes whose OWN metadata says they no longer hold
+#   (superseded/declined/archived/parked/on-hold...) step back
+# Demote notes with equivalent inactive statuses in Turkish.
+_STALE_STATUSES = {"superseded", "declined", "rejected", "archived", "obsolete",
+                   "kapandi", "kapanmis", "bitti", "tamamlandi", "tamamlanmis",
+                   "iptal", "arsiv", "arsivlendi", "gecersiz", "eskidi",
+                   "cancelled", "closed", "parked", "inactive", "done"}
+_STATUS_RE = re.compile(r"(?m)^status:\s*['\"]?([^\s'\"#]+)")
+# The supersedes REVERSE edge (fork-insights round 2, the local-first memory
+# fork): when ADR A declares `supersedes: "[[B]]"`, B should fade even if B's
+# own status was never updated - the exact "vault forgot to update the old
+# note" failure the freshness policy warns about. Checked within the candidate
+# set only (both notes compete on the same query), so it stays O(results).
+_SUPERSEDES_RE = re.compile(r"(?m)^supersedes:\s*(.+)$")
+_WIKILINK_TARGET_RE = re.compile(r"\[\[([^\]|#]+)")
+_DATE_RE_FM = re.compile(r"(?m)^(?:updated|date):\s*['\"]?(\d{4})-(\d{2})-(\d{2})")
+_CURRENT_INTENT = {"current", "currently", "now", "today", "still", "latest", "actual",
+                   "şimdi", "simdi", "güncel", "guncel", "hâlâ", "halen", "hala",
+                   "bugün", "bugun", "artık", "artik"}
+_STATUS_FADE = float(os.environ.get("OBSIDIAN_SEARCH_STATUS_FADE") or "0.6")
+
+
+def _note_age_days(text: str, md: Path) -> float:
+    """Days since the note last held true: updated: > date: > file mtime."""
+    dates = _DATE_RE_FM.findall(text[:400])
+    if dates:
+        y, mo, d = max(dates)
+        try:
+            then = datetime(int(y), int(mo), int(d))
+            return max(0.0, (datetime.now() - then).days)
+        except ValueError:
+            pass
+    try:
+        return max(0.0, (datetime.now().timestamp() - md.stat().st_mtime) / 86400)
+    except OSError:
+        return 0.0
+
+
+def _frontmatter_dates(text: str) -> Dict[str, str]:
+    """Extract `date` and `updated` scalar values from YAML frontmatter when present."""
+    fm_lines, _, had_fm = _split_frontmatter(text)
+    if not had_fm:
+        return {}
+    out: Dict[str, str] = {}
+    for line in fm_lines:
+        m = re.match(r"^(date|updated):\s*(.+?)\s*$", line, re.I)
+        if m:
+            key = m.group(1).lower()
+            val = m.group(2).strip().strip("'\"")
+            if val:
+                out[key] = val
+    return out
+
+
+def _freshness_rerank(results, vault: Path, current_intent: bool):
+    """Post-fusion re-rank: the semantic arm knows nothing about time or status,
+    so fusion happily served a superseded note above the one that still holds for
+    a "what is current now" query. Reads only the top results' frontmatter heads
+    (cheap): stale-status notes step back always (their own metadata says they
+    no longer hold); recency reorders only when the query asks about the
+    present. Rank-derived base scores keep this a reorder, never a rewrite."""
+    # Pass 1: read heads once; collect every note some OTHER candidate claims
+    # to supersede (by wikilink target stem, lowercased).
+    heads: list[str] = []
+    superseded_targets: set = set()
+    for r in results:
+        try:
+            head = (vault / r["path"]).read_text(encoding="utf-8-sig", errors="ignore")[:4000]
+        except OSError:
+            head = ""
+        heads.append(head)
+        for line in _SUPERSEDES_RE.findall(head[:800]):
+            for target in _WIKILINK_TARGET_RE.findall(line):
+                superseded_targets.add(PurePosixPath(target.strip()).stem.lower())
+
+    rescored = []
+    for i, (r, head) in enumerate(zip(results, heads, strict=True)):
+        for k, v in _frontmatter_dates(head).items():
+            r[k] = v
+        weight = 1.0
+        sm = _STATUS_RE.search(head[:800])
+        if sm and _fold(sm.group(1)) in _STALE_STATUSES:
+            weight *= _STATUS_FADE
+        # Reverse edge: a candidate that another candidate supersedes steps
+        # back even when its own status was never updated.
+        if superseded_targets and PurePosixPath(r["path"]).stem.lower() in superseded_targets:
+            weight *= _STATUS_FADE
+        if current_intent and head:
+            weight *= _freshness_weight(_note_age_days(head, vault / r["path"]), True)
+        rescored.append((weight / (_RRF_K + i), r))
+    rescored.sort(key=lambda t: t[0], reverse=True)
+    return [r for _, r in rescored]
+
+
+def _freshness_weight(age_days: float, current_intent: bool) -> float:
+    """Multiplicative band on lexical scores. Default band [0.92, 1.0] only
+    breaks near-ties (evergreen notes unharmed); current-intent queries widen
+    it to [0.6, 1.0] with a ~90-day half-life - the question said "now"."""
+    if current_intent:
+        return 0.6 + 0.4 * math.exp(-age_days / 130.0)
+    return 0.92 + 0.08 * math.exp(-age_days / 270.0)
+_TYPE_RE = re.compile(r"(?m)^type:\s*[\"\']?([A-Za-z0-9_-]+)")
+
+
+def _type_weight(rel: str, text: str) -> float:
+    """Volume knob for a note based on its declared type (folder as fallback)."""
+    m = _TYPE_RE.search(text[:400])
+    ntype = m.group(1).lower() if m else ""
+    if ntype in _ENTITY_TYPES:
+        return _SEARCH_ENTITY_BOOST
+    if ntype in _LOG_TYPES:
+        return _SEARCH_LOG_WEIGHT
+    if not ntype and any(part.lower() in _LOG_FOLDERS for part in rel.split("/")[:-1]):
+        return _SEARCH_LOG_WEIGHT
+    return 1.0
+
+# BM25-style sublinear-TF + length normalization. Env-toggle for A/B (0 = old raw counts).
+_SEARCH_LENGTH_NORM = os.environ.get("OBSIDIAN_SEARCH_LENGTHNORM", "1") != "0"
+
+# Optional semantic (meaning-based) layer. Activates ONLY when a local embedding
+# index exists at the vault root AND a local Ollama model is reachable - so it is
+# opt-in by setup (build the index with scripts/eval/semantic_search.py --build).
+# When present, query results are the Reciprocal-Rank-Fusion of lexical + semantic
+# (measured best all-rounder). Any failure (no index, Ollama down, bad response)
+# silently falls back to pure lexical, so search never breaks or hangs.
+_SEMANTIC_INDEX_FILE = ".obsidian-semantic-index.json"
+_OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+_EMBED_MODEL = os.environ.get("OBSIDIAN_EMBED_MODEL", "bge-m3")
+# Backend mirrors scripts/eval/semantic_search.py: "ollama" (default, local) or
+# "openai" (any OpenAI-compatible /v1/embeddings - other local runtimes or a cloud API).
+_EMBED_BACKEND = os.environ.get("OBSIDIAN_EMBED_BACKEND", "ollama").lower()
+_EMBED_URL = os.environ.get("OBSIDIAN_EMBED_URL", _OLLAMA_URL).rstrip("/")
+_EMBED_KEY = os.environ.get("OBSIDIAN_EMBED_KEY", "")
+_SEMANTIC_ENABLED = os.environ.get("OBSIDIAN_SEARCH_SEMANTIC", "1") != "0"
+_RRF_K = 60
+_FUSE_DEPTH = 25  # how many from each ranking feed the fusion
+# Semantic votes count more than lexical ones in the fusion. Measured on the
+# straightened ruler (fix 11/24): flat 1:1 fusion let noisy term-dense log
+# notes demote answers pure semantic had ranked #1 (paraphrase recall@1
+# 8% fused vs 50% semantic on the audit cases). Re-tuned per model on the
+# measured sweep (w=3 for mxbai; w=5/10/20 each strictly better on bge-m3):
+# at 20 the lexical arm is a tiebreak plus coverage for notes written since
+# the last index build, and the default converges to pure-semantic quality.
+_RRF_SEMANTIC_WEIGHT = float(os.environ.get("OBSIDIAN_RRF_SEMANTIC_WEIGHT") or "20.0")
+# Lexical rank carries signal only near the top: on paraphrase queries the
+# tail of the lexical ranking is term-frequency noise, and letting 25 noisy
+# entries vote demoted semantic answers.
+#
+# The default does NOT cap it (#262). This is the lever for that failure, and it
+# ships at _FUSE_DEPTH, so `min(_FUSE_DEPTH, _FUSE_LEX_DEPTH)` in _semantic_fuse
+# is the full depth until someone sets the variable - the sweep that chose
+# _RRF_SEMANTIC_WEIGHT never picked a value here. Lowering it (5-10) is the
+# documented way out when a lexical tail displaces an exact match; it is not the
+# default because no measured sweep has backed one, and the weight already
+# converges the fusion to pure-semantic quality on the case sets that were run.
+_FUSE_LEX_DEPTH = int(os.environ.get("OBSIDIAN_RRF_LEX_DEPTH") or "25")
+# The semantic index is built on demand and never invalidates itself, so a note
+# written after the last build is invisible to the semantic arm. On English
+# queries the lexical arm covers for that; on a query in another language it
+# contributes nothing (measured: on the RU/ES case set every hit came from the
+# semantic arm, lexical rank was absent or in the hundreds), so an unindexed
+# note is simply unfindable. Found at 29% uncovered on a real vault, silently.
+# Warned, never auto-rebuilt: rebuilding mid-search would stall the query for
+# minutes, and the user may not want an embedding pass running unprompted.
+_INDEX_STALE_WARN_PCT = float(os.environ.get("OBSIDIAN_INDEX_STALE_WARN_PCT") or "5.0")
+_STALE_WARNED_FOR: Optional[str] = None
+
+# Bounds keep search fast and reads safe. The scan cap exists to stop a runaway
+# walk on pathological trees, NOT to slice a real vault: 10k covers personal
+# vaults several times over, it is env-tunable, notes iterate newest-first so a
+# bite drops the oldest notes (never an arbitrary filesystem-order slice), and
+# search warns when it truncates (stress-test fix 12/24 - the old silent 2000
+# cap made ~342 of the maintainer's 2342 notes randomly unsearchable).
+_MAX_FILES_SCANNED = int(os.environ.get("OBSIDIAN_SEARCH_MAX_FILES") or "10000")
+_MAX_FILE_BYTES = 200_000
+_SNIPPET_CHARS = 320
+_READ_CAP = 20_000
+
+# Platform-neutral preamble name. Legacy notes remain valid: a vault is durable
+# memory, so changing the preferred label must not make years of Claude-authored
+# notes fail validation when Codex, Gemini, Hermes, or another agent reads them.
+_PREAMBLE_HEADING = "For future agent"
+# Two accepted spellings (ai-first-rules.md rule 2): the heading every command
+# writes, and the Obsidian callout form `> [!info]- For future agent` (any
+# callout type, folded or not) a vault may prefer so a human sees the note
+# content first (#237). The write-time hook and vault_health match the same two.
+_PREAMBLE_RE = re.compile(
+    r"(?mi)^(?:##[ \t]+|>[ \t]*\[![A-Za-z][\w-]*\][-+]?[ \t]+)"
+    r"For future (?:agent|AI|Claude|Codex)[ \t]*$"
+)
+_VALIDATION_EXEMPT_ROOT_FILES = {
+    "_CLAUDE.md", "AGENTS.md", "Home.md", "index.md", "log.md",
+    "catchup.md", "INSTALL.md",
+}
+
+
+_HERE = Path(__file__).resolve().parent
+_ENV_DIR = _HERE.parent / "skills" / "scripts"
+_PLATFORM_DIR = _HERE.parent / "scripts"
+if not (_ENV_DIR / "osb_env.py").is_file():
+    _ENV_DIR = _PLATFORM_DIR = _HERE.parents[1] / "scripts"
+sys.path[:0] = list(dict.fromkeys(map(str, (_ENV_DIR, _PLATFORM_DIR))))
+import osb_env  # noqa: E402
+from osb_platform import file_lock, vault_lock_path  # noqa: E402
+
+
+def resolve_vault() -> Path:
+    """Resolve the vault from OBSIDIAN_VAULT_PATH or the local config file."""
+    raw = osb_env.env_value(_VAULT_ENV)
+    if not raw:
+        raise RuntimeError(
+            f"{_VAULT_ENV} is not set (checked the environment and {osb_env.env_file()})"
+        )
+    vault = Path(raw).expanduser().resolve()
+    if not vault.is_dir():
+        raise RuntimeError(f"vault path does not exist: {vault}")
+    return vault
+
+
+def _cosine(a: List[float], b: List[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    # strict=True: a and b are already verified equal-length above, so this
+    # never raises. It documents that invariant instead of letting a future
+    # edit that removes the length check silently reintroduce a truncated,
+    # wrong-but-plausible-looking dot product (see #164).
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def _unit(v: List[float]) -> Optional[List[float]]:
+    """Return v scaled to length 1, or None when it has no length."""
+    n = math.sqrt(sum(x * x for x in v))
+    if not n:
+        return None
+    return [x / n for x in v]
+
+
+def _dot(a: List[float], b: List[float]) -> float:
+    """Cosine for two already-normalized vectors: just the dot product.
+
+    _cosine recomputed BOTH norms on every call. Profiled on a ~2,900-note vault
+    it was called 6,455 times for a single query and recomputed the query's own
+    norm - invariant across the entire loop - every one of those times. Chunk
+    norms were also recomputed per query although they only change when the
+    index is rebuilt. Normalizing the query once and caching normalized chunk
+    vectors alongside the loaded index removes both.
+    """
+    if len(a) != len(b):
+        return 0.0
+    # strict=True: see _cosine above - this is defence in depth, not a live
+    # bug fix, since the length check just above already guarantees a and b
+    # match. It's called in a tight loop over every chunk in the vault, so
+    # keep it a documented invariant rather than a silent truncation risk.
+    return sum(x * y for x, y in zip(a, b, strict=True))
+
+
+def _embed_query(text: str, model: Optional[str] = None) -> Optional[List[float]]:
+    """One fast embedding call for the query via the configured backend. Short
+    timeout, no retries - search must stay snappy; on any failure the caller falls
+    back to lexical. Supports Ollama (default) and OpenAI-compatible endpoints.
+    model: pass the INDEX's model so query and note vectors share one space."""
+    model = model or _EMBED_MODEL
+    if _EMBED_BACKEND == "openai":
+        headers = {"Content-Type": "application/json"}
+        if _EMBED_KEY:
+            headers["Authorization"] = f"Bearer {_EMBED_KEY}"
+        body = json.dumps({"model": model, "input": text[:1200]}).encode()
+        url = f"{_EMBED_URL}/v1/embeddings"
+    else:
+        body = json.dumps({"model": model, "prompt": text[:1200], "keep_alive": "15m"}).encode()
+        url = f"{_EMBED_URL}/api/embeddings"
+    req = urllib.request.Request(url, data=body, headers=headers if _EMBED_BACKEND == "openai"
+                                else {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.loads(r.read())
+    if data.get("embedding"):
+        return data["embedding"]
+    items = data.get("data")
+    if items and isinstance(items, list) and items[0].get("embedding"):
+        return items[0]["embedding"]
+    return None
+
+
+# The MCP server is long-running and the per-chunk index is tens of MB: parsing
+# it on every search call would dominate latency. Cache by (path, mtime, size)
+# so an index rebuild is picked up on the next call (stress-test fix 13/24).
+_INDEX_CACHE: Dict[str, Any] = {}
+
+# ── Lexical scan cache ──────────────────────────────────────────────────────
+# Every search re-read, re-decoded and re-lowercased every note, then recomputed
+# the per-note values that do not depend on the query at all: length norm, type
+# weight, stale-status fade and age. Measured on a ~2,900-note vault, a lexical
+# search is 0.62s of which roughly 0.2s is file I/O - so this is a useful win
+# rather than a transformational one, and worth saying plainly. It matters most
+# where searches run back to back: the eval harness does one per case, and
+# /obsidian-find is interactive.
+#
+# Deliberately NOT an inverted term index. Scoring uses `low.count(term)`, which
+# is substring matching - "run" matches "running" - so tokenizing would change
+# results, and the retrieval numbers in scripts/eval/BASELINE.md are the contract.
+# This caches the inputs to the existing scorer and changes no ranking.
+#
+# Keyed on (mtime_ns, size) so an edited note is re-read on the next search.
+# Bounded by total cached characters, evicting oldest-first, so a very large
+# vault degrades to the previous behaviour instead of growing without limit.
+_SCAN_CACHE: "OrderedDict[str, Any]" = OrderedDict()
+_SCAN_CACHE_MAX_CHARS = int(os.environ.get("OBSIDIAN_SCAN_CACHE_CHARS") or "40000000")
+_scan_cache_chars = 0
+
+
+def _scan_entry(md: Path, vault: Path):
+    """Per-note scan inputs, cached until the file changes.
+
+    Returns (lowercased_text, title_low, length_norm, static_weight) or None when
+    the file is unreadable. `static_weight` folds together every query-independent
+    multiplier: de-weight prefix, type weight and stale-status fade.
+    """
+    global _scan_cache_chars
+    key = str(md)
+    try:
+        st = md.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+    hit = _SCAN_CACHE.get(key)
+    if hit is not None and hit[0] == stamp:
+        _SCAN_CACHE.move_to_end(key)
+        return hit[1]
+
+    text = _read_safe(md, limit=_MAX_FILE_BYTES)
+    if not text:
+        return None
+    low = _fold(text)
+    rel = md.relative_to(vault).as_posix()
+    weight = 1.0
+    if rel in _SEARCH_DEWEIGHT_FILES or rel.startswith(_SEARCH_DEWEIGHT_PREFIXES):
+        weight *= _SEARCH_DEWEIGHT_FACTOR
+    else:
+        weight *= _type_weight(rel, text)
+    sm = _STATUS_RE.search(text[:400])
+    if sm and _fold(sm.group(1)) in _STALE_STATUSES:
+        weight *= _STATUS_FADE
+    # Include frontmatter aliases and the first heading in the title signal.
+    title_parts = [md.stem]
+    try:
+        title_parts.extend(_frontmatter_aliases(text))
+    except Exception:
+        pass
+    _h1 = re.search(r"^#\s+(.+)$", text, re.M)
+    if _h1:
+        title_parts.append(_h1.group(1).strip())
+    entry = (low, _fold("\n".join(title_parts)), 1.0 + math.log1p(len(low) / 1000.0), weight,
+             _note_age_days(text, md), text)
+
+    if hit is not None:
+        _scan_cache_chars -= len(hit[1][0])
+    _SCAN_CACHE[key] = (stamp, entry)
+    _SCAN_CACHE.move_to_end(key)
+    _scan_cache_chars += len(low)
+    while _scan_cache_chars > _SCAN_CACHE_MAX_CHARS and len(_SCAN_CACHE) > 1:
+        _, old = _SCAN_CACHE.popitem(last=False)
+        _scan_cache_chars -= len(old[1][0])
+    return entry
+
+
+def _load_index_cached(index_path: Path) -> dict:
+    st = index_path.stat()
+    key = (str(index_path), st.st_mtime_ns, st.st_size)
+    if _INDEX_CACHE.get("key") != key:
+        _INDEX_CACHE["key"] = key
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        # Pre-normalize every chunk vector once per index load instead of once
+        # per query. Stored under a private key so a rebuilt index cannot serve
+        # stale norms - the cache key already covers mtime and size.
+        for n in (index.get("notes") or {}).values():
+            vecs = n.get("vecs") or ([n["vec"]] if n.get("vec") else [])
+            n["_unit"] = [u for u in (_unit(v) for v in vecs) if u]
+        _INDEX_CACHE["index"] = index
+    return _INDEX_CACHE["index"]
+
+
+def index_coverage(vault: Path) -> Dict[str, Any]:
+    """How much of the vault the semantic index actually covers.
+
+    Shared by search (which warns) and vault_health (which reports), so the two
+    can never disagree about whether an index is current.
+    """
+    index_path = vault / _SEMANTIC_INDEX_FILE
+    if not index_path.exists():
+        return {"index": False, "scanned": 0, "indexed": 0, "missing": 0, "pct_missing": 0.0}
+    try:
+        notes = (_load_index_cached(index_path).get("notes") or {})
+    except Exception:
+        return {"index": False, "scanned": 0, "indexed": 0, "missing": 0, "pct_missing": 0.0}
+    scanned = {md.relative_to(vault).as_posix() for md in _iter_notes(vault)}
+    missing = len(scanned - set(notes))
+    return {
+        "index": True,
+        "scanned": len(scanned),
+        "indexed": len(notes),
+        "missing": missing,
+        "pct_missing": (100.0 * missing / len(scanned)) if scanned else 0.0,
+    }
+
+
+def _warn_if_index_stale(vault: Path, scanned: List[str], notes: Dict[str, Any]) -> None:
+    """Warn once per index version, using the paths search already walked.
+
+    Reuses the search loop's own scan rather than re-walking the vault, so the
+    check costs a set difference and cannot slow a query down.
+    """
+    global _STALE_WARNED_FOR
+    key = str(_INDEX_CACHE.get("key"))
+    if _STALE_WARNED_FOR == key or not scanned:
+        return
+    _STALE_WARNED_FOR = key
+    missing = len(set(scanned) - set(notes))
+    pct = 100.0 * missing / len(scanned)
+    if pct < _INDEX_STALE_WARN_PCT:
+        return
+    print(
+        f"warning: the semantic index covers {len(notes)} of {len(scanned)} notes; "
+        f"{missing} ({pct:.0f}%) are missing and will not be found by meaning, only "
+        f"by literal word match. Rebuild: uv run python scripts/eval/semantic_search.py "
+        f"--path \"<vault>\" --build (incremental - only new and changed notes re-embed).",
+        file=sys.stderr,
+    )
+
+
+def _semantic_fuse(
+    query: str, lexical: List[Dict[str, Any]], vault: Path, limit: int,
+    enabled: Optional[bool] = None, scanned: Optional[List[str]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Fuse lexical results with local semantic ranking via RRF. Returns None (so the
+    caller uses pure lexical) whenever semantic is unavailable or anything fails.
+    enabled overrides the env toggle for this call (None = follow the env)."""
+    if not (_SEMANTIC_ENABLED if enabled is None else enabled):
+        return None
+    index_path = vault / _SEMANTIC_INDEX_FILE
+    if not index_path.exists():
+        return None
+    try:
+        index = _load_index_cached(index_path)
+        notes = index.get("notes") or {}
+        if not notes:
+            return None
+        _warn_if_index_stale(vault, scanned or [], notes)
+        # The query MUST be embedded with the model the index was built with -
+        # vectors from different models live in different spaces (fix 16/24).
+        qvec = _embed_query(query, model=index.get("model") or _EMBED_MODEL)
+        if not qvec:
+            return None
+        # Normalize the query ONCE. It is invariant across the whole scoring
+        # loop, and recomputing its norm per comparison was a third of the work.
+        qunit = _unit(qvec)
+        if not qunit:
+            return None
+        # Best-chunk scoring (fix 13/24): a note is as relevant as its most
+        # relevant section, not the average of everything it contains.
+        def _note_score(rel, n):
+            """A note is as relevant as its most relevant section. Pure max won
+            the measured sweep (vs multiplicative type weights on cosine - which
+            deleted log notes outright, recall halved - vs additive nudges, vs a
+            70/30 max+mean blend): fix 13/24, all variants scored on both case
+            sets before shipping."""
+            units = n.get("_unit") or []
+            return max((_dot(qunit, v) for v in units), default=0.0)
+
+        sem = sorted(
+            ({"path": rel, "title": n.get("title", rel), "score": _note_score(rel, n)}
+             for rel, n in notes.items() if n.get("_unit")),
+            key=lambda r: r["score"], reverse=True,
+        )[:_FUSE_DEPTH]
+        lex_rank = {r["path"]: i for i, r in enumerate(lexical[:min(_FUSE_DEPTH, _FUSE_LEX_DEPTH)])}
+        sem_rank = {r["path"]: i for i, r in enumerate(sem)}
+        snippet = {r["path"]: r.get("snippet", "") for r in lexical}
+        match_kind = {r["path"]: r.get("match", "stem") for r in lexical}
+        title = {r["path"]: r["title"] for r in lexical}
+        for r in sem:
+            title.setdefault(r["path"], r["title"])
+        fused = []
+        for p in set(lex_rank) | set(sem_rank):
+            s = (1.0 / (_RRF_K + lex_rank[p]) if p in lex_rank else 0.0) \
+                + (_RRF_SEMANTIC_WEIGHT / (_RRF_K + sem_rank[p]) if p in sem_rank else 0.0)
+            fused.append({"path": p, "title": title.get(p, p), "snippet": snippet.get(p, ""),
+                      "match": match_kind.get(p, "semantic"), "score": s})
+        fused.sort(key=lambda r: r["score"], reverse=True)
+        out = fused[:limit]
+        for r in out:
+            r.pop("score", None)
+        return out
+    except Exception:
+        return None  # any failure -> pure lexical, never break search
+
+
+def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None) -> List[Dict[str, Any]]:
+    """Bounded keyword search over vault markdown, fused with local semantic search
+    when an embedding index + Ollama are available (else pure lexical).
+
+    semantic: force fusion on/off for this call. None (the default, what the MCP
+    serves) follows OBSIDIAN_SEARCH_SEMANTIC. The eval harness passes False to get
+    a genuinely pure lexical ranking - before this switch existed, "--mode lexical"
+    silently measured the fused blend under a false label (stress-test fix 10/24)."""
+    vault = resolve_vault()
+    terms = _query_terms(query)
+    if not terms:
+        # Query was all stopwords/short tokens - fall back to the raw terms so a
+        # search like "the who" still returns something rather than nothing. (CJK
+        # is already fully captured above, so this only relaxes the English side.)
+        terms = _query_terms(query, drop_stopwords=False)
+    if not terms:
+        return []
+    current_intent = bool(_CURRENT_INTENT & {_fold(t) for t in re.split(r"\W+", query) if t})
+    # Query-aware dispatch (fix 11/24): a single exact token ("OKF", "docker") is
+    # a lookup, not a question - bare tokens embed near-meaninglessly, and fusing
+    # semantic noise into an exact hit demoted it (OKF: lexical rank 2 -> fused
+    # rank 5 in the audit). Multi-word queries keep the semantic-weighted fusion.
+    if semantic is None and len(terms) == 1:
+        semantic = False
+    limit = max(1, min(int(limit), 20))
+    exact_tr_terms: List[str] = []
+    exact_ascii_terms: List[str] = []
+    q_norm = unicodedata.normalize("NFC", query).replace("I\u0307", "İ").replace("i\u0307", "i").replace("\u0307", "")
+    for raw_tok in re.split(r"[\W_]+", _CJK_RE.sub(" ", q_norm)):
+        folded_tok = _fold(raw_tok)
+        if len(folded_tok) <= 2 or folded_tok not in terms:
+            continue
+        if raw_tok.isascii():
+            at = raw_tok.translate(_ASCII_LOWER_MAP)
+            if at not in exact_ascii_terms:
+                exact_ascii_terms.append(at)
+        else:
+            tt = _tr_lower(raw_tok)
+            if tt and tt not in exact_tr_terms:
+                exact_tr_terms.append(tt)
+    scored: List[Dict[str, Any]] = []
+    # Every note the scan reached, scoring or not. The staleness check diffs
+    # this against the index for free rather than walking the vault a second time.
+    seen: List[str] = []
+    truncated = False
+    candidates: List[Any] = []
+    for i, md in enumerate(_iter_notes(vault)):
+        if i >= _MAX_FILES_SCANNED:
+            truncated = True
+            break
+        seen.append(md.relative_to(vault).as_posix())
+        entry = _scan_entry(md, vault)
+        if entry is None:
+            continue
+        candidates.append((md, entry))
+
+    # Inverse document frequency gives rare terms more weight in large vaults.
+    total_docs = len(candidates) or 1
+
+    def _idf_of(hits: int) -> float:
+        return math.log(1.0 + (total_docs - hits + 0.5) / (hits + 0.5))
+
+    # Use the same term match for document frequency and scoring.
+    idf: Dict[str, float] = {}
+    for t in terms:
+        dfc = sum(1 for _m, e in candidates if _count_term(e[1], t) or _count_term(e[0], t))
+        idf[t] = _idf_of(dfc)
+    q_fold = _fold(query).strip()
+    _exact_idf_cache: Dict[str, float] = {}
+
+    def _exact_idf(term: str) -> float:
+        key = _fold(term)
+        if key not in _exact_idf_cache:
+            _dfc = sum(1 for _m, e in candidates
+                       if _count_term(e[1], key) or _count_term(e[0], key))
+            _exact_idf_cache[key] = _idf_of(_dfc)
+        return _exact_idf_cache[key]
+    # Score synonyms while using original query terms for match labels and snippets.
+    score_terms = list(terms)
+    for _t in terms:
+        # Look up synonyms by the term or its stem.
+        for _syn in (_syn_lookup(_t) or _syn_lookup(_tr_stem(_t))):
+            if _syn not in idf:
+                # Weight each synonym by its own document frequency.
+                _dfc = sum(1 for _m, e in candidates
+                           if _count_term(e[1], _syn) or _count_term(e[0], _syn))
+                idf[_syn] = _idf_of(_dfc) * 0.55
+                score_terms.append(_syn)
+
+    for md, entry in candidates:
+        low, title_low, length_norm, static_weight, age_days, text = entry
+        # Sublinear term frequency + length normalization (BM25-style): a note that
+        # repeats a term 50 times in passing should not outrank a short note that has
+        # the term in its title. log1p saturates repeated mentions; dividing the body
+        # contribution by a length factor stops long notes winning on sheer volume.
+        # Title matches stay a strong, length-independent signal.
+        title_score = 0.0
+        body_score = 0.0
+        for t in score_terms:
+            tc = _count_term(title_low, t)
+            if tc:
+                title_score += 5.0 * idf[t] * (1.0 + math.log1p(tc))
+            bc = _count_term(low, t)
+            if bc:
+                body_score += idf[t] * (1.0 + math.log1p(bc))
+        score = title_score + (body_score / length_norm) if _SEARCH_LENGTH_NORM else float(
+            sum(_count_term(low, t) + 5 * _count_term(title_low, t) for t in terms)
+        )
+        if score:
+            if exact_tr_terms or exact_ascii_terms:
+                exact_title = 0.0
+                exact_body = 0.0
+                if exact_tr_terms:
+                    tr_title = _tr_lower(md.stem)
+                    tr_body = _tr_lower(text)
+                    for et in exact_tr_terms:
+                        tc = _count_term(tr_title, et)
+                        if tc:
+                            exact_title += 5.0 * _exact_idf(et) * (1.0 + math.log1p(tc))
+                        bc = _count_term(tr_body, et)
+                        if bc:
+                            exact_body += _exact_idf(et) * (1.0 + math.log1p(bc))
+                if exact_ascii_terms:
+                    asc_title = md.stem.translate(_ASCII_LOWER_MAP)
+                    asc_body = text.translate(_ASCII_LOWER_MAP)
+                    for et in exact_ascii_terms:
+                        tc = _count_term(asc_title, et)
+                        if tc:
+                            exact_title += 5.0 * _exact_idf(et) * (1.0 + math.log1p(tc))
+                        bc = _count_term(asc_body, et)
+                        if bc:
+                            exact_body += _exact_idf(et) * (1.0 + math.log1p(bc))
+                exact_bonus = (
+                    exact_title + (exact_body / length_norm)
+                    if _SEARCH_LENGTH_NORM
+                    else exact_body + exact_title
+                )
+                score += exact_bonus
+            # Give exact title matches priority.
+            if q_fold:
+                if q_fold == _fold(md.stem):
+                    score *= 3.0
+                elif len(q_fold) >= 5 and q_fold in title_low:
+                    score *= 1.5
+            rel = md.relative_to(vault).as_posix()
+            # static_weight folds the de-weight prefix, type weight and stale
+            # status; all three are query-independent and cached with the note.
+            score *= static_weight
+            score *= _freshness_weight(age_days, current_intent)
+            scored.append(
+                {
+                    "path": rel,
+                    "title": md.stem,
+                    "score": score,
+                    "snippet": _snippet(text, [t for t in score_terms if _count_term(low, t)] or terms),
+                    "matched_terms": [t for t in score_terms if _count_term(title_low + "\n" + low, t)],
+                    "match_source": "title" if q_fold == _fold(md.stem) else "title_alias_or_body",
+                    # A stem match is a retrieval clue. Confirm the target before editing.
+                    "match": ("exact" if q_fold == _fold(md.stem) else min(
+                        ("keyword" if (k := _match_kind(title_low + "\n" + low, t)) == "exact" else k
+                         for t in score_terms),
+                        key=lambda k: {"keyword": 0, "prefix": 1, "semantic": 1, "stem": 2, "none": 3}[k],
+                        default="none")),
+                }
+            )
+    if truncated:
+        print(
+            f"warning: search scanned only the newest {_MAX_FILES_SCANNED} notes; "
+            f"raise OBSIDIAN_SEARCH_MAX_FILES to cover the whole vault",
+            file=sys.stderr,
+        )
+    scored.sort(key=lambda r: r["score"], reverse=True)
+    fused = _semantic_fuse(query, scored, vault, limit, enabled=semantic, scanned=seen)
+    if fused is not None:
+        return _freshness_rerank(fused, vault, current_intent)
+    for r in scored:
+        r.pop("score", None)
+    # The pure-lexical fallback gets the same freshness/supersession rerank -
+    # it used to skip it entirely, so keyless installs never got the status
+    # fade the comment above promises for the lexical arm.
+    return _freshness_rerank(scored[:limit], vault, current_intent)
+
+
+def read_note(
+    rel: str,
+    *,
+    offset: int = 0,
+    limit: int = _READ_CAP,
+) -> Dict[str, Any]:
+    """Read a paginated note by vault-relative path.
+
+    The old connector silently sliced every note at 20k characters while the
+    MCP tool promised "full content". Large project dossiers therefore hid the
+    newest sections from non-filesystem clients. Keep a bounded default, but
+    return explicit pagination metadata so callers can read to EOF.
+    """
+    vault = resolve_vault()
+    rel = (rel or "").strip()
+    if not rel:
+        return {"error": "path is required"}
+    if not isinstance(offset, int) or offset < 0:
+        return {"error": "offset must be a non-negative integer"}
+    if not isinstance(limit, int) or limit < 1 or limit > _READ_CAP:
+        return {"error": f"limit must be between 1 and {_READ_CAP}"}
+    target = _resolve_in_vault(vault, rel)
+    if target is None:
+        return {"error": "path is outside the vault"}
+    text = _read_safe(target)
+    if text is None:
+        import difflib
+        # Suggest existing safe paths only; never redirect a read or write.
+        safe_paths = [p.relative_to(vault).as_posix() for p in _iter_notes(vault)
+                      if _resolve_in_vault(vault, p.relative_to(vault).as_posix()) is not None]
+        candidates = difflib.get_close_matches(rel, safe_paths, n=3, cutoff=0.7)
+        return {"error": f"not found: {rel}", "error_code": "note_not_found",
+                "candidates": candidates, "auto_resolved": False}
+    if getattr(text, "read_truncated", False):
+        return {"error": "read limit exceeded; truncated text cannot be used for writing",
+                "path": rel, "truncated": True, "read_truncated": True,
+                "total_chars": text.total_chars, "rev": None, "write_allowed": False}
+    total = len(text)
+    content = text[offset:offset + limit]
+    end = offset + len(content)
+    return {
+        "path": rel,
+        "content": content,
+        "offset": offset,
+        "limit": limit,
+        "total_chars": total,
+        "truncated": end < total,
+        "next_offset": end if end < total else None,
+        "rev": _text_rev(text),
+    }
+
+
+_LEADING_FM_RE = re.compile(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)", re.DOTALL)
+
+
+def _strip_inner_preamble_headings(text: str) -> str:
+    """Drop stray non-fenced `## For future agent` headings inside body text."""
+    out: List[str] = []
+    fence = False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            fence = not fence
+            out.append(line)
+            continue
+        if not fence and _PREAMBLE_RE.match(line.strip()):
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def _prepare_note_content(content: str, summary: Optional[str] = None) -> str:
+    """Return one non-empty, platform-neutral preamble plus the note body.
+
+    Agents naturally supplied the preamble required by the skill, while the
+    MCP server also generated one. That produced two or three empty headings in
+    real notes. Accept legacy/model-specific headings, strip any accidental
+    leading YAML frontmatter block, collapse any repeated preamble headings,
+    and emit the canonical generic label exactly once.
+    """
+    text = content.strip()
+    while True:
+        fm_match = _LEADING_FM_RE.match(text)
+        if not fm_match:
+            break
+        text = text[fm_match.end():].strip()
+
+    had_heading = False
+    while True:
+        match = _PREAMBLE_RE.match(text)
+        if not match:
+            break
+        had_heading = True
+        text = text[match.end():].lstrip("\r\n \t")
+
+    if summary is not None:
+        preamble = summary.strip()
+        rest = _strip_inner_preamble_headings(text)
+        if rest:
+            blocks = re.split(r"\n[ \t]*\n", rest, maxsplit=1)
+            normalize = lambda s: re.sub(r"\s+", " ", s).strip()
+            if normalize(blocks[0]) == normalize(preamble):
+                rest = blocks[1].strip() if len(blocks) == 2 else ""
+    elif had_heading:
+        # The caller already structured the content: after removing duplicate
+        # labels, the first paragraph is the preamble and remains in place.
+        preamble = ""
+        rest = _strip_inner_preamble_headings(text)
+    else:
+        # Check if a preamble heading appears after a leading # H1 title line;
+        # strip any inner preamble headings so we never emit two preambles.
+        cleaned = _strip_inner_preamble_headings(text)
+        blocks = re.split(r"\n[ \t]*\n", cleaned, maxsplit=1)
+        preamble = blocks[0].strip()
+        rest = blocks[1].strip() if len(blocks) == 2 else ""
+        if preamble.startswith("# ") and rest:
+            h1_line = preamble
+            sub_blocks = re.split(r"\n[ \t]*\n", rest, maxsplit=1)
+            if not sub_blocks[0].strip().startswith("##"):
+                preamble = sub_blocks[0].strip()
+                tail = sub_blocks[1].strip() if len(sub_blocks) == 2 else ""
+                rest = f"{h1_line}\n\n{tail}".strip() if tail else h1_line
+
+    if had_heading and summary is None:
+        first = next((line.strip() for line in rest.splitlines() if line.strip()), "")
+        if not first or first.startswith("##"):
+            raise ValueError("the preamble is empty; add 2-3 summary sentences after the heading")
+        return f"## {_PREAMBLE_HEADING}\n{rest}\n"
+
+    if not preamble or preamble.startswith("##"):
+        raise ValueError("summary must be a non-empty prose paragraph")
+    body = f"## {_PREAMBLE_HEADING}\n{preamble}\n"
+    if rest:
+        body += f"\n{rest}\n"
+    return body
+
+
+# ---- service-side bookkeeping ---------------------------------------------------
+# A write through the MCP server used to end at _write_atomic: the note existed,
+# but the vault's own rules - one operation-log line per write, an index entry
+# for a new note, a validation pass - were left to the calling agent, which from
+# another project may only capture into Inbox/ and cannot touch anything else.
+# The service does that bookkeeping now and reports each part separately, so
+# "saved" never implies "logged", "indexed", or "validated". Anything beyond the
+# vault (a git commit, a sync) stays outside the server: set
+# OBSIDIAN_POST_WRITE_CMD to a command that receives <vault> <note> <action>.
+_BOOKKEEPING_ENV = "OBSIDIAN_BOOKKEEPING"        # "0" turns the log line, index entry and validation off
+_POST_WRITE_ENV = "OBSIDIAN_POST_WRITE_CMD"      # optional command run after every successful write
+_POST_WRITE_ARGV_ENV = "OBSIDIAN_POST_WRITE_ARGV"  # JSON array, independent of shell quoting
+_POST_WRITE_TIMEOUT_ENV = "OBSIDIAN_POST_WRITE_TIMEOUT"  # seconds, default 45
+
+
+def _bookkeeping_enabled() -> bool:
+    return os.environ.get(_BOOKKEEPING_ENV, "1").strip() != "0"
+
+
+def _is_bookkeeping_surface(rel: str) -> bool:
+    """The operation log and the catalog: a write to them is never logged (no loops)."""
+    r = rel.replace("\\", "/").lower()
+    return r.startswith("logs/") or r in {"log.md", "index.md"}
+
+
+def _append_log_line(vault: Path, action: str, description: str) -> str:
+    """One operation-log line, in the vault's own convention: a per-day file when
+    `Logs/` exists (as /obsidian-init creates it), else a dated section in log.md."""
+    now = datetime.now()
+    day = now.strftime("%Y-%m-%d")
+    rel = f"Logs/{day}.md" if (vault / "Logs").is_dir() else "log.md"
+    f = _resolve_in_vault(vault, rel)
+    if f is None:
+        raise OSError("unsafe log path")
+    previous = f.read_text(encoding="utf-8-sig") if f.exists() else ""
+    if rel.startswith("Logs/"):
+        prefix = previous or f"---\ntype: log\ndate: {day}\nai-first: true\n---\n\n# {day}\n\n"
+        text = prefix + f"**{now.strftime('%H:%M')}** - {action} | {description}\n"
+    else:
+        text = previous + f"\n## [{day}] {action} | {description}\n"
+    if not _write_atomic(f, text):
+        raise OSError("log read-back mismatch; re-read before retrying")
+    return rel
+
+
+def _add_index_entry(vault: Path, rel: str, summary: str) -> str:
+    """Append `- [[note]] - summary` under index.md's section for the note's folder
+    (`## Inbox/`, `## wiki/entities/`, ...). Reports rather than guesses when the
+    catalog has no such section - index layouts differ per vault."""
+    idx = _resolve_in_vault(vault, "index.md")
+    if idx is None:
+        raise OSError("unsafe index path")
+    if not idx.is_file():
+        return "index.md not found; no entry added"
+    if "/" not in rel:
+        return "root note; index.md entries are per folder, none added"
+    folder = rel.rsplit("/", 1)[0]
+    text = idx.read_text(encoding="utf-8-sig")
+    m = re.search(rf"^##\s+{re.escape(folder)}/?\s*$", text, re.M)
+    # Existing catalog uses Turkish headings and the `Wiki - ...` family.
+    names = {"projects": "projeler", "decisions": "kararlar", "concepts": "kavramlar",
+             "people": "kişiler", "research": "araştırma", "goals": "hedefler",
+             "finances": "finans", "health": "sağlık"}
+    section_title = ("Wiki - " + names.get(folder[5:], folder[5:]) if folder.startswith("wiki/")
+                     else {"boards": "Panolar", "Inbox": "Inbox"}.get(folder, folder))
+    if not m:
+        m = re.search(rf"^##\s+{re.escape(section_title)}\s*$", text, re.M)
+    if not m:
+        text = text.rstrip() + f"\n\n## {section_title}\n\n"
+        m = re.search(rf"^##\s+{re.escape(section_title)}\s*$", text, re.M)
+    if f"[[{rel[:-3]}]]" in text or f"[[{rel[:-3]}|" in text:
+        return "index.md entry already present"
+    nxt = re.search(r"^## ", text[m.end():], re.M)
+    end = m.end() + (nxt.start() if nxt else len(text) - m.end())
+    section = text[m.end():end]
+    bullet = f"- [[{rel[:-3]}]] - {summary}\n"
+    bullets = list(re.finditer(r"^- \[\[.*$", section, re.M))
+    if bullets:
+        at = m.end() + bullets[-1].end() + 1
+        new = text[:at] + bullet + text[at:]
+    else:
+        new = text[:end].rstrip("\n") + "\n\n" + bullet + ("\n" if nxt else "") + text[end:]
+    if not _write_atomic(idx, new):
+        raise OSError("index.md read-back mismatch; entry was written but not verified")
+    return f"index.md '## {folder}/' entry added"
+
+
+def _split_post_write_cmd(cmd: str, windows: bool = os.name == "nt") -> List[str]:
+    """Parse the legacy hook string and preserve native Windows backslashes."""
+    if not windows:
+        return shlex.split(cmd)
+    parts = []
+    for token in shlex.split(cmd, posix=False):
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+            token = token[1:-1]
+        parts.append(token)
+    return parts
+
+
+def _run_post_write(vault: Path, rel: str, action: str) -> Optional[Dict[str, Any]]:
+    """Run the configured hook with the vault, note path, and action as arguments."""
+    argv_json = os.environ.get(_POST_WRITE_ARGV_ENV, "").strip()
+    cmd = os.environ.get(_POST_WRITE_ENV, "").strip()
+    if not (argv_json or cmd):
+        return None
+    try:
+        timeout = float(os.environ.get(_POST_WRITE_TIMEOUT_ENV) or "45")
+    except ValueError:
+        timeout = 45.0
+    if not math.isfinite(timeout) or timeout <= 0:
+        timeout = 45.0
+    try:
+        args = json.loads(argv_json) if argv_json else _split_post_write_cmd(cmd)
+        if (not isinstance(args, list) or not args
+                or not all(isinstance(arg, str) and "\0" not in arg for arg in args)
+                or not args[0]):
+            raise ValueError
+    except ValueError:
+        return {"ran": False, "ok": False, "detail": "hook requires a valid argument list"}
+    argv = [*args, str(vault), rel, action]
+    try:
+        p = subprocess.run(argv, cwd=vault, stdin=subprocess.DEVNULL, capture_output=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+    except FileNotFoundError:
+        return {"ran": False, "ok": False, "detail": f"command not found: {argv[0]}"}
+    except subprocess.TimeoutExpired:
+        return {"ran": True, "ok": False, "detail": f"timed out after {timeout:.0f}s"}
+    except OSError as exc:
+        return {"ran": False, "ok": False, "detail": str(exc)}
+    err = (p.stderr or "").strip().splitlines()
+    return {"ran": True, "ok": p.returncode == 0, "detail": (err[-1] if err else "ok")[:300]}
+
+
+def _bookkeep(vault: Path, action: str, rel: str, description: str, *, summary: Optional[str] = None) -> Dict[str, Any]:
+    """A committed note stays successful even if validation/index/log/hook fails."""
+    out: Dict[str, Any] = {"written": True}
+    failures: Dict[str, str] = {}
+    def attempt(key, fn):
+        try:
+            out[key] = fn()
+        except Exception as exc:
+            failures[key] = type(exc).__name__
+    if _bookkeeping_enabled() and not _is_bookkeeping_surface(rel):
+        attempt("validation", lambda: validate_note(rel))
+        if isinstance(out.get("validation"), dict) and out["validation"].get("error"):
+            failures["validation"] = "validation returned an error"
+        if summary is not None:
+            attempt("index", lambda: _add_index_entry(vault, rel, summary))
+        attempt("log", lambda: _append_log_line(vault, action, description))
+    attempt("post_write", lambda: _run_post_write(vault, rel, action))
+    if out.get("post_write") is None:
+        out.pop("post_write", None)
+    elif out["post_write"].get("ok") is False or out["post_write"].get("error"):
+        failures["post_write"] = "post-write command failed"
+    if failures:
+        out["bookkeeping_error"] = failures
+    return out
+
+
+_H2_LINE_RE = re.compile(r"^##(?!#)[ \t]+(.+?)[ \t]*#*[ \t]*$")
+
+
+def _h2_counts(note_body: str) -> Dict[str, int]:
+    """Count normalized level-two headings outside code blocks.
+
+    Validation and the write gate share the same count."""
+    counts: Dict[str, int] = {}
+    fence = False
+    for line in (note_body or "").splitlines():
+        s = line.strip()
+        if s.startswith("```"):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        m = _H2_LINE_RE.match(s)
+        if not m:
+            continue
+        name = _tr_lower(re.sub(r"\s+", " ", m.group(1)).strip())
+        counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def _duplicate_h2_issues(note_body: str) -> List[str]:
+    """Return `duplicate heading: <name>` for any H2 repeated outside code fences."""
+    seen: Dict[str, str] = {}
+    dups: List[str] = []
+    reported: set = set()
+    fence = False
+    for line in (note_body or "").splitlines():
+        s = line.strip()
+        if s.startswith("```"):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        m = _H2_LINE_RE.match(s)
+        if not m:
+            continue
+        raw_name = re.sub(r"\s+", " ", m.group(1)).strip()
+        norm_name = _tr_lower(raw_name)
+        if norm_name in seen:
+            if norm_name not in reported:
+                reported.add(norm_name)
+                dups.append(f"duplicate heading: {seen[norm_name]}")
+        else:
+            seen[norm_name] = raw_name
+    return dups
+
+
+# ---- pre-write structural gate (fail-closed) --------------------------------
+# validate_note() runs AFTER a write and only reports. An update could therefore
+# leave a structurally broken note on disk: a removed preamble, `ai-first`
+# flipped off, a duplicated preamble. This gate refuses the write instead, so
+# automated writers cannot produce an invalid note and then just report it.
+# Unresolved wikilinks stay warnings on purpose: a wanted note is a feature.
+def _structural_issues(rel: str, text: str) -> List[str]:
+    parts = PurePosixPath(rel).parts
+    first = parts[0].lower() if parts else ""
+    if any(p.lower() in _SKIP_DIRS or p.lower().endswith("templates") for p in parts[:-1]):
+        return []
+    if (
+        (len(parts) == 1 and PurePosixPath(rel).name in _VALIDATION_EXEMPT_ROOT_FILES)
+        or first in {"raw", "templates", "boards", "logs"}
+        or "kanban-plugin: board" in text[:1_000]
+    ):
+        return []
+    issues: List[str] = []
+    fm_lines, note_body, had_fm = _split_frontmatter(text)
+    fmtext = "\n".join(fm_lines)
+    if not had_fm:
+        issues.append("missing frontmatter block")
+    else:
+        # PyYAML ships in the skill's uv project, so the strict parse is what
+        # actually runs at install time. Stdlib-only hosts skip it rather than
+        # fail; the regex checks below still apply there.
+        try:
+            import yaml as _yaml  # noqa: PLC0415 - optional dependency
+        except Exception:
+            _yaml = None
+        if _yaml is not None:
+            try:
+                parsed = _yaml.safe_load(fmtext)
+                if not isinstance(parsed, dict):
+                    issues.append("frontmatter is not a YAML mapping")
+            except Exception as exc:
+                issues.append(f"invalid YAML frontmatter: {type(exc).__name__}")
+    for key in ("type", "date", "tags"):
+        if not re.search(rf"(?mi)^{key}:", fmtext):
+            issues.append(f"missing frontmatter key: {key}")
+    # The spec says `ai-first: true`, not merely that the key exists: a note
+    # flipped to false is exactly the silent opt-out the rule forbids.
+    if not re.search(r"(?mi)^ai-first:", fmtext):
+        issues.append("missing frontmatter key: ai-first")
+    elif not re.search(r"(?mi)^ai-first:\s*(true|yes)\s*$", fmtext):
+        issues.append("ai-first must be true")
+    preambles = list(_PREAMBLE_RE.finditer(note_body))
+    if not preambles:
+        issues.append(f"missing '## {_PREAMBLE_HEADING}' preamble")
+        # Report duplicate H2 headings even when the preamble is missing.
+    else:
+        after = note_body[preambles[0].end():]
+        first_line = next((ln.strip() for ln in after.splitlines() if ln.strip()), "")
+        if not first_line.lstrip(">").strip() or first_line.startswith("##"):
+            issues.append("future-agent preamble is empty")
+        duplicate_count, cursor = 1, preambles[0].end()
+        while True:
+            remainder = note_body[cursor:].lstrip("\r\n \t")
+            repeated = _PREAMBLE_RE.match(remainder)
+            if not repeated:
+                break
+            duplicate_count += 1
+            cursor = len(note_body) - len(remainder) + repeated.end()
+        if duplicate_count > 1:
+            issues.append(f"duplicate future-agent preambles: found {duplicate_count}")
+    issues.extend(_duplicate_h2_issues(note_body))
+    return issues
+
+
+def _refuse_if_invalid(rel: str, text: str, *, previous_text: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Fail closed on NEW structural damage, not on damage that already exists.
+
+    A note with a duplicate H2 (or a missing preamble) used to be permanently
+    unwritable — even a repair was refused, so the nightly job split the fact
+    into a second note instead. Now a write is allowed when its issues are a
+    subset of the issues the note already had: repairs and appends work, new
+    damage is still refused.
+    """
+    issues = _structural_issues(rel, text)
+    if not issues:
+        return None
+    if previous_text is not None:
+        def _key(issue: str) -> str:
+            return re.sub(r"\s*found\s+\d+\s*$", "", issue)
+
+        def _sev(issue: str) -> int:
+            m = re.search(r"found\s+(\d+)\s*$", issue)
+            return int(m.group(1)) if m else 1
+
+        before: Dict[str, int] = {}
+        for issue in _structural_issues(rel, previous_text):
+            k = _key(issue)
+            before[k] = max(before.get(k, 0), _sev(issue))
+        after: Dict[str, int] = {}
+        for issue in issues:
+            k = _key(issue)
+            after[k] = max(after.get(k, 0), _sev(issue))
+        # Ayni sorunun siddeti artmiyorsa gec: onarim ve normal ekleme serbest.
+        if all(n <= before.get(k, 0) for k, n in after.items()):
+            # Use the same heading normalization as the validator.
+            old_h, new_h = _h2_counts((_split_frontmatter(previous_text)[1])), _h2_counts((_split_frontmatter(text)[1]))
+            # Only an increase in duplicate headings makes this issue worse.
+            if all(n <= max(old_h.get(k, 0), 1) for k, n in new_h.items()):
+                return None
+    return {
+        "error": f"refusing to write {rel}: AI-first structure is invalid (nothing was written)",
+        "issues": issues,
+        "written": False,
+    }
+
+
+# ---- temporal (line-date) diagnostics ------------------------------------------ _TEMPORAL_RULE_APPLIED
+# The vault records WHEN a note was written, not when each line was. A bullet's
+# own date is the only provenance an MCP-only agent can read, because read_note
+# and search return file text and no filesystem metadata. These helpers are
+# DIAGNOSTIC ONLY: they never block a write and never rewrite a note.
+_DATE_END_RE = re.compile(
+    r"\((\d{4}-\d{2}(?:-\d{2})?)(?:\s*(?:->|\u2192)\s*(\d{4}-\d{2}(?:-\d{2})?))?[^)]*\)[.!]?\s*$")
+_CLOSED_EVENT_RE = re.compile(
+    r"\(\d{4}-\d{2}(?:-\d{2})?\s*(?:->|\u2192)\s*\d{4}-\d{2}(?:-\d{2})?[^)]*\)[.!]?\s*$")
+_VOLATILE_HINTS = re.compile(
+    r"\b(şu an\w*|şimdi\w*|son dönemde|yakın zamanda|bugün|dün|bu hafta|"
+    r"geçen\s+(?:hafta|ay|sene|yıl)|önceki\s+(?:gün|hafta|ay|yıl)|"
+    r"\d+\s+(?:gün|hafta|ay|yıl|sene)\s+önce|\d+\s+yaşında|"
+    r"devam ediyor|kullanıyor|arıyor|bekliyor|görünüyor\w*|kotas?\w*)\b|"
+    r"(?:\b\d+(?:[.,]\d+)?\s*(?:kg|TL|USD|EUR)\b|%\s*\d+|\d+\s*%)", re.I)
+_STABLE_HINTS = re.compile(r"\b(doğum\w*|kan grubu|mezun\w*|alerji\w*|seri no|kimlik no)\b", re.I)
+
+
+def _temporal_scan(body: str, limit: int = 5) -> Dict[str, Any]:
+    """Count dated vs undated-but-volatile bullets. Never raises, never blocks."""
+    fence = False
+    dated = 0
+    undated = 0
+    samples: List[str] = []
+    for line in (body or "").splitlines():
+        s = line.strip()
+        if s.startswith("```"):
+            fence = not fence
+            continue
+        if fence or not s.startswith(("- ", "* ")):
+            continue
+        if _DATE_END_RE.search(s):
+            dated += 1
+        elif _VOLATILE_HINTS.search(s) and not _STABLE_HINTS.search(s):
+            undated += 1
+            if len(samples) < limit:
+                samples.append(s[:120])
+    return {"dated": dated, "undated_volatile": undated, "samples": samples}
+
+_MAX_ALIASES = 5
+
+
+def _clean_aliases(title: str, aliases: Optional[List[str]]) -> List[str]:
+    """Remove aliases matching the folded title and aliases under three characters.
+
+    Deduplicate aliases while preserving their order and cap the result."""
+    if not aliases:
+        return []
+    t_low = _fold(title or "")
+    out: List[str] = []
+    seen = set()
+    for raw in aliases:
+        a = str(raw or "").strip().strip("'\"")
+        a = re.sub(r"\s+", " ", a)
+        if len(a) < 3:
+            continue
+        key = _fold(a)
+        if not key or key == t_low or key in seen:
+            continue
+        seen.add(key)
+        out.append(a)
+        if len(out) >= _MAX_ALIASES:
+            break
+    return out
+
+
+def _shingles(text: str, n: int = 3) -> set:
+    """Return word n-grams without stopwords for Jaccard comparison."""
+    words = [w for w in re.findall(r"[a-z0-9]+", _fold(text)) if len(w) > 2 and w not in _STOPWORDS]
+    if len(words) < n:
+        return {" ".join(words)} if words else set()
+    return {" ".join(words[i:i + n]) for i in range(len(words) - n + 1)}
+
+
+_STRICT_DUP = os.environ.get("OBSIDIAN_STRICT_DUPLICATE_GUARD", "1") != "0"
+
+
+def _duplicate_scan(vault: Path, title: str, body: str, *,
+                    exclude: str = "", aliases: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """Collect title, body overlap and alias matches in one pass."""
+    def _plain(text: str) -> str:
+        body_only = _split_frontmatter(text)[1]
+        body_only = re.sub(r"^#{1,3}\s*For future agent[s]?.*?$", "", body_only, flags=re.I | re.M)
+        return body_only[:1200]
+
+    t_low = _fold(title)
+    new_sh = _shingles(_plain(body))
+    alias_keys = {_fold(a) for a in (aliases or []) if a}
+    out: List[Dict[str, Any]] = []
+    for md in _iter_notes(vault):
+        rel = md.relative_to(vault).as_posix()
+        if rel == exclude:
+            continue
+        entry = _scan_entry(md, vault)
+        if entry is None:
+            raise OSError("duplicate scan: unreadable note")
+        text = entry[5]
+        stem_fold = _fold(md.stem)
+        note_aliases = {_fold(a) for a in _frontmatter_aliases(text) if a}
+        _no_code = re.sub(r"```.*?```", "", text, flags=re.S)
+        _h1 = re.search(r"^#\s+(.+)$", _no_code, re.M)
+        h1_fold = _fold(_h1.group(1).strip()) if _h1 else ""
+        names = {stem_fold, *note_aliases} | ({h1_fold} if h1_fold else set())
+        alias_hit = bool((t_low and t_low in names) or (alias_keys & names))
+        t_sim = difflib.SequenceMatcher(None, t_low, stem_fold).ratio()
+        sh = _shingles(_plain(text))
+        jac = (len(new_sh & sh) / len(new_sh | sh)) if (new_sh and sh) else 0.0
+        if alias_hit or t_sim >= 0.75 or jac >= 0.30:
+            # Require enough shingles for overlap beyond shared titles and dates.
+            body_ok = min(len(new_sh), len(sh)) >= 6
+            tier1 = bool(alias_hit or (body_ok and (jac >= 0.65 or (t_sim >= 0.90 and jac >= 0.30))))
+            out.append({
+                "path": rel, "title": md.stem,
+                "title_similarity": round(t_sim, 2),
+                "body_overlap": round(jac, 2),
+                "alias_match": alias_hit,
+                "_tier1": tier1,
+            })
+    out.sort(key=lambda r: (r["alias_match"], r["_tier1"], r["title_similarity"] + r["body_overlap"]),
+             reverse=True)
+    return out[:5]
+
+
+def _duplicate_gate(vault: Path, title: str, body: str, exclude: str,
+                    aliases: Optional[List[str]], allow_duplicate: bool) -> Dict[str, Any]:
+    """Block strong duplicate matches and return weaker matches as warnings.
+
+    Blocking signals include an exact folded title or alias, body Jaccard of
+    at least 0.65, or title similarity of at least 0.90 and body overlap of 0.30."""
+    try:
+        cands = _duplicate_scan(vault, title, body, exclude=exclude, aliases=aliases)
+    except Exception as exc:
+        return {"blocked": True, "written": False, "scan_error": type(exc).__name__,
+                "duplicate_candidates": [], "error": "duplicate scan incomplete; nothing was written"}
+    public = [{k: v for k, v in c.items() if not k.startswith("_")} for c in cands]
+    warn = [c for c in public if c["title_similarity"] >= 0.75 or c["body_overlap"] >= 0.45]
+    if _STRICT_DUP and not allow_duplicate:
+        blockers = [c for c in public if any(
+            x["path"] == c["path"] and x["_tier1"] for x in cands)]
+        if blockers:
+            top = blockers[0]
+            return {
+                "error": ("refusing to write: this note duplicates an existing one "
+                          f"({top['path']}); read it and update it instead"),
+                "written": False,
+                "blocked": True,
+                "duplicate_candidates": public[:3],
+                "hint": ("Read the existing note with obsidian_read_note and update it with "
+                         "obsidian_update_note. Use allow_duplicate=true only for a distinct topic."),
+            }
+    return {"candidates": warn or None}
+
+
+@_write_history.tracked
+def save_note(
+    title: str,
+    content: str,
+    *,
+    note_type: str = "note",
+    tags: Optional[List[str]] = None,
+    path: Optional[str] = None,
+    summary: Optional[str] = None,
+    set_fields: Optional[Dict[str, str]] = None,
+    aliases: Optional[List[str]] = None,
+    allow_duplicate: bool = False,
+) -> Dict[str, Any]:
+    """Write an AI-first note to Inbox or an explicit vault-relative path.
+
+    The aliases provide alternate search terms in frontmatter. Supply
+    allow_duplicate to override the duplicate gate for a distinct topic."""
+    vault = resolve_vault()
+    title = (title or "").strip()
+    content = (content or "").strip()
+    if not title or not content:
+        return {"error": "title and content are required"}
+    note_type = (note_type or "note").strip() or "note"
+    tags = [str(t) for t in (tags or [note_type])]
+
+    date = datetime.now().strftime("%Y-%m-%d")
+    if path:
+        requested = path.strip()
+        target = _resolve_in_vault(vault, requested)
+        if target is None:
+            return {"error": "path is outside the vault"}
+        if target.suffix.lower() != ".md":
+            return {"error": "path must end in .md"}
+        if {p.lower() for p in target.relative_to(vault).parts} & _PROTECTED_WRITE_DIRS:
+            return {"error": "path is in a protected directory"}
+    else:
+        inbox = vault / _NOTES_DIR
+        target = _resolve_in_vault(vault, f"{_NOTES_DIR}/{date} - {_slug(title)}.md")
+        if target is None:
+            return {"error": "capture path is outside the vault or uses a link", "written": False}
+
+    try:
+        note_body = _prepare_note_content(content, summary)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    fm_lines = [
+        f"type: {_yaml_scalar(note_type)}",
+        f"date: {date}",
+        "tags:",
+        *(f"  - {_yaml_scalar(t)}" for t in tags),
+        "ai-first: true",
+        "source: mcp",
+    ]
+    clean_aliases = _clean_aliases(title, aliases)
+    if clean_aliases:
+        fm_lines += ["aliases:", *("  - " + json.dumps(a, ensure_ascii=False) for a in clean_aliases)]
+    if set_fields:
+        extra_fields = {
+            str(k).strip(): str(v).strip()
+            for k, v in set_fields.items()
+            if str(k).strip() and str(k).strip().lower() not in ("tags", "aliases")
+        }
+        try:
+            fm_lines = _apply_fields(fm_lines, extra_fields)
+        except ValueError as exc:
+            return {"error": str(exc), "written": False}
+    body = "---\n" + "\n".join(fm_lines) + "\n---\n\n" + note_body
+    # B7: the filename is date + slug, so a second save with the same title on
+    # the same day used to overwrite the first with no error and no backup.
+    # Refuse and point at the tool that can actually edit an existing note.
+    rel = target.relative_to(vault).as_posix()
+    exists_err = {
+        "error": (
+            f"a note already exists at {rel}; "
+            "use obsidian_update_note to append to it, or save under a different title"
+        )
+    }
+    if target.exists():
+        return exists_err
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # Same shapes as move_note (#368): a parent that is an existing file
+        # raises FileExistsError, an ancestor that is one NotADirectoryError.
+        return {"error": f"could not create the note folder: {exc}"}
+    action = "save" if path else "capture"
+    first_src = next(
+        (ln for ln in note_body.splitlines() if ln.strip() and not ln.strip().startswith("##")),
+        content.split("\n", 1)[0],
+    )
+    first = re.sub(r"\s+", " ", first_src).strip()[:140]
+    tag_note = f" (tags: {', '.join(tags)})" if tags else ""
+    with _vault_lock(vault):
+        if target.exists():
+            return exists_err
+        # Check duplicates before the write to avoid creating orphaned copies.
+        gate = _duplicate_gate(vault, title, body, rel, clean_aliases, allow_duplicate)
+        if gate.get("blocked"):
+            return gate
+        refusal = _refuse_if_invalid(rel, body)
+        if refusal:
+            return refusal
+        try:
+            verified = _write_atomic(target, body, create_only=True)
+        except FileExistsError:
+            return exists_err
+        if not verified:
+            return _unverified_write(rel)
+        result: Dict[str, Any] = {"saved": rel, "rev": _text_rev(body)}
+        result.update(_bookkeep(vault, action, rel, f"{title[:80]} -> [[{rel[:-3]}]]{tag_note}" + (" | allow_duplicate=true" if allow_duplicate else ""),
+                                summary=f"`type: {note_type}`, {action}d {datetime.now().strftime('%Y-%m-%d %H:%M')} through the MCP server. {first}"))
+    if summary is not None and _PREAMBLE_RE.search(content):
+        result["preamble_warning"] = (
+            "embedded preamble plus explicit summary; preserve details, review repeated prose; send body only"
+        )
+    actual_type = next((str(v).strip() for k, v in (set_fields or {}).items()
+                        if str(k).strip() == "type"), note_type)
+    result["type"] = actual_type
+    expected = {"people": "person", "projects": "project", "decisions": "decision",
+                "concepts": "concept", "research": "research"}.get(PurePosixPath(rel).parent.name)
+    if actual_type == "note" and expected:
+        result["classification_warning"] = f"generic type: note in {expected} folder; verify explicit type"
+    dupes = gate.get("candidates") if isinstance(gate, dict) else None
+    if dupes:
+        result["duplicate_candidates"] = dupes
+        result["duplicate_warning"] = (
+            "Review the similar notes with obsidian_read_note. For the same topic, update the "
+            "existing note and mark this new one as superseded."
+        )
+    _temporal = _temporal_scan(body)
+    if _temporal["undated_volatile"]:
+        result["temporal"] = _temporal
+    return result
+
+
+def capture_idea(text: str, *, tags: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Quick idea capture: a lightweight idea note (type: idea) to the Inbox."""
+    text = (text or "").strip()
+    if not text:
+        return {"error": "text is required"}
+    title = text.split("\n", 1)[0][:60]
+    return save_note(title, text, note_type="idea", tags=tags or ["idea", "capture"])
+
+
+@_write_history.tracked
+def update_note(
+    rel: str,
+    *,
+    append: Optional[str] = None,
+    heading: Optional[str] = None,
+    set_fields: Optional[Dict[str, str]] = None,
+    expected_rev: Optional[str] = None,
+    aliases: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Guarded edit of an EXISTING vault note.
+
+    Deliberately conservative: it appends a section and/or merges scalar
+    frontmatter fields, preserving the rest of the note verbatim. It never
+    creates a note (use save_note), never rewrites the body, never touches list
+    frontmatter (e.g. `tags:` blocks), and refuses paths outside the vault or in
+    protected dirs. Every update stamps `updated: <today>` for provenance.
+    """
+    vault = resolve_vault()
+    rel = (rel or "").strip()
+    if not rel:
+        return {"error": "path is required"}
+    target = _resolve_in_vault(vault, rel)
+    if target is None:
+        return {"error": "path is outside the vault"}
+    if {p.lower() for p in target.relative_to(vault).parts} & _PROTECTED_WRITE_DIRS:
+        return {"error": "path is in a protected directory"}
+    text = _read_safe(target)
+    if text is None:
+        return {"error": f"not found: {rel} (update_note only edits existing notes)"}
+    if getattr(text, "read_truncated", False):
+        return {"error": "refusing to update from truncated text", "read_truncated": True,
+                "written": False}
+    if not append and not set_fields and not aliases:
+        return {"error": "nothing to update: provide append, set_fields and/or aliases"}
+
+    fm_lines, body, _ = _split_frontmatter(text)
+    fields = {str(k): str(v) for k, v in (set_fields or {}).items()
+              if str(k).lower() not in ("tags", "aliases")}
+    fields.setdefault("updated", datetime.now().strftime("%Y-%m-%d"))
+    try:
+        fm_lines = _apply_fields(fm_lines, fields)
+    except ValueError as exc:
+        return {"error": str(exc), "written": False}
+    if aliases:
+        # Merge new aliases into the existing YAML list.
+        merged = _clean_aliases(target.stem, list(_frontmatter_aliases(text)) + list(aliases))
+        if merged:
+            head, rest = [], []
+            skipping = False
+            for line in fm_lines:
+                if re.match(r"^aliases:\s*", line, re.I):
+                    skipping = True
+                    continue
+                if skipping and re.match(r"^\s*-\s+", line):
+                    continue
+                skipping = False
+                rest.append(line)
+            fm_lines = rest + ["aliases:", *("  - " + json.dumps(a, ensure_ascii=False) for a in merged)]
+
+    new_body = body
+    append_present = False
+    if append:
+        section = append.strip()
+        if heading:
+            section = f"## {heading.strip()}\n\n{section}"
+        tail = body.rstrip()
+        append_present = tail == section or tail.endswith("\n\n" + section)
+        if not append_present:
+            new_body = tail + f"\n\n{section}\n"
+
+    out_text = "---\n" + "\n".join(fm_lines).strip("\n") + "\n---\n\n" + new_body.lstrip("\n")
+    with _vault_lock(vault):
+        if not _unchanged_since(target, text):
+            return {"error": f"{rel} {_NOTE_CHANGED_HINT}"}
+        exp = _normalize_rev(expected_rev)
+        if exp:
+            cur_rev = _text_rev(text)
+            if not cur_rev:
+                return {"error": f"could not read {rel} to verify revision"}
+            if cur_rev != exp:
+                return {"error": f"stale revision: {rel} changed since it was read — re-read and retry",
+                        "rev": cur_rev}
+        if (append_present and not set_fields and not aliases) or out_text == text:
+            return {"noop": True, "written": False, "path": rel, "rev": _text_rev(text),
+                    "reason": "requested exact update is already present"}
+        refusal = _refuse_if_invalid(rel, out_text, previous_text=text)
+        if refusal:
+            return refusal
+        verified = _write_atomic(target, out_text)
+        if not verified:
+            return _unverified_write(rel)
+        out: Dict[str, Any] = {"updated": rel, "set": sorted(fields.keys()), "appended": bool(append),
+                               "rev": _text_rev(out_text)}
+        out.update(_bookkeep(vault, "update", rel, f"[[{rel[:-3]}]] " + ("appended" if append else "fields set: " + ", ".join(sorted(fields.keys())))))
+    # Surface a retrieval-affecting change instead of making it silent: a status
+    # in _STALE_STATUSES multiplies this note's score in every future search.
+    new_status = _fold(str(fields.get("status", "")).strip())
+    if new_status in _STALE_STATUSES:
+        out["faded"] = (
+            f"status '{new_status}' de-ranks this note in all future vault search "
+            f"(score x{_STATUS_FADE}). Set it only if the note no longer holds."
+        )
+    _temporal = _temporal_scan(append or "")
+    if _temporal["undated_volatile"]:
+        out["temporal"] = _temporal
+    return out
+
+
+@_write_history.tracked
+def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Optional[str] = None) -> Dict[str, Any]:
+    """Replace one exact, unique block in an existing note atomically.
+
+    This is the MCP equivalent of a guarded patch. Requiring an exact unique
+    anchor prevents a stale Codex context from rewriting the wrong occurrence,
+    while still allowing repairs that append-only update_note cannot express.
+    """
+    vault = resolve_vault()
+    rel = (rel or "").strip()
+    if not rel:
+        return {"error": "path is required"}
+    if not old_text:
+        return {"error": "old_text must not be empty"}
+    target = _resolve_in_vault(vault, rel)
+    if target is None:
+        return {"error": "path is outside the vault"}
+    if {p.lower() for p in target.relative_to(vault).parts} & _PROTECTED_WRITE_DIRS:
+        return {"error": "path is in a protected directory"}
+    text = _read_safe(target)
+    if text is None:
+        return {"error": f"not found: {rel}"}
+    if getattr(text, "read_truncated", False):
+        return {"error": "refusing to replace from truncated text", "read_truncated": True,
+                "written": False}
+    count = text.count(old_text)
+    if count != 1:
+        return {"error": f"old_text must match exactly once; found {count} matches"}
+    with _vault_lock(vault):
+        if not _unchanged_since(target, text):
+            return {"error": f"{rel} {_NOTE_CHANGED_HINT}"}
+        exp = _normalize_rev(expected_rev)
+        if exp:
+            cur_rev = _text_rev(text)
+            if not cur_rev:
+                return {"error": f"could not read {rel} to verify revision"}
+            if cur_rev != exp:
+                return {"error": f"stale revision: {rel} changed since it was read — re-read and retry",
+                        "rev": cur_rev}
+        replaced = text.replace(old_text, new_text, 1)
+        refusal = _refuse_if_invalid(rel, replaced, previous_text=text)
+        if refusal:
+            return refusal
+        verified = _write_atomic(target, replaced)
+        if not verified:
+            return _unverified_write(rel)
+        result: Dict[str, Any] = {"updated": rel, "replacements": 1, "rev": _text_rev(replaced)}
+        result.update(_bookkeep(vault, "edit", rel, f"[[{rel[:-3]}]] text replaced"))
+        _after = _read_safe(target) or ""
+    _temporal = _temporal_scan(new_text)
+    _closed = [l.strip()[:120] for l in old_text.splitlines()
+               if _CLOSED_EVENT_RE.search(l.strip())]
+    if _closed:
+        _gone = [l for l in _closed if l not in _after]
+        if _gone:
+            _temporal["closed_events_removed"] = _gone[:5]
+    if _temporal["undated_volatile"] or _temporal.get("closed_events_removed"):
+        result["temporal"] = _temporal
+    return result
+
+
+_MOVE_LINK_RE = re.compile(r"\[\[([^\[\]\n]+)\]\]")
+_MOVE_CODE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.S)
+
+
+def _move_nfc(s: str) -> str:
+    return unicodedata.normalize("NFC", s).casefold()
+
+
+def _rewrite_links_for_move(vault: Path, old_rel: str, new_rel: str, *, progress=None):
+    """Rewrite wikilinks that point at a note just moved (H10).
+
+    Returns (changed, failed). Rules:
+    - Code fences and inline code are never touched.
+    - Protected dirs (raw/, templates/, _trash/ ...) and .excalidraw.md are skipped.
+    - A bare [[stem]] link is rewritten only when the stem is unambiguous and
+      actually changes; path-qualified links always follow the new path.
+    - Anchors (#Heading), aliases (|text) and table escapes (\\|alias) survive.
+    - The moved note itself is scanned too (self-links); only the old path is skipped.
+    """
+    old_noext = old_rel[:-3] if old_rel.lower().endswith(".md") else old_rel
+    new_noext = new_rel[:-3] if new_rel.lower().endswith(".md") else new_rel
+    old_stem = old_noext.rsplit("/", 1)[-1]
+    new_stem = new_noext.rsplit("/", 1)[-1]
+    old_keys = {_move_nfc(old_rel), _move_nfc(old_noext)}
+    old_stem_key = _move_nfc(old_stem)
+    same_stem = old_stem_key == _move_nfc(new_stem)
+
+    # A bare link can still point to another note with the old stem.
+    ambiguous = False
+    for p in vault.rglob("*.md"):
+        try:
+            prel = p.relative_to(vault).as_posix()
+        except ValueError:
+            continue
+        if prel == new_rel:
+            continue
+        if _move_nfc(p.stem) == old_stem_key:
+            ambiguous = True
+            break
+
+    # Keep completed work visible even if the remaining traversal raises.
+    changed, failed = (progress["links_updated"], progress["failed_links"]) if progress is not None else ([], [])
+    for candidate in sorted(vault.rglob("*.md")):
+        try:
+            rel = candidate.relative_to(vault).as_posix()
+        except ValueError:
+            continue
+        if rel == old_rel:
+            continue
+        if _resolve_in_vault(vault, rel) is None:
+            failed.append(rel)
+            continue
+        parts = [x.lower() for x in rel.split("/")]
+        if any(x.startswith(".") for x in rel.split("/")[:-1]):
+            continue
+        if set(parts) & {d.lower() for d in _PROTECTED_WRITE_DIRS}:
+            continue
+        if rel.endswith(".excalidraw.md"):
+            continue
+        try:
+            text = candidate.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            failed.append(rel)
+            continue
+
+        hits = [0]
+        is_self = rel == new_rel   # Links in the moved note.
+
+        def _sub(m, _hits=hits, _self=is_self):
+            inner = m.group(1)
+            target, alias_sep, alias = inner.partition("|")
+            escaped = target.endswith("\\")
+            if escaped:
+                target = target[:-1]
+            anchor = ""
+            if "#" in target:
+                target, _, anchor_part = target.partition("#")
+                anchor = "#" + anchor_part
+            bare_key = _move_nfc(target.strip())
+            if bare_key in old_keys:
+                replacement = new_noext
+            elif bare_key == old_stem_key:
+                # Preserve ambiguous bare links outside the moved note. Update its self-links.
+                if same_stem or (ambiguous and not _self):
+                    return m.group(0)
+                replacement = new_stem
+            else:
+                return m.group(0)
+            _hits[0] += 1
+            return ("[[" + replacement + anchor + ("\\" if escaped else "")
+                    + (alias_sep + alias if alias_sep else "") + "]]")
+
+        segments = _MOVE_CODE_RE.split(text)
+        for idx in range(0, len(segments), 2):
+            segments[idx] = _MOVE_LINK_RE.sub(_sub, segments[idx])
+        new_text = "".join(segments)
+        if hits[0] and new_text != text:
+            try:
+                if not _unchanged_since(candidate, text):
+                    failed.append(rel)
+                    continue
+                if not _write_atomic(candidate, new_text):
+                    failed.append(rel)
+                    continue
+            except OSError:
+                failed.append(rel)
+                continue
+            except Exception:
+                failed.append(rel)
+                raise
+            changed.append({"path": rel, "links": hits[0]})
+    return changed, failed
+
+
+@_write_history.tracked
+def move_note(source: str, destination: str, *, expected_rev: Optional[str] = None) -> Dict[str, Any]:
+    """Move one note inside the vault without overwriting anything."""
+    vault = resolve_vault()
+    src = _resolve_in_vault(vault, (source or "").strip())
+    dst = _resolve_in_vault(vault, (destination or "").strip())
+    if src is None or dst is None:
+        return {"error": "source and destination must stay inside the vault"}
+    if src.suffix.lower() != ".md" or dst.suffix.lower() != ".md":
+        return {"error": "source and destination must be markdown notes"}
+    for target in (src, dst):
+        if {p.lower() for p in target.relative_to(vault).parts} & _PROTECTED_WRITE_DIRS:
+            return {"error": "source or destination is in a protected directory"}
+    with _vault_lock(vault):
+        if not src.is_file():
+            return {"error": f"not found: {source}"}
+        exp = _normalize_rev(expected_rev)
+        if exp:
+            source_text = _read_safe(src)
+            if source_text is None:
+                return {"error": "could not read source to verify revision", "source_removed": False}
+            if getattr(source_text, "read_truncated", False):
+                return {"error": "cannot verify revision from truncated text", "read_truncated": True,
+                        "source_removed": False}
+            cur_rev = _text_rev(source_text or "")
+            if not cur_rev:
+                return {"error": f"could not read {source} to verify revision"}
+            if cur_rev != exp:
+                return {"error": f"stale revision: {source} changed since it was read — re-read and retry",
+                        "rev": cur_rev}
+        if dst.exists():
+            return {"error": f"destination already exists: {destination}"}
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            # A parent that is an existing file raises FileExistsError, an ancestor
+            # that is one raises NotADirectoryError; neither may escape the tool.
+            return {"error": f"could not create the destination folder: {exc}"}
+        # A preflight exists() check followed by os.replace() has a race: another
+        # writer can create the destination between them and be overwritten. So the
+        # destination is created with O_CREAT | O_EXCL, which fails if it exists in
+        # the same syscall. It is a new file, never a hard link to the source: cloud
+        # sync clients (OneDrive, Dropbox, iCloud) track files by identity, and on
+        # OneDrive a brief shared inode left two notes with swapped contents (#324). The
+        # source is removed only after the copy reads back byte for byte and the
+        # source still holds what was copied; on any failure the half-made
+        # destination is removed only if it is still the file this call created.
+        try:
+            data = src.read_bytes()
+            if exp:
+                copied_text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+                if _text_rev(copied_text) != exp:
+                    return {"error": "source changed before copy; re-read and retry", "source_removed": False}
+        except (OSError, UnicodeError) as exc:
+            return {"error": f"could not read source: {exc}"}
+        try:
+            _write_history.before_write(dst, data)
+            fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0))
+        except FileExistsError:
+            return {"error": f"destination already exists: {destination}"}
+        except OSError as exc:
+            return {"error": f"could not create destination safely: {exc}"}
+        # Raw descriptor calls, not a buffered file object: a buffered close after a
+        # failed write flushes again and raises past the error return.
+        open_fd = [fd]
+
+        def close_fd():
+            if open_fd:
+                try:
+                    os.close(open_fd.pop())
+                except OSError:
+                    pass
+
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if not written:
+                    raise OSError("destination accepted no bytes")
+                view = view[written:]
+            os.fsync(fd)
+            os.lseek(fd, 0, os.SEEK_SET)
+            chunks = []
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            if b"".join(chunks) != data:
+                raise OSError("destination did not read back identical to the source")
+            if src.read_bytes() != data:
+                raise OSError("source changed during the move; it was left in place")
+        except OSError as exc:
+            # While our descriptor is open its inode cannot be freed, so no other
+            # file can reuse the number (ext4 reuses it at once). Windows cannot
+            # unlink a file it holds open, but there no other writer can replace it
+            # meanwhile either, so close first and compare. An inode of 0 (some
+            # network shares) identifies nothing, so the copy is left in place.
+            try:
+                created = os.fstat(fd).st_ino
+            except OSError:
+                created = 0
+            if os.name == "nt":
+                close_fd()
+            try:
+                if created and dst.stat().st_ino == created:
+                    dst.unlink()
+            except OSError:
+                pass
+            return {"error": f"could not create destination safely: {exc}"}
+        finally:
+            close_fd()
+        try:
+            shutil.copystat(src, dst)
+        except OSError:
+            pass
+        try:
+            if src.read_bytes() != data:
+                raise OSError("source changed before removal; original was retained")
+            _write_history.before_write(src, None)
+            src.unlink()
+        except OSError as exc:
+            return {
+                "error": f"destination was created but source could not be removed: {exc}",
+                "destination": destination,
+                "destination_created": True, "source_removed": False, "partial": True,
+                "links_updated": [], "failed_links": [], "link_scan_complete": False,
+            }
+        progress = {"links_updated": [], "failed_links": []}
+        link_error = None
+        try:
+            links, failed_links = _rewrite_links_for_move(
+                vault,
+                src.relative_to(vault).as_posix(),
+                dst.relative_to(vault).as_posix(),
+                progress=progress,
+            )
+        except Exception as exc:
+            links, failed_links = progress["links_updated"], progress["failed_links"]
+            link_error = f"{type(exc).__name__}: {exc}"
+        result: Dict[str, Any] = {
+            "moved": source,
+            "destination": destination,
+            "links_updated": links,
+            "failed_links": failed_links,
+            "source_removed": True,
+            "link_scan_complete": link_error is None,
+            "rev": None,
+        }
+        moved_text = _read_safe(dst)
+        if moved_text is not None and not getattr(moved_text, "read_truncated", False):
+            result["rev"] = _text_rev(moved_text)
+        if link_error or failed_links:
+            result["partial"] = True
+            result["error"] = "note moved, but link repair is incomplete; re-read before repairing only the missing links"
+        if link_error:
+            result["link_repair_error"] = link_error
+        if failed_links:
+            # Retain the previous field for existing clients.
+            result["links_failed"] = failed_links
+        if not links and not failed_links and not link_error:
+            result["warning"] = "no wikilinks pointed at the old name"
+        result.update(_bookkeep(vault, "move", destination, f"{source} -> [[{destination[:-3]}]]"))
+    return result
+
+
+def validate_note(rel: str) -> Dict[str, Any]:
+    """Check a note against the AI-first rule and for unresolved wikilinks.
+
+    Returns {path, ok, issues}. Issues cover missing frontmatter, missing
+    required keys (type/date/tags/ai-first), a missing or empty AI preamble,
+    and `[[wikilinks]]` whose target note does not exist in the vault.
+    """
+    vault = resolve_vault()
+    rel = (rel or "").strip()
+    if not rel:
+        return {"error": "path is required"}
+    target = _resolve_in_vault(vault, rel)
+    if target is None:
+        return {"error": "path is outside the vault"}
+    text = _read_safe(target)
+    if text is None:
+        return {"error": f"not found: {rel}"}
+
+    if getattr(text, "read_truncated", False):
+        return {"error": "cannot validate truncated text", "path": rel, "ok": False,
+                "read_truncated": True}
+
+    parts = PurePosixPath(rel).parts
+    first = parts[0].lower() if parts else ""
+    # The note universe already excludes these directories (_iter_notes): a file
+    # the product does not treat as a note must not be validated as one either.
+    # Before this, .claude/CLAUDE.md - the import shim obsidian-init writes -
+    # came back as a note missing every AI-first field.
+    if any(p.lower() in _SKIP_DIRS or p.lower().endswith("templates") for p in parts[:-1]):
+        return {"path": rel, "ok": True, "issues": [], "exempt": True}
+    # These are documented exceptions in ai-first-rules.md, not knowledge
+    # notes. The old MCP validator contradicted the spec and reported every
+    # kanban board as broken because a preamble would become a phantom column.
+    if (
+        (len(parts) == 1 and target.name in _VALIDATION_EXEMPT_ROOT_FILES)
+        or first in {"raw", "templates", "boards", "logs"}
+        or "kanban-plugin: board" in text[:1_000]
+    ):
+        return {"path": rel, "ok": True, "issues": [], "exempt": True}
+
+    issues: List[str] = []
+    fm_lines, note_body, had_fm = _split_frontmatter(text)
+    fmtext = "\n".join(fm_lines)
+    if not had_fm:
+        issues.append("missing frontmatter block")
+    for key in ("type", "date", "tags", "ai-first"):
+        if not re.search(rf"(?mi)^{key}:", fmtext):
+            issues.append(f"missing frontmatter key: {key}")
+    preambles = list(_PREAMBLE_RE.finditer(note_body))
+    if not preambles:
+        issues.append(f"missing '## {_PREAMBLE_HEADING}' preamble")
+    else:
+        # Count only consecutive headings at the start of this note's preamble.
+        # NotebookLM bundles legitimately embed complete source notes, each with
+        # its own preamble later in the body; those are not duplicates of the
+        # outer note. The real corruption is repeated empty headings before the
+        # first summary sentence.
+        duplicate_count = 1
+        cursor = preambles[0].end()
+        while True:
+            remainder = note_body[cursor:].lstrip("\r\n \t")
+            repeated = _PREAMBLE_RE.match(remainder)
+            if not repeated:
+                break
+            duplicate_count += 1
+            cursor = len(note_body) - len(remainder) + repeated.end()
+        if duplicate_count > 1:
+            issues.append(f"duplicate future-agent preambles: found {duplicate_count}")
+        after = note_body[cursor:]
+        first_line = next((line.strip() for line in after.splitlines() if line.strip()), "")
+        # A callout preamble continues on `> ` lines, so a bare `>` is as empty
+        # as a blank line under a heading.
+        if not first_line.lstrip(">").strip() or first_line.startswith("##"):
+            issues.append("future-agent preamble is empty")
+    issues.extend(_duplicate_h2_issues(note_body))
+    index = _stem_index(vault)
+    seen = set()
+    for link in _wikilinks(text):
+        norm = _norm_link(link)
+        if norm not in index and norm not in seen:
+            seen.add(norm)
+            issues.append(f"unresolved wikilink: [[{link}]]")
+    _temporal = _temporal_scan(note_body)
+    issues = list(dict.fromkeys(_structural_issues(rel, text) + issues))
+    _result = {"path": rel, "ok": not issues, "issues": issues}
+    if _temporal["undated_volatile"]:
+        _result["temporal"] = _temporal
+    return _result
+
+
+def backlinks(target: str) -> Dict[str, Any]:
+    """Find every note that links to `target` via [[wikilink]].
+
+    `target` may be a note title/stem or a vault-relative path; both resolve to
+    the note's stem for matching (aliases `[[Note|alias]]` and folder-qualified
+    links `[[folder/Note]]` are handled).
+    """
+    vault = resolve_vault()
+    key = (target or "").strip()
+    if not key:
+        return {"error": "target is required"}
+    stem = _norm_link(Path(key).name if "/" in key or key.endswith(".md") else key)
+    refs: List[str] = []
+    for i, md in enumerate(_iter_notes(vault)):
+        if i >= _MAX_FILES_SCANNED:
+            break
+        text = _read_safe(md, limit=_MAX_FILE_BYTES) or ""
+        if any(_norm_link(link) == stem for link in _wikilinks(text)):
+            rel = str(md.relative_to(vault))
+            if md.stem.lower() != stem:  # don't list the note itself
+                refs.append(rel)
+    return {"target": stem, "count": len(refs), "backlinks": sorted(refs)}
+
+
+def vault_health() -> Dict[str, Any]:
+    """Bounded structural health summary of the vault.
+
+    Reports counts plus capped samples of orphan notes (no inbound or outbound
+    links), wanted notes (a link exists but the target note does not - a
+    wishlist, not an error), and notes with no frontmatter. Bounded by the same
+    file cap as search so it stays fast.
+    """
+    vault = resolve_vault()
+    index = _stem_index(vault)
+    note_paths: Dict[str, str] = {}
+    missing_fm: List[str] = []
+    wanted: List[Dict[str, str]] = []
+    linked_to: set = set()
+    has_outbound: set = set()
+    count = 0
+    for i, md in enumerate(_iter_notes(vault)):
+        if i >= _MAX_FILES_SCANNED:
+            break
+        count += 1
+        rel = str(md.relative_to(vault))
+        note_paths[md.stem.lower()] = rel
+        text = _read_safe(md, limit=_MAX_FILE_BYTES) or ""
+        # Documented Vault-surface exception: root operating files are navigation
+        # /manual surfaces, not knowledge notes, so "no frontmatter" is not a
+        # finding for them (index.md, log.md, _CLAUDE.md).
+        is_root_surface = md.parent == vault and md.name in _VALIDATION_EXEMPT_ROOT_FILES
+        if not text.lstrip().startswith("---") and not is_root_surface:
+            if len(missing_fm) < 10:
+                missing_fm.append(rel)
+        links = _wikilinks(text)
+        if links:
+            has_outbound.add(md.stem.lower())
+        for link in links:
+            norm = _norm_link(link)
+            linked_to.add(norm)
+            if norm not in index and len(wanted) < 10:
+                wanted.append({"in": rel, "link": link})
+    # Home.md and _CLAUDE.md are entry points nothing links to, exempt from the
+    # orphan check in scripts/vault_health.py too (#344).
+    orphans = [
+        p for s, p in note_paths.items()
+        if s not in linked_to and s not in has_outbound and p not in ("Home.md", "_CLAUDE.md")
+    ]
+    return {
+        "notes_scanned": count,
+        "capped": count >= _MAX_FILES_SCANNED,
+        "orphans": {"count": len(orphans), "sample": sorted(orphans)[:10]},
+        "wanted_notes": {"count": len(wanted), "sample": wanted},
+        "missing_frontmatter": {"count": len(missing_fm), "sample": missing_fm},
+    }
+
+
+# Commands not worth exposing over MCP: meta/setup, Claude-only Google Calendar
+# connector commands, and the niche ones flagged on Issue #60 (challenge, health).
+_EXCLUDED_SKILLS = {
+    "create-command",
+    "obsidian-init",
+    "obsidian-export",
+    "obsidian-visualize",
+    "obsidian-challenge",
+    "obsidian-health",
+    "obsidian-calendar",
+    "obsidian-agenda",
+    "obsidian-meeting",
+    "obsidian-schedule",
+}
+
+
+def list_skills() -> List[Dict[str, Any]]:
+    """List the obsidian-second-brain commands exposable as skills (name + description)."""
+    cmds = _commands_dir()
+    if cmds is None or not cmds.is_dir():
+        return []
+    out: List[Dict[str, Any]] = []
+    for md in sorted(cmds.glob("*.md")):
+        name = md.stem
+        if name in _EXCLUDED_SKILLS:
+            continue
+        meta, _ = _parse_command(md)
+        out.append(
+            {
+                "name": name,
+                "description": meta.get("description", ""),
+                "category": meta.get("category", ""),
+            }
+        )
+    return out
+
+
+def get_skill(name: str) -> Dict[str, Any]:
+    """Return a command's playbook (instructions) so the agent can run the skill."""
+    name = (name or "").strip().lstrip("/")
+    if not name:
+        return {"error": "name is required"}
+    # Path-traversal guard: skill names are flat slugs (alphanumerics, '-' and '_').
+    # Rejecting separators and dots stops a crafted name like "../../etc/passwd" from
+    # escaping the commands/ dir, since lstrip("/") alone does not remove ".." segments.
+    if not all(c.isalnum() or c in "-_" for c in name):
+        return {"error": f"unknown skill: {name}"}
+    if name in _EXCLUDED_SKILLS:
+        return {"error": f"skill '{name}' is not exposed over MCP"}
+    cmds = _commands_dir()
+    md = (cmds / f"{name}.md") if cmds else None
+    if md is None or not md.is_file():
+        return {"error": f"unknown skill: {name}"}
+    meta, body = _parse_command(md)
+    note = (
+        "Run this skill using the MCP tools on this server for vault I/O: "
+        "obsidian_search (find/recall), obsidian_read_note (paginated read to EOF), "
+        "obsidian_backlinks (graph), "
+        "obsidian_update_note (append to, or set frontmatter on, an EXISTING note - "
+        "use this whenever a step says update, rewrite, or integrate), "
+        "obsidian_replace_text (exact guarded patch of an EXISTING note), "
+        "obsidian_move_note (graduate an Inbox note without overwriting), "
+        "obsidian_save_note / obsidian_capture (create a NEW note, with optional path), "
+        "obsidian_validate_note (check a note before or after a write). "
+        "For broad rewrites, use multiple exact patches or report that the operation "
+        "needs direct filesystem access; never approximate it with a duplicate note. "
+        "Follow the steps below."
+    )
+    return {
+        "name": name,
+        "description": meta.get("description", ""),
+        "instructions": f"{note}\n\n{body.strip()}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _iter_notes(vault: Path):
+    """Yield vault notes newest-first (modified time). Deterministic on purpose:
+    every consumer of this iterator caps its scan, and a cap that bites must
+    drop the oldest notes, never a random filesystem-order slice."""
+    found = []
+    for md in vault.rglob("*.md"):
+        if _resolve_in_vault(vault, md.relative_to(vault).as_posix()) is None:
+            continue
+        parts = md.relative_to(vault).parts
+        if any(p.lower() in _SKIP_DIRS or p.lower().endswith("templates") for p in parts):
+            continue
+        # Drawings are JSON blobs in .md clothing; the semantic index skips them,
+        # so the lexical scan does too - one universe for every mode.
+        if md.name.endswith(".excalidraw.md"):
+            continue
+        try:
+            found.append((md.stat().st_mtime, md))
+        except OSError:
+            continue  # dangling symlink or race: a ghost must not kill the scan
+    found.sort(key=lambda t: t[0], reverse=True)
+    for _, md in found:
+        yield md
+
+
+def _commands_dir() -> Optional[Path]:
+    """Locate the skill's commands/ dir: env override, else repo root relative to this file."""
+    env = os.environ.get("OBSIDIAN_COMMANDS_DIR", "").strip()
+    if env:
+        p = Path(env).expanduser()
+        return p if p.is_dir() else None
+    # this file: <repo>/integrations/obsidian-mcp-server/vault_ops.py
+    candidate = Path(__file__).resolve().parents[2] / "commands"
+    return candidate if candidate.is_dir() else None
+
+
+def _parse_command(md: Path):
+    """Split a command file into (frontmatter dict, body). Minimal YAML, no deps."""
+    text = _read_safe(md) or ""
+    meta: Dict[str, Any] = {}
+    body = text
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            fm = text[3:end]
+            body = text[end + 4 :]
+            for line in fm.splitlines():
+                if ":" in line and not line.lstrip().startswith(("-", "#", "[")):
+                    key, _, val = line.partition(":")
+                    meta[key.strip()] = val.strip().strip('"').strip("'")
+    return meta, body
+
+
+def _snippet(text: str, terms: List[str]) -> str:
+    low = _fold(text)
+    pos = min((low.find(t) for t in terms if low.find(t) >= 0), default=-1)
+    if pos < 0:
+        # Match inflected words when selecting a snippet so it shows the relevant line.
+        for m in re.finditer(r"[^\W_]+", low):
+            if any(_stems_equal(m.group(0), t) for t in terms):
+                pos = m.start()
+                break
+    if pos < 0:
+        return text.strip()[:_SNIPPET_CHARS]
+    start = max(0, pos - _SNIPPET_CHARS // 2)
+    return text[start : start + _SNIPPET_CHARS].replace("\n", " ").strip()
+
+
+def _text_rev(text: str) -> str:
+    """Short content hash exposed as `rev` so a writer can detect a stale read.
+
+    Read-Reason-Write: the agent read the note, thought for 30 s, then wrote.
+    A file lock only covers the write itself; this hash covers the thinking gap.
+    Always computed from the SAME text the caller got back — reading the file a
+    second time (as an earlier version did) could hand out a fresh rev for stale
+    content when Obsidian saved in between.
+    """
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def _normalize_rev(value: Optional[str]) -> str:
+    return (value or "").strip()
+
+
+def _note_rev(path: Path) -> str:
+    """File-based rev, kept for callers that only have a path."""
+    try:
+        return _text_rev(path.read_text(encoding="utf-8-sig"))
+    except OSError:
+        return ""
+
+
+def _unverified_write(rel: str) -> Dict[str, Any]:
+    return {"error": "write committed but read-back failed; re-read before retrying",
+            "path": rel, "written": True, "verified": False, "rev": None,
+            "write_warning": "read-back sha256 mismatch after write; verify the note"}
+
+
+def _write_atomic(path: Path, text: str, *, create_only: bool = False) -> bool:
+    """Write via temp file + os.replace, preserving the target's mode.
+
+    Cooperating note/log/index write paths use the shared vault lock in their
+    callers. Atomic writes avoid partially written files; Obsidian and external
+    editors are not constrained by that lock.
+    Mirrors scripts/note_io.write_exact, which the vault scripts already use.
+    """
+    import hashlib as _hashlib
+    import tempfile
+    import time as _time
+    keep_mode = None
+    try:
+        keep_mode = path.stat().st_mode
+    except OSError:
+        pass
+    _write_history.before_write(path, text.encode("utf-8"))
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".{}.".format(path.name), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if keep_mode is not None:
+            Path(tmp).chmod(keep_mode)
+        for attempt in range(5):
+            try:
+                if create_only:
+                    # Publish the fully fsynced new inode without replacing an existing note.
+                    os.link(tmp, path)
+                else:
+                    os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                _time.sleep(0.05 * (attempt + 1))
+        if create_only:
+            try:
+                Path(tmp).unlink()
+            except OSError:
+                pass  # committed note still requires read-back; stale temp is harmless
+    except BaseException:
+        try:
+            Path(tmp).unlink()
+        except OSError:
+            pass
+        raise
+    read_back = _read_safe(path, limit=max(4_000_000, len(text) + 1))
+    expected_norm = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    actual_hash = (
+        _hashlib.sha256(read_back.encode("utf-8")).hexdigest()
+        if read_back is not None
+        else None
+    )
+    expected_hash = _hashlib.sha256(expected_norm.encode("utf-8")).hexdigest()
+    if actual_hash != expected_hash:
+        # The write has committed. Report the verification failure without replaying it.
+        return False
+    return True
+
+
+def _lock_path(vault: Path) -> Path:
+    return vault_lock_path(vault)
+
+
+def _vault_lock(vault: Path):
+    return file_lock(_lock_path(vault), timeout=10.0)
+
+
+# Mirrors scripts/note_io.NoteChangedError and write_exact_if_unchanged (#217).
+# Kept as a copy for the same reason as the skip set above: this module ships
+# standalone in the MCP server and must not import from scripts/.
+# tests/test_concurrent_writes.py pins the two together so they cannot drift.
+_NOTE_CHANGED_HINT = (
+    "changed on disk since this tool read it - refusing to overwrite. Another "
+    "writer (a scheduled agent, a second session, or a sync client) edited it; "
+    "read the note again and redo the change."
+)
+
+
+def _unchanged_since(path: Path, expected: str) -> bool:
+    """Does the note still hold the text this call read?
+
+    The window inside one tool call is short, but it is enough: two calls that
+    overlap both read the old note, both build a new one from it, and both
+    writes succeed - the second silently discards the first. Whichever call
+    writes second now sees the other's bytes on disk and refuses, so the loss
+    is reported to the caller that can still redo it rather than vanishing.
+
+    Compared through _read_safe so both reads normalise identically (utf-8-sig).
+    A truncated reread is never considered unchanged. This check covers the note;
+    the shared vault lock serializes note, index.md, and log.md writes by
+    cooperating processes. Obsidian and external editors are not constrained
+    by that lock.
+    """
+    current = _read_safe(path)
+    return current is not None and not getattr(current, "read_truncated", False) and current == expected
+
+
+def _resolve_in_vault(vault: Path, rel: str) -> Optional[Path]:
+    """Resolve a vault-relative path, refusing anything that escapes the vault.
+
+    A security boundary, so it lives in exactly one place. It was previously
+    inlined identically in read_note, update_note, and validate_note; the next
+    tool to forget a line would have reintroduced traversal silently.
+    """
+    raw = Path(rel)
+    if raw.is_absolute() or ":" in rel or "\x00" in rel or raw.suffix.lower() != ".md":
+        return None
+    candidate = vault / raw
+    try:
+        for part in (candidate, *candidate.parents):
+            if part == vault:
+                break
+            if part.is_symlink() or (part.exists() and
+                    getattr(part.lstat(), "st_file_attributes", 0) & 0x400):
+                return None
+        target = candidate.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if vault != target and vault not in target.parents:
+        return None
+    return target
+
+
+class _SafeText(str):
+    """String-compatible read carrying whether the source exceeded the read cap."""
+
+    def __new__(cls, text: str, limit: int):
+        value = super().__new__(cls, text[:limit])
+        value.read_truncated = len(text) > limit
+        value.total_chars = len(text)
+        return value
+
+
+def _read_safe(path: Path, *, limit: int = 4_000_000) -> Optional[str]:
+    # utf-8-sig, matching every sibling reader (vault_health, vault_stats,
+    # link_graph, export_okf). Plain utf-8 leaves a BOM glued to the first line,
+    # which breaks frontmatter detection and shows up in every snippet this
+    # server surfaces. Windows editors and several sync tools emit BOMs.
+    try:
+        if not path.is_file():
+            return None
+        return _SafeText(path.read_text(encoding="utf-8-sig"), limit)
+    except (OSError, UnicodeError):
+        return None
+
+
+def _slug(text: str) -> str:
+    s = re.sub(r"[^\w\s-]", "", text).strip().lower()
+    s = re.sub(r"[\s_-]+", "-", s)
+    return s[:80] or "untitled"
+
+
+_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
+# Fenced blocks and inline code are quotation, not linkage: the bootstrapped
+# _CLAUDE.md demonstrates [[Related Project]] [[Person]] inside a fence, log
+# pointers ship their entry template in one, and doc notes demo [[wikilinks]]
+# in backticks. Counting those made them persistent false-positive wanted
+# notes in vault_health and false "unresolved wikilink" validation issues.
+# Same stripping the CLI applies (scripts/vault_health.py _strip_code, #82,
+# extended by #93); this server had the same gap. Deliberately the CLI's
+# exact scope: triple-backtick fences and single-backtick spans (tilde
+# fences and multi-backtick spans are a separate gap shared with the CLI).
+_CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+
+
+def _wikilinks(text: str) -> List[str]:
+    """Return the raw target of each [[wikilink]] (before any | alias or # anchor),
+    ignoring links quoted inside fenced code blocks or inline code spans.
+
+    A trailing backslash is dropped: it is the escape of the alias pipe inside
+    a Markdown table cell (`[[Note\\|alias]]`), not part of the target. Same
+    handling as scripts/vault_health.py (#344)."""
+    stripped = _INLINE_CODE_RE.sub("", _CODE_FENCE_RE.sub("", text))
+    return [m.group(1).strip().rstrip("\\").strip() for m in _WIKILINK_RE.finditer(stripped)]
+
+
+def _nfc(s: str) -> str:
+    """Canonical Unicode form, matching vault_health._nfc.
+
+    macOS stores filenames decomposed (NFD) while a typed wikilink is usually
+    composed (NFC), so an accented title compares unequal without this and the
+    note is reported as a false orphan. Fixed in vault_health and link_graph by
+    PR #161; this server had the same gap.
+    """
+    return unicodedata.normalize("NFC", s)
+
+
+def _norm_link(link: str) -> str:
+    """Normalize a wikilink target to a comparable note stem (basename, lowercased)."""
+    return _nfc(link.split("/")[-1].strip()).lower()
+
+
+def _alias_text(value: str) -> str:
+    value = value.strip()
+    if value.startswith('"'):
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, str):
+                return decoded
+        except ValueError:
+            pass
+    return value.strip("'\"")
+
+
+def _frontmatter_aliases(text: str) -> List[str]:
+    """Parse scalar, inline-list, and block-list aliases without PyYAML."""
+    fm_lines, _, had_fm = _split_frontmatter(text)
+    if not had_fm:
+        return []
+    aliases: List[str] = []
+    collecting = False
+    for line in fm_lines:
+        if collecting:
+            item = re.match(r"^[ \t]*-[ \t]+(.+?)\s*$", line)
+            if item:
+                aliases.append(_alias_text(item.group(1)))
+                continue
+            if line.strip() and not line.startswith((" ", "\t")):
+                collecting = False
+        match = re.match(r"^aliases:\s*(.*?)\s*$", line, re.I)
+        if not match:
+            continue
+        raw = match.group(1).strip()
+        if not raw:
+            collecting = True
+        elif raw.startswith("[") and raw.endswith("]"):
+            aliases.extend(
+                item.strip().strip("'\"")
+                for item in raw[1:-1].split(",")
+                if item.strip()
+            )
+        else:
+            aliases.append(_alias_text(raw))
+    return [alias for alias in aliases if alias]
+
+
+def _stem_index(vault: Path) -> Dict[str, str]:
+    """Map every note stem and frontmatter alias to its path (bounded)."""
+    idx: Dict[str, str] = {}
+    for i, md in enumerate(_iter_notes(vault)):
+        if i >= _MAX_FILES_SCANNED:
+            break
+        rel = str(md.relative_to(vault))
+        idx[_nfc(md.stem).lower()] = rel
+        head = _read_safe(md, limit=8_000) or ""
+        for alias in _frontmatter_aliases(head):
+            idx[_norm_link(alias)] = rel
+    return idx
+
+
+def _split_frontmatter(text: str):
+    """Split into (frontmatter_lines, body, had_frontmatter).
+
+    frontmatter_lines excludes the --- fences; body is everything after them.
+    Preserves raw lines so unknown/list keys survive a round-trip untouched.
+    """
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            fm = text[3:end].strip("\n")
+            body = text[end + 4 :]
+            return fm.splitlines(), body, True
+    return [], text, False
+
+
+def _yaml_scalar(value: str) -> str:
+    # Keep established booleans/dates/numbers; quote text that YAML would truncate
+    # at a comment or interpret as structure/escapes instead of the supplied value.
+    if (not value or value[0] in "-?:,[]{}#&*!|>'\"%@`" or
+            any(c in value for c in ("\n", "\r", "\t", " #", ": "))):
+        return json.dumps(value, ensure_ascii=False)
+    return value
+
+
+def _apply_fields(fm_lines: List[str], fields: Dict[str, str]) -> List[str]:
+    """Set/replace scalar frontmatter keys, preserving every other line as-is."""
+    lines = list(fm_lines)
+    if any(not re.fullmatch(r"[A-Za-z0-9_-]+", k) for k in fields):
+        raise ValueError("frontmatter field names must be single scalar keys")
+    remaining = dict(fields)
+    for i, line in enumerate(lines):
+        m = re.match(r"^([A-Za-z0-9_-]+):", line)
+        if m and m.group(1) in remaining:
+            key = m.group(1)
+            if i + 1 < len(lines) and (lines[i + 1].startswith((" ", "\t", "- "))):
+                raise ValueError("refusing to replace a non-scalar frontmatter field")
+            lines[i] = f"{key}: {_yaml_scalar(remaining.pop(key))}"
+    for k, v in remaining.items():
+        lines.append(f"{k}: {_yaml_scalar(v)}")
+    return lines

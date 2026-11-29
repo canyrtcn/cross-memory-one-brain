@@ -1,0 +1,20 @@
+# Changelog
+
+## Unreleased
+
+- Added shell-independent setup and MCP configuration output, a standalone stdio verification mode, and Windows, Linux and macOS CI jobs.
+- Centralized profile paths and cross-process locks. Added JSON argv support for post-write hooks.
+- Switched public documentation, CLI messages and new maintenance prompts to English. Existing recognized Hermes cron jobs keep their original names and schedules.
+
+## 1.2.1
+
+- Scoped local backup comparison, verification and retention to each vault. Drive duplicate detection and retention use the same vault identity.
+- Added Hermes installation preflight and rollback if cron registration or installation verification fails.
+- Added `--upgrade` to back up and refresh installer-managed files while retaining compatible MCP settings and cron jobs.
+- Used a rolling 14-day window for new maintenance jobs and recognized v11 and v12 prompts.
+- Added a release allowlist, SHA-256 manifest, upgrade guidance and local release checks.
+
+## 1.2.0
+
+- Added MCP search, reads, revision-checked writes and operation undo for a shared Obsidian vault.
+- Adapted the MCP and vault engine from the MIT-licensed upstream revision `f79c64f`. Added the Hermes installer, maintenance workflow, backup scripts and operation history.

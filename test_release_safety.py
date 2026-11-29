@@ -1,0 +1,223 @@
+"""Release regressions with synthetic vaults, profiles and Drive responses."""
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+import zipfile
+
+import yaml
+
+import setup
+from payload.scripts import vault_backup as backup
+from payload.scripts import vault_drive_backup as drive
+
+
+class VaultScope(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="release-backups-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.a, self.b = self.root / "vault-a", self.root / "vault-b"
+        for folder, note in ((self.a, "Large note " * 50), (self.b, "Small note")):
+            folder.mkdir()
+            (folder / "note.md").write_text(note, encoding="utf-8")
+        env = patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "local"),
+                                      "HOME": str(self.root), "USERPROFILE": str(self.root),
+                                      "OBSIDIAN_SESSION_STATE": "", "OBSIDIAN_BACKUP_DIR": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        output = redirect_stdout(io.StringIO())
+        output.__enter__()
+        self.addCleanup(output.__exit__, None, None, None)
+
+    def test_siblings_isolate_comparison_verification_and_rotation(self):
+        for custom in ("", str(self.root / "shared-custom-base")):
+            with self.subTest(backup_base=bool(custom)), patch.dict(os.environ, {"OBSIDIAN_BACKUP_DIR": custom}):
+                backup.configure(self.a)
+                a_destination = backup.DEST
+                archive_a, exit_a = backup.backup()
+                self.assertEqual(exit_a, 0)
+                backup.configure(self.b)
+                self.assertNotEqual(backup.DEST, a_destination)
+                self.assertEqual(backup.DEST.parent, a_destination.parent)
+                self.assertFalse(backup.verify())
+                archive_b, exit_b = backup.backup()
+                self.assertEqual(exit_b, 0)
+                self.assertTrue(backup.verify())
+                self.assertFalse(backup.verify(archive_a))
+                foreign = backup.DEST / "vault-foreign.zip"
+                shutil.copyfile(archive_a, foreign)
+                prev_b = backup._last_good()
+                self.assertEqual(archive_b, prev_b)
+                self.assertEqual(backup.backup()[1], 0)
+                self.assertTrue(foreign.is_file())
+                self.assertTrue(archive_a.is_file())
+                with zipfile.ZipFile(backup._last_good()) as archive:
+                    manifest = json.loads(archive.read(backup.MANIFEST_NAME))
+                    self.assertEqual(manifest["vault_id"], backup.vault_id(self.b))
+                    self.assertNotIn("vault", manifest)
+
+    def test_legacy_explicit_verify_requires_matching_vault(self):
+        archive = self.root / "vault-legacy.zip"
+        value = b"legacy note"
+        with zipfile.ZipFile(archive, "w") as compressed:
+            compressed.writestr("note.md", value)
+            compressed.writestr("manifest.json", json.dumps({
+                "vault": str(self.a), "files": {"note.md": hashlib.sha256(value).hexdigest()},
+            }))
+        backup.configure(self.a)
+        self.assertTrue(backup.verify(archive, allow_legacy=True))
+        self.assertFalse(backup.verify(archive))
+        backup.configure(self.b)
+        self.assertFalse(backup.verify(archive, allow_legacy=True))
+
+    def test_backup_excludes_git_worktree_metadata_and_obsidian_cache(self):
+        (self.a / ".git").write_text("gitdir: linked-worktree-metadata\n", encoding="utf-8")
+        cache = self.a / ".obsidian" / "cache"
+        cache.mkdir(parents=True)
+        (cache / "temporary.json").write_text("{}", encoding="utf-8")
+        backup.configure(self.a)
+        path, result = backup.backup()
+        self.assertEqual(result, 0)
+        with zipfile.ZipFile(path) as archive:
+            self.assertEqual(set(archive.namelist()), {"note.md", backup.MANIFEST_NAME})
+
+    def test_standalone_backup_does_not_import_unrelated_profile_state(self):
+        profile = self.root / "unrelated-home"
+        (profile / "cache").mkdir(parents=True)
+        (profile / "cache/obsidian_processed_sessions.json").write_text("{}", encoding="utf-8")
+        with patch.dict(os.environ, {"HERMES_HOME": str(profile)}):
+            backup.configure(self.a)
+            path, result = backup.backup()
+        self.assertEqual(result, 0)
+        with zipfile.ZipFile(path) as archive:
+            self.assertFalse(any(name.startswith("_system/") for name in archive.namelist()))
+
+    def test_drive_rotation_checks_membership_across_pages(self):
+        svc = Mock()
+        api = svc.files.return_value
+        marker = drive.BACKUP_MARKER
+        identity = backup.vault_id(self.a)
+        api.list.return_value.execute.side_effect = [
+            {"nextPageToken": "second", "files": [
+                {"id": "new", "appProperties": {marker: identity}},
+                {"id": "legacy", "appProperties": {marker: "true"}},
+            ]},
+            {"files": [
+                {"id": "other", "appProperties": {marker: backup.vault_id(self.b)}},
+                {"id": "old", "appProperties": {marker: identity}},
+            ]},
+        ]
+        self.assertEqual(drive.rotate(svc, "example-folder", identity, 1), 1)
+        self.assertEqual(api.list.call_args.kwargs["pageToken"], "second")
+        self.assertIn(identity, api.list.call_args.kwargs["q"])
+        api.update.assert_called_once_with(fileId="old", body={"trashed": True})
+
+
+class HermesTransaction(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="release-hermes-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / "profile"
+        self.home.mkdir()
+        self.vault = self.root / "vault"
+        self.config = self.home / "config.yaml"
+        self.config.write_bytes(b"model: example\r\nmcp_servers: {} # preserve this comment\r\n")
+        self.soul = self.home / "SOUL.md"
+        self.soul.write_bytes(b"Own persona\r\n")
+        self.log = io.StringIO()
+        self.cli_output = io.StringIO()
+        runtime = patch.object(setup, "mcp_runtime", return_value=(True, "test runtime"))
+        runtime.start()
+        self.addCleanup(runtime.stop)
+
+    def run_setup(self, *args):
+        cmd = ["setup.py", "--vault", str(self.vault), "--hermes-home", str(self.home), *args]
+        with patch("sys.argv", cmd), redirect_stderr(self.log), redirect_stdout(self.cli_output):
+            return setup.main()
+
+    def tree(self):
+        return {p.relative_to(self.root): p.read_bytes() if p.is_file() else None
+                for p in self.root.rglob("*")}
+
+    def test_cron_cli_missing_refuses_before_first_write(self):
+        before = self.tree()
+        with patch.object(setup, "hermes_cli", return_value=[]):
+            self.assertEqual(self.run_setup("--with-cron"), 1)
+            self.assertEqual(self.run_setup("--with-cron", "--apply"), 1)
+        self.assertIn("CLI not found", self.log.getvalue())
+        self.assertEqual(before, self.tree())
+
+    def test_malformed_soul_refuses_before_first_write(self):
+        self.soul.write_text(setup.MARK_BEGIN, encoding="utf-8")
+        before = self.tree()
+        self.assertEqual(self.run_setup("--apply"), 1)
+        self.assertEqual(before, self.tree())
+
+    def test_second_cron_can_write_then_fail_and_both_jobs_are_rolled_back(self):
+        store = self.home / "cron/jobs.json"
+        store.parent.mkdir()
+        unrelated = {"id": "outside", "name": "A user's cron", "enabled": False}
+        store.write_text(json.dumps({"jobs": [unrelated]}), encoding="utf-8")
+        stale_file = setup.payload_mapping(self.home)[0][1]
+        stale_file.parent.mkdir(parents=True)
+        stale_file.write_bytes(b"# older package\n")
+        before = self.tree()
+
+        def fake_cli(args, home=None):
+            if "--help" in args:
+                return subprocess.CompletedProcess(args, 0, "--name --catch-up --deliver --script --no-agent", "")
+            self.assertEqual(home, self.home)
+            jobs = json.loads(store.read_bytes())["jobs"]
+            if args[2] == "create":
+                name = args[args.index("--name") + 1]
+                jobs.append({"id": str(len(jobs)), "name": name, "enabled": True,
+                             "schedule": {"kind": "cron", "expr": args[3]}})
+                result = int("--no-agent" in args)
+            else:
+                self.assertEqual(args[2], "remove")
+                jobs = [job for job in jobs if job["id"] != args[3]]
+                result = 0
+            store.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+            return subprocess.CompletedProcess(args, result, "", "")
+
+        with patch.object(setup, "hermes_cli", return_value=["fixture-hermes"]), \
+                patch.object(setup, "command_output", side_effect=fake_cli):
+            self.assertEqual(self.run_setup("--apply", "--with-cron", "--upgrade"), 1)
+        self.assertEqual(before, self.tree())
+        self.assertIn("were rolled back", self.log.getvalue())
+
+    def test_failed_post_install_verification_restores_existing_files(self):
+        before = self.tree()
+        with patch.object(setup, "command_output", return_value=subprocess.CompletedProcess([], 1, "", "")):
+            self.assertEqual(self.run_setup("--apply"), 1)
+        self.assertEqual(before, self.tree())
+        self.assertIn("verification failed", self.log.getvalue())
+
+    def test_preview_is_read_only(self):
+        before = self.tree()
+        self.assertEqual(self.run_setup(), 0)
+        self.assertEqual(before, self.tree())
+
+    def test_upgrade_rebinds_only_managed_config_command(self):
+        server = setup.payload_mapping(self.home)[0][1]
+        command = str(self.root / "old-python")
+        original = yaml.safe_dump({"model": {"provider": "example"}, "mcp_servers": {
+            "unrelated": {"command": "different-tool"},
+            "obsidian": {"command": command, "args": ["-B", str(server)],
+                         "env": {"OBSIDIAN_VAULT_PATH": str(self.vault), "EXAMPLE_SETTING": "value"}, "timeout": 180},
+        }}, sort_keys=False).replace("command: " + command, "command: " + command + " # own comment")
+        replacement = str(self.root / "new-python")
+        result = setup.config_with_server(original, self.vault, replacement, server, upgrade=True)
+        expected = yaml.safe_load(original)
+        expected["mcp_servers"]["obsidian"]["command"] = replacement
+        self.assertEqual(yaml.safe_load(result), expected)
+        self.assertIn("# own comment", result)

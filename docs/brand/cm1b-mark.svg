@@ -1,0 +1,6 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 16 16" role="img" aria-labelledby="asset-title asset-desc">
+  <title id="asset-title">CM1B mark</title>
+  <desc id="asset-desc">Four stepped terminals form a single silhouette around a numeral one cut in negative space.</desc>
+  <path d="M4 0L12 0L12 3L16 3L16 8L14 8L14 13L11 16L4 16L4 13L0 13L0 8L2 8L2 2Z M5 6L8 4L11 4L11 13L8 13L8 8L5 8Z" fill="#151619" fill-rule="evenodd" transform="translate(0 0) scale(1 1)" />
+</svg>

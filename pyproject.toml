@@ -1,0 +1,11 @@
+[project]
+name = "project-name-placeholder"
+version = "1.2.1"
+description = "A local MCP server for a shared Obsidian vault"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["mcp>=1.29.1,<2", "PyYAML>=6.0.2"]
+
+[project.optional-dependencies]
+drive = ["google-api-python-client>=2", "google-auth>=2", "requests>=2.32.5"]

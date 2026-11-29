@@ -1,0 +1,316 @@
+"""Obsidian Second Brain MCP server.
+
+Exposes the vault as a set of MCP tools so any MCP client - Hermes Agent (via
+`discover_mcp_tools()`), Claude Desktop, Claude Code, Cursor - can search, read,
+and add notes to an Obsidian vault. This is the "second brain as a tool" connector
+(GitHub Issue #60): it does NOT touch the agent's own memory; it gives the agent a
+doorway into the knowledge vault.
+
+Run with `--vault PATH` or set `OBSIDIAN_VAULT_PATH` in the client config.
+"""
+
+# DO NOT add `from __future__ import annotations` to this module.
+#
+# Symptom if you do: the server dies during startup and the client lists zero
+# vault tools, with "issubclass() arg 1 must be a class" in the logs.
+#
+# Cause: PEP 563 turns every annotation in this module into a plain string.
+# fastmcp inspects each tool's signature at registration time and calls
+# `issubclass(param.annotation, Context)` to find the context parameter.
+# `issubclass` needs a real class, so a string annotation raises TypeError on
+# the FIRST @mcp.tool() it walks, which aborts registration for all of them.
+#
+# This is a fastmcp limitation, not a defect in this file. Annotations below
+# are therefore evaluated eagerly at import time, so every name used in an
+# annotation on a decorated function must be importable at module scope
+# (no `if TYPE_CHECKING:` guarded names in those positions).
+#
+# Note that the `mcp<2` pin in .claude-plugin/plugin.json does not prevent
+# this. On a current index `mcp<2` resolves to the latest 1.x (1.29.1 as of
+# 2026-08, where fastmcp handles string annotations and all 12 tools register
+# with the import present), but a resolver that lands on an older 1.x such as
+# 1.9.4 hits the issubclass path above. The pin guards against the 2.x rewrite
+# dropping `mcp.server.fastmcp` entirely; it does not pin a 1.x that is safe
+# here. Leaving the import out keeps the server working on every 1.x. If the
+# pin is ever lifted to 2.x, recheck the issubclass path before bringing the
+# import back.
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+# Make `vault_ops` importable regardless of the working directory the client
+# launches us from.
+sys.path.insert(0, Path(__file__).parent.as_posix())
+
+import vault_ops  # noqa: E402
+from mcp.server.fastmcp import FastMCP  # noqa: E402
+
+mcp = FastMCP("obsidian-second-brain")
+
+
+
+def _closed_tool():
+    """Publish and enforce closed top-level arguments on the installed MCP 1.x."""
+    def register(fn):
+        mcp.tool()(fn)
+        tool = mcp._tool_manager.get_tool(fn.__name__)
+        model = tool.fn_metadata.arg_model
+        model.model_config = {**model.model_config, "extra": "forbid"}
+        model.model_rebuild(force=True)
+        tool.parameters = model.model_json_schema(by_alias=True)
+        return fn
+    return register
+
+
+@_closed_tool()
+def obsidian_search(query: str, limit: int = 10) -> str:
+    """Search the Obsidian vault for relevant notes.
+
+    Returns ranked snippets and vault-relative paths. Copy results[].path
+    verbatim to obsidian_read_note; never reconstruct a path from a title.
+    Select by topic and matched_terms, not rank alone. For summaries, read the
+    best relevant match before searching again; repeat only for missing facts.
+    """
+    return json.dumps({"results": vault_ops.search(query, limit=limit)})
+
+
+@_closed_tool()
+def obsidian_read_note(path: str, offset: int = 0, limit: int = 20_000) -> str:
+    """Read a vault note by path with explicit pagination.
+
+    If `truncated` is true, call again with the returned `next_offset` until it
+    is null. This avoids silently losing the newest part of large dossiers.
+    `read_truncated: true` is a source read-cap error: no revision is issued,
+    and update/replace refuse to write from that incomplete source.
+    """
+    return json.dumps(vault_ops.read_note(path, offset=offset, limit=limit))
+
+
+@_closed_tool()
+def obsidian_save_note(
+    title: str,
+    content: str,
+    type: str = "note",
+    tags: list[str] | None = None,
+    path: str | None = None,
+    summary: str | None = None,
+    set_fields: dict[str, str] | None = None,
+    aliases: list[str] | None = None,
+    allow_duplicate: bool = False,
+) -> str:
+    """Save a new AI-first note.
+
+    Use `type`, never `note_type`. Unknown top-level arguments are refused.
+    Review returned classification_warning/preamble_warning without dropping facts.
+
+    `path` is an optional vault-relative markdown path such as
+    `wiki/entities/sample-person.md`. Omit it for a dated Inbox capture.
+    `summary` becomes the platform-neutral `## For future agent` preamble. If
+    content already begins with a legacy or generic future-agent heading, the
+    server normalizes it and never duplicates it. `set_fields` optionally merges
+    extra scalar frontmatter keys (e.g. `{"session": "..."}`) without writing
+    them into the note body.
+
+    On a verified write, the result reports bookkeeping separately: `saved`,
+    `validation` (ok, issues), `index` (what happened in index.md), `log` (the
+    operation-log file written), and `post_write` when a hook is configured
+    with OBSIDIAN_POST_WRITE_ARGV or OBSIDIAN_POST_WRITE_CMD.
+
+    Read-back failure returns `error`, `written: true`, `verified: false`, and
+    `rev: null`, without success fields. `written: true` means the physical
+    commit occurred, not that its content was verified. Re-read the note
+    before retrying; do not repeat the write blindly.
+    """
+    return json.dumps(
+        vault_ops.save_note(
+            title,
+            content,
+            note_type=type,
+            tags=tags,
+            path=path,
+            summary=summary,
+            set_fields=set_fields,
+            aliases=aliases,
+            allow_duplicate=allow_duplicate,
+        )
+    )
+
+
+@_closed_tool()
+def obsidian_capture(text: str, tags: list[str] | None = None) -> str:
+    """Quick-capture an idea or thought as a lightweight note (type: idea) in the vault.
+
+    Bookkeeping is done by the server and reported alongside `saved`: validation,
+    an index.md entry when the catalog has an `## Inbox/` section, the operation-log
+    line, and the outcome of the configured post-write hook.
+    """
+    return json.dumps(vault_ops.capture_idea(text, tags=tags))
+
+
+@_closed_tool()
+def obsidian_update_note(
+    path: str,
+    append: str | None = None,
+    heading: str | None = None,
+    set_fields: dict[str, str] | None = None,
+    expected_rev: str | None = None,
+    aliases: list[str] | None = None,
+) -> str:
+    """Guarded edit of an EXISTING vault note (curator mode).
+
+    Appends a section (`append`, optionally under a `## heading`) and/or merges
+    scalar frontmatter fields (`set_fields`, e.g. {"owner": "alex"}). Preserves
+    the rest of the note verbatim, never creates a note, never touches list
+    frontmatter like `tags:`, and refuses paths outside the vault. Stamps
+    `updated` with today's date. To create a new note, use obsidian_save_note.
+
+    An exact append already at the note tail returns `noop: true`, `written: false`
+    and the current `rev`, without growing the note/log or refreshing its date.
+
+    `expected_rev` is the optional `rev` returned by obsidian_read_note. When
+    given and the file changed since that read, the write is refused with
+    "stale revision" instead of silently appending to a newer note.
+
+    `status` is not a free-form label: the values superseded, declined,
+    rejected, archived, obsolete, cancelled, closed, parked, inactive and done
+    fade the note in every future vault search. Setting one is closer to
+    archiving than to labelling, so only set it when the note genuinely no
+    longer holds. The response echoes a `faded` field when it happens.
+
+    Read-back failure returns `error`, `written: true`, `verified: false`, and
+    `rev: null`, without success fields. `written: true` means the physical
+    commit occurred, not that its content was verified. Re-read the note
+    before retrying; do not repeat the write blindly.
+    """
+    return json.dumps(
+        vault_ops.update_note(path, append=append, heading=heading,
+                              set_fields=set_fields, expected_rev=expected_rev,
+                              aliases=aliases)
+    )
+
+
+@_closed_tool()
+def obsidian_replace_text(path: str, old_text: str, new_text: str,
+                          expected_rev: str | None = None) -> str:
+    """Guarded exact patch of an existing note.
+
+    The old block must occur exactly once. The operation is atomic and refuses
+    protected directories, path escapes, missing anchors, and ambiguous matches.
+    `expected_rev` (from obsidian_read_note) refuses a write when the note moved
+    on since that read.
+
+    Read-back failure returns `error`, `written: true`, `verified: false`, and
+    `rev: null`, without success fields. `written: true` means the physical
+    commit occurred, not that its content was verified. Re-read the note
+    before retrying; do not repeat the write blindly.
+    """
+    return json.dumps(vault_ops.replace_text(path, old_text, new_text,
+                                             expected_rev=expected_rev))
+
+
+@_closed_tool()
+def obsidian_move_note(source: str, destination: str,
+                       expected_rev: str | None = None) -> str:
+    """Move a markdown note inside the vault without overwriting a destination.
+
+    Use to graduate Inbox captures into canonical entity/project folders.
+    Wikilinks that point at the old name are rewritten (path-qualified links keep
+    a path; anchors, aliases and table escapes survive; code blocks are skipped).
+    `expected_rev` refuses the move when the source changed since it was read.
+    Inspect `source_removed`, `links_updated`, `failed_links` and
+    `link_scan_complete`: a partial link repair is reported as an error even
+    when the file was moved. Re-read and repair only missing effects.
+    """
+    return json.dumps(vault_ops.move_note(source, destination,
+                                          expected_rev=expected_rev))
+
+
+@_closed_tool()
+def obsidian_validate_note(path: str) -> str:
+    """Check a note for AI-first compliance and unresolved wikilinks.
+
+    Returns {path, ok, issues}: missing frontmatter or required keys
+    (type/date/tags/ai-first), a missing/empty future-agent preamble, and
+    any `[[wikilink]]` whose target note does not exist. Use before/after a
+    write to keep the vault self-consistent.
+    """
+    return json.dumps(vault_ops.validate_note(path))
+
+
+@_closed_tool()
+def obsidian_backlinks(target: str) -> str:
+    """List every note that links to `target` via [[wikilink]].
+
+    `target` is a note title/stem or vault-relative path. Use to understand how
+    a note is referenced before editing or to navigate the knowledge graph.
+    """
+    return json.dumps(vault_ops.backlinks(target))
+
+
+@_closed_tool()
+def obsidian_vault_health() -> str:
+    """Check the structure and links of the Obsidian vault.
+
+    Returns counts plus capped samples of orphan notes (no links in or out),
+    wanted notes (a link exists but its target note does not yet - a wishlist,
+    not an error), and notes with no frontmatter. Use to decide what to curate.
+    `wanted_notes.count` and `missing_frontmatter.count` each reflect at most
+    10 sampled entries; reaching 10 does not establish the vault-wide total.
+    """
+    return json.dumps(vault_ops.vault_health())
+
+
+@_closed_tool()
+def obsidian_list_skills() -> str:
+    """List the obsidian-second-brain skills (commands) available to run.
+
+    Use this to discover higher-level behaviors beyond raw search/read/save -
+    e.g. ingest a source, capture and graduate ideas, reconcile contradictions.
+    Then call obsidian_get_skill(name) to get the steps.
+    """
+    return json.dumps({"skills": vault_ops.list_skills()})
+
+
+@_closed_tool()
+def obsidian_get_skill(name: str) -> str:
+    """Get a skill's playbook (step-by-step instructions) by name.
+
+    Returns instructions you should then execute yourself, using the other
+    obsidian_* tools for the actual vault reads and writes. Example names:
+    'obsidian-ingest', 'idea-discovery', 'obsidian-find', 'obsidian-save'.
+    """
+    return json.dumps(vault_ops.get_skill(name))
+
+
+@_closed_tool()
+def obsidian_undo_operation(operation_id: str, apply: bool = False) -> str:
+    """Plan or undo one journaled MCP mutation, including its index/log/link effects.
+
+    Use the exact undo_operation from a mutation result. Default apply=false is
+    read-only planning; apply=true restores only if every affected file still
+    has this operation's expected bytes. Later edits cause a complete preflight
+    refusal. Undo is recovery work: inspect partial/errors and verify read-back.
+    """
+    try:
+        result = vault_ops._write_history.rollback(vault_ops.resolve_vault(), operation_id, apply)
+    except ValueError as exc:
+        result = {"error": str(exc), "written": False}
+    except OSError as exc:
+        result = {"error": str(exc), "verified": False, "reconcile_required": True,
+                  "apply_requested": apply}
+    return json.dumps(result)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Local MCP server for an Obsidian vault")
+    parser.add_argument("--vault", type=Path, help="Share this Obsidian vault")
+    args = parser.parse_args()
+    if args.vault is not None:
+        vault = args.vault.expanduser().resolve()
+        if not vault.is_dir():
+            parser.error(f"vault directory does not exist: {vault}")
+        os.environ["OBSIDIAN_VAULT_PATH"] = str(vault)
+    mcp.run(transport="stdio")

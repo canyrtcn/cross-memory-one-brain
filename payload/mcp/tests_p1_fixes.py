@@ -1,0 +1,557 @@
+"""P1 regressions: isolated temporary vaults and SQLite/state files only.
+
+Run with the installed MCP Python (mcp<2). No gateway or cron writes.
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import vault_ops as V
+
+
+HERE = Path(__file__).resolve().parent
+DEDUPE = HERE.parent / "scripts" / "session_dedupe.py"
+sys.path.insert(0, str(HERE.parents[1]))
+
+
+class VaultP1(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="obsidian-p1-")
+        self.root = Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root),
+                                           "LOCALAPPDATA": str(self.root / "local")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.patch = mock.patch.object(V, "resolve_vault", return_value=self.root)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.bk = mock.patch.object(V, "_bookkeep", return_value={"written": True})
+        self.bk.start()
+        self.addCleanup(self.bk.stop)
+
+    def put(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_post_write_argv_preserves_literal_arguments(self):
+        destination = self.root / "hook evidence.json"
+        program = "import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))"
+        argv = [sys.executable, "-B", "-c", program, str(destination), "literal $HOME's value"]
+        with mock.patch.dict(os.environ, {"OBSIDIAN_POST_WRITE_ARGV": json.dumps(argv),
+                                           "OBSIDIAN_POST_WRITE_CMD": "unused-hook"}):
+            result = V._run_post_write(self.root, "Inbox/example note.md", "SAVE")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(json.loads(destination.read_text()),
+                         ["literal $HOME's value", str(self.root), "Inbox/example note.md", "SAVE"])
+
+        with mock.patch.dict(os.environ, {"OBSIDIAN_POST_WRITE_ARGV": "[null]"}):
+            self.assertFalse(V._run_post_write(self.root, "Inbox/example note.md", "SAVE")["ran"])
+
+    def test_move_partial_readback_failure(self):
+        self.put("wiki/old.md", "source")
+        self.put("wiki/ref.md", "[[wiki/old]]")
+        with mock.patch.object(V, "_write_atomic", return_value=False):
+            result = V.move_note("wiki/old.md", "wiki/new.md")
+        self.assertTrue(result["source_removed"])
+        self.assertTrue(result["partial"])
+        self.assertEqual(result["failed_links"], ["wiki/ref.md"])
+        self.assertEqual(result["links_updated"], [])
+        self.assertIn("error", result)
+        self.assertNotIn("warning", result)
+        self.assertTrue((self.root / "wiki/new.md").exists())
+
+    def test_move_exception_preserves_completed_links(self):
+        self.put("wiki/old.md", "source")
+        self.put("wiki/a.md", "[[wiki/old]]")
+        self.put("wiki/b.md", "[[wiki/old]]")
+        original = V._write_atomic
+
+        def fail_second(path, text):
+            if path.name == "b.md":
+                raise RuntimeError("injected interruption")
+            return original(path, text)
+
+        with mock.patch.object(V, "_write_atomic", side_effect=fail_second):
+            result = V.move_note("wiki/old.md", "wiki/new.md")
+        self.assertEqual(result["links_updated"], [{"path": "wiki/a.md", "links": 1}])
+        self.assertEqual(result["failed_links"], ["wiki/b.md"])
+        self.assertFalse(result["link_scan_complete"])
+        self.assertTrue(result["source_removed"])
+        self.assertIn("injected interruption", result["link_repair_error"])
+        self.assertNotIn("warning", result)
+
+    def test_move_source_removal_failure_is_partial(self):
+        src = self.put("wiki/old.md", "source")
+        unlink = Path.unlink
+
+        def fail_source(path, *args, **kwargs):
+            if path == src:
+                raise PermissionError("locked source")
+            return unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", fail_source):
+            result = V.move_note("wiki/old.md", "wiki/new.md")
+        self.assertFalse(result["source_removed"])
+        self.assertTrue(result["destination_created"])
+        self.assertTrue(result["partial"])
+        self.assertEqual(result["links_updated"], [])
+        self.assertTrue(src.exists())
+        self.assertEqual(src.read_bytes(), (self.root / "wiki/new.md").read_bytes())
+
+    def test_read_cap_and_update_replace_refuse_without_mutation(self):
+        path = self.put("wiki/huge.md", "unique-anchor\n" + "x" * 4_000_000)
+        original = path.read_bytes()
+        read = V.read_note("wiki/huge.md")
+        self.assertTrue(read["read_truncated"])
+        self.assertTrue(read["truncated"])
+        self.assertFalse(read["write_allowed"])
+        self.assertIsNone(read["rev"])
+        self.assertEqual(read["total_chars"], len(path.read_text(encoding="utf-8")))
+        with mock.patch.object(V, "_write_atomic") as write:
+            update = V.update_note("wiki/huge.md", append="extra")
+            replace = V.replace_text("wiki/huge.md", "unique-anchor", "replacement")
+        for result in (update, replace):
+            self.assertTrue(result["read_truncated"])
+            self.assertFalse(result["written"])
+        write.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_exact_read_cap_and_tail_growth_guard(self):
+        path = self.put("wiki/cap.md", "x" * 4_000_000)
+        text = V._read_safe(path)
+        self.assertFalse(text.read_truncated)
+        self.assertTrue(V.read_note("wiki/cap.md")["rev"])
+        self.put("wiki/cap.md", str(text) + "unseen tail")
+        self.assertFalse(V._unchanged_since(path, text))
+
+    def test_index_false_is_bookkeeping_failure(self):
+        self.put("index.md", "## wiki/concepts/\n\n")
+        with mock.patch.object(V, "_write_atomic", return_value=False):
+            with self.assertRaisesRegex(OSError, "read-back mismatch"):
+                V._add_index_entry(self.root, "wiki/concepts/a.md", "summary")
+        self.bk.stop()
+        self.put("wiki/concepts/a.md", "body")
+        with mock.patch.object(V, "_write_atomic", return_value=False):
+            result = V._bookkeep(self.root, "save", "wiki/concepts/a.md", "test", summary="summary")
+        self.assertTrue(result["written"])
+        self.assertIn("index", str(result["bookkeeping_error"]))
+        self.assertNotIn("entry added", str(result))
+
+
+
+    def test_114_indirect_paths_reject_junctions_and_non_notes(self):
+        import subprocess
+        outside = tempfile.TemporaryDirectory(prefix="obsidian-outside-")
+        self.addCleanup(outside.cleanup)
+        out = Path(outside.name)
+        sentinel = out / "foreign.md"
+        sentinel.write_text("[[wiki/old]]", encoding="utf-8")
+        for name in ("Inbox", "Logs", "linked"):
+            link = self.root / name
+            if os.name == "nt":
+                result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(out)], capture_output=True)
+                self.assertEqual(result.returncode, 0)
+            else:
+                link.symlink_to(out, target_is_directory=True)
+        self.assertIn("error", V.save_note("capture", "unique content", allow_duplicate=True))
+        with self.assertRaises(OSError):
+            V._append_log_line(self.root, "test", "line")
+        self.assertIsNone(V._resolve_in_vault(self.root, "settings.json"))
+        self.assertIsNone(V._resolve_in_vault(self.root, "note.md:stream.md"))
+        self.assertFalse(any(p.name == "foreign.md" for p in V._iter_notes(self.root)))
+        V._rewrite_links_for_move(self.root, "wiki/old.md", "wiki/new.md")
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "[[wiki/old]]")
+        self.assertEqual([p.name for p in out.iterdir()], ["foreign.md"])
+
+    def test_114_readback_failure_never_reports_success_or_fresh_rev(self):
+        self.put("Inbox/a.md", "original")
+        calls = [lambda: V.save_note("new", "unique content", path="Inbox/new.md", allow_duplicate=True),
+                 lambda: V.update_note("Inbox/a.md", append="addition"),
+                 lambda: V.replace_text("Inbox/a.md", "original", "replacement")]
+        with mock.patch.object(V, "_write_atomic", return_value=False):
+            for call in calls:
+                result = call()
+                self.assertIn("error", result)
+                self.assertIsNone(result.get("rev"))
+                self.assertIs(result.get("verified"), False)
+                self.assertNotIn("saved", result)
+                self.assertNotIn("updated", result)
+        self.bk.target._bookkeep.assert_not_called()
+
+    def test_114_invalid_utf8_never_gets_rewritten(self):
+        p = self.put("Inbox/bad.md", "placeholder")
+        data = b"original\xff\n"
+        p.write_bytes(data)
+        self.assertIn("error", V.update_note("Inbox/bad.md", append="new"))
+        self.assertIn("error", V.replace_text("Inbox/bad.md", "original", "new"))
+        self.assertNotIn("rev", V.read_note("Inbox/bad.md"))
+        self.assertEqual(p.read_bytes(), data)
+
+    def test_114_create_does_not_overwrite_late_competing_file(self):
+        p = self.root / "Inbox/new.md"
+        def competitor(*args):
+            p.write_text("other writer", encoding="utf-8")
+            return {}
+        with mock.patch.object(V, "_duplicate_gate", side_effect=competitor):
+            result = V.save_note("new", "unique content", path="Inbox/new.md")
+        self.assertIn("error", result)
+        self.assertEqual(p.read_text(encoding="utf-8"), "other writer")
+
+    def test_114_move_revision_checks_copied_bytes_and_link_edits(self):
+        p = self.put("wiki/old.md", "source")
+        real_read = V._read_safe
+        def changed_after_revision(path, **kwargs):
+            value = real_read(path, **kwargs)
+            if path == p:
+                p.write_text("concurrent edit", encoding="utf-8")
+            return value
+        with mock.patch.object(V, "_read_safe", side_effect=changed_after_revision):
+            result = V.move_note("wiki/old.md", "wiki/new.md", expected_rev=V._text_rev("source"))
+        self.assertIn("error", result)
+        self.assertTrue(p.exists())
+        self.assertFalse((self.root / "wiki/new.md").exists())
+        ref = self.put("wiki/ref.md", "[[wiki/old]]")
+        original_split = V._MOVE_CODE_RE.split
+        def concurrent_split(text):
+            if text == "[[wiki/old]]":
+                ref.write_text("concurrent edit", encoding="utf-8")
+            return original_split(text)
+        with mock.patch.object(V, "_MOVE_CODE_RE") as pattern:
+            pattern.split.side_effect = concurrent_split
+            _, failed = V._rewrite_links_for_move(self.root, "wiki/old.md", "wiki/new.md")
+        self.assertIn("wiki/ref.md", failed)
+        self.assertEqual(ref.read_text(encoding="utf-8"), "concurrent edit")
+
+    def test_114_log_write_requires_readback(self):
+        (self.root / "Logs").mkdir()
+        with mock.patch.object(V, "_write_atomic", return_value=False):
+            with self.assertRaisesRegex(OSError, "read-back"):
+                V._append_log_line(self.root, "test", "effect")
+
+
+
+    def test_114_metadata_preserves_yaml_text_and_escaped_aliases(self):
+        import yaml
+        alias = r"C:\new\target"
+        result = V.save_note("Metadata", "Unique metadata fixture", path="Inbox/meta.md",
+                             aliases=[alias], set_fields={"description": "A # B"})
+        self.assertNotIn("error", result)
+        text = (self.root / "Inbox/meta.md").read_text(encoding="utf-8")
+        fm = yaml.safe_load("\n".join(V._split_frontmatter(text)[0]))
+        self.assertEqual(fm["description"], "A # B")
+        self.assertEqual(fm["aliases"], [alias])
+        self.assertEqual(V._frontmatter_aliases(text), [alias])
+        update = V.update_note("Inbox/meta.md", set_fields={"description": "C # D"}, aliases=['quoted "term"'])
+        self.assertNotIn("error", update)
+        text = (self.root / "Inbox/meta.md").read_text(encoding="utf-8")
+        fm = yaml.safe_load("\n".join(V._split_frontmatter(text)[0]))
+        self.assertEqual(fm["description"], "C # D")
+        self.assertEqual(fm["aliases"], [alias, 'quoted "term'])
+        bad = V.update_note("Inbox/meta.md", set_fields={"description\nsource": "bad"})
+        self.assertIn("error", bad)
+        self.assertEqual((self.root / "Inbox/meta.md").read_text(encoding="utf-8"), text)
+
+    def test_114_validator_rejects_truncated_and_malformed_sources(self):
+        text = "---\ntype: note\ndate: 2026-01-01\ntags: [fixture]\nai-first: true\nbroken: [\n---\n\n## For future agent\n\nSummary.\n"
+        self.put("wiki/invalid.md", text)
+        self.assertFalse(V.validate_note("wiki/invalid.md")["ok"])
+        self.put("wiki/large.md", "x" * 4_000_001)
+        result = V.validate_note("wiki/large.md")
+        self.assertTrue(result.get("read_truncated"))
+        self.assertFalse(result["ok"])
+
+
+class MaintenanceP1(unittest.TestCase):
+    NOW = 1_800_000_000.0
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="obsidian-maint-p1-")
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        spec = importlib.util.spec_from_file_location("payload.scripts.session_dedupe_p1", DEDUPE)
+        self.sd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.sd)
+        self.sd.STATE = self.root / "seen.json"
+        self.sd.BAK = self.root / "seen.json.bak"
+        self.sd.LOCK = self.root / "seen.lock"
+        self.sd.DB = self.root / "state.db"
+        with contextlib.closing(sqlite3.connect(self.sd.DB)) as con, con:
+            con.executescript("""
+                create table sessions(id text primary key, title text, source text,
+                  message_count integer, started_at real, last_activity_at real, ended_at real);
+                create table messages(id integer primary key, session_id text, role text,
+                  timestamp real, content text);
+            """)
+
+    def session(self, sid, rows):
+        with contextlib.closing(sqlite3.connect(self.sd.DB)) as con, con:
+            con.execute("insert or ignore into sessions values (?,?,'cli',0,?,?,null)",
+                        (sid, sid, self.NOW - 100, self.NOW - 50))
+            for mid, role in rows:
+                con.execute("insert into messages values (?,?,?,?,?)",
+                            (mid, sid, role, self.NOW - 60 + mid, f"full {role} text {mid}"))
+
+    def call(self, fun, *args, **kwargs):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(fun(*args, **kwargs), 0)
+        return json.loads(buf.getvalue())
+
+    def candidates(self, limit=500, now=None):
+        with mock.patch.object(self.sd.time, "time", return_value=now or self.NOW):
+            return self.call(self.sd.candidates, "2020-01-01", 0, limit, False, 14)
+
+    def work(self):
+        return self.sd._load_work()
+
+    def test_boundary_includes_final_assistant_and_stays_fixed(self):
+        self.session("a", [(1, "user"), (2, "assistant")])
+        candidate = self.candidates()["sessions"][0]
+        self.assertEqual(candidate["seen_upto"]["id"], 2)
+        self.assertEqual(candidate["new_user_messages"], 1)
+        self.assertEqual(candidate["new_assistant_messages"], 1)
+        self.session("a", [(3, "user")])
+        reply = self.call(self.sd.messages, "a", "assistant", 0, 40, 2)
+        self.assertEqual(reply["messages"][0]["content"], "full assistant text 2")
+        self.assertTrue(reply["exhausted"])
+        self.assertEqual(self.candidates()["sessions"][0]["seen_upto"]["id"], 2)
+        self.call(self.sd.mark, ["a"], "done", 2)
+        self.assertEqual(self.candidates()["sessions"][0]["seen_upto"]["id"], 3)
+
+    def test_late_assistant_is_reply_only_candidate(self):
+        self.session("a", [(1, "user")])
+        self.candidates()
+        self.call(self.sd.mark, ["a"], "done", 1)
+        self.session("a", [(2, "assistant")])
+        rec = self.candidates()["sessions"][0]
+        self.assertTrue(rec["reply_only"])
+        self.assertEqual(rec["new_user_messages"], 0)
+        self.assertEqual(rec["seen_from"]["id"], 1)
+        self.assertEqual(rec["seen_upto"]["id"], 2)
+
+    def test_overflow_queue_survives_fourteen_days(self):
+        self.session("a", [(1, "user"), (2, "assistant")])
+        self.session("b", [(3, "user"), (4, "assistant")])
+        first = self.candidates(limit=1)
+        self.assertEqual(first["deferred_count"], 1)
+        self.assertEqual(first["pending_count"], 2)
+        oid = self.work()["pending"]["b"]["operation_id"]
+        self.call(self.sd.mark, ["a"], "done", 2)
+        # A fresh module/process reads the same persistent file, beyond the horizon.
+        later = self.candidates(limit=1, now=self.NOW + 15 * 86400)
+        self.assertEqual(later["ids"], ["b"])
+        self.assertEqual(later["sessions"][0]["operation_id"], oid)
+        self.call(self.sd.mark, ["b"], "done", 4)
+        self.assertFalse(self.work()["pending"])
+
+    def test_partial_mark_preserves_remaining_queued_reply(self):
+        self.session("a", [(1, "user"), (2, "assistant")])
+        oid = self.candidates()["sessions"][0]["operation_id"]
+        self.call(self.sd.mark, ["a"], "partial", 1)
+        rec = self.candidates(now=self.NOW + 15 * 86400)["sessions"][0]
+        self.assertEqual(rec["operation_id"], oid)
+        self.assertTrue(rec["reply_only"])
+        self.assertEqual(next(iter(self.work()["marks"].values()))["phase"], "committed")
+
+    def start(self):
+        self.session("a", [(1, "user"), (2, "assistant")])
+        oid = self.candidates()["sessions"][0]["operation_id"]
+        out = self.call(self.sd.operation, oid, "stable-step", "begin", "wiki/a.md", "append fact")
+        self.assertEqual(out["action"], "WRITE")
+        return oid
+
+    def test_journal_replay_and_unverified_mark_guard(self):
+        oid = self.start()
+        again = self.call(self.sd.operation, oid, "stable-step", "begin", "wiki/a.md", "append fact")
+        self.assertEqual(again["action"], "RECONCILE")
+        with self.assertRaisesRegex(self.sd.StateError, "unverified"):
+            self.call(self.sd.mark, ["a"], "done", 2)
+        with self.assertRaises(self.sd.StateError):
+            self.sd.operation(oid, "stable-step", "begin", "wiki/other.md", "different effect")
+        self.call(self.sd.operation, oid, "stable-step", "done")
+        self.assertEqual(self.call(self.sd.operation, oid, "stable-step", "begin")["action"], "NOOP")
+        self.call(self.sd.mark, ["a"], "done", 2)
+        self.assertEqual(self.work()["operations"][oid]["phase"], "marked")
+
+    def test_crash_before_watermark_keeps_verified_steps(self):
+        oid = self.start()
+        self.call(self.sd.operation, oid, "stable-step", "done")
+        with mock.patch.object(self.sd, "_save", side_effect=self.sd.StateError("crash before mark")):
+            with self.assertRaises(self.sd.StateError):
+                self.sd.mark(["a"], "done", 2)
+        self.assertEqual(self.work()["operations"][oid]["phase"], "mark_started")
+        self.assertEqual(next(iter(self.work()["marks"].values()))["phase"], "started")
+        rec = self.candidates()["sessions"][0]
+        self.assertEqual(rec["operation_id"], oid)
+        self.assertEqual(rec["operation_steps"]["stable-step"]["phase"], "verified")
+        self.call(self.sd.mark, ["a"], "done", 2)
+        self.assertEqual(self.work()["operations"][oid]["phase"], "marked")
+        self.assertEqual(next(iter(self.work()["marks"].values()))["phase"], "committed")
+
+    def test_crash_after_watermark_reconciles_without_replay(self):
+        oid = self.start()
+        self.call(self.sd.operation, oid, "stable-step", "done")
+        original = self.sd._save_work
+        calls = 0
+
+        def crash_on_commit(work):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise self.sd.StateError("crash after mark")
+            return original(work)
+
+        with mock.patch.object(self.sd, "_save_work", side_effect=crash_on_commit):
+            with self.assertRaises(self.sd.StateError):
+                self.sd.mark(["a"], "done", 2)
+        self.assertEqual(self.sd._load()["a"]["seen_upto"]["id"], 2)
+        self.assertEqual(self.candidates()["count"], 0)
+        self.assertEqual(self.work()["operations"][oid]["phase"], "marked")
+        self.assertFalse(self.work()["pending"])
+
+    def test_corrupt_queue_fails_closed(self):
+        Path(str(self.sd.STATE) + ".work.json").write_text("{invalid", encoding="utf-8")
+        with self.assertRaises(self.sd.StateError):
+            self.candidates()
+
+
+
+    def test_114_committed_journal_prevents_replay_after_state_recovery(self):
+        oid = self.start()
+        self.call(self.sd.operation, oid, "stable-step", "done")
+        self.call(self.sd.mark, ["a"], "done", 2)
+        self.sd.BAK.write_text("{}", encoding="utf-8")
+        self.sd.STATE.write_text("{broken", encoding="utf-8")
+        self.assertEqual(self.sd._load()["a"]["seen_upto"]["id"], 2)
+        self.assertEqual(self.candidates()["count"], 0)
+        self.sd.STATE.unlink()
+        self.sd.BAK.unlink()
+        self.assertEqual(self.sd._load()["a"]["seen_upto"]["id"], 2)
+
+    def test_114_mark_cannot_skip_beyond_fixed_queue_boundary(self):
+        self.session("a", [(1, "user"), (2, "assistant")])
+        self.candidates()
+        self.session("a", [(3, "user")])
+        with self.assertRaisesRegex(self.sd.StateError, "boundary"):
+            self.call(self.sd.mark, ["a"], "not read", 3)
+        self.assertEqual(self.work()["pending"]["a"]["upto"], 2)
+        self.assertEqual(self.sd._load(), {})
+
+    def test_114_prune_retains_watermark_for_existing_sessions(self):
+        self.session("a", [(1, "user"), (2, "assistant")])
+        self.sd._save({"a": {"at": "2000-01-01 00:00:00", "note": "old", "seen_upto": {"id": 2, "timestamp": self.NOW}}})
+        self.call(self.sd.prune, 30)
+        self.assertEqual(self.sd._load()["a"]["seen_upto"]["id"], 2)
+
+
+class Backup114(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="obsidian-backup-114-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        spec = importlib.util.spec_from_file_location("payload.scripts.backup114", DEDUPE.with_name("vault_backup.py"))
+        self.b = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.b)
+        self.b.VAULT = self.root / "vault"
+        self.b.VAULT.mkdir()
+        (self.b.VAULT / "note.md").write_text("test note", encoding="utf-8")
+        self.b.DEST = self.root / "backups"
+        self.state = self.root / "seen.json"
+        self.state.write_text("{}", encoding="utf-8")
+        self.work = Path(str(self.state) + ".work.json")
+        self.work.write_text(json.dumps({"version": 1, "pending": {}, "operations": {}, "marks": {}}), encoding="utf-8")
+        env = mock.patch.dict(os.environ, {"OBSIDIAN_SESSION_STATE": str(self.state), "HOME": str(self.root),
+                                           "USERPROFILE": str(self.root), "LOCALAPPDATA": str(self.root / "local")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_114_backup_naming_and_rotation_share_the_lock(self):
+        locked = False
+        @contextlib.contextmanager
+        def lock():
+            nonlocal locked
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+        unique, gfs = self.b._unique_target, self.b._gfs_keep
+        def checked_unique(stamp):
+            self.assertTrue(locked)
+            return unique(stamp)
+        def checked_gfs(paths):
+            self.assertTrue(locked)
+            return gfs(paths)
+        with mock.patch.object(self.b, "_vault_lock", lock), mock.patch.object(self.b, "_unique_target", checked_unique), mock.patch.object(self.b, "_gfs_keep", checked_gfs):
+            _, code = self.b.backup()
+        self.assertEqual(code, 0)
+
+    def test_114_gfs_uses_time_not_filename_order(self):
+        old, new = self.root / "vault-z.zip", self.root / "vault-a.zip"
+        for path, stamp in [(old, 1_700_000_000), (new, 1_800_000_000)]:
+            path.touch()
+            os.utime(path, (stamp, stamp))
+        self.b.KEEP_DAILY = self.b.KEEP_WEEKLY = self.b.KEEP_MONTHLY = 1
+        self.assertEqual(self.b._gfs_keep([new, old]), {new})
+
+    def test_114_backup_includes_work_and_preserves_good_zip_on_bad_queue(self):
+        import zipfile
+        archive, code = self.b.backup()
+        self.assertEqual(code, 0)
+        with zipfile.ZipFile(archive) as z:
+            self.assertEqual(z.read("_system/obsidian_processed_sessions.json.work.json"), self.work.read_bytes())
+        self.work.write_text("{broken", encoding="utf-8")
+        _, code = self.b.backup()
+        self.assertEqual(code, 4)
+        self.assertTrue(archive.exists())
+
+    def test_114_backup_filters_secret_names_without_reading_them(self):
+        for name in [".env", ".env.local", "sub/google_token.json", "google_client_secret.json", ".OBSIDIAN/plugins/x/data.json", "private.pem"]:
+            self.assertTrue(self.b._is_secret(name), name)
+        self.assertFalse(self.b._is_secret("wiki/Token budgets.md"))
+
+    def test_114_backup_rejects_nested_destination_and_linked_source(self):
+        self.b.DEST = self.b.VAULT / "backups"
+        with self.assertRaisesRegex(OSError, "outside"):
+            self.b.backup()
+        self.b.DEST = self.root / "backups"
+        import subprocess
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "public.md").write_text("synthetic fixture", encoding="utf-8")
+        link = self.b.VAULT / "linked"
+        if os.name == "nt":
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True)
+            self.assertEqual(result.returncode, 0)
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(OSError, "linked"):
+            self.b.backup()
+
+    def test_114_zip_manifest_cannot_read_outside_archive(self):
+        import hashlib
+        import zipfile
+        outside = self.root / "sentinel.md"
+        outside.write_bytes(b"synthetic public fixture")
+        archive = self.root / "evil.zip"
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr(self.b.MANIFEST_NAME, json.dumps({
+                "schema": self.b.BACKUP_SCHEMA, "vault_id": self.b.vault_id(self.b.VAULT),
+                "files": {outside.as_posix(): {"sha256": hashlib.sha256(outside.read_bytes()).hexdigest()}},
+            }))
+        self.assertFalse(self.b.verify(archive))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
