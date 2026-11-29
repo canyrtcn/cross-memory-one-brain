@@ -6,11 +6,11 @@
     ".github/PULL_REQUEST_TEMPLATE.md": "989af985a0a4bfda1101ddc769e648b29d72fd0f52a77711485b29d79f97a79f",
     ".github/workflows/ci.yml": "ec183038ff8a23a1c40134547b24b1732a1ba1fdbc5a0c79ad38de46a6c000c6",
     ".gitignore": "d055cec139d8f361645568a18c975f424fadc406b0be98e0aea079dec83ec70c",
-    "CHANGELOG.md": "554ebab59828c087aad770d9153aeee89120122ebed0e1bcab263f20cc15abc2",
+    "CHANGELOG.md": "63213bad94d22dfcf0e05946a3f492b254d083fb41efbe6e245c34e4d4c62763",
     "CONTRIBUTING.md": "8a446a3d2c332a616b9d4b898946b2aa65c2699bdaa414f59989c9873ded68b3",
     "LICENSE": "94b7323d498415382c2bb5c36f6a0d0d530d0ab3f4a096b2260d5dce5aeb1b50",
     "PORTABILITY.md": "f08bc75ccbdb5b72337c21f2bdee4a3a97a4e1b1f0e1eba3ae7c60f76c755b42",
-    "README.md": "a52310eef7901cb079bcd0328c033e32904bccea023012ef32bc91379e44e98d",
+    "README.md": "5386a5c5494782ff228794ab06d0becdc35b329db2aded92fffc27a80a14059e",
     "RELEASING.md": "9f7e621c92d490e5f983588156ef056a27f3b40827d2c07610b9f968ed9ad82e",
     "UPGRADING.md": "b46e5531f0107f8aec3216ec80724012892f4a88507f0382d0f10a1de9c98b07",
     "docs/badges/license.svg": "c01dd41e30fe4f46c1eafb455d643100895f9deb96c9a474c3adde500f377242",
@@ -34,13 +34,14 @@
     "payload/vault_skeleton/README.md": "76e8c8b0389b14a3ccdd18d2226e9066e469347dcbb2af4a10211f5258854e3d",
     "privacy_check.py": "d90200ced23089c77bd565f01af02b03636e656b88de07bc517eb8987779b124",
     "pyproject.toml": "574b553f9f24bf1e6395110a5d62f5df9e46520af929cfae1e00f01022ea08d3",
-    "release-files.txt": "ffd14546f9c843b787fd50bdacfe063745cc91d3d15ffb3136272950a896d993",
+    "release-files.txt": "3ce8d5049bb0f804013377387d247b84d5042f9c815f48abd5ae0a273454ec80",
     "release_manifest.py": "1950bfb7283e9fa401fe0e1b14e22889bdfbab768ea1b008af36a337ad306fbd",
     "setup.py": "a97444dee08fd0098ee35f23d701c45116fb0ca936890812d859a5651935cd70",
-    "test_portability.py": "078f84dcdd23f864f4c665b57edc2f5b00ce7cb9e2d5d4dfc1c1318ebc428a14",
-    "test_release_safety.py": "ad5eb76f0ae0747f9e7b4e2d32b0b39706b2025e499cca2f52844cb644009346",
+    "test_portability.py": "0c65748bc1f7ebcb9c6e49f5469f582b50629d2fa6e22cc70a53eee85874a7e4",
+    "test_release_safety.py": "e130e2fcae1784c0cae44645e082ebe562d411a20f2055bf452d4ed0c2ef1ab3",
     "tests_p1_release.py": "145d7c220a4003ec85829cdde98a359edab888b82f74b91035b5e095da83502d",
+    "try_setup.py": "2681236bbc6048f29adb07d22cab0309f95b1695985c5f021a932633e0418678",
     "uv.lock": "d6d16b7d86724b89c88e0cfacc5e401aefac093b117d14c64f6dbc99cff6a2ba",
-    "verify.py": "1a0f5de00a4f01d39a4090e1dfbf24277b0266d5f12e4647b6d3c37b93f8b183"
+    "verify.py": "87266a1f5c8acf9609d48ffc0a2cf261669db1b3c1df846d63c7a5b356baea74"
   }
 }

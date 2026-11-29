@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added a desktop demo that runs quick start and a two-process MCP note handoff in a fresh temporary workspace.
 - Added a quick-start prototype that verifies setup before displaying MCP client settings, with an explicit Hermes profile option.
 - Added CM1B artwork, compatibility badges, and a platform and client setup guide to the README.
 - Added shell-independent setup and MCP configuration output, a standalone stdio verification mode, and Windows, Linux and macOS CI jobs.

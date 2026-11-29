@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 import zipfile
@@ -125,7 +126,7 @@ class VaultScope(unittest.TestCase):
 class HermesTransaction(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="release-hermes-")
-        self.addCleanup(tmp.cleanup)
+        self.addCleanup(self.clean_workspace, tmp)
         self.root = Path(tmp.name).resolve()
         self.home = self.root / "profile"
         self.home.mkdir()
@@ -139,6 +140,18 @@ class HermesTransaction(unittest.TestCase):
         runtime = patch.object(setup, "mcp_runtime", return_value=(True, "test runtime"))
         runtime.start()
         self.addCleanup(runtime.stop)
+
+    @staticmethod
+    def clean_workspace(tmp):
+        for attempt in range(5):
+            try:
+                tmp.cleanup()
+                return
+            except OSError as exc:
+                # Windows can briefly report a non-empty directory after a file is removed.
+                if getattr(exc, "winerror", None) != 145 or attempt == 4:
+                    raise
+                time.sleep(0.05)
 
     def run_setup(self, *args):
         cmd = ["setup.py", "--vault", str(self.vault), "--hermes-home", str(self.home), *args]

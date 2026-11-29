@@ -25,7 +25,17 @@ Each client launches CM1B as a local subprocess with the same vault path. The se
 
 Clone the repository with an account that has access. Install uv and a 64-bit build of Python 3.10 or later. Run the commands from the source directory containing `setup.py` and `uv.lock`. They work in PowerShell, Bash, and zsh. Keep the source in a stable location, with the vault, client profiles, and backups in separate directories. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Download Obsidian](https://obsidian.md/download)
 
-Both routes use `../CM1B Example Vault` as a new vault beside the source directory. Supply your vault's path to reuse it. After setup, use **Open folder as vault** in Obsidian and follow [Connect a client](#connect-a-client) for your client.
+Both command-line routes use `../CM1B Example Vault` as a new vault beside the source directory. Supply your vault's path to reuse it. After setup, use **Open folder as vault** in Obsidian and follow [Connect a client](#connect-a-client) for your client.
+
+### Desktop setup demo
+
+With a Tk-enabled Python installation, open the Turkish-language setup demo from the source directory.
+
+```text
+uv run --locked python -B try_setup.py
+```
+
+Each launch creates a fresh folder under the system's temporary directory. Use **Önizle** to see the plan and **Kur ve doğrula** to apply it. Select **Örnek Hermes profili ekle** before previewing to try installing into the example profile. After setup, **Kaydet ve geri oku** saves your sample note through MCP and reads it from a second process. The window shows the example paths and keeps the files available for inspection.
 
 ### Automatic setup (prototype)
 

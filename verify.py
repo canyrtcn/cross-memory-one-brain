@@ -26,6 +26,13 @@ def check(condition: bool, label: str, detail: str = "") -> None:
     print(f"  {'PASS' if condition else 'FAIL'} {label}{(' — ' + detail) if detail and not condition else ''}")
 
 
+async def call_tool(client: ClientSession, name: str, arguments: dict) -> dict:
+    result = await client.call_tool(name, arguments)
+    if result.isError:
+        raise RuntimeError(f"MCP tool error: {name}")
+    return json.loads(result.content[0].text)
+
+
 def soul_matches(payload: Path, home: Path, *, include_legacy: bool = False) -> bool:
     soul = home / "SOUL.md"
     if not soul.is_file():
@@ -51,30 +58,24 @@ async def smoke(exe: str, server: Path, root: Path, env: dict[str, str]) -> None
     note = {"title": "Temporary test note", "content": f"- {content}",
             "aliases": [alias], "path": path}
 
-    async def call(client: ClientSession, name: str, arguments: dict) -> dict:
-        result = await client.call_tool(name, arguments)
-        if result.isError:
-            raise RuntimeError(f"MCP tool error: {name}")
-        return json.loads(result.content[0].text)
-
     with anyio.fail_after(45):
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
             await client.initialize()
             tools = {tool.name for tool in (await client.list_tools()).tools}
             check({"obsidian_save_note", "obsidian_search", "obsidian_read_note"} <= tools,
                   f"MCP stdio tools ({len(tools)})")
-            saved = await call(client, "obsidian_save_note", note)
+            saved = await call_tool(client, "obsidian_save_note", note)
             check(saved.get("saved") == path, "save_note wrote to the test vault")
 
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
             await client.initialize()
-            search = await call(client, "obsidian_search", {"query": alias, "limit": 5})
+            search = await call_tool(client, "obsidian_search", {"query": alias, "limit": 5})
             check(any(hit["path"] == path for hit in search["results"]), "A second MCP process found the note by alias")
-            read = await call(client, "obsidian_read_note", {"path": path})
+            read = await call_tool(client, "obsidian_read_note", {"path": path})
             check(content in read.get("content", "") and bool(read.get("rev")),
                   "A second MCP process read the note and revision")
             duplicate_path = "Inbox/duplicate.md"
-            duplicate = await call(client, "obsidian_save_note", {**note, "path": duplicate_path})
+            duplicate = await call_tool(client, "obsidian_save_note", {**note, "path": duplicate_path})
             check(duplicate.get("blocked") is True and not (vault / duplicate_path).exists(),
                   "Duplicate detection blocked a second note")
 

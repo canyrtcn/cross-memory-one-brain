@@ -36,5 +36,6 @@ setup.py
 test_portability.py
 test_release_safety.py
 tests_p1_release.py
+try_setup.py
 uv.lock
 verify.py

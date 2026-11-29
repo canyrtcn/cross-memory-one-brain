@@ -8,10 +8,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 import setup
 from payload.scripts.osb_platform import file_lock
+from try_setup import DemoWorkspace
 
 ROOT = Path(__file__).resolve().parent
 
@@ -122,6 +124,36 @@ class PlatformIntegration(unittest.TestCase):
         self.assertIn(b"# Keep this comment\r\n", config.read_bytes())
         self.assertEqual([path.read_bytes() for path in self.profile.glob("config.yaml.*.bak")], [original])
         self.assertFalse(Path(self.env["HERMES_HOME"]).exists())
+
+    def test_desktop_demo_uses_generated_settings_for_a_note_handoff(self):
+        untouched_note = self.root / "unrelated note.md"
+        untouched_note.write_text("Keep this note.", encoding="utf-8")
+        env = {"HERMES_HOME": str(self.profile), "OBSIDIAN_VAULT_PATH": str(self.root),
+               "OBSIDIAN_LOG_DIR": str(self.root / "unrelated logs")}
+        with patch.dict(os.environ, env):
+            for with_hermes in (False, True):
+                with self.subTest(with_hermes=with_hermes):
+                    sample = self.root / f"Demo {with_hermes}"
+                    sample.mkdir()
+                    demo = DemoWorkspace(sample)
+                    before = demo.config.read_bytes()
+                    self.assertIn("Preview complete", demo.setup(with_hermes))
+                    self.assertFalse(demo.vault.exists())
+                    self.assertEqual(demo.config.read_bytes(), before)
+                    self.assertIn("Installation verified.", demo.setup(with_hermes, apply=True))
+                    content = "Örnek not, İstanbul'da okunacak bir kitap listesi içeriyor."
+                    path, readback = demo.try_note(with_hermes, content)
+                    self.assertIn(content, readback)
+                    self.assertIn(content, (demo.vault / path).read_text(encoding="utf-8"))
+                    with self.assertRaisesRegex(RuntimeError, "Bu metne benzer bir not var"):
+                        demo.try_note(with_hermes, content)
+                    self.assertEqual(list((demo.vault / "Inbox").iterdir()), [demo.vault / path])
+                    if not with_hermes:
+                        self.assertEqual(demo.config.read_bytes(), before)
+                    self.assertFalse((sample / "default-hermes").exists())
+        self.assertEqual(untouched_note.read_text(encoding="utf-8"), "Keep this note.")
+        self.assertFalse(any(self.profile.iterdir()))
+        self.assertFalse((self.root / "unrelated logs").exists())
 
     def test_lock_contends_between_real_processes_and_releases(self):
         path = self.root / "lock with spaces"
