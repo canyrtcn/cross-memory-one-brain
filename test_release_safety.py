@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -218,6 +219,24 @@ class HermesTransaction(unittest.TestCase):
         self.assertEqual(before, self.tree())
         self.assertIn("were rolled back", self.log.getvalue())
         self.assertNotIn("Installation verified", self.cli_output.getvalue())
+        self.assertNotIn("MCP client settings", self.cli_output.getvalue())
+
+    def test_failed_quick_start_reports_directories_used_during_install(self):
+        note = self.vault / "Inbox" / "new-note.md"
+        content = b"A note from another process.\n"
+
+        def failed_verification(command):
+            note.write_bytes(content)
+            return subprocess.CompletedProcess(command, 1, "", "Simulated verification failure")
+
+        cmd = ["setup.py", "--vault", str(self.vault), "--quick-start", "--apply"]
+        with patch("sys.argv", cmd), patch.object(setup, "command_output", side_effect=failed_verification), \
+                redirect_stdout(self.cli_output), redirect_stderr(self.log):
+            self.assertEqual(setup.main(), 1)
+        self.assertEqual(note.read_bytes(), content)
+        self.assertEqual(list(self.vault.iterdir()), [note.parent])
+        self.assertIn("Review these items to finish rollback", self.log.getvalue())
+        self.assertIn(str(note.parent), self.log.getvalue())
         self.assertNotIn("MCP client settings", self.cli_output.getvalue())
 
     def test_preview_is_read_only(self):

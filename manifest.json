@@ -36,9 +36,9 @@
     "pyproject.toml": "574b553f9f24bf1e6395110a5d62f5df9e46520af929cfae1e00f01022ea08d3",
     "release-files.txt": "ffd14546f9c843b787fd50bdacfe063745cc91d3d15ffb3136272950a896d993",
     "release_manifest.py": "1950bfb7283e9fa401fe0e1b14e22889bdfbab768ea1b008af36a337ad306fbd",
-    "setup.py": "f5d17c85b80b6f79455b206172aaecdb83d76885b03f6f8a36e670939ffb4804",
+    "setup.py": "a97444dee08fd0098ee35f23d701c45116fb0ca936890812d859a5651935cd70",
     "test_portability.py": "078f84dcdd23f864f4c665b57edc2f5b00ce7cb9e2d5d4dfc1c1318ebc428a14",
-    "test_release_safety.py": "1b5805febd78fb919a5844ee4f260caf1ae6477e542a39608081539710515856",
+    "test_release_safety.py": "ad5eb76f0ae0747f9e7b4e2d32b0b39706b2025e499cca2f52844cb644009346",
     "tests_p1_release.py": "145d7c220a4003ec85829cdde98a359edab888b82f74b91035b5e095da83502d",
     "uv.lock": "d6d16b7d86724b89c88e0cfacc5e401aefac093b117d14c64f6dbc99cff6a2ba",
     "verify.py": "1a0f5de00a4f01d39a4090e1dfbf24277b0266d5f12e4647b6d3c37b93f8b183"

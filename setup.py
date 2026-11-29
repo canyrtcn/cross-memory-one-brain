@@ -440,8 +440,10 @@ def apply_install(home: Path | None, folders: list[Path], changes: list[FileChan
         for directory in reversed(created_dirs):
             try:
                 directory.rmdir()
-            except OSError:
+            except FileNotFoundError:
                 pass
+            except OSError:
+                remaining.append(str(directory))
         if remaining:
             raise RuntimeError(f"{error}. Review these items to finish rollback: " + ", ".join(remaining)) from error
         raise RuntimeError(f"{error}. Installation changes were rolled back.") from error
