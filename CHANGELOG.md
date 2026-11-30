@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Restricted local backup directories and ZIPs to their owner on Linux and macOS. Drive uploads are checked before sending data, and failed new uploads are permanently deleted when Drive confirms the request.
 - Added opt-in direct loading of the core CM1B tools in Hermes builds with Tool Search `keep` support, plus a profile-wide mode for older builds.
 - Added a brain-shaped Obsidian graph with fictional notes to the README.
 - Organized user guides, tests and release tools into dedicated folders and removed unused branding files.

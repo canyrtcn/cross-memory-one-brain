@@ -13,8 +13,16 @@ else:
 
 KEEP = 8
 BACKUP_MARKER = "obsidianSecondBrainBackup"
+FOLDER_MIME = "application/vnd.google-apps.folder"
+ZIP_MIME = "application/zip"
 
-errors: list[str] = []
+
+class VerificationError(RuntimeError):
+    pass
+
+
+class CleanupError(RuntimeError):
+    pass
 
 
 def log(msg: str) -> None:
@@ -23,7 +31,6 @@ def log(msg: str) -> None:
         from logging.handlers import RotatingFileHandler
         import logging
         import time
-        log_path.parent.mkdir(parents=True, exist_ok=True)
         for n in range(1, 4):
             old = Path(str(log_path) + f".{n}")
             if old.exists() and time.time() - old.stat().st_mtime > 30 * 86400:
@@ -39,26 +46,29 @@ def log(msg: str) -> None:
 
 
 def check_private(svc, file_id: str, label: str) -> None:
+    options = {"fileId": file_id, "fields": "nextPageToken,permissions(role,type)", "pageSize": 100}
+    seen_tokens = set()
+    owners = 0
     try:
-        found = False
-        token = None
         while True:
-            opts = {"fileId": file_id, "fields": "nextPageToken,permissions(role)", "pageSize": 100}
-            if token:
-                opts["pageToken"] = token
-            response = svc.permissions().list(**opts).execute()
-            permissions = response.get("permissions", [])
-            if any(permission.get("role") != "owner" for permission in permissions):
-                errors.append(f"{label}: Use a destination accessible only to its owner")
-                return
-            found = found or bool(permissions)
+            response = svc.permissions().list(**options).execute()
+            for permission in response.get("permissions", []):
+                if permission.get("role") != "owner" or permission.get("type") != "user":
+                    raise VerificationError(f"{label}: Use a destination accessible only to its owner")
+                owners += 1
             token = response.get("nextPageToken")
             if not token:
                 break
-        if not found:
-            errors.append(f"{label}: Could not verify access permissions")
+            if token in seen_tokens:
+                raise VerificationError(f"{label}: The permissions list is incomplete")
+            seen_tokens.add(token)
+            options["pageToken"] = token
+    except VerificationError:
+        raise
     except Exception as exc:
-        errors.append(f"{label}: Could not verify access permissions ({type(exc).__name__})")
+        raise VerificationError(f"{label}: Could not verify access permissions ({type(exc).__name__})") from exc
+    if owners != 1:
+        raise VerificationError(f"{label}: Could not verify access permissions for a single owner")
 
 
 def latest_zip() -> Path:
@@ -95,12 +105,45 @@ def backup_query(folder_id: str, identity: str) -> str:
             f"appProperties has {{ key='{BACKUP_MARKER}' and value='{identity}' }}")
 
 
-def upload(svc, folder_id: str, identity: str, p: Path) -> dict:
-    from googleapiclient.http import MediaFileUpload
-    media = MediaFileUpload(str(p), mimetype="application/zip", resumable=True)
-    meta = {"name": p.name, "parents": [folder_id], "appProperties": {BACKUP_MARKER: identity}}
-    return svc.files().create(body=meta, media_body=media,
-                              fields="id,name,size,md5Checksum,createdTime").execute()
+def verify_remote(svc, file_id: str, folder_id: str, size: int, checksum: str) -> None:
+    meta = svc.files().get(fileId=file_id, fields="id,size,md5Checksum,trashed,ownedByMe,parents").execute()
+    if (meta.get("id") != file_id or meta.get("ownedByMe") is not True or meta.get("trashed") is not False
+            or meta.get("parents") != [folder_id]):
+        raise VerificationError("File: Could not verify ownership and location")
+    if str(meta.get("size")) != str(size) or meta.get("md5Checksum") != checksum:
+        raise VerificationError("File: Drive size or checksum differs from the local archive")
+    check_private(svc, file_id, "File")
+
+
+def upload(svc, folder_id: str, identity: str, p: Path, size: int, checksum: str) -> str:
+    from googleapiclient.http import MediaIoBaseUpload
+
+    files = svc.files()
+    # Create an empty file so we know its ID and access rights before sending any data.
+    staged = files.create(body={"name": f"{p.name}.pending", "mimeType": ZIP_MIME, "parents": [folder_id]},
+                          fields="id,ownedByMe,capabilities(canDelete)").execute()
+    file_id = staged["id"]
+    try:
+        if staged.get("ownedByMe") is not True or (staged.get("capabilities") or {}).get("canDelete") is not True:
+            raise VerificationError("File: The current user must own the file and be able to delete it")
+        check_private(svc, file_id, "Empty file")
+        with p.open("rb") as stream:
+            media = MediaIoBaseUpload(stream, mimetype=ZIP_MIME, resumable=True)
+            files.update(fileId=file_id, media_body=media, fields="id").execute()
+        verify_remote(svc, file_id, folder_id, size, checksum)
+        # Only verified files participate in duplicate detection and retention.
+        files.update(fileId=file_id, body={"name": p.name, "appProperties": {BACKUP_MARKER: identity}},
+                     fields="id").execute()
+    except (Exception, KeyboardInterrupt) as exc:
+        try:
+            # Shared files can remain accessible in the trash.
+            files.delete(fileId=file_id).execute(num_retries=3)
+        except (Exception, KeyboardInterrupt) as cleanup:
+            raise CleanupError(f"Could not confirm permanent deletion of Drive file {file_id} "
+                               f"({type(cleanup).__name__}). Check this file in Drive.") from exc
+        reason = str(exc) if isinstance(exc, VerificationError) else type(exc).__name__
+        raise VerificationError(f"{reason}. Unverified Drive file {file_id} was permanently deleted") from exc
+    return file_id
 
 
 def rotate(svc, folder_id: str, identity: str, keep: int) -> int:
@@ -133,7 +176,6 @@ def main() -> int:
     ap.add_argument("--token-file", type=Path, help="OAuth credentials file for Drive access")
     ap.add_argument("--keep", type=int, default=KEEP)
     a = ap.parse_args()
-    errors.clear()
     if a.keep < 1:
         ap.error("--keep must be at least 1")
     if not a.dry_run and (not re.fullmatch(r"[A-Za-z0-9_-]+", a.folder_id or "") or not a.token_file):
@@ -144,63 +186,60 @@ def main() -> int:
         p = a.zip.expanduser() if a.zip else latest_zip()
         if not vault_backup.verify(p, allow_legacy=bool(a.zip and a.dry_run)):
             raise ValueError("Could not verify the local backup")
+        size = p.stat().st_size
+        if not a.dry_run:
+            vault_backup.prepare_destination()
+            local_md5 = md5(p)
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    size = p.stat().st_size
     if a.dry_run:
         print(f"[dry-run] {p.name} ({size} bytes) verified. Backups to retain: {a.keep}.")
         return 0
 
-    identity = vault_backup.vault_id(vault_backup.VAULT)
-    local_md5 = md5(p)
-    svc = drive(a.token_file.expanduser())
-    folder_id = a.folder_id
-    folder = svc.files().get(fileId=folder_id, fields="mimeType,trashed").execute()
-    if folder.get("trashed") or folder.get("mimeType") != "application/vnd.google-apps.folder":
-        raise SystemExit("ERROR: Choose a valid Drive folder")
-    check_private(svc, folder_id, "folder")
-    if errors:
-        print("ERROR: " + "; ".join(errors))
-        return 2
+    try:
+        identity = vault_backup.vault_id(vault_backup.VAULT)
+        svc = drive(a.token_file.expanduser())
+        folder = svc.files().get(fileId=a.folder_id, fields="id,mimeType,trashed,ownedByMe").execute()
+        folder_id = folder.get("id")
+        if (not isinstance(folder_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", folder_id)
+                or folder.get("trashed") is not False or folder.get("mimeType") != FOLDER_MIME
+                or folder.get("ownedByMe") is not True):
+            raise VerificationError("Choose a valid Drive folder you own")
+        check_private(svc, folder_id, "Folder")
 
-    # Reuse a previously uploaded archive with the same name.
-    name = p.name.replace("\\", "\\\\").replace("'", "\\'")
-    q = f"{backup_query(folder_id, identity)} and name = '{name}'"
-    dup = svc.files().list(q=q, fields="files(id,name,size)").execute().get("files", [])
-    if dup:
-        log(f"already uploaded: {p.name} ({dup[0]['id']})")
-        created = dup[0]
-    else:
-        created = upload(svc, folder_id, identity, p)
-        log(f"uploaded: {created['name']} ({created.get('size')} bytes, id={created['id']})")
+        name = p.name.replace("\\", "\\\\").replace("'", "\\'")
+        q = f"{backup_query(folder_id, identity)} and name = '{name}'"
+        matches = svc.files().list(q=q, fields="incompleteSearch,files(id)").execute()
+        if matches.get("incompleteSearch"):
+            raise VerificationError("The Drive backup list is incomplete")
+        existing = matches.get("files", [])
+        if existing:
+            file_id = existing[0]["id"]
+            try:
+                verify_remote(svc, file_id, folder_id, size, local_md5)
+            except VerificationError as exc:
+                raise VerificationError(f"Existing Drive file {file_id}. {exc}") from exc
+            log(f"verified existing archive: {p.name} ({file_id})")
+        else:
+            file_id = upload(svc, folder_id, identity, p, size, local_md5)
+            log(f"uploaded and verified: {p.name} ({size} bytes, id={file_id})")
 
-    # Check access permissions after upload.
-    check_private(svc, created["id"], "file")
-
-    # Verify the remote size and checksum.
-    meta = svc.files().get(fileId=created["id"], fields="id,name,size,md5Checksum,trashed").execute()
-    if meta.get("trashed"):
-        errors.append("The uploaded file is in the trash")
-    if str(meta.get("size")) != str(size):
-        errors.append(f"Size mismatch: drive={meta.get('size')} local={size}")
-    if not meta.get("md5Checksum"):
-        errors.append("Missing md5Checksum. Verification failed")
-    elif meta["md5Checksum"] != local_md5:
-        errors.append(f"MD5 mismatch: drive={meta['md5Checksum'][:8]}… local={local_md5[:8]}…")
-    log(f"verification: {'PASS' if not errors else 'FAIL ' + '; '.join(errors)}")
-
-    if errors:
-        log("rotation skipped after verification errors. Existing backups were retained")
-    else:
         moved = rotate(svc, folder_id, identity, a.keep)
         if moved:
             log(f"rotation: moved {moved} older archives to the trash (keep={a.keep})")
-
-    if errors:
-        print("ERROR: Drive backup verification failed")
-        for e in errors:
-            print(f"- {e}")
+    except CleanupError as exc:
+        log(f"CRITICAL: {exc}")
+        print(f"CRITICAL: {exc}", file=sys.stderr)
+        return 3
+    except VerificationError as exc:
+        log(f"ERROR: {exc}")
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        message = f"Drive backup failed ({type(exc).__name__})"
+        log(f"ERROR: {message}")
+        print(f"ERROR: {message}", file=sys.stderr)
         return 2
     return 0
 

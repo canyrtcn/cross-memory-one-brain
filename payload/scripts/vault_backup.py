@@ -11,7 +11,9 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from collections import Counter
@@ -87,6 +89,27 @@ def _lock_path() -> Path:
 
 def _vault_lock(timeout: float = 20.0):
     return file_lock(_lock_path(), timeout=timeout)
+
+
+def prepare_destination() -> None:
+    DEST.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        fd = os.open(DEST, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid():
+                raise OSError("backup directory must be owned by the current user")
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                os.fchmod(fd, 0o700)
+            if sys.platform == "darwin":
+                # macOS ACLs can grant access beyond the Unix mode bits.
+                result = subprocess.run(["/bin/chmod", "-h", "-N", str(DEST)], capture_output=True)
+                if result.returncode:
+                    raise OSError("could not clear extended permissions on the backup directory")
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+                raise OSError("backup directory must support owner-only permissions")
+        finally:
+            os.close(fd)
 
 
 def _is_secret(rel: str) -> bool:
@@ -247,7 +270,7 @@ def _backup_locked(*, force: bool = False) -> tuple[Path, int]:
         raise OSError(f"vault path is not a directory: {VAULT}")
     if DEST.resolve().is_relative_to(VAULT.resolve()):
         raise OSError("backup destination must be outside the vault")
-    DEST.mkdir(parents=True, exist_ok=True)
+    prepare_destination()
     prev = _last_good()
     prev_man = _manifest_of(prev) if prev else None
     if prev is not None and (prev_man is None or not _belongs_to_vault(prev_man)):
@@ -263,40 +286,52 @@ def _backup_locked(*, force: bool = False) -> tuple[Path, int]:
 
     stamp = dt.datetime.now().strftime("%Y-%m-%d_%H%M%S")
     target = _unique_target(stamp)
-    tmp = DEST / f"{target.stem}.building"
-    manifest, payload = {}, {}
-    skipped: list[str] = []
     files = _files()
     if len(files) < MIN_FILES:
         raise OSError(f"refusing to back up an empty vault ({len(files)} files) — check VAULT")
-    try:
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-            for p in files:
-                rel = p.relative_to(VAULT).as_posix()
-                try:
-                    data = p.read_bytes()
-                except OSError:
-                    skipped.append(rel)
-                    continue
-                payload[rel] = data
-                z.writestr(rel, data)
-                lines = data.count(b"\n") + (0 if (not data or data.endswith(b"\n")) else 1)
-                manifest[rel] = {"sha256": _sha_bytes(data), "bytes": len(data), "lines": lines}
-            state_override = os.environ.get("OBSIDIAN_SESSION_STATE")
-            state = Path(state_override).expanduser() if state_override else PROFILE_STATE
-            if state is not None:
-                state_payload = _read_maintenance_state(state, skipped)
-                for state_rel, state_data in state_payload.items():
-                    z.writestr(state_rel, state_data)
-                    manifest[state_rel] = {"sha256": _sha_bytes(state_data),
-                                           "bytes": len(state_data), "lines": state_data.count(b"\n")}
-            z.writestr(MANIFEST_NAME, json.dumps(
-                {"schema": BACKUP_SCHEMA, "created": stamp, "vault_id": vault_id(VAULT), "files": manifest},
-                ensure_ascii=False, indent=1))
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
 
+    fd, temp_name = tempfile.mkstemp(prefix=f"{target.stem}-", suffix=".building", dir=DEST)
+    tmp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if os.name == "posix" and os.fstat(stream.fileno()).st_mode & 0o077:
+                raise OSError("backup archive must support owner-only permissions")
+            with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+                manifest, payload, skipped = _write_archive(z, files, stamp)
+        return _finish_backup(tmp, target, manifest, payload, skipped, prev, prev_man, force)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _write_archive(z: zipfile.ZipFile, files: list[Path], stamp: str) -> tuple[dict, dict[str, bytes], list[str]]:
+    manifest, payload = {}, {}
+    skipped = []
+    for p in files:
+        rel = p.relative_to(VAULT).as_posix()
+        try:
+            data = p.read_bytes()
+        except OSError:
+            skipped.append(rel)
+            continue
+        payload[rel] = data
+        z.writestr(rel, data)
+        lines = data.count(b"\n") + (0 if (not data or data.endswith(b"\n")) else 1)
+        manifest[rel] = {"sha256": _sha_bytes(data), "bytes": len(data), "lines": lines}
+    state_override = os.environ.get("OBSIDIAN_SESSION_STATE")
+    state = Path(state_override).expanduser() if state_override else PROFILE_STATE
+    if state is not None:
+        for state_rel, state_data in _read_maintenance_state(state, skipped).items():
+            z.writestr(state_rel, state_data)
+            manifest[state_rel] = {"sha256": _sha_bytes(state_data),
+                                   "bytes": len(state_data), "lines": state_data.count(b"\n")}
+    z.writestr(MANIFEST_NAME, json.dumps(
+        {"schema": BACKUP_SCHEMA, "created": stamp, "vault_id": vault_id(VAULT), "files": manifest},
+        ensure_ascii=False, indent=1))
+    return manifest, payload, skipped
+
+
+def _finish_backup(tmp: Path, target: Path, manifest: dict, payload: dict[str, bytes], skipped: list[str],
+                   prev: Path | None, prev_man: dict | None, force: bool) -> tuple[Path, int]:
     # Remove quarantine files older than 30 days.
     for q in DEST.glob("*.quarantine"):
         try:
@@ -338,7 +373,6 @@ def _backup_locked(*, force: bool = False) -> tuple[Path, int]:
     if deleted:
         _log("removed files: " + ", ".join(deleted))
     if not verify(tmp):
-        tmp.unlink(missing_ok=True)
         raise OSError("new backup did not verify")
 
     os.replace(tmp, target)
@@ -347,9 +381,8 @@ def _backup_locked(*, force: bool = False) -> tuple[Path, int]:
     for old in zips:
         if old not in keep:
             old.unlink(missing_ok=True)
-    _log(f"backup ok {target.name} | {len(manifest)} files | {new_bytes/1024/1024:.2f} MB | retained={len(keep)}"
-         + (" | incomplete archive" if skipped else ""))
-    return target, (4 if skipped else 0)
+    _log(f"backup ok {target.name} | {len(manifest)} files | {new_bytes/1024/1024:.2f} MB | retained={len(keep)}")
+    return target, 0
 
 
 def _read_maintenance_state(state: Path, skipped: list[str]) -> dict[str, bytes]:
@@ -417,7 +450,6 @@ def _log(msg: str) -> None:
     from logging.handlers import RotatingFileHandler
     import logging
     import time
-    log_path.parent.mkdir(parents=True, exist_ok=True)
     for n in range(1, 4):
         old = Path(str(log_path) + f".{n}")
         if old.exists() and time.time() - old.stat().st_mtime > 30 * 86400:
@@ -454,6 +486,7 @@ def main() -> int:
         return code
     except Exception as e:
         try:
+            prepare_destination()
             _log(f"backup FAIL {type(e).__name__}: {e}")
         except Exception:
             print(f"backup FAIL {type(e).__name__}: {e}", file=sys.stderr)

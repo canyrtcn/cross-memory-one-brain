@@ -219,8 +219,8 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 - A connected client can read and write Markdown in the selected vault. Connect clients you trust, and keep credentials outside the vault and source tree. Keep machine-specific MCP settings out of shared commits.
 - MCP transport is local stdio. A cloud-backed client can send note content or maintenance context to its model provider. A configured external embedding endpoint can receive search queries when semantic search is active.
-- Create a local backup with `uv run --no-sync python -B payload/scripts/vault_backup.py --vault "VAULT_PATH"`. Repeat with `--verify` to check the latest archive. The default destination is a vault-specific folder under `Backups/auto/` alongside the vault. Store these unencrypted ZIPs in a private location.
-- Drive backup is optional. Install its dependencies with `uv sync --locked --extra drive`. Use `uv run --no-sync python -B payload/scripts/vault_drive_backup.py --vault "VAULT_PATH" --dry-run` to review the archive before supplying a private Drive folder and an authorized-user OAuth file.
+- Create a local backup with `uv run --no-sync python -B payload/scripts/vault_backup.py --vault "VAULT_PATH"`. Repeat with `--verify` to check the latest archive. The default destination is a vault-specific folder under `Backups/auto/` alongside the vault. On Linux and macOS, each backup run restricts this directory to its owner and creates archives with mode `0600`. On Windows, keep the unencrypted ZIPs in a folder protected by your account's filesystem permissions.
+- Drive backup is optional. Install its dependencies with `uv sync --locked --extra drive`. Use `uv run --no-sync python -B payload/scripts/vault_drive_backup.py --vault "VAULT_PATH" --dry-run` to review the archive before supplying a private Drive folder and an authorized-user OAuth file. The script checks access before and after sending the ZIP. A failed new upload is permanently deleted. Exit code `3` reports the Drive file ID when deletion could not be confirmed.
 
 ## Further reading
 

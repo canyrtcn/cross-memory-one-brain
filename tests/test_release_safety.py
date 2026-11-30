@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -102,6 +103,45 @@ class VaultScope(unittest.TestCase):
         with zipfile.ZipFile(path) as archive:
             self.assertFalse(any(name.startswith("_system/") for name in archive.namelist()))
 
+    @unittest.skipUnless(os.name == "posix", "POSIX access modes")
+    def test_backup_is_private_before_writing_and_after_rename(self):
+        backup.configure(self.a)
+        backup.DEST.mkdir(parents=True, mode=0o755)
+        backup.DEST.chmod(0o755)
+        write_archive = backup._write_archive
+
+        def check_permissions(archive, *args):
+            self.assertEqual(stat.S_IMODE(backup.DEST.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.fstat(archive.fp.fileno()).st_mode), 0o600)
+            return write_archive(archive, *args)
+
+        umask = os.umask(0)
+        try:
+            with patch.object(backup, "_write_archive", side_effect=check_permissions):
+                complete, code = backup.backup()
+                self.assertEqual(code, 0)
+                (self.a / "note.md").write_text("shorter", encoding="utf-8")
+                suspect, code = backup.backup()
+                self.assertEqual(code, 3)
+                with patch.object(backup, "verify", side_effect=OSError("fixture verification failure")):
+                    with self.assertRaisesRegex(OSError, "fixture verification failure"):
+                        backup.backup(force=True)
+        finally:
+            os.umask(umask)
+        self.assertEqual(stat.S_IMODE(complete.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(suspect.stat().st_mode), 0o600)
+        self.assertFalse(list(backup.DEST.glob("*.building")))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS extended ACLs")
+    def test_backup_removes_destination_acl(self):
+        backup.configure(self.a)
+        backup.DEST.mkdir(parents=True, mode=0o700)
+        subprocess.run(["/bin/chmod", "+a", "everyone allow list,search,file_inherit,directory_inherit",
+                        str(backup.DEST)], check=True, capture_output=True)
+        self.assertEqual(backup.backup()[1], 0)
+        listing = subprocess.check_output(["/bin/ls", "-led", str(backup.DEST)])
+        self.assertNotIn(b"everyone allow", listing)
+
     def test_drive_rotation_checks_membership_across_pages(self):
         svc = Mock()
         api = svc.files.return_value
@@ -121,6 +161,123 @@ class VaultScope(unittest.TestCase):
         self.assertEqual(api.list.call_args.kwargs["pageToken"], "second")
         self.assertIn(identity, api.list.call_args.kwargs["q"])
         api.update.assert_called_once_with(fileId="old", body={"trashed": True})
+
+
+class DriveVerification(unittest.TestCase):
+    owner_only = {"permissions": [{"type": "user", "role": "owner"}]}
+    shared = {"permissions": [{"type": "anyone", "role": "reader"}]}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="release-drive-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.vault = root / "vault"
+        self.vault.mkdir()
+        (self.vault / "note.md").write_text("Synthetic note", encoding="utf-8")
+        env = patch.dict(os.environ, {"LOCALAPPDATA": str(root / "local"), "HOME": str(root),
+                                      "USERPROFILE": str(root), "OBSIDIAN_SESSION_STATE": "",
+                                      "OBSIDIAN_BACKUP_DIR": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        backup.configure(self.vault)
+        with redirect_stdout(io.StringIO()):
+            path, code = backup.backup()
+        self.assertEqual(code, 0)
+        self.path = path
+
+        self.svc = Mock()
+        self.files = self.svc.files.return_value
+        self.files.create.return_value.execute.return_value = {
+            "id": "new-file", "ownedByMe": True, "capabilities": {"canDelete": True},
+        }
+        self.files.list.return_value.execute.return_value = {"files": []}
+        self.folder = {"id": "folder", "mimeType": drive.FOLDER_MIME, "ownedByMe": True, "trashed": False}
+        self.metadata = {"id": "new-file", "size": str(path.stat().st_size), "md5Checksum": drive.md5(path),
+                         "trashed": False, "parents": ["folder"], "ownedByMe": True}
+        self.permissions = self.svc.permissions.return_value.list.return_value.execute
+        self.permissions.return_value = self.owner_only
+        self.output = io.StringIO()
+        self.rotate = Mock(return_value=0)
+
+    def run_drive(self):
+        self.files.get.return_value.execute.side_effect = [self.folder, self.metadata]
+        argv = ["vault_drive_backup.py", "--vault", str(self.vault),
+                "--folder-id", "folder", "--token-file", "fixture-token.json"]
+        with patch("sys.argv", argv), patch.object(drive, "drive", return_value=self.svc), \
+                patch.object(drive, "rotate", self.rotate), redirect_stdout(io.StringIO()), redirect_stderr(self.output):
+            return drive.main()
+
+    def test_upload_is_marked_for_retention_after_verification(self):
+        order = Mock()
+        order.attach_mock(self.permissions, "permissions")
+        order.attach_mock(self.files.update, "update")
+        order.attach_mock(self.rotate, "rotate")
+        self.assertEqual(self.run_drive(), 0)
+        self.assertNotIn("media_body", self.files.create.call_args.kwargs)
+        self.assertEqual(self.files.create.call_args.kwargs["body"]["name"], self.path.name + ".pending")
+        self.assertEqual([call[0] for call in order.mock_calls],
+                         ["permissions", "permissions", "update", "update().execute",
+                          "permissions", "update", "update().execute", "rotate"])
+        self.assertIn("media_body", self.files.update.call_args_list[0].kwargs)
+        self.assertEqual(self.files.update.call_args.kwargs["body"],
+                         {"name": self.path.name, "appProperties": {drive.BACKUP_MARKER: backup.vault_id(self.vault)}})
+        self.files.delete.assert_not_called()
+
+    def test_shared_folder_prevents_creation(self):
+        self.permissions.return_value = self.shared
+        self.assertEqual(self.run_drive(), 2)
+        self.files.create.assert_not_called()
+        self.files.update.assert_not_called()
+        self.files.delete.assert_not_called()
+        self.rotate.assert_not_called()
+
+    def test_preupload_permission_failure_prevents_sending_bytes(self):
+        self.permissions.side_effect = [self.owner_only, self.shared]
+        self.assertEqual(self.run_drive(), 2)
+        self.files.update.assert_not_called()
+        self.files.delete.assert_called_once_with(fileId="new-file")
+        self.rotate.assert_not_called()
+
+    def test_shared_permission_on_later_page_permanently_deletes_new_upload(self):
+        self.permissions.side_effect = [self.owner_only, self.owner_only,
+                                        {**self.owner_only, "nextPageToken": "second"}, self.shared]
+        self.assertEqual(self.run_drive(), 2)
+        self.files.update.assert_called_once()
+        self.files.delete.assert_called_once_with(fileId="new-file")
+        self.files.delete.return_value.execute.assert_called_once_with(num_retries=3)
+        self.assertIn("was permanently deleted", self.output.getvalue())
+        self.rotate.assert_not_called()
+
+    def test_metadata_mismatch_permanently_deletes_new_upload(self):
+        self.metadata["md5Checksum"] = "different"
+        self.assertEqual(self.run_drive(), 2)
+        self.files.delete.assert_called_once_with(fileId="new-file")
+        self.rotate.assert_not_called()
+
+    def test_interrupted_media_response_permanently_deletes_new_upload(self):
+        self.files.update.return_value.execute.side_effect = TimeoutError("fixture interrupted response")
+        self.assertEqual(self.run_drive(), 2)
+        self.files.delete.assert_called_once_with(fileId="new-file")
+        self.rotate.assert_not_called()
+
+    def test_unconfirmed_cleanup_reports_archive_id_without_rotating(self):
+        self.permissions.side_effect = [self.owner_only, self.owner_only, OSError("fixture permission failure")]
+        self.files.delete.return_value.execute.side_effect = OSError("fixture cleanup failure")
+        self.assertEqual(self.run_drive(), 3)
+        self.files.delete.return_value.execute.assert_called_once_with(num_retries=3)
+        self.assertIn("CRITICAL: Could not confirm permanent deletion of Drive file new-file", self.output.getvalue())
+        self.rotate.assert_not_called()
+
+    def test_reused_archive_with_unverified_access_is_preserved_without_rotation(self):
+        self.files.list.return_value.execute.return_value = {"files": [{"id": "existing-file"}]}
+        self.metadata["id"] = "existing-file"
+        self.permissions.side_effect = [self.owner_only, self.shared]
+        self.assertEqual(self.run_drive(), 2)
+        self.assertIn("Existing Drive file existing-file", self.output.getvalue())
+        self.files.create.assert_not_called()
+        self.files.update.assert_not_called()
+        self.files.delete.assert_not_called()
+        self.rotate.assert_not_called()
 
 
 class HermesTransaction(unittest.TestCase):

@@ -18,8 +18,10 @@ Compatible cron jobs retain their names, IDs, schedules, delivery settings and e
 ## Legacy archives and state
 
 - New local backups use `Backups/auto/vault-<id>/`. Set `OBSIDIAN_BACKUP_DIR` to choose a different backup parent. Moving a vault to another location or operating system can change its identity and start a new archive series.
+- On Linux and macOS, the first backup after upgrading restricts the current vault-specific directory to its owner. Review filesystem permissions on older copies stored outside that directory.
 - Old shared local archives stay where they were created. When a legacy ZIP manifest includes the original vault path, use `vault_backup.py --vault "OLD_VAULT_PATH" --verify --zip "OLD_ARCHIVE_PATH"`. For archives whose original vault cannot be confirmed, inspect their sources separately and rehearse restoration into a temporary vault.
 - Drive retention applies to uploads associated with the current vault identity. Keep older unscoped uploads as manual archives.
+- If a Drive backup exits with code `3`, use the file ID in the error to check the unverified upload in Drive. This code means permanent deletion could not be confirmed.
 - Maintenance watermarks, queue and operation journal keep their existing profile paths. The installed backup script includes them only for its configured vault. For a standalone backup, you can explicitly supply `OBSIDIAN_SESSION_STATE` for that vault.
 
 ## Roll back
