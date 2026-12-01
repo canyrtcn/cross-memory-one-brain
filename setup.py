@@ -123,7 +123,8 @@ def command_output(cmd: list[str], home: Path | None = None, *, overrides: dict[
     if overrides:
         env.update(overrides)
     return subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=90)
+                          errors="replace", timeout=90,
+                          creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
 
 
 def resolve_python(command: str) -> str | None:

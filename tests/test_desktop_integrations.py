@@ -1,0 +1,183 @@
+"""Check client configuration edits, rollback, and an isolated MCP handoff."""
+from dataclasses import replace
+import json
+from pathlib import Path, PureWindowsPath
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import anyio
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+import yaml
+
+from desktop_clients import Client, find_clients
+from desktop_integration import Configuration, change_integration, client_status, parked_path
+from setup import payload_mapping
+from try_setup import sandbox_desktop
+from verify import call_tool
+
+
+class DesktopIntegrations(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="cm1b-desktop-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.desktop = sandbox_desktop(self.root / "sandbox")
+        self.clients = {client.kind: client for client in find_clients(self.desktop)}
+        self.vault = self.desktop.sandbox / "Project Notes"
+        self.other_vault = self.desktop.sandbox / "My vault's café"
+        self.other_vault.mkdir()
+
+    def test_windows_detection_uses_real_config_scopes(self):
+        desktop = replace(self.desktop, platform="win32", sandbox=None)
+        package = "Claude_example"
+        config = desktop.local_data / "Claude-Data" / package / "claude_desktop_config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text("{}", encoding="utf-8")
+        legacy = desktop.home / ".gemini/antigravity/mcp_config.json"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text("{}", encoding="utf-8")
+        with patch("desktop_clients.windows_apps", return_value=({"antigravity", "codex", "claude"}, [package])):
+            detected = find_clients(desktop)
+        self.assertIn(Client("claude-desktop", "Claude", "Desktop app", config, True), detected)
+        self.assertTrue(any(client.config == legacy and client.installed for client in detected))
+        self.assertEqual({path.name for path in desktop.vaults()}, {"Project Notes", "Personal Vault"})
+
+    def test_reads_current_status_and_preserves_client_settings_through_every_action(self):
+        self.clients["claude-desktop"] = Client(
+            "claude-desktop", "Claude", "Desktop app", self.desktop.roaming / "Claude/config.json", True)
+        originals = {
+            "codex": b'# Project setting\nmodel = "example"\n[mcp_servers.other]\nurl = "https://example.com"\n',
+            "hermes": b"# Profile setting\r\nmodel: example\r\nmcp_servers:\r\n  other: {enabled: false}\r\n",
+        }
+        for kind, client in self.clients.items():
+            with self.subTest(client=kind):
+                original = originals.get(kind, b'{"theme":"system","mcpServers":{"other":{"command":"example"}}}\n')
+                client.config.parent.mkdir(parents=True, exist_ok=True)
+                client.config.write_bytes(original)
+                other_entry = Configuration(client).servers["other"]
+                self.assertEqual(client_status(self.desktop, client).state, "Ready to install")
+                with patch("setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                    status = change_integration(self.desktop, client, "install", self.vault)
+                    self.assertEqual((status.state, status.vault), ("Connected", self.vault))
+                    installed = client.config.read_bytes()
+                    change_integration(self.desktop, client, "install", self.vault)
+                    self.assertEqual(client.config.read_bytes(), installed)
+                    self.assertEqual(change_integration(self.desktop, client, "disable").state, "Disabled")
+                    self.assertEqual(client_status(self.desktop, client).vault, self.vault)
+                    if kind.startswith("claude"):
+                        self.assertNotIn("cm1b", Configuration(client).servers)
+                    self.assertEqual(change_integration(self.desktop, client, "enable", self.vault).state, "Connected")
+                    switched = change_integration(self.desktop, client, "connect", self.other_vault)
+                    self.assertEqual((switched.state, switched.vault), ("Connected", self.other_vault))
+                self.assertEqual(Configuration(client).servers["other"], other_entry)
+                self.assertIn(original, [p.read_bytes() for p in client.config.parent.glob(client.config.name + ".*.bak")])
+                if kind in originals:
+                    self.assertTrue(client.config.read_bytes().startswith(original.splitlines()[0]))
+                if kind == "hermes":
+                    self.assertIn(b"# Profile setting\r\n", client.config.read_bytes())
+
+    def test_refuses_foreign_entries_and_restores_failed_claude_enable(self):
+        client = self.clients["claude-code"]
+        foreign = b'{"mcpServers":{"cm1b":{"command":"unrelated"}}}'
+        client.config.write_bytes(foreign)
+        with self.assertRaisesRegex(ValueError, "already uses"):
+            change_integration(self.desktop, client, "install", self.vault)
+        self.assertEqual(client.config.read_bytes(), foreign)
+        with self.assertRaisesRegex(ValueError, "inside the CM1B sandbox"):
+            change_integration(self.desktop, client, "install", self.root)
+        failing = subprocess.CompletedProcess([], 1, "", "Verification failed.")
+        client.config.write_bytes(b"{}")
+        with patch("setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            change_integration(self.desktop, client, "install", self.vault)
+            change_integration(self.desktop, client, "disable")
+        parked = parked_path(self.desktop, client)
+        before = (client.config.read_bytes(), parked.read_bytes())
+        with patch("setup.command_output", return_value=failing):
+            with self.assertRaisesRegex(RuntimeError, "rolled back"):
+                change_integration(self.desktop, client, "connect", self.other_vault)
+        self.assertEqual((client.config.read_bytes(), parked.read_bytes()), before)
+        self.assertEqual(list(self.other_vault.iterdir()), [])
+
+    def test_reenabling_keeps_the_original_hermes_launcher(self):
+        client = self.clients["hermes"]
+        server = payload_mapping(client.config.parent)[0][1]
+        server.parent.mkdir(parents=True)
+        server.touch()
+        entry = {"command": sys.executable, "args": [str(server)],
+                 "env": {"OBSIDIAN_VAULT_PATH": str(self.vault)}, "timeout": 120}
+        client.config.write_text(yaml.safe_dump({"mcp_servers": {"obsidian": entry}}), encoding="utf-8")
+        with patch("setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            self.assertEqual(change_integration(self.desktop, client, "disable").state, "Disabled")
+            self.assertEqual(change_integration(self.desktop, client, "enable", self.vault).state, "Connected")
+        self.assertEqual(Configuration(client).servers["obsidian"], {**entry, "enabled": True})
+
+    def test_hermes_json_style_yaml_preserves_quoted_windows_paths(self):
+        client = self.clients["hermes"]
+        drive = PureWindowsPath("C:/")
+        entry = {
+            "command": str(drive / "Program Files/Python313/python.exe"),
+            "args": ["-B", str(drive / "Projects/CM1B/payload/mcp/server.py"),
+                     "--vault", str(drive / "aa/Folder/My Vault")],
+            "enabled": False,
+        }
+        client.config.write_text(json.dumps({"mcp_servers": {"obsidian": entry}}, indent=2), encoding="utf-8")
+        updated = {**entry, "enabled": True}
+        edited = Configuration(client).edit("obsidian", updated)
+        self.assertEqual(yaml.safe_load(edited), {"mcp_servers": {"obsidian": updated}})
+
+    def test_reenabling_replaces_a_missing_launcher(self):
+        client = self.clients["codex"]
+        configuration = Configuration(client)
+        entry = {**configuration.servers["cm1b"], "command": "cm1b-missing-python"}
+        client.config.write_bytes(configuration.edit("cm1b", entry))
+        broken = client_status(self.desktop, client)
+        self.assertEqual(broken.state, "Needs repair")
+        self.assertEqual(change_integration(self.desktop, client, "disable").state, "Disabled")
+        with patch("setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            status = change_integration(self.desktop, client, "enable", broken.vault)
+        self.assertEqual((status.state, status.vault), ("Connected", broken.vault))
+        self.assertEqual(Configuration(client).servers["cm1b"]["command"], sys.executable)
+
+    def test_two_registered_clients_share_an_obsidian_note(self):
+        codex, claude = (self.clients[kind] for kind in ("codex", "claude-code"))
+        change_integration(self.desktop, codex, "connect", self.other_vault)
+        change_integration(self.desktop, claude, "install", self.other_vault)
+        env = {
+            "HOME": str(self.desktop.home),
+            "USERPROFILE": str(self.desktop.home),
+            "APPDATA": str(self.desktop.roaming),
+            "LOCALAPPDATA": str(self.desktop.local_data),
+            "HERMES_HOME": str(self.desktop.local_data / "isolated-profile"),
+            "OBSIDIAN_ENV_FILE": str(self.root / "unused.env"),
+            "OBSIDIAN_LOG_DIR": str(self.root / "observation"),
+            "OBSIDIAN_SEARCH_SEMANTIC": "0",
+            "OBSIDIAN_POST_WRITE_CMD": "",
+            "OBSIDIAN_POST_WRITE_ARGV": "",
+        }
+        params = []
+        for client in (codex, claude):
+            entry = Configuration(client).servers["cm1b"]
+            params.append(StdioServerParameters(command=entry["command"], args=entry["args"], env=env,
+                                                cwd=self.desktop.home))
+
+        async def handoff():
+            path, alias = "Inbox/reading-list.md", "İstanbul okuma listesi"
+            with anyio.fail_after(45):
+                async with stdio_client(params[0]) as (reader, writer), ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    note = {"title": "Reading list", "path": path, "aliases": [alias], "content": "- Café notes"}
+                    self.assertEqual((await call_tool(session, "obsidian_save_note", note))["saved"], path)
+                async with stdio_client(params[1]) as (reader, writer), ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    results = await call_tool(session, "obsidian_search", {"query": alias, "limit": 5})
+                    self.assertIn(path, [hit["path"] for hit in results["results"]])
+                    note = await call_tool(session, "obsidian_read_note", {"path": path})
+                    self.assertIn("Café notes", note["content"])
+            self.assertTrue((self.other_vault / path).is_file())
+            self.assertFalse((self.vault / path).exists())
+
+        anyio.run(handoff)

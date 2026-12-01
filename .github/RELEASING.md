@@ -16,6 +16,7 @@ Pass `--terms-file` for environment-specific terms. Use an external JSON object 
 
 4. For an initial repository, start from the clean export. Verify that the staged file set and bytes match the export. Scan the worktree, staged changes and any history intended for publication and check the author identity before the first commit.
 5. When publishing an approved release, tag the verified commit as `vX.Y.Z`. Include the supported environments, upgrade details and verification evidence in the release notes.
+6. For the optional Windows download, ZIP the clean export as `CM1B-Windows.zip`. Extract it to a new folder and run `CM1B.cmd --sandbox`. Attach the verified ZIP and record its SHA-256 in the release notes.
 
 ## Release notes template
 

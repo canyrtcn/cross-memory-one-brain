@@ -32,10 +32,13 @@ BLOCKED_DIRS = {".git", ".venv", ".obsidian", ".hermes", ".claude", ".gemini", "
                 "backups", "logs", "sessions", "dist", "build", "release", "releases",
                 "test-output", "test-results", "coverage", "htmlcov", "_system"}
 BLOCKED_FILE = re.compile(
-    r"(?i)^(?:\.env(?:[._-].*)?|\.mcp\.json|config\.yaml|soul\.md|jobs\.json.*|sessions\.json.*|"
-    r"obsidian_backup_config\.json|obsidian_processed_sessions\.json.*|\.obsidian-semantic-index\.json|"
+    r"(?i)^(?:\.env(?:[._-].*)?|\.envrc|\.git-credentials|\.netrc|\.mcp\.json|"
+    r"config\.yaml|soul\.md|jobs\.json.*|sessions\.json.*|"
+    r"obsidian_backup_config\.json|obsidian_processed_sessions\.json.*|obsidian_source_overrides\.json|"
+    r"\.obsidian-semantic-index\.json|"
     r"id_(?:rsa|ed25519).*|.*\.(?:log(?:\..*)?|bak|backup|tmp|py[cod]|jsonl|db(?:-.*)?|sqlite.*|"
-    r"pem|key|p12|pfx|zip|tar(?:\..*)?|whl|building|quarantine)|.*(?:token|credential|secret).*\.json)$"
+    r"pem|key|p12|pfx|p8|jks|zip|tar(?:\..*)?|whl|building|quarantine)|"
+    r".*(?:token|credential|secret|oauth|service-account).*\.json)$"
 )
 FIXTURE_PATHS = {"payload/mcp/tests_p1_fixes.py", "tests/test_vault_maintenance.py"}
 FIXTURE_DIGESTS = {

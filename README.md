@@ -15,11 +15,11 @@ CM1B is a shared **second brain** for project decisions and the plans, routines,
 
 **Fast, accurate recall is central to CM1B.** Local search caches unchanged notes between queries and prioritizes strong matches in note titles and aliases. Each result points to the source note so agents can verify what they retrieve.
 
-[Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Troubleshooting](#troubleshooting)
+[Windows download](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Troubleshooting](#troubleshooting)
 
 ## Install with an agent
 
-Open this repository in Hermes, Codex, Claude Code, Google Antigravity, or another agent with terminal access. You can also send the repository link with the request below. The agent needs access to the private repository and a terminal on the machine that runs your MCP client. [Agent installation instructions](AGENTS.md)
+Open this repository in Hermes, Codex, Claude Code, Google Antigravity, or another agent with terminal access. You can also send the repository link with the request below. The agent needs a terminal on the machine that runs your MCP client. [Agent installation instructions](AGENTS.md)
 
 ```text
 Install CM1B from this repository. Follow AGENTS.md to preview the setup,
@@ -49,21 +49,35 @@ Each dot represents a fictional note, and each line represents a link between no
 
 ## Quick start
 
-Clone the repository with an account that has access. Install uv and a 64-bit build of Python 3.10 or later. Run the commands from the source directory containing `setup.py` and `uv.lock`. They work in PowerShell, Bash, and zsh. Keep the source in a stable location, with the vault, client profiles, and backups in separate directories. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Download Obsidian](https://obsidian.md/download)
+Install uv and a 64-bit build of Python 3.10 or later. Get the Windows ZIP below or clone the repository. Run the commands from the folder containing `setup.py` and `uv.lock`. They work in PowerShell, Bash, and zsh. Keep CM1B in a stable location because client settings point to it. Store vaults, client profiles, and backups separately. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Download Obsidian](https://obsidian.md/download)
 
-Both command-line routes use `../CM1B Example Vault` as a new vault beside the source directory. Supply your vault's path to reuse it. After setup, use **Open folder as vault** in Obsidian and follow [Connect a client](#connect-a-client) for your client.
+### Desktop setup
 
-### Desktop setup demo
+On Windows, extract the ZIP to a folder you plan to keep and double-click **CM1B.cmd**. The launcher uses uv to install the locked dependencies on first run and needs a Python installation with Tk support. [Download the Windows ZIP](https://github.com/canyrtcn/cross-memory-one-brain/releases/latest/download/CM1B-Windows.zip)
 
-With a Tk-enabled Python installation, open the Turkish-language setup demo from the source directory.
+You can also open the desktop app from a source checkout with Tk-enabled Python.
 
 ```text
 uv run --locked python -B try_setup.py
 ```
 
-Each launch creates a fresh folder under the system's temporary directory. Use **Önizle** to see the plan and **Kur ve doğrula** to apply it. Select **Örnek Hermes profili ekle** before previewing to try installing into the example profile. After setup, **Kaydet ve geri oku** saves your sample note through MCP and reads it from a second process. The window shows the example paths and keeps the files available for inspection.
+1. Select a **Target vault** or use **Choose folder** to browse for an Obsidian vault.
+2. Select an app to see its connection and next step. Use **Install connection** to set it up, **Switch vault** to change an active connection, or **Disable** and **Enable** to pause and restore it.
+3. Reopen the app or reload its MCP servers.
 
-### Automatic setup (prototype)
+The window manages local MCP settings for Codex, Claude Desktop, Claude Code, Hermes, and Antigravity. It uses user settings for Codex, Claude Code and Antigravity, and the initialized profile selected by `HERMES_HOME` or the platform default for Hermes. Use the [client instructions](#connect-a-client) for project-specific settings or optional Hermes maintenance and direct tool loading.
+
+Try the same controls with disposable vaults and app settings.
+
+```text
+uv run --locked python -B try_setup.py --sandbox
+```
+
+### Command-line setup
+
+Both command-line routes use `../CM1B Example Vault` as a new vault beside the source directory. Supply your vault's path to reuse it. After setup, use **Open folder as vault** in Obsidian and follow [Connect a client](#connect-a-client) for your client.
+
+#### Automatic setup (prototype)
 
 Preview the resolved vault path and the folders the installer would create. The command first syncs the project's Python environment from `uv.lock`. [uv locking and syncing](https://docs.astral.sh/uv/concepts/projects/sync/#automatic-lock-and-sync)
 
@@ -81,7 +95,7 @@ The installer creates any missing `Inbox/`, `wiki/`, `boards/`, and `Logs/` dire
 
 Use these settings to register Codex, Antigravity, or Claude Code in the client. For an automatic install into a selected Hermes profile, see [Hermes](#hermes).
 
-### Manual setup
+#### Manual setup
 
 Install the locked dependencies and preview the vault setup.
 

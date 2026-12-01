@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.3.0
+
+- Added a desktop integration manager that finds supported apps, connects them to an Obsidian vault, and lets users switch, disable, or restore connections. It includes an isolated sandbox and a GitHub profile link.
+- Added an optional Windows download with the `CM1B.cmd` launcher and locked Python dependencies.
 - Restricted local backup directories and ZIPs to their owner on Linux and macOS. Drive uploads are checked before sending data, and failed new uploads are permanently deleted when Drive confirms the request.
 - Added opt-in direct loading of the core CM1B tools in Hermes builds with Tool Search `keep` support, plus a profile-wide mode for older builds.
 - Added a brain-shaped Obsidian graph with fictional notes to the README.

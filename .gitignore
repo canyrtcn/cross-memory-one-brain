@@ -20,6 +20,7 @@ scratch/
 .env.*
 .env-*
 .env_*
+.envrc
 .obsidian/
 .mcp.json
 .codex/config.toml
@@ -39,6 +40,7 @@ sessions.json*
 *.jsonl
 obsidian_backup_config.json
 obsidian_processed_sessions.json*
+obsidian_source_overrides.json
 .obsidian-semantic-index.json
 *.bak
 *.backup
@@ -57,13 +59,20 @@ obsidian_processed_sessions.json*
 *.key
 *.p12
 *.pfx
+*.p8
+*.jks
 id_rsa*
 id_ed25519*
 *token*.json
 *credential*.json
 *secret*.json
+*oauth*.json
+*service-account*.json
 
 /brand/
+.DS_Store
+Thumbs.db
+[Dd]esktop.ini
 ._*
 *.tmp
 *.temp

@@ -1,0 +1,328 @@
+"""Read and update each client's CM1B stdio registration."""
+from __future__ import annotations
+
+import codecs
+from contextlib import ExitStack
+from dataclasses import dataclass
+from hashlib import sha256
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
+import tomlkit
+import yaml
+
+from desktop_clients import Client, Desktop
+import setup
+
+SERVER = setup.PAYLOAD / "mcp/server.py"
+FORMATS = {"codex": "toml", "hermes": "yaml"}
+# Claude has no user-wide on/off flag for this configuration. Keep its disabled
+# server in CM1B's local state, outside the client's active server list.
+DISABLE_FLAGS = {"codex": ("enabled", False), "hermes": ("enabled", False), "antigravity": ("disabled", True)}
+
+
+@dataclass(frozen=True)
+class Status:
+    state: str
+    vault: Path | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class Connection:
+    name: str
+    entry: dict
+    vault: Path
+    script: Path
+    enabled: bool
+
+
+def json_object(fields: list[tuple[str, object]]) -> dict:
+    value = dict(fields)
+    if len(value) != len(fields):
+        raise ValueError("Duplicate keys in JSON settings.")
+    return value
+
+
+def json_bytes(data) -> bytes:
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+class Configuration:
+    def __init__(self, client: Client):
+        self.format = FORMATS.get(client.kind, "json")
+        self.namespace = "mcpServers" if self.format == "json" else "mcp_servers"
+        self.before = setup.read_existing(client.config)
+        self.text = (self.before or b"").decode("utf-8-sig")
+        try:
+            if self.format == "toml":
+                self.document = tomlkit.parse(self.text)
+            elif self.format == "yaml":
+                self.editor = YAML()
+                self.editor.preserve_quotes = True
+                # Reflowing quoted scalars can change long Windows paths.
+                self.editor.width = sys.maxsize
+                self.document = self.editor.load(self.text)
+            else:
+                self.document = json.loads(self.text or "{}", object_pairs_hook=json_object)
+            self.value = self.parse(self.text)
+        except (ValueError, tomlkit.exceptions.ParseError, YAMLError, yaml.YAMLError) as error:
+            raise ValueError(f"Check the format of {client.config.name}.") from error
+        if self.document is None:
+            self.document = {}
+        self.servers = self.value.get(self.namespace)
+        if self.servers is None:
+            self.servers = {}
+        if not isinstance(self.servers, dict):
+            raise ValueError(f"{self.namespace} must contain named server entries.")
+
+    def parse(self, text: str) -> dict:
+        if self.format == "toml":
+            value = tomlkit.parse(text).unwrap()
+        elif self.format == "yaml":
+            value = yaml.safe_load(text)
+        else:
+            value = json.loads(text or "{}", object_pairs_hook=json_object)
+        if value is None and self.format == "yaml":
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("Expected an object in the client settings.")
+        return value
+
+    def edit(self, name: str, entry: dict | None) -> bytes | None:
+        expected = dict(self.servers)
+        if entry is None:
+            expected.pop(name, None)
+        else:
+            expected[name] = entry
+        if expected == self.servers:
+            return self.before
+        if self.document.get(self.namespace) is None:
+            self.document[self.namespace] = {}
+        servers = self.document[self.namespace]
+        if entry is None:
+            del servers[name]
+        elif isinstance(servers.get(name), dict):
+            # Keep unchanged fields and their comments inside an existing entry.
+            for key, value in entry.items():
+                if self.servers[name].get(key) != value or key not in self.servers[name]:
+                    servers[name][key] = value
+        else:
+            servers[name] = entry
+
+        if self.format == "toml":
+            text = tomlkit.dumps(self.document)
+        elif self.format == "yaml":
+            stream = io.StringIO()
+            self.editor.dump(self.document, stream)
+            text = stream.getvalue()
+        else:
+            text = json_bytes(self.document).decode("utf-8")
+        if "\r\n" in self.text:
+            text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        if self.parse(text) != {**self.value, self.namespace: expected}:
+            raise ValueError("This edit would change settings outside the CM1B entry. Review the app settings.")
+        bom = codecs.BOM_UTF8 if (self.before or b"").startswith(codecs.BOM_UTF8) else b""
+        return bom + text.encode("utf-8")
+
+
+def existing_connection(client: Client, name: str, entry) -> Connection | None:
+    if not isinstance(entry, dict) or any(key in entry for key in ("url", "serverUrl", "httpUrl")):
+        return None
+    args = entry.get("args")
+    env = entry.get("env", {})
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args) or not isinstance(env, dict):
+        return None
+    index = next((i for i, arg in enumerate(args) if not arg.startswith("-")), len(args))
+    if index == len(args) or any(arg not in ("-B", "-u") for arg in args[:index]):
+        return None
+    script = Path(args[index]).expanduser()
+    parts = tuple(part.casefold() for part in script.parts)
+    from_checkout = script == SERVER or (
+        parts[-3:] == ("payload", "mcp", "server.py")
+        and (all((script.parent / file).is_file() for file in ("vault_ops.py", "write_history.py"))
+             or parts[-4:-3] == ("cross-memory-one-brain",)
+             or name == "cm1b" and not script.is_file())
+    )
+    from_profile = client.kind == "hermes" and script == setup.payload_mapping(client.config.parent)[0][1]
+    if not script.is_absolute() or not (from_checkout or from_profile):
+        return None
+    remaining = args[index + 1:]
+    if not remaining:
+        vault_path = env.get("OBSIDIAN_VAULT_PATH")
+    elif len(remaining) == 2 and remaining[0] == "--vault":
+        vault_path = remaining[1]
+    elif len(remaining) == 1 and remaining[0].startswith("--vault="):
+        vault_path = remaining[0].split("=", 1)[1]
+    else:
+        return None
+    if not isinstance(vault_path, str) or not Path(vault_path).expanduser().is_absolute():
+        return None
+    vault = Path(vault_path).expanduser().resolve()
+    key, value = DISABLE_FLAGS.get(client.kind, (None, None))
+    enabled = key is None or entry.get(key) is not value
+    return Connection(name, entry, vault, script, enabled)
+
+
+def parked_path(desktop: Desktop, client: Client) -> Path:
+    scope = sha256(os.path.normcase(str(client.config)).encode("utf-8")).hexdigest()[:16]
+    return desktop.state_dir / f"{client.kind}-{scope}.json"
+
+
+def launcher_available(desktop: Desktop, connection: Connection) -> bool:
+    command = connection.entry.get("command")
+    if not connection.script.is_file() or not isinstance(command, str) or not command:
+        return False
+    executable = Path(command)
+    if executable.is_absolute():
+        return executable.is_file()
+    search_path = desktop.env.get("PATH")
+    return bool(search_path and executable.name == command and shutil.which(command, path=search_path))
+
+
+def locate_connection(client: Client, config: Configuration, parked: bytes | None) -> tuple[str, Connection | None]:
+    primary = "obsidian" if client.kind == "hermes" else "cm1b"
+    matches = [match for key in ("cm1b", "obsidian") if key in config.servers
+               if (match := existing_connection(client, key, config.servers[key])) is not None]
+    if len(matches) > 1:
+        raise ValueError("Two CM1B entries are present. Choose the entry to keep in the app settings.")
+    if matches:
+        return matches[0].name, matches[0]
+    if parked is not None:
+        saved = json.loads(parked, object_pairs_hook=json_object)
+        if saved is not None:
+            if not isinstance(saved, dict) or saved.get("name") not in ("cm1b", "obsidian"):
+                raise ValueError("Check the saved Claude integration settings.")
+            name = saved["name"]
+            if name in config.servers:
+                raise ValueError(f"The app already uses the {name} server name.")
+            match = existing_connection(client, name, saved.get("entry"))
+            if match is None:
+                raise ValueError("Check the saved Claude integration settings.")
+            return name, Connection(name, match.entry, match.vault, match.script, False)
+    if primary not in config.servers:
+        return primary, None
+    if client.kind == "hermes" and "cm1b" not in config.servers:
+        return "cm1b", None
+    raise ValueError(f"The app already uses the {primary} server name.")
+
+
+def client_status(desktop: Desktop, client: Client) -> Status:
+    try:
+        config = Configuration(client)
+        parked = setup.read_existing(parked_path(desktop, client)) if client.kind not in DISABLE_FLAGS else None
+        _, connection = locate_connection(client, config, parked)
+        if connection:
+            if not connection.enabled:
+                return Status("Disabled", connection.vault)
+            if not connection.vault.is_dir() or not launcher_available(desktop, connection):
+                return Status("Needs repair", connection.vault)
+            return Status("Connected", connection.vault)
+        if not client.installed:
+            return Status("App not detected")
+        if client.kind == "hermes" and config.before is None:
+            return Status("Setup needed", detail="Initialize your Hermes profile first.")
+        return Status("Ready to install")
+    except (OSError, ValueError, RuntimeError) as error:
+        return Status("Check settings", detail=str(error))
+
+
+def validate_vault(desktop: Desktop, vault: Path) -> Path:
+    try:
+        resolved = vault.expanduser().resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise ValueError("Choose an existing folder for your Obsidian vault.") from error
+    if not resolved.is_dir():
+        raise ValueError("Choose an existing folder for your Obsidian vault.")
+    if desktop.sandbox is not None and not resolved.is_relative_to(desktop.sandbox):
+        raise ValueError("Choose a vault folder inside the CM1B sandbox.")
+    if resolved.is_relative_to(setup.PKG) or setup.PKG.is_relative_to(resolved):
+        raise ValueError("Choose a vault outside the CM1B source folder.")
+    return resolved
+
+
+def integration_entry(client: Client, vault: Path, connection: Connection | None) -> tuple[Path, dict]:
+    python = Path(sys.executable)
+    if python.name.casefold() == "pythonw.exe":
+        python = python.with_name("python.exe")
+    entry = dict(connection.entry) if connection else {}
+    entry.update(command=str(python), args=["-B", str(SERVER), "--vault", str(vault)])
+    if client.kind == "claude-code":
+        entry["type"] = "stdio"
+    if "OBSIDIAN_VAULT_PATH" in entry.get("env", {}):
+        entry["env"] = {**entry["env"], "OBSIDIAN_VAULT_PATH": str(vault)}
+    if client.kind in DISABLE_FLAGS:
+        flag, value = DISABLE_FLAGS[client.kind]
+        if flag in entry:
+            entry[flag] = not value
+    return python, entry
+
+
+def change_integration(desktop: Desktop, client: Client, action: str, vault: Path | None = None) -> Status:
+    if action not in ("install", "connect", "enable", "disable"):
+        raise ValueError("Choose an integration action.")
+    state = parked_path(desktop, client)
+    if desktop.sandbox is not None and any(
+        not path.resolve().is_relative_to(desktop.sandbox) for path in (client.config, state)
+    ):
+        raise ValueError("Choose a client configuration inside the CM1B sandbox.")
+    folders = []
+    if action != "disable":
+        if not client.installed or vault is None:
+            raise ValueError("Select an installed app and an Obsidian vault.")
+        vault = validate_vault(desktop, vault)
+        if client.config.is_relative_to(vault):
+            raise ValueError("Choose a vault folder outside the app settings.")
+        folders = [vault / name for name in setup.VAULT_DIRS]
+    scope = client.config.parent if client.kind == "hermes" else client.config
+    lock_paths = {os.path.normcase(str(path.resolve())) for path in (scope, vault) if path is not None}
+    lock_root = desktop.sandbox / "locks" if desktop.sandbox is not None else Path(tempfile.gettempdir())
+    with ExitStack() as locks:
+        for path in sorted(lock_paths):
+            token = sha256(path.encode("utf-8")).hexdigest()
+            locks.enter_context(setup.file_lock(lock_root / f"obsidian-setup-{token}.lock"))
+        config = Configuration(client)
+        if client.kind == "hermes" and config.before is None:
+            raise ValueError("Initialize your Hermes profile first.")
+        if any(folder.is_symlink() or folder.resolve() != folder for folder in folders):
+            raise ValueError("Choose a vault whose CM1B folders are regular directories.")
+        flag = DISABLE_FLAGS.get(client.kind)
+        parked = setup.read_existing(state) if flag is None else None
+        name, connection = locate_connection(client, config, parked)
+        changes = []
+        verifier = None
+        if action == "disable":
+            if connection is None or not connection.enabled:
+                return client_status(desktop, client)
+            if flag is None:
+                changes.append(setup.FileChange(state, parked, json_bytes({"name": name, "entry": connection.entry})))
+                entry = None
+            else:
+                entry = {**connection.entry, flag[0]: flag[1]}
+        else:
+            if action == "enable" and connection is None:
+                raise ValueError("The saved connection is missing. Refresh apps and install it again.")
+            if action in ("enable", "install") and connection and connection.vault != vault:
+                raise ValueError("The app uses another vault. Refresh apps to review the connection.")
+            python, entry = integration_entry(client, vault, connection)
+            if action == "enable" and connection and launcher_available(desktop, connection):
+                entry = dict(connection.entry)
+                if flag is not None:
+                    entry[flag[0]] = not flag[1]
+            verifier = [str(python), "-B", str(setup.PKG / "verify.py"), "--vault", str(vault), "--vault-only"]
+
+        after = config.edit(name, entry)
+        if after != config.before:
+            changes.append(setup.FileChange(client.config, config.before, after))
+        if action != "disable" and flag is None and parked not in (None, b"null\n"):
+            changes.append(setup.FileChange(state, parked, b"null\n"))
+        if changes or any(not folder.is_dir() for folder in folders):
+            setup.apply_install(None, folders, changes, None, set(), [], verifier)
+        return client_status(desktop, client)

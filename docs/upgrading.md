@@ -26,6 +26,8 @@ Compatible cron jobs retain their names, IDs, schedules, delivery settings and e
 
 ## Roll back
 
+In the desktop integration manager, use **Disable** to pause a connection. To return a connected app to its previous vault, select that folder as the target and use **Switch vault**. To restore client settings directly, compare the timestamped `.bak` copies beside the client config. Reopen the client to load the restored settings.
+
 If verification fails during installation, the installer attempts to revert changes from that run and reports conflicts. To roll back a completed upgrade, use the previous source package and its locked environment. Compare the timestamped profile backups and restore the installer-managed files and relevant configuration fields. If the upgrade added a cron job, check its ID in Hermes before removing it. Rehearse archive restoration in a temporary vault before using the archive on the original vault.
 
 To undo direct tool loading, compare the `config.yaml` backup from that run and restore the previous `tools.tool_search.keep` entries. For `--hermes-direct-tools=all`, restore the previous Tool Search mode. Start a fresh Hermes session to pick up the restored settings.
