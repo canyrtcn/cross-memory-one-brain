@@ -18,8 +18,8 @@ from ruamel.yaml.error import YAMLError
 import tomlkit
 import yaml
 
-from desktop_clients import Client, Desktop
-import setup
+from .. import setup_cli as setup
+from .clients import Client, Desktop
 
 SERVER = setup.PAYLOAD / "mcp/server.py"
 FORMATS = {"codex": "toml", "hermes": "yaml"}

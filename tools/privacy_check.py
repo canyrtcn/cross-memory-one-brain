@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import re
 
-from .release_manifest import check_manifest
+from .release_manifest import check_manifest, metadata_paths
 
 RULES = {
     "email": r"(?i)(?<![\w+.-])[\w.+%-]+@[a-z\d.-]+\.[a-z]{2,}\b",
@@ -61,7 +61,8 @@ def term_patterns(terms: dict[str, list[str]]) -> dict[str, str]:
 
 
 def scan(root: Path, terms: dict[str, list[str]]) -> dict:
-    expected = {*check_manifest(root)["files"], "manifest.json"}
+    _, manifest_name = metadata_paths(root)
+    expected = {*check_manifest(root)["files"], manifest_name}
     patterns = {name: re.compile(value) for name, value in {**RULES, **term_patterns(terms)}.items()}
     found = []
     synthetic = []

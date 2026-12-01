@@ -49,16 +49,16 @@ Each dot represents a fictional note, and each line represents a link between no
 
 ## Quick start
 
-Install uv and a 64-bit build of Python 3.10 or later. Get the Windows ZIP below or clone the repository. Run the commands from the folder containing `setup.py` and `uv.lock`. They work in PowerShell, Bash, and zsh. Keep CM1B in a stable location because client settings point to it. Store vaults, client profiles, and backups separately. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Download Obsidian](https://obsidian.md/download)
+Install uv and a 64-bit build of Python 3.10 or later. Get the Windows ZIP below or clone the repository. Run the commands from the project root, where you will find `CM1B.cmd`, `setup.py`, `verify.py`, and `uv.lock`. The commands work in PowerShell, Bash, and zsh. Keep CM1B in a stable location because client settings point to it. Store vaults, client profiles, and backups separately. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Download Obsidian](https://obsidian.md/download)
 
 ### Desktop setup
 
 On Windows, extract the ZIP to a folder you plan to keep and double-click **CM1B.cmd**. The launcher uses uv to install the locked dependencies on first run and needs a Python installation with Tk support. [Download the Windows ZIP](https://github.com/canyrtcn/cross-memory-one-brain/releases/latest/download/CM1B-Windows.zip)
 
-You can also open the desktop app from a source checkout with Tk-enabled Python.
+From a source checkout, use this command with Tk-enabled Python.
 
 ```text
-uv run --locked python -B try_setup.py
+uv run --locked python -B -m cm1b_install.desktop
 ```
 
 1. Select a **Target vault** or use **Choose folder** to browse for an Obsidian vault.
@@ -67,10 +67,10 @@ uv run --locked python -B try_setup.py
 
 The window manages local MCP settings for Codex, Claude Desktop, Claude Code, Hermes, and Antigravity. It uses user settings for Codex, Claude Code and Antigravity, and the initialized profile selected by `HERMES_HOME` or the platform default for Hermes. Use the [client instructions](#connect-a-client) for project-specific settings or optional Hermes maintenance and direct tool loading.
 
-Try the same controls with disposable vaults and app settings.
+To try the app with disposable vaults and settings, run `CM1B.cmd --sandbox` from the extracted Windows ZIP or run this command from a source checkout.
 
 ```text
-uv run --locked python -B try_setup.py --sandbox
+uv run --locked python -B -m cm1b_install.desktop --sandbox
 ```
 
 ### Command-line setup
@@ -214,7 +214,7 @@ Ask one client to save a test note to `Inbox/cm1b-test.md` using its MCP tools. 
 | Claude Code | Toggle the server off in `/mcp` for the current project. | From the project, run `claude mcp remove cm1b --scope local`, or use `--scope user` for a user entry. |
 | Hermes | Set `enabled: false` under `mcp_servers.obsidian` and reload MCP or restart the profile session and gateway. Pause the CM1B jobs by ID if you enabled scheduling. | Remove the CM1B server entry and the installed block between the `OBSIDIAN-BRAIN` markers in `SOUL.md`, if present. Remove the CM1B jobs by ID if you enabled scheduling. |
 
-For a full Hermes uninstall, close the selected profile's sessions and gateway. Find the integration files under `skills/obsidian-brain/` and `scripts/` using the installer’s `payload_mapping` as a reference. Compare the profile's timestamped backups and remove only files created for this integration. Retain any backup settings needed to locate your archives. [Installer file mapping](setup.py) · [Upgrade and rollback guide](docs/upgrading.md)
+For a full Hermes uninstall, close the selected profile's sessions and gateway. Find the integration files under `skills/obsidian-brain/` and `scripts/` using the installer’s `payload_mapping` as a reference. Compare the profile's timestamped backups and remove only files created for this integration. Retain any backup settings needed to locate your archives. [Installer file mapping](cm1b_install/setup_cli.py) · [Upgrade and rollback guide](docs/upgrading.md)
 
 After disconnecting clients and stopping any scheduled jobs, close their sessions. Remove the source directory and its `.venv` when no client or job needs them. Keep the vault and backups.
 

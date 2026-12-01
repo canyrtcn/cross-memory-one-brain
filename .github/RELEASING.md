@@ -1,7 +1,7 @@
 # Preparing a release
 
 1. Choose a SemVer version. Update `pyproject.toml`, refresh the lock with `uv lock` and add the version heading to `CHANGELOG.md`. Update the display and package names after the name is selected.
-2. Maintain `release-files.txt`, regenerate the manifest and run the tests and upgrade rehearsal in a temporary vault and profile.
+2. Maintain `distribution/release-files.txt` and regenerate `distribution/manifest.json`. Run the tests and upgrade rehearsal in a temporary vault and profile.
 3. Create a clean export. Run the commands from the repository root. Record the file count, size and manifest digest.
 
 ~~~text

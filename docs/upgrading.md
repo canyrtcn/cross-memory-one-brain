@@ -3,7 +3,7 @@
 ## Upgrade the package
 
 1. Back up the vault and Hermes profile. Close client sessions and the profile's gateway. Check the incoming source manifest.
-2. Keep the previous package separately. Place the new package in a stable location and run `uv sync --locked`. If the project moved, use `setup.py --print-mcp-config` to get updated paths for non-Hermes clients.
+2. Keep the previous package separately. Place the new package in a stable location and run `uv sync --locked` from its root. The current release manifest is `distribution/manifest.json`. Packages built before the layout change have `manifest.json` at the root. If the project moved, use `setup.py --print-mcp-config` to get updated paths for non-Hermes clients.
 3. Preview and apply with the same vault and profile. Include the original installation flags, such as `--with-cron`, `--skip-soul`, or `--hermes-direct-tools`, on both invocations.
 
 ~~~text

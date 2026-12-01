@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Grouped the installer code and desktop assets under `cm1b_install/` and the release metadata under `distribution/`. Run the launchers and setup commands from the project root.
+
 ## 1.3.0
 
 - Added a desktop integration manager that finds supported apps, connects them to an Obsidian vault, and lets users switch, disable, or restore connections. It includes an isolated sandbox and a GitHub profile link.

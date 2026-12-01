@@ -13,10 +13,10 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 import yaml
 
-from desktop_clients import Client, find_clients
-from desktop_integration import Configuration, change_integration, client_status, parked_path
+from cm1b_install.desktop.app import sandbox_desktop
+from cm1b_install.desktop.clients import Client, find_clients
+from cm1b_install.desktop.connections import Configuration, change_integration, client_status, parked_path
 from setup import payload_mapping
-from try_setup import sandbox_desktop
 from verify import call_tool
 
 
@@ -40,7 +40,8 @@ class DesktopIntegrations(unittest.TestCase):
         legacy = desktop.home / ".gemini/antigravity/mcp_config.json"
         legacy.parent.mkdir(parents=True)
         legacy.write_text("{}", encoding="utf-8")
-        with patch("desktop_clients.windows_apps", return_value=({"antigravity", "codex", "claude"}, [package])):
+        with patch("cm1b_install.desktop.clients.windows_apps",
+                   return_value=({"antigravity", "codex", "claude"}, [package])):
             detected = find_clients(desktop)
         self.assertIn(Client("claude-desktop", "Claude", "Desktop app", config, True), detected)
         self.assertTrue(any(client.config == legacy and client.installed for client in detected))

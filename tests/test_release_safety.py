@@ -20,6 +20,35 @@ import yaml
 import setup
 from payload.scripts import vault_backup as backup
 from payload.scripts import vault_drive_backup as drive
+from tools.release_manifest import check_manifest, expected_manifest, export
+
+
+class ReleaseMetadataLayout(unittest.TestCase):
+    def test_verifies_and_exports_legacy_and_current_packages(self):
+        with tempfile.TemporaryDirectory(prefix="cm1b-release-layout-") as temp:
+            workspace = Path(temp).resolve()
+            for label, metadata_dir in (("legacy", Path(".")), ("current", Path("distribution"))):
+                with self.subTest(layout=label):
+                    package = workspace / label
+                    (package / metadata_dir).mkdir(parents=True)
+                    for name in ("pyproject.toml", "uv.lock"):
+                        shutil.copyfile(setup.PKG / name, package / name)
+                    file_list = metadata_dir / "release-files.txt"
+                    names = sorted((file_list.as_posix(), "pyproject.toml", "uv.lock"))
+                    (package / file_list).write_text("\n".join(names) + "\n", encoding="utf-8")
+                    manifest = expected_manifest(package)
+                    manifest_name = metadata_dir / "manifest.json"
+                    (package / manifest_name).write_text(json.dumps(manifest), encoding="utf-8")
+                    if label == "current":
+                        (package / "manifest.json").write_text("old root manifest", encoding="utf-8")
+                        (package / "release-files.txt").write_text("old root file list", encoding="utf-8")
+
+                    self.assertEqual(check_manifest(package), manifest)
+                    output = workspace / f"{label}-export"
+                    export(package, output)
+                    self.assertEqual(check_manifest(output), manifest)
+                    actual = {path.relative_to(output).as_posix() for path in output.rglob("*") if path.is_file()}
+                    self.assertEqual(actual, {*names, manifest_name.as_posix()})
 
 
 class VaultScope(unittest.TestCase):

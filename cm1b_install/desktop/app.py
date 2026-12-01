@@ -1,0 +1,67 @@
+"""Open the CM1B desktop integration manager."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+from .clients import Desktop, find_clients
+from .connections import integration_entry
+
+
+def sandbox_desktop(root: Path) -> Desktop:
+    root = root.resolve()
+    desktop = Desktop(root / "home", root / "roaming", root / "local", sys.platform, {}, root)
+    executables = desktop.home / ".local/bin"
+    executables.mkdir(parents=True)
+    suffix = ".exe" if desktop.platform == "win32" else ""
+    for name in ("claude", "codex", "hermes", "agy"):
+        (executables / (name + suffix)).touch()
+    vaults = [root / "Personal Vault", root / "Project Notes"]
+    for vault in vaults:
+        (vault / ".obsidian").mkdir(parents=True)
+    obsidian = desktop.roaming / "obsidian/obsidian.json"
+    obsidian.parent.mkdir(parents=True)
+    obsidian.write_text(json.dumps({"vaults": {str(i): {"path": str(v)} for i, v in enumerate(vaults)}}),
+                        encoding="utf-8")
+    clients = {client.kind: client for client in find_clients(desktop)}
+    codex = clients["codex"]
+    _, entry = integration_entry(codex, vaults[0], None)
+    codex.config.parent.mkdir(parents=True)
+    codex.config.write_text("[mcp_servers.cm1b]\n"
+                            f"command = {json.dumps(entry['command'], ensure_ascii=False)}\n"
+                            f"args = {json.dumps(entry['args'], ensure_ascii=False)}\n", encoding="utf-8")
+    hermes = clients["hermes"]
+    hermes.config.parent.mkdir(parents=True)
+    _, entry = integration_entry(hermes, vaults[0], None)
+    hermes.config.write_text(json.dumps({"mcp_servers": {"obsidian": {**entry, "enabled": False}}},
+                                        ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return desktop
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="python -m cm1b_install.desktop", description=__doc__)
+    parser.add_argument("--sandbox", action="store_true", help="Use disposable app settings and vault folders")
+    args = parser.parse_args()
+    try:
+        import tkinter as tk
+        from .window import IntegrationWindow
+    except ImportError:
+        print("Install Python with Tk support to open CM1B.", file=sys.stderr)
+        return 1
+    if args.sandbox:
+        with tempfile.TemporaryDirectory(prefix="cm1b-desktop-") as path:
+            root = tk.Tk()
+            root.withdraw()
+            IntegrationWindow(root, sandbox_desktop(Path(path)))
+            root.deiconify()
+            root.mainloop()
+    else:
+        root = tk.Tk()
+        root.withdraw()
+        IntegrationWindow(root, Desktop.current())
+        root.deiconify()
+        root.mainloop()
+    return 0

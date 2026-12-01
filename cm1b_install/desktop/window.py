@@ -10,8 +10,8 @@ from tkinter import filedialog, font, ttk
 from typing import Callable
 import webbrowser
 
-from desktop_clients import Client, Desktop, find_clients
-from desktop_integration import Status, change_integration, client_status, validate_vault
+from .clients import Client, Desktop, find_clients
+from .connections import Status, change_integration, client_status, validate_vault
 
 # The paper and clay of the README system map, and the obsidian and copper of its hero.
 PAPER = "#F5F1E9"
@@ -26,7 +26,7 @@ SELECTED = "#ECE1D7"  # Paper tinted with clay.
 OBSIDIAN = "#151619"
 ASH = "#B6B0A6"
 COPPER = "#D99771"
-ASSETS = Path(__file__).resolve().parent / "docs" / "assets"
+ASSETS = Path(__file__).resolve().with_name("assets")
 APP_ICON = ASSETS / "cm1b-app-icon.png.b64"
 GITHUB_ICON = ASSETS / "github-mark.png.b64"
 GITHUB_ICON_SIZES = (16, 20, 24, 28, 32, 40, 48)
