@@ -105,6 +105,45 @@ class VaultP1(unittest.TestCase):
                 results = V.search("mountain ridge", semantic=True)
         self.assertEqual([row["path"] for row in results], ["wiki/Present.md"])
 
+    def test_semantic_index_never_reuses_an_old_snapshot_for_a_broken_refresh(self):
+        path = self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {"one.md": {"vec": [1.0, 0.0]}}}))
+        self.assertIn("one.md", V._load_index_cached(path)["notes"])
+
+        path.write_text("{invalid", encoding="utf-8")
+        for _ in range(2):
+            with self.assertRaises(json.JSONDecodeError):
+                V._load_index_cached(path)
+
+        path.write_text(json.dumps({"notes": {"two.md": {"vec": [0.0, 1.0]}}}), encoding="utf-8")
+        self.assertEqual(list(V._load_index_cached(path)["notes"]), ["two.md"])
+
+    def test_semantic_index_refreshes_an_atomic_replacement_with_same_mtime_and_size(self):
+        old = self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {"one.md": {"vec": [1.0, 0.0]}}}))
+        self.assertIn("one.md", V._load_index_cached(old)["notes"])
+        identity = old.stat()
+        new = self.put("replacement.json", json.dumps({"notes": {"two.md": {"vec": [0.0, 1.0]}}}))
+        os.utime(new, ns=(identity.st_atime_ns, identity.st_mtime_ns))
+        os.replace(new, old)
+        self.assertEqual(old.stat().st_mtime_ns, identity.st_mtime_ns)
+        self.assertEqual(old.stat().st_size, identity.st_size)
+        self.assertEqual(list(V._load_index_cached(old)["notes"]), ["two.md"])
+
+    def test_semantic_index_refresh_started_before_replacement_is_not_cached(self):
+        target = self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {"old.md": {"vec": [1.0, 0.0]}}}))
+        replacement = self.put("replacement.json", json.dumps({"notes": {"new.md": {"vec": [0.0, 1.0]}}}))
+        read_text = Path.read_text
+
+        def read_then_replace(path, **kwargs):
+            text = read_text(path, **kwargs)
+            if path == target:
+                os.replace(replacement, target)
+            return text
+
+        with mock.patch.object(Path, "read_text", read_then_replace):
+            with self.assertRaisesRegex(OSError, "semantic index changed"):
+                V._load_index_cached(target)
+        self.assertEqual(list(V._load_index_cached(target)["notes"]), ["new.md"])
+
     def test_duplicate_guard_blocks_a_renamed_copy_and_allows_same_title_new_content(self):
         def note(title, decision):
             return f"# {title}\n\n## For future agent\n\nProcess checklist.\n\n## Detail\n\n{decision}\n"

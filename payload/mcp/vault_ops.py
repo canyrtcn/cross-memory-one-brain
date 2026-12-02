@@ -657,9 +657,7 @@ def _embed_query(text: str, model: Optional[str] = None) -> Optional[List[float]
     return None
 
 
-# The MCP server is long-running and the per-chunk index is tens of MB: parsing
-# it on every search call would dominate latency. Cache by (path, mtime, size)
-# so an index rebuild is picked up on the next call (stress-test fix 13/24).
+# Keep normalized vectors in a snapshot keyed by the file's identity and metadata.
 _INDEX_CACHE: Dict[str, Any] = {}
 
 # ── Lexical scan cache ──────────────────────────────────────────────────────
@@ -742,20 +740,28 @@ def _scan_entry(note: _NoteFile, vault: Path):
     return entry
 
 
-def _load_index_cached(index_path: Path) -> dict:
+def _index_key(index_path: Path) -> tuple:
     st = index_path.stat()
-    key = (str(index_path), st.st_mtime_ns, st.st_size)
-    if _INDEX_CACHE.get("key") != key:
-        _INDEX_CACHE["key"] = key
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-        # Pre-normalize every chunk vector once per index load instead of once
-        # per query. Stored under a private key so a rebuilt index cannot serve
-        # stale norms - the cache key already covers mtime and size.
-        for n in (index.get("notes") or {}).values():
-            vecs = n.get("vecs") or ([n["vec"]] if n.get("vec") else [])
-            n["_unit"] = [u for u in (_unit(v) for v in vecs) if u]
-        _INDEX_CACHE["index"] = index
-    return _INDEX_CACHE["index"]
+    return (str(index_path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _load_index_cached(index_path: Path) -> dict:
+    global _INDEX_CACHE
+    key = _index_key(index_path)
+    snapshot = _INDEX_CACHE
+    if snapshot.get("key") == key:
+        return snapshot["index"]
+
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    for note in (index.get("notes") or {}).values():
+        vectors = note.get("vecs") or ([note["vec"]] if note.get("vec") else [])
+        note["_unit"] = [unit for unit in (_unit(vector) for vector in vectors) if unit]
+    if _index_key(index_path) != key:
+        raise OSError("semantic index changed while loading")
+    # Publish identity and parsed contents together. A failed refresh leaves
+    # the old snapshot associated only with its original identity.
+    _INDEX_CACHE = {"key": key, "index": index}
+    return index
 
 
 def index_coverage(vault: Path) -> Dict[str, Any]:

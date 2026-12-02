@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.2
+
+- Refresh the local semantic index only after its contents are parsed and its file identity is verified. Failed refreshes fall back to keyword search until the index becomes readable again.
+
 ## 1.3.1
 
 - Grouped the installer code and desktop assets under `cm1b_install/` and the release metadata under `distribution/`. Run the launchers and setup commands from the project root.
