@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.3.1
 
 - Grouped the installer code and desktop assets under `cm1b_install/` and the release metadata under `distribution/`. Run the launchers and setup commands from the project root.
+- Reduced repeated filesystem checks during search while keeping note replacements, new files and removed files visible to other clients. Exact compound identifiers keep priority over partial matches.
+- Blocked confirmed duplicate note bodies across titles. Similar titles, aliases and templates produce a review warning, so distinct records can be filed without overriding the guard.
 
 ## 1.3.0
 

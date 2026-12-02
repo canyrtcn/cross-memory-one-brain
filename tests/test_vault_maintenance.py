@@ -42,6 +42,115 @@ class VaultP1(unittest.TestCase):
         p.write_text(text, encoding="utf-8")
         return p
 
+    def test_search_keeps_compound_identifiers_ahead_of_partial_matches(self):
+        self.put("wiki/Checklist 417.md", "Unrelated shift checklist.")
+        self.put("wiki/Cutover.md", "Change NWC-417 schedules the pilot.")
+        self.put("wiki/Larger ticket.md", "Change NWC-4170 ran last year.")
+        self.put("wiki/Extraction.md", "Inspection witness sheet EX-71.")
+        self.put("wiki/Another sheet.md", "Inspection witness sheet EX-710.")
+
+        short, = V.search("ex-71", semantic=False)
+        self.assertEqual(short["path"], "wiki/Extraction.md")
+        self.assertEqual(short["match"], "exact")
+        self.assertIn("ex-71", short["matched_terms"])
+        self.assertIn("EX-71", short["snippet"])
+        with mock.patch.object(V, "_semantic_fuse") as fuse:
+            first = V.search("what changed for NWC-417", limit=1, semantic=True)[0]
+            self.assertEqual(first["path"], "wiki/Cutover.md")
+            fuse.assert_not_called()
+
+    def test_search_refreshes_an_atomic_replacement_with_the_same_mtime_and_size(self):
+        note = self.put("wiki/Relay.md", "Fixture ticket EX-71.")
+        self.assertTrue(V.search("EX-71", semantic=False))
+        original = note.stat()
+        replacement = self.put("replacement.tmp", "Fixture ticket EX-72.")
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        os.replace(replacement, note)
+        self.assertEqual(note.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(note.stat().st_size, original.st_size)
+        self.assertFalse(V.search("EX-71", semantic=False))
+        self.assertEqual(V.search("EX-72", semantic=False)[0]["path"], "wiki/Relay.md")
+
+    def test_search_scans_the_newest_eligible_note_after_external_changes(self):
+        def put(rel, day):
+            note = self.put(rel, "An identical routing checklist.")
+            os.utime(note, (day, day))
+            return note
+
+        put("wiki/Older.md", 1_600_000_000)
+        fresh = put("wiki/Newer.md", 1_600_000_100)
+        put(".obsidian/Settings.md", 1_600_000_200)
+        put("wiki/Local Templates/Checklist.md", 1_600_000_300)
+        put("wiki/Sketch.excalidraw.md", 1_600_000_400)
+        with mock.patch.object(V, "_MAX_FILES_SCANNED", 1), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(V.search("routing", semantic=False)[0]["path"], "wiki/Newer.md")
+            fresh.unlink()
+            self.assertEqual(V.search("routing", semantic=False)[0]["path"], "wiki/Older.md")
+            put("wiki/New folder/Later.md", 1_600_000_500)
+            self.assertEqual(V.search("routing", semantic=False)[0]["path"], "wiki/New folder/Later.md")
+
+    def test_semantic_index_uses_live_eligible_note_paths(self):
+        self.put("wiki/Present.md", "A walk through the quarry.")
+        self.put(".obsidian/Settings.md", "Excluded fixture contents.")
+        with tempfile.TemporaryDirectory(prefix="cm1b-search-outside-") as outside:
+            external = Path(outside) / "Outside.md"
+            external.write_text("date: 2026-01-01", encoding="utf-8")
+            self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {
+                "wiki/Removed.md": {"vec": [1.0, 0.0]},
+                ".obsidian/Settings.md": {"vec": [1.0, 0.0]},
+                str(external): {"vec": [1.0, 0.0]},
+                "wiki/Present.md": {"vec": [0.8, 0.6]},
+            }}))
+            with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]):
+                results = V.search("mountain ridge", semantic=True)
+        self.assertEqual([row["path"] for row in results], ["wiki/Present.md"])
+
+    def test_duplicate_guard_blocks_a_renamed_copy_and_allows_same_title_new_content(self):
+        def note(title, decision):
+            return f"# {title}\n\n## For future agent\n\nProcess checklist.\n\n## Detail\n\n{decision}\n"
+
+        first = self.put("wiki/operations/Checklist.md", note("Checklist", "Leave the dispatch ledger at reception."))
+        original = first.read_bytes()
+        copy = V.save_note("Opening procedure", note("Opening procedure", "Leave the dispatch ledger at reception."),
+                           path="wiki/Opening procedure.md")
+        self.assertTrue(copy["blocked"])
+        self.assertFalse((self.root / "wiki/Opening procedure.md").exists())
+        other = V.save_note("Checklist", note("Checklist", "Charge the beacon in the workshop."),
+                            path="wiki/workshop/Checklist.md")
+        self.assertEqual(other["saved"], "wiki/workshop/Checklist.md")
+        self.assertTrue(other["duplicate_candidates"][0]["alias_match"])
+        self.assertEqual(first.read_bytes(), original)
+
+    def test_duplicate_guard_preserves_scope_and_content_beyond_the_overlap_sample(self):
+        summary = "Use the checks approved for the current shift."
+        shared = "Inspect the report and note the result before closing. " * 28
+        body = f"## For future agent\n{summary}\n\n## Check\n\n{shared}"
+        original = V.save_note("Shift report TK-211", body + "Reset to 30 minutes.",
+                               path="wiki/shift-a.md", set_fields={"location": "west"})
+        self.assertEqual(original["saved"], "wiki/shift-a.md")
+        for path, title, details, location in (
+            ("scope", "Shift report TK-211", "Reset to 30 minutes.", "east"),
+            ("reference", "Shift report FT-211", "Reset to 30 minutes.", "west"),
+            ("late-detail", "Shift report TK-211", "Reset to 50 minutes.", "west"),
+        ):
+            with self.subTest(path=path):
+                result = V.save_note(title, body + details, path=f"wiki/{path}.md", set_fields={"location": location})
+                self.assertEqual(result.get("saved"), f"wiki/{path}.md", result)
+        repeated = V.save_note("Shift report TK-211", body + "Reset to 30 minutes.",
+                               path="wiki/repeat.md", set_fields={"location": "west"})
+        self.assertTrue(repeated["blocked"])
+
+    def test_duplicate_guard_requires_readable_markdown_and_leaves_code_intact(self):
+        body = "## For future agent\nReview this shell example.\n\n~~~sh\n\n# Instructions\n\n~~~\n"
+        changed = body.replace("# Instructions", "# Instructions for the editor")
+        self.assertNotEqual(V._duplicate_content(body, "Instructions"), V._duplicate_content(changed, "Instructions"))
+        unreadable = self.put("wiki/corrupt.md", "")
+        unreadable.write_bytes(b"\xff")
+        result = V.save_note("Prepared fixture", "Confirm the desk is clear.", path="wiki/practical.md")
+        self.assertTrue(result["blocked"])
+        self.assertIn("scan_error", result)
+        self.assertFalse((self.root / "wiki/practical.md").exists())
+
     def test_post_write_argv_preserves_literal_arguments(self):
         destination = self.root / "hook evidence.json"
         program = "import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))"
@@ -168,6 +277,8 @@ class VaultP1(unittest.TestCase):
         self.assertIsNone(V._resolve_in_vault(self.root, "settings.json"))
         self.assertIsNone(V._resolve_in_vault(self.root, "note.md:stream.md"))
         self.assertFalse(any(p.name == "foreign.md" for p in V._iter_notes(self.root)))
+        self.assertFalse(V.search("foreign", semantic=False))
+        self.assertFalse(any(note.path.name == "foreign.md" for note in V._scan_notes(self.root, strict=True)))
         V._rewrite_links_for_move(self.root, "wiki/old.md", "wiki/new.md")
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "[[wiki/old]]")
         self.assertEqual([p.name for p in out.iterdir()], ["foreign.md"])

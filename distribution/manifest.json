@@ -1,6 +1,6 @@
 {
   "name": "cross-memory-one-brain",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "files": {
     ".gitattributes": "d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c",
     ".github/CONTRIBUTING.md": "a1256157af81d8bee802fd481e87926926d987e7167392ab6b34d09c14a65492",
@@ -9,7 +9,7 @@
     ".github/workflows/ci.yml": "9bf1a850b36419554c7edd5e97b6c080b28c9f3eadc5cf46ba58e46b95ea2fd3",
     ".gitignore": "9b9a10fbbb90991e642c11e2540e12b3bf3555c6892effa9d645a1ba154b6eca",
     "AGENTS.md": "40e42a535f3fd3b4911e19075d9d5961101a835d9ccb041f898da677219a9160",
-    "CHANGELOG.md": "5b8218c5fb17fca5f3cf741d6714822f7a6c948e7c92780cca359a274d3568bd",
+    "CHANGELOG.md": "b328672f746b5de04ebb8d00bb4ad959ffa385fecd2e6885f4f9253c3f10d383",
     "CM1B.cmd": "d52d3b701e24010a8b823a6a59619df510d3a63a13bd2eeb86ed17889fcf93aa",
     "LICENSE": "94b7323d498415382c2bb5c36f6a0d0d530d0ab3f4a096b2260d5dce5aeb1b50",
     "README.md": "09ceed9e97966f2315b8dc56327a5d764af13990485924b6406677d33cd7a270",
@@ -43,7 +43,7 @@
     "docs/upgrading.md": "7c491fb5ebea04878329b8d3a4aac61896177edf17006a25d027b69e3c50ce76",
     "payload/cron/maintenance_prompt.txt": "e3e9b200fed2a59241b8042acdb9a9cbec049e583e6e0c9f266d95a295956631",
     "payload/mcp/server.py": "882f8aa18e6378456f706883d8399059206746062eef6492e34a5dcc41a41414",
-    "payload/mcp/vault_ops.py": "ac8ad00ef4342cce01ada517e63077bcc57d2cf611c0d51c2f7af4783f295e96",
+    "payload/mcp/vault_ops.py": "b4e3b8acbb453dd57bd9a4b5b429e2dcc8e3d10f4d0dab6f9a9e5e99ff021d2a",
     "payload/mcp/write_history.py": "33dbf2fe6ebdd2f8901923fde2624012ff4fe03d773663635f154c28ac694511",
     "payload/scripts/coverage_gate.py": "dea8d8f1d5073acf4579b5f1e2c68b0ce134777f644e7d4b3d533c279fa9f637",
     "payload/scripts/osb_platform.py": "a09cee7e90b74d8c6c7b3403a8965879c7fa1c95b56a766f15a783d19c7012ea",
@@ -53,7 +53,7 @@
     "payload/skills/scripts/osb_env.py": "f834cbd13e4d86bf4ef87a565d37b373370b3674a4bb2e992156aed70a18cf9a",
     "payload/soul/soul_snippet.md": "688a68891aec86c02bb85a6c5a00e0bf6d2553d9ceedeeb458c00a0bf31c282c",
     "payload/vault_skeleton/README.md": "76e8c8b0389b14a3ccdd18d2226e9066e469347dcbb2af4a10211f5258854e3d",
-    "pyproject.toml": "b3386705ea887ba8cebc19c7867fbf7e98bb06f02d0fdd948d0897f31921091f",
+    "pyproject.toml": "460c5fff9fa69409d0ae9e314e566613a2feaf90d1ffa5a6c6358b38ac849990",
     "setup.py": "a290b1947d3e1602a067ada36b58328379ac894a5b9f3c7f020b0a8536de1aee",
     "tests/__init__.py": "b114afc174a3fe390da0432be164a78b6cf6f63ef3b024f1644a202085bafc14",
     "tests/test_cron_compatibility.py": "145d7c220a4003ec85829cdde98a359edab888b82f74b91035b5e095da83502d",
@@ -61,12 +61,12 @@
     "tests/test_desktop_window.py": "f5601d1f64220957bdd83cc7532ae729b07fbe6e6a543ce06e78cf47645de296",
     "tests/test_portability.py": "3e91e66d7fc6e6f88aabe8228df3c51919ac061d620b8de516eecf4a91be6fd4",
     "tests/test_release_safety.py": "817512f86b41794c3ed718ff02033ce1234f4a872162c701dbf4266778feb888",
-    "tests/test_vault_maintenance.py": "bc21125aaa3294abc3d2eb29a479c105c8b0858aeacf6ece122cdadfad3c1bf4",
+    "tests/test_vault_maintenance.py": "5b90498e9670a3224ef1ff3d8db5ed4b944e7bca6cca49f53b3be5ff472cc383",
     "tools/__init__.py": "5b4b6dbb42c068267623ed889e85780769dc2675e70fac3ad7169c489f49c3db",
     "tools/privacy_check.py": "c1de10b67f3399f72a0b3d2e2fa39a875c6ebd969866de4a361d30f4551ea794",
     "tools/release_manifest.py": "d6c215cda5d4fec47ecaa300581bd337a8aa66d507387fd5140773fdc29bb0e6",
     "try_setup.py": "d304251329cdf562f592eec6bfbf7307f42d081f30952305c074670286bef09e",
-    "uv.lock": "93315026b44824ae9983164aed2a04064936605791b3784a6b26238015fecb0f",
+    "uv.lock": "fd4f539b9a88cb241ccd1d7da263425c7583d1e6747aba72067a6e24bea33402",
     "verify.py": "427c73a11274212977c2e94927c9d9205c52a15bf5ceea37c8f7432687171c4b"
   }
 }

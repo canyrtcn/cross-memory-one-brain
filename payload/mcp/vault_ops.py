@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import unicodedata
@@ -33,7 +34,7 @@ _history_spec = _history_importlib.spec_from_file_location(
     "obsidian_write_history", Path(__file__).with_name("write_history.py"))
 _write_history = _history_importlib.module_from_spec(_history_spec)
 _history_spec.loader.exec_module(_write_history)
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 _VAULT_ENV = "OBSIDIAN_VAULT_PATH"
 
@@ -212,6 +213,7 @@ def _tr_stem(word: str) -> str:
     return w
 
 
+@lru_cache(maxsize=32768)
 def _stems_equal(a: str, b: str, depth: int = 3) -> bool:
     if a == b:
         return True
@@ -255,13 +257,12 @@ def _exact_hit(haystack: str, term: str) -> bool:
     return _match_kind(haystack, term) == "exact"
 
 
-@lru_cache(maxsize=512)
 def _unique_tokens(text: str) -> tuple:
     """Return each word once, in first appearance order."""
     return tuple(dict.fromkeys(re.findall(r"[^\W_]+", text)))
 
 
-def _count_term(haystack: str, term: str) -> int:
+def _count_term(haystack: str, term: str, tokenize=_unique_tokens) -> int:
     """Count a folded term only at word starts (Turkish suffixes still match).
 
     A match must begin a word. Terms under four characters must match
@@ -269,6 +270,7 @@ def _count_term(haystack: str, term: str) -> int:
     """
     if not term:
         return 0
+    term_length = len(term)
     n = 0
     start = 0
     while True:
@@ -277,10 +279,10 @@ def _count_term(haystack: str, term: str) -> int:
             break
         if i == 0 or not haystack[i - 1].isalnum():
             # Require stem equality for short terms to avoid unrelated prefix matches.
-            if len(term) >= 6:
+            if term_length >= 6:
                 n += 1
             else:
-                end = i + len(term)
+                end = i + term_length
                 rest = re.match(r"[^\W_]*", haystack[end:]).group(0)
                 # Limit short-term matching to one suffix rule to avoid spurious compounds.
                 if _stems_equal(term, term + rest, depth=1):
@@ -289,12 +291,15 @@ def _count_term(haystack: str, term: str) -> int:
     if n:
         return n
     # Try Turkish inflection matches when direct matches are absent.
-    if len(term) >= 3:
-        depth = 1 if len(term) < 6 else 3
-        for tok in _unique_tokens(haystack):
-            if tok in (term + "s", term + "es"):   # English plural suffixes.
+    # Suffix stripping retains at least four characters and softening can only
+    # change the last one. English plurals also retain the first three.
+    if term_length >= 3 and term[:3] in haystack:
+        depth = 1 if term_length < 6 else 3
+        plural_s, plural_es = term + "s", term + "es"
+        for tok in tokenize(haystack):
+            if tok == plural_s or tok == plural_es:
                 return 1
-            if len(term) >= 4 and _stems_equal(tok, term, depth=depth):
+            if term_length >= 4 and _stems_equal(tok, term, depth=depth):
                 return 1
     return n
 
@@ -308,6 +313,10 @@ def _tr_lower(s: str) -> str:
         .translate(_TR_LOWER_MAP)
         .lower()
     )
+
+
+# Keep compound identifiers intact alongside the ordinary word search.
+_IDENTIFIER_RE = re.compile(r"(?<![\w-])[a-z][a-z0-9]{0,15}-[0-9]{1,12}(?![\w-])")
 
 
 def _query_terms(query: str, *, drop_stopwords: bool = True) -> List[str]:
@@ -419,20 +428,26 @@ def _freshness_rerank(results, vault: Path, current_intent: bool):
     present. Rank-derived base scores keep this a reorder, never a rewrite."""
     # Pass 1: read heads once; collect every note some OTHER candidate claims
     # to supersede (by wikilink target stem, lowercased).
-    heads: list[str] = []
+    readable = []
     superseded_targets: set = set()
     for r in results:
+        path = _resolve_in_vault(vault, r["path"])
+        if path is None:
+            continue
         try:
-            head = (vault / r["path"]).read_text(encoding="utf-8-sig", errors="ignore")[:4000]
+            if not path.is_file():
+                continue
+            with path.open(encoding="utf-8-sig", errors="ignore") as stream:
+                head = stream.read(4000)
         except OSError:
-            head = ""
-        heads.append(head)
+            continue
+        readable.append((r, path, head))
         for line in _SUPERSEDES_RE.findall(head[:800]):
             for target in _WIKILINK_TARGET_RE.findall(line):
                 superseded_targets.add(PurePosixPath(target.strip()).stem.lower())
 
     rescored = []
-    for i, (r, head) in enumerate(zip(results, heads, strict=True)):
+    for i, (r, path, head) in enumerate(readable):
         for k, v in _frontmatter_dates(head).items():
             r[k] = v
         weight = 1.0
@@ -444,7 +459,7 @@ def _freshness_rerank(results, vault: Path, current_intent: bool):
         if superseded_targets and PurePosixPath(r["path"]).stem.lower() in superseded_targets:
             weight *= _STATUS_FADE
         if current_intent and head:
-            weight *= _freshness_weight(_note_age_days(head, vault / r["path"]), True)
+            weight *= _freshness_weight(_note_age_days(head, path), True)
         rescored.append((weight / (_RRF_K + i), r))
     rescored.sort(key=lambda t: t[0], reverse=True)
     return [r for _, r in rescored]
@@ -661,7 +676,8 @@ _INDEX_CACHE: Dict[str, Any] = {}
 # results, and the retrieval numbers in scripts/eval/BASELINE.md are the contract.
 # This caches the inputs to the existing scorer and changes no ranking.
 #
-# Keyed on (mtime_ns, size) so an edited note is re-read on the next search.
+# Keyed on file identity and change metadata so an edited or atomically
+# replaced note is re-read on the next search.
 # Bounded by total cached characters, evicting oldest-first, so a very large
 # vault degrades to the previous behaviour instead of growing without limit.
 _SCAN_CACHE: "OrderedDict[str, Any]" = OrderedDict()
@@ -669,7 +685,7 @@ _SCAN_CACHE_MAX_CHARS = int(os.environ.get("OBSIDIAN_SCAN_CACHE_CHARS") or "4000
 _scan_cache_chars = 0
 
 
-def _scan_entry(md: Path, vault: Path):
+def _scan_entry(note: _NoteFile, vault: Path):
     """Per-note scan inputs, cached until the file changes.
 
     Returns (lowercased_text, title_low, length_norm, static_weight) or None when
@@ -677,23 +693,24 @@ def _scan_entry(md: Path, vault: Path):
     multiplier: de-weight prefix, type weight and stale-status fade.
     """
     global _scan_cache_chars
-    key = str(md)
-    try:
-        st = md.stat()
-        stamp = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        return None
+    key = str(note.path)
+    st = note.info
+    stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
     hit = _SCAN_CACHE.get(key)
     if hit is not None and hit[0] == stamp:
         _SCAN_CACHE.move_to_end(key)
         return hit[1]
 
+    # Revalidate the path before loading any contents from disk.
+    md = _resolve_in_vault(vault, note.relative)
+    if md is None:
+        return None
     text = _read_safe(md, limit=_MAX_FILE_BYTES)
-    if not text:
+    if text is None:
         return None
     low = _fold(text)
-    rel = md.relative_to(vault).as_posix()
+    rel = note.relative
     weight = 1.0
     if rel in _SEARCH_DEWEIGHT_FILES or rel.startswith(_SEARCH_DEWEIGHT_PREFIXES):
         weight *= _SEARCH_DEWEIGHT_FACTOR
@@ -828,9 +845,20 @@ def _semantic_fuse(
             units = n.get("_unit") or []
             return max((_dot(qunit, v) for v in units), default=0.0)
 
+        scanned_paths = set(scanned or ())
+
+        def live_source(rel: str) -> bool:
+            if rel in scanned_paths:
+                return True
+            # An index can outlive files or include files beyond the lexical scan cap.
+            if _excluded_note(Path(rel)):
+                return False
+            path = _resolve_in_vault(vault, rel)
+            return path is not None and path.is_file()
+
         sem = sorted(
             ({"path": rel, "title": n.get("title", rel), "score": _note_score(rel, n)}
-             for rel, n in notes.items() if n.get("_unit")),
+             for rel, n in notes.items() if n.get("_unit") and live_source(rel)),
             key=lambda r: r["score"], reverse=True,
         )[:_FUSE_DEPTH]
         lex_rank = {r["path"]: i for i, r in enumerate(lexical[:min(_FUSE_DEPTH, _FUSE_LEX_DEPTH)])}
@@ -846,7 +874,7 @@ def _semantic_fuse(
                 + (_RRF_SEMANTIC_WEIGHT / (_RRF_K + sem_rank[p]) if p in sem_rank else 0.0)
             fused.append({"path": p, "title": title.get(p, p), "snippet": snippet.get(p, ""),
                       "match": match_kind.get(p, "semantic"), "score": s})
-        fused.sort(key=lambda r: r["score"], reverse=True)
+        fused.sort(key=lambda r: (-r["score"], r["path"]))
         out = fused[:limit]
         for r in out:
             r.pop("score", None)
@@ -864,20 +892,22 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None) -> L
     a genuinely pure lexical ranking - before this switch existed, "--mode lexical"
     silently measured the fused blend under a false label (stress-test fix 10/24)."""
     vault = resolve_vault()
+    q_fold = _fold(query).strip()
+    identifiers = tuple(dict.fromkeys(_IDENTIFIER_RE.findall(q_fold)))
     terms = _query_terms(query)
     if not terms:
         # Query was all stopwords/short tokens - fall back to the raw terms so a
         # search like "the who" still returns something rather than nothing. (CJK
         # is already fully captured above, so this only relaxes the English side.)
         terms = _query_terms(query, drop_stopwords=False)
-    if not terms:
+    if not terms and not identifiers:
         return []
     current_intent = bool(_CURRENT_INTENT & {_fold(t) for t in re.split(r"\W+", query) if t})
     # Query-aware dispatch (fix 11/24): a single exact token ("OKF", "docker") is
     # a lookup, not a question - bare tokens embed near-meaninglessly, and fusing
     # semantic noise into an exact hit demoted it (OKF: lexical rank 2 -> fused
     # rank 5 in the audit). Multi-word queries keep the semantic-weighted fusion.
-    if semantic is None and len(terms) == 1:
+    if semantic is None and (len(terms) == 1 or q_fold in identifiers):
         semantic = False
     limit = max(1, min(int(limit), 20))
     exact_tr_terms: List[str] = []
@@ -896,20 +926,21 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None) -> L
             if tt and tt not in exact_tr_terms:
                 exact_tr_terms.append(tt)
     scored: List[Dict[str, Any]] = []
+    identifier_priority: Dict[str, int] = {}
     # Every note the scan reached, scoring or not. The staleness check diffs
     # this against the index for free rather than walking the vault a second time.
     seen: List[str] = []
     truncated = False
     candidates: List[Any] = []
-    for i, md in enumerate(_iter_notes(vault)):
+    for i, note in enumerate(_scan_notes(vault)):
         if i >= _MAX_FILES_SCANNED:
             truncated = True
             break
-        seen.append(md.relative_to(vault).as_posix())
-        entry = _scan_entry(md, vault)
-        if entry is None:
+        entry = _scan_entry(note, vault)
+        if entry is None or not entry[5]:
             continue
-        candidates.append((md, entry))
+        seen.append(note.relative)
+        candidates.append((note, entry))
 
     # Inverse document frequency gives rare terms more weight in large vaults.
     total_docs = len(candidates) or 1
@@ -917,19 +948,24 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None) -> L
     def _idf_of(hits: int) -> float:
         return math.log(1.0 + (total_docs - hits + 0.5) / (hits + 0.5))
 
-    # Use the same term match for document frequency and scoring.
+    # Document frequency, rank and output labels reuse term counts in this query.
+    tokenize = lru_cache(maxsize=4096)(_unique_tokens)
+
+    @lru_cache(maxsize=32768)
+    def count_term(text: str, term: str) -> int:
+        return _count_term(text, term, tokenize)
+
     idf: Dict[str, float] = {}
     for t in terms:
-        dfc = sum(1 for _m, e in candidates if _count_term(e[1], t) or _count_term(e[0], t))
+        dfc = sum(1 for _m, e in candidates if count_term(e[1], t) or count_term(e[0], t))
         idf[t] = _idf_of(dfc)
-    q_fold = _fold(query).strip()
     _exact_idf_cache: Dict[str, float] = {}
 
     def _exact_idf(term: str) -> float:
         key = _fold(term)
         if key not in _exact_idf_cache:
             _dfc = sum(1 for _m, e in candidates
-                       if _count_term(e[1], key) or _count_term(e[0], key))
+                       if count_term(e[1], key) or count_term(e[0], key))
             _exact_idf_cache[key] = _idf_of(_dfc)
         return _exact_idf_cache[key]
     # Score synonyms while using original query terms for match labels and snippets.
@@ -940,12 +976,17 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None) -> L
             if _syn not in idf:
                 # Weight each synonym by its own document frequency.
                 _dfc = sum(1 for _m, e in candidates
-                           if _count_term(e[1], _syn) or _count_term(e[0], _syn))
+                           if count_term(e[1], _syn) or count_term(e[0], _syn))
                 idf[_syn] = _idf_of(_dfc) * 0.55
                 score_terms.append(_syn)
 
-    for md, entry in candidates:
+    for note, entry in candidates:
+        md = note.path
         low, title_low, length_norm, static_weight, age_days, text = entry
+        matched_identifiers = []
+        if identifiers and any(term in low or term in title_low for term in identifiers):
+            note_identifiers = set(_IDENTIFIER_RE.findall(title_low + "\n" + low))
+            matched_identifiers = [term for term in identifiers if term in note_identifiers]
         # Sublinear term frequency + length normalization (BM25-style): a note that
         # repeats a term 50 times in passing should not outrank a short note that has
         # the term in its title. log1p saturates repeated mentions; dividing the body
@@ -954,16 +995,16 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None) -> L
         title_score = 0.0
         body_score = 0.0
         for t in score_terms:
-            tc = _count_term(title_low, t)
+            tc = count_term(title_low, t)
             if tc:
                 title_score += 5.0 * idf[t] * (1.0 + math.log1p(tc))
-            bc = _count_term(low, t)
+            bc = count_term(low, t)
             if bc:
                 body_score += idf[t] * (1.0 + math.log1p(bc))
         score = title_score + (body_score / length_norm) if _SEARCH_LENGTH_NORM else float(
-            sum(_count_term(low, t) + 5 * _count_term(title_low, t) for t in terms)
+            sum(count_term(low, t) + 5 * count_term(title_low, t) for t in terms)
         )
-        if score:
+        if score or matched_identifiers:
             if exact_tr_terms or exact_ascii_terms:
                 exact_title = 0.0
                 exact_body = 0.0
@@ -971,20 +1012,20 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None) -> L
                     tr_title = _tr_lower(md.stem)
                     tr_body = _tr_lower(text)
                     for et in exact_tr_terms:
-                        tc = _count_term(tr_title, et)
+                        tc = count_term(tr_title, et)
                         if tc:
                             exact_title += 5.0 * _exact_idf(et) * (1.0 + math.log1p(tc))
-                        bc = _count_term(tr_body, et)
+                        bc = count_term(tr_body, et)
                         if bc:
                             exact_body += _exact_idf(et) * (1.0 + math.log1p(bc))
                 if exact_ascii_terms:
                     asc_title = md.stem.translate(_ASCII_LOWER_MAP)
                     asc_body = text.translate(_ASCII_LOWER_MAP)
                     for et in exact_ascii_terms:
-                        tc = _count_term(asc_title, et)
+                        tc = count_term(asc_title, et)
                         if tc:
                             exact_title += 5.0 * _exact_idf(et) * (1.0 + math.log1p(tc))
-                        bc = _count_term(asc_body, et)
+                        bc = count_term(asc_body, et)
                         if bc:
                             exact_body += _exact_idf(et) * (1.0 + math.log1p(bc))
                 exact_bonus = (
@@ -994,27 +1035,32 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None) -> L
                 )
                 score += exact_bonus
             # Give exact title matches priority.
+            exact_title_match = q_fold == _fold(md.stem)
             if q_fold:
-                if q_fold == _fold(md.stem):
+                if exact_title_match:
                     score *= 3.0
                 elif len(q_fold) >= 5 and q_fold in title_low:
                     score *= 1.5
-            rel = md.relative_to(vault).as_posix()
+            rel = note.relative
+            if matched_identifiers:
+                identifier_priority[rel] = len(matched_identifiers)
             # static_weight folds the de-weight prefix, type weight and stale
             # status; all three are query-independent and cached with the note.
             score *= static_weight
             score *= _freshness_weight(age_days, current_intent)
+            combined = title_low + "\n" + low
             scored.append(
                 {
                     "path": rel,
                     "title": md.stem,
                     "score": score,
-                    "snippet": _snippet(text, [t for t in score_terms if _count_term(low, t)] or terms),
-                    "matched_terms": [t for t in score_terms if _count_term(title_low + "\n" + low, t)],
-                    "match_source": "title" if q_fold == _fold(md.stem) else "title_alias_or_body",
+                    "snippet": _snippet(text, matched_identifiers
+                                        or [t for t in score_terms if count_term(low, t)] or terms),
+                    "matched_terms": matched_identifiers + [t for t in score_terms if count_term(combined, t)],
+                    "match_source": "title" if exact_title_match else "title_alias_or_body",
                     # A stem match is a retrieval clue. Confirm the target before editing.
-                    "match": ("exact" if q_fold == _fold(md.stem) else min(
-                        ("keyword" if (k := _match_kind(title_low + "\n" + low, t)) == "exact" else k
+                    "match": ("exact" if exact_title_match or matched_identifiers else min(
+                        ("keyword" if (k := _match_kind(combined, t)) == "exact" else k
                          for t in score_terms),
                         key=lambda k: {"keyword": 0, "prefix": 1, "semantic": 1, "stem": 2, "none": 3}[k],
                         default="none")),
@@ -1026,16 +1072,22 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None) -> L
             f"raise OBSIDIAN_SEARCH_MAX_FILES to cover the whole vault",
             file=sys.stderr,
         )
-    scored.sort(key=lambda r: r["score"], reverse=True)
-    fused = _semantic_fuse(query, scored, vault, limit, enabled=semantic, scanned=seen)
-    if fused is not None:
-        return _freshness_rerank(fused, vault, current_intent)
-    for r in scored:
+    scored.sort(key=lambda r: (identifier_priority.get(r["path"], 0), r["score"]), reverse=True)
+    # An explicit identifier match stays ahead of fuzzy candidates.
+    if not identifier_priority:
+        fused = _semantic_fuse(query, scored, vault, limit, enabled=semantic, scanned=seen)
+        if fused is not None:
+            return _freshness_rerank(fused, vault, current_intent)
+    top = scored[:limit]
+    for r in top:
         r.pop("score", None)
     # The pure-lexical fallback gets the same freshness/supersession rerank -
     # it used to skip it entirely, so keyless installs never got the status
     # fade the comment above promises for the lexical arm.
-    return _freshness_rerank(scored[:limit], vault, current_intent)
+    ranked = _freshness_rerank(top, vault, current_intent)
+    if identifier_priority:
+        ranked.sort(key=lambda r: identifier_priority.get(r["path"], 0), reverse=True)
+    return ranked
 
 
 def read_note(
@@ -1570,81 +1622,117 @@ def _shingles(text: str, n: int = 3) -> set:
 
 
 _STRICT_DUP = os.environ.get("OBSIDIAN_STRICT_DUPLICATE_GUARD", "1") != "0"
+_DUPLICATE_METADATA = {"title", "aliases", "ai-first", "date", "tags", "status", "type", "source", "permalink"}
+_DOCUMENT_TITLE_RE = re.compile(r"^#[ \t]+(.+?)[ \t]*$")
+
+
+def _duplicate_content(text: str, title: str) -> tuple[str, tuple[str, ...]]:
+    """Compare complete Markdown, ignoring the document title and generated metadata."""
+    fields, body, _ = _split_frontmatter(text)
+    metadata = re.split(r"(?m)(?=^[^\s:#][^:\n]*:)", "\n".join(fields))
+    scope = tuple(sorted(block.strip() for block in metadata if block.strip()
+                         and block.partition(":")[0].casefold() not in _DUPLICATE_METADATA))
+    body = _nfc(body).strip("\n")
+
+    def drop_title(content: str) -> str:
+        first, _, rest = content.partition("\n")
+        match = _DOCUMENT_TITLE_RE.fullmatch(first)
+        if match and _fold(match.group(1)) == _fold(title):
+            return rest.lstrip("\n")
+        return content
+
+    body = drop_title(body)
+    preamble = _PREAMBLE_RE.match(body)
+    if preamble:
+        body = body[preamble.end():].lstrip("\n")
+        parts = re.split(r"\n[ \t]*\n", body, maxsplit=1)
+        if len(parts) == 2 and parts[0] and all(
+            not line.lstrip().startswith(("#", "```", "~~~")) for line in parts[0].splitlines()
+        ):
+            # save_note may place the document title after the opening summary.
+            body = f"{parts[0]}\n\n{drop_title(parts[1])}".rstrip("\n")
+    return body, scope
+
+
+def _title_references(title: str) -> tuple[str, ...]:
+    """Retain explicit identifiers, years and dates that can differentiate records."""
+    return (*_IDENTIFIER_RE.findall(_fold(title)), *re.findall(r"\d+(?:[./-]\d+)*", title))
 
 
 def _duplicate_scan(vault: Path, title: str, body: str, *,
                     exclude: str = "", aliases: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-    """Collect title, body overlap and alias matches in one pass."""
-    def _plain(text: str) -> str:
-        body_only = _split_frontmatter(text)[1]
-        body_only = re.sub(r"^#{1,3}\s*For future agent[s]?.*?$", "", body_only, flags=re.I | re.M)
-        return body_only[:1200]
-
+    """Collect content matches and advisory title, alias and overlap signals."""
     t_low = _fold(title)
-    new_sh = _shingles(_plain(body))
+    content, scope = _duplicate_content(body, title)
+    references = _title_references(title)
+    new_sh = _shingles(content[:1200])
     alias_keys = {_fold(a) for a in (aliases or []) if a}
     out: List[Dict[str, Any]] = []
-    for md in _iter_notes(vault):
-        rel = md.relative_to(vault).as_posix()
+    for note in _scan_notes(vault, strict=True):
+        md, rel = note.path, note.relative
         if rel == exclude:
             continue
-        entry = _scan_entry(md, vault)
+        entry = _scan_entry(note, vault)
         if entry is None:
             raise OSError("duplicate scan: unreadable note")
         text = entry[5]
         stem_fold = _fold(md.stem)
         note_aliases = {_fold(a) for a in _frontmatter_aliases(text) if a}
+        fields, _, _ = _split_frontmatter(text)
+        declared = next((_alias_text(line.partition(":")[2]) for line in fields
+                         if line.lower().startswith("title:")), "")
         _no_code = re.sub(r"```.*?```", "", text, flags=re.S)
         _h1 = re.search(r"^#\s+(.+)$", _no_code, re.M)
-        h1_fold = _fold(_h1.group(1).strip()) if _h1 else ""
-        names = {stem_fold, *note_aliases} | ({h1_fold} if h1_fold else set())
+        h1 = _h1.group(1).strip() if _h1 else ""
+        h1_fold = _fold(h1)
+        names = {stem_fold, h1_fold, _fold(declared), *note_aliases}
         alias_hit = bool((t_low and t_low in names) or (alias_keys & names))
         t_sim = difflib.SequenceMatcher(None, t_low, stem_fold).ratio()
-        sh = _shingles(_plain(text))
+        previous_title = h1 or declared or md.stem
+        previous_content, previous_scope = _duplicate_content(text, previous_title)
+        sh = _shingles(previous_content[:1200])
         jac = (len(new_sh & sh) / len(new_sh | sh)) if (new_sh and sh) else 0.0
-        if alias_hit or t_sim >= 0.75 or jac >= 0.30:
-            # Require enough shingles for overlap beyond shared titles and dates.
-            body_ok = min(len(new_sh), len(sh)) >= 6
-            tier1 = bool(alias_hit or (body_ok and (jac >= 0.65 or (t_sim >= 0.90 and jac >= 0.30))))
+        if not (h1 or declared) and rel.startswith(f"{_NOTES_DIR}/"):
+            previous_title = re.sub(r"^\d{4}-\d{2}-\d{2} - ", "", previous_title)
+        previous_references = _title_references(previous_title)
+        same_content = bool(content.strip() and content == previous_content and scope == previous_scope
+                            and (not references or not previous_references or references == previous_references)
+                            and not getattr(text, "read_truncated", False))
+        if same_content or alias_hit or t_sim >= 0.75 or jac >= 0.30:
             out.append({
                 "path": rel, "title": md.stem,
                 "title_similarity": round(t_sim, 2),
                 "body_overlap": round(jac, 2),
                 "alias_match": alias_hit,
-                "_tier1": tier1,
+                "_tier1": same_content,
             })
-    out.sort(key=lambda r: (r["alias_match"], r["_tier1"], r["title_similarity"] + r["body_overlap"]),
+    out.sort(key=lambda r: (r["_tier1"], r["alias_match"], r["title_similarity"] + r["body_overlap"]),
              reverse=True)
     return out[:5]
 
 
 def _duplicate_gate(vault: Path, title: str, body: str, exclude: str,
                     aliases: Optional[List[str]], allow_duplicate: bool) -> Dict[str, Any]:
-    """Block strong duplicate matches and return weaker matches as warnings.
-
-    Blocking signals include an exact folded title or alias, body Jaccard of
-    at least 0.65, or title similarity of at least 0.90 and body overlap of 0.30."""
+    """Block confirmed copies and report similarities for review."""
     try:
         cands = _duplicate_scan(vault, title, body, exclude=exclude, aliases=aliases)
     except Exception as exc:
         return {"blocked": True, "written": False, "scan_error": type(exc).__name__,
                 "duplicate_candidates": [], "error": "duplicate scan incomplete; nothing was written"}
     public = [{k: v for k, v in c.items() if not k.startswith("_")} for c in cands]
-    warn = [c for c in public if c["title_similarity"] >= 0.75 or c["body_overlap"] >= 0.45]
-    if _STRICT_DUP and not allow_duplicate:
-        blockers = [c for c in public if any(
-            x["path"] == c["path"] and x["_tier1"] for x in cands)]
-        if blockers:
-            top = blockers[0]
-            return {
-                "error": ("refusing to write: this note duplicates an existing one "
-                          f"({top['path']}); read it and update it instead"),
-                "written": False,
-                "blocked": True,
-                "duplicate_candidates": public[:3],
-                "hint": ("Read the existing note with obsidian_read_note and update it with "
-                         "obsidian_update_note. Use allow_duplicate=true only for a distinct topic."),
-            }
+    warn = [c for c, match in zip(public, cands, strict=True)
+            if match["_tier1"] or c["alias_match"] or c["title_similarity"] >= 0.75 or c["body_overlap"] >= 0.45]
+    if _STRICT_DUP and not allow_duplicate and cands and cands[0]["_tier1"]:
+        top = public[0]
+        return {
+            "error": ("refusing to write: this note duplicates an existing one "
+                      f"({top['path']}); read it and update it instead"),
+            "written": False,
+            "blocked": True,
+            "duplicate_candidates": public[:3],
+            "hint": ("Read the existing note with obsidian_read_note and update it with "
+                     "obsidian_update_note. Use allow_duplicate=true only for a distinct topic."),
+        }
     return {"candidates": warn or None}
 
 
@@ -1694,6 +1782,7 @@ def save_note(
     except ValueError as exc:
         return {"error": str(exc)}
     fm_lines = [
+        f"title: {json.dumps(title, ensure_ascii=False)}",
         f"type: {_yaml_scalar(note_type)}",
         f"date: {date}",
         "tags:",
@@ -2489,28 +2578,73 @@ def get_skill(name: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _iter_notes(vault: Path):
-    """Yield vault notes newest-first (modified time). Deterministic on purpose:
-    every consumer of this iterator caps its scan, and a cap that bites must
-    drop the oldest notes, never a random filesystem-order slice."""
+def _skip_note_component(name: str) -> bool:
+    lowered = name.lower()
+    return lowered in _SKIP_DIRS or lowered.endswith("templates")
+
+
+def _excluded_note(relative: Path) -> bool:
+    return any(_skip_note_component(part) for part in relative.parts) or relative.name.endswith(".excalidraw.md")
+
+
+def _linked(info: os.stat_result) -> bool:
+    return (stat.S_ISLNK(info.st_mode)
+            or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+class _NoteFile(NamedTuple):
+    path: Path
+    relative: str
+    info: os.stat_result
+
+
+def _scan_notes(vault: Path, *, strict: bool = False) -> List[_NoteFile]:
+    """Walk ordinary directories and collect current note identities, newest first."""
     found = []
-    for md in vault.rglob("*.md"):
-        if _resolve_in_vault(vault, md.relative_to(vault).as_posix()) is None:
-            continue
-        parts = md.relative_to(vault).parts
-        if any(p.lower() in _SKIP_DIRS or p.lower().endswith("templates") for p in parts):
-            continue
-        # Drawings are JSON blobs in .md clothing; the semantic index skips them,
-        # so the lexical scan does too - one universe for every mode.
-        if md.name.endswith(".excalidraw.md"):
-            continue
+    stack = [(vault, "")]
+    while stack:
+        directory, prefix = stack.pop()
+        children = []
         try:
-            found.append((md.stat().st_mtime, md))
+            info = directory.lstat()
+            if _linked(info) or not stat.S_ISDIR(info.st_mode):
+                continue
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if ":" in name or _skip_note_component(name):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        children.append((Path(entry.path), f"{prefix}{name}/"))
+                        continue
+                    if not os.path.normcase(name).endswith(".md") or name.endswith(".excalidraw.md"):
+                        continue
+                    try:
+                        # Windows DirEntry.stat can omit device/inode identity.
+                        info = os.lstat(entry.path)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        if strict:
+                            raise
+                        continue
+                    if stat.S_ISREG(info.st_mode) and not _linked(info):
+                        found.append(_NoteFile(Path(entry.path), prefix + name, info))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except OSError:
-            continue  # dangling symlink or race: a ghost must not kill the scan
-    found.sort(key=lambda t: t[0], reverse=True)
-    for _, md in found:
-        yield md
+            if strict:
+                raise
+        stack.extend(reversed(children))
+    found.sort(key=lambda note: note.info.st_mtime, reverse=True)
+    return found
+
+
+def _iter_notes(vault: Path):
+    """Yield validated paths in scan order for tools that read their own contents."""
+    for note in _scan_notes(vault):
+        if _resolve_in_vault(vault, note.relative) is not None:
+            yield note.path
 
 
 def _commands_dir() -> Optional[Path]:
@@ -2701,8 +2835,12 @@ def _resolve_in_vault(vault: Path, rel: str) -> Optional[Path]:
         for part in (candidate, *candidate.parents):
             if part == vault:
                 break
-            if part.is_symlink() or (part.exists() and
-                    getattr(part.lstat(), "st_file_attributes", 0) & 0x400):
+            try:
+                info = part.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                # A new note or its parents may not exist yet.
+                continue
+            if _linked(info):
                 return None
         target = candidate.resolve()
     except (OSError, RuntimeError, ValueError):
