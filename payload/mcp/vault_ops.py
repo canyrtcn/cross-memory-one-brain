@@ -27,6 +27,7 @@ from functools import lru_cache
 from datetime import datetime
 import difflib
 from pathlib import Path, PurePosixPath
+from threading import Lock
 import importlib.util as _history_importlib
 
 # Also supports verify.py's file-based import without changing sys.path.
@@ -659,6 +660,7 @@ def _embed_query(text: str, model: Optional[str] = None) -> Optional[List[float]
 
 # Keep normalized vectors in a snapshot keyed by the file's identity and metadata.
 _INDEX_CACHE: Dict[str, Any] = {}
+_INDEX_CACHE_LOCK = Lock()
 
 # ── Lexical scan cache ──────────────────────────────────────────────────────
 # Every search re-read, re-decoded and re-lowercased every note, then recomputed
@@ -748,9 +750,14 @@ def _index_key(index_path: Path) -> tuple:
 def _load_index_cached(index_path: Path) -> dict:
     global _INDEX_CACHE
     key = _index_key(index_path)
-    snapshot = _INDEX_CACHE
-    if snapshot.get("key") == key:
-        return snapshot["index"]
+    with _INDEX_CACHE_LOCK:
+        snapshot = _INDEX_CACHE
+        if snapshot.get("key") == key:
+            return snapshot["index"]
+        # Retire the old snapshot on the first sign of a change. A later file
+        # write can reuse its timestamp and size, even after a failed refresh.
+        if snapshot.get("loading") != key:
+            snapshot = _INDEX_CACHE = {"loading": key}
 
     index = json.loads(index_path.read_text(encoding="utf-8"))
     for note in (index.get("notes") or {}).values():
@@ -758,10 +765,13 @@ def _load_index_cached(index_path: Path) -> dict:
         note["_unit"] = [unit for unit in (_unit(vector) for vector in vectors) if unit]
     if _index_key(index_path) != key:
         raise OSError("semantic index changed while loading")
-    # Publish identity and parsed contents together. A failed refresh leaves
-    # the old snapshot associated only with its original identity.
-    _INDEX_CACHE = {"key": key, "index": index}
-    return index
+    with _INDEX_CACHE_LOCK:
+        if _INDEX_CACHE is snapshot:
+            _INDEX_CACHE = {"key": key, "index": index}
+            return index
+        if _INDEX_CACHE.get("key") == key:
+            return _INDEX_CACHE["index"]
+    raise OSError("a newer semantic index refresh started")
 
 
 def index_coverage(vault: Path) -> Dict[str, Any]:

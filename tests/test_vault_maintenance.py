@@ -108,6 +108,7 @@ class VaultP1(unittest.TestCase):
     def test_semantic_index_never_reuses_an_old_snapshot_for_a_broken_refresh(self):
         path = self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {"one.md": {"vec": [1.0, 0.0]}}}))
         self.assertIn("one.md", V._load_index_cached(path)["notes"])
+        old_key = V._index_key(path)
 
         path.write_text("{invalid", encoding="utf-8")
         for _ in range(2):
@@ -115,7 +116,9 @@ class VaultP1(unittest.TestCase):
                 V._load_index_cached(path)
 
         path.write_text(json.dumps({"notes": {"two.md": {"vec": [0.0, 1.0]}}}), encoding="utf-8")
-        self.assertEqual(list(V._load_index_cached(path)["notes"]), ["two.md"])
+        # Simulate restoration reusing the old size, identity and timestamp.
+        with mock.patch.object(V, "_index_key", return_value=old_key):
+            self.assertEqual(list(V._load_index_cached(path)["notes"]), ["two.md"])
 
     def test_semantic_index_refreshes_an_atomic_replacement_with_same_mtime_and_size(self):
         old = self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {"one.md": {"vec": [1.0, 0.0]}}}))
@@ -143,6 +146,28 @@ class VaultP1(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "semantic index changed"):
                 V._load_index_cached(target)
         self.assertEqual(list(V._load_index_cached(target)["notes"]), ["new.md"])
+
+    def test_semantic_index_keeps_the_newer_refresh_when_identities_repeat(self):
+        path = self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {"old.md": {"vec": [1.0, 0.0]}}}))
+        original_key, newer_key = ("original",), ("newer",)
+        original_read = Path.read_text
+        inner_snapshot = None
+
+        def interleaved_read(source, **kwargs):
+            nonlocal inner_snapshot
+            old_text = original_read(source, **kwargs)
+            if inner_snapshot is None and "old.md" in old_text:
+                source.write_text(json.dumps({"notes": {"new.md": {"vec": [0.0, 1.0]}}}), encoding="utf-8")
+                inner_snapshot = V._load_index_cached(source)
+            return old_text
+
+        with mock.patch.object(V, "_index_key", side_effect=(original_key, newer_key, newer_key, original_key)), \
+                mock.patch.object(Path, "read_text", interleaved_read):
+            with self.assertRaisesRegex(OSError, "a newer semantic index refresh"):
+                V._load_index_cached(path)
+        with mock.patch.object(V, "_index_key", return_value=newer_key):
+            self.assertIs(V._load_index_cached(path), inner_snapshot)
+            self.assertEqual(list(inner_snapshot["notes"]), ["new.md"])
 
     def test_duplicate_guard_blocks_a_renamed_copy_and_allows_same_title_new_content(self):
         def note(title, decision):
