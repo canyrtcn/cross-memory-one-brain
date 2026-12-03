@@ -13,6 +13,8 @@ uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_
 
 The installer backs up and refreshes its managed files and SOUL block. It can update the Python command for an MCP entry that points to the same installed server and vault. Other YAML settings and MCP environment variables are retained. The `--force` alias still works. Review the timestamped `.bak` copies when you have customized an installed file.
 
+Update and restart every CM1B writer and backup runner for a shared vault before using it across different profiles. Older runners only participate through their original profile lock. Undo records stay in the profile that created them.
+
 Compatible cron jobs retain their names, IDs, schedules, delivery settings and enabled states. Older maintenance prompts can still point to a previous Python environment. Keep that environment available or update the job with the new launcher before moving it. Preview reports unrecognized or conflicting cron jobs for review.
 
 ## Legacy archives and state

@@ -1,10 +1,12 @@
 """Platform-specific paths, executable discovery, and advisory locks."""
 from contextlib import contextmanager
 import errno
+from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
 import time
 
 
@@ -28,7 +30,7 @@ def hermes_cli(home: Path, explicit: Path | None) -> list[str]:
 
 
 def vault_lock_path(vault: Path) -> Path:
-    """Keep a stable lock key for existing vault writers and their undo history."""
+    """Return the legacy profile lock path, also used to locate existing undo history."""
     root = Path(os.environ.get("LOCALAPPDATA") or Path.home()) if os.name == "nt" else Path.home()
     key = hashlib.sha1(str(vault.resolve()).lower().encode("utf-8")).hexdigest()[:16]
     return root / "hermes" / "cache" / "locks" / f"vault_ops_{key}.lock"
@@ -46,22 +48,128 @@ def _try_lock(stream) -> None:
         fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def _wait_for_lock(acquire, deadline, description):
+    busy = {errno.EACCES, errno.EAGAIN, errno.EDEADLK, errno.EWOULDBLOCK}
+    while True:
+        try:
+            acquire()
+            return
+        except OSError as error:
+            if error.errno not in busy:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out acquiring {description}") from error
+            time.sleep(min(0.05, remaining))
+
+
 @contextmanager
 def file_lock(path: Path, *, timeout: float = 20.0):
     """Hold the file open until the OS releases its lock on close."""
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
-    busy = {errno.EACCES, errno.EAGAIN, errno.EDEADLK, errno.EWOULDBLOCK}
     with path.open("a+b") as stream:
-        while True:
-            try:
-                _try_lock(stream)
-                break
-            except OSError as error:
-                if error.errno not in busy:
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(f"Timed out acquiring file lock: {path}") from error
-                time.sleep(min(0.05, remaining))
+        _wait_for_lock(lambda: _try_lock(stream), deadline, f"file lock: {path}")
+        yield
+
+
+@lru_cache(maxsize=1)
+def _windows_api():
+    from ctypes import Structure, WinDLL, c_ubyte, c_ulonglong, wintypes
+
+    class FileIdInfo(Structure):
+        _fields_ = [("volume", c_ulonglong), ("serial", c_ubyte * 16)]
+
+    api = WinDLL("kernel32", use_last_error=True)
+    api.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    api.CreateFileW.restype = wintypes.HANDLE
+    api.GetFileInformationByHandleEx.argtypes = (wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD)
+    api.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    api.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    api.CreateMutexW.restype = wintypes.HANDLE
+    api.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    api.WaitForSingleObject.restype = wintypes.DWORD
+    for function in (api.ReleaseMutex, api.CloseHandle):
+        function.argtypes = (wintypes.HANDLE,)
+        function.restype = wintypes.BOOL
+    return api, FileIdInfo
+
+
+def _windows_vault_identity(api, file_id, vault):
+    from ctypes import WinError, byref, c_void_p, get_last_error, sizeof
+
+    # Open the directory for metadata, sharing reads, writes and renames.
+    handle = api.CreateFileW(str(vault), 0, 7, None, 3, 0x02000000, None)
+    if handle == c_void_p(-1).value:
+        raise WinError(get_last_error())
+    try:
+        # Keep one identity format across supported Python versions.
+        if api.GetFileInformationByHandleEx(handle, 18, byref(file_id), sizeof(file_id)):
+            serial = bytes(file_id.serial)
+            if any(serial):
+                return f"{file_id.volume:x}:{serial.hex()}"
+        else:
+            error = get_last_error()
+            if error not in (1, 50, 87, 120):  # The filesystem does not provide FileIdInfo.
+                raise WinError(error)
+        return os.path.normcase(str(vault))
+    finally:
+        api.CloseHandle(handle)
+
+
+@contextmanager
+def _windows_vault_mutex(vault, deadline):
+    from ctypes import WinError, get_last_error
+    from math import ceil
+
+    api, file_id = _windows_api()
+    identity = _windows_vault_identity(api, file_id(), vault)
+    key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    handle = api.CreateMutexW(None, False, f"Global\\CM1B-vault-{key}")
+    if not handle:
+        raise WinError(get_last_error())
+    try:
+        milliseconds = min(0xfffffffe, max(0, ceil((deadline - time.monotonic()) * 1000)))
+        result = api.WaitForSingleObject(handle, milliseconds)
+        if result == 0x102:  # WAIT_TIMEOUT
+            raise TimeoutError("Timed out acquiring the vault lock")
+        if result not in (0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
+            raise WinError(get_last_error())
+        try:
+            yield lambda: identity == _windows_vault_identity(api, file_id(), vault)
+        finally:
+            if not api.ReleaseMutex(handle):
+                raise WinError(get_last_error())
+    finally:
+        api.CloseHandle(handle)
+
+
+@contextmanager
+def _unix_vault_lock(vault, deadline):
+    import fcntl
+
+    fd = os.open(vault, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _wait_for_lock(lambda: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB), deadline, "the vault lock")
+        yield lambda: os.path.samestat(os.fstat(fd), vault.stat(follow_symlinks=False))
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def vault_write_lock(vault: Path, *, timeout: float = 20.0):
+    """Serialize local writers and snapshots independently of their profile roots."""
+    deadline = time.monotonic() + timeout
+    vault = vault.resolve(strict=True)
+    if not stat.S_ISDIR(vault.stat().st_mode):
+        raise NotADirectoryError(str(vault))
+    shared = (_windows_vault_mutex(vault, deadline) if os.name == "nt"
+              else _unix_vault_lock(vault, deadline))
+    # An older writer can still participate if it uses this profile's legacy lock.
+    with shared as vault_matches, file_lock(
+        vault_lock_path(vault), timeout=max(0.0, deadline - time.monotonic())
+    ):
+        if not vault_matches():
+            raise OSError(errno.ESTALE, "Vault directory changed while acquiring its lock", str(vault))
         yield

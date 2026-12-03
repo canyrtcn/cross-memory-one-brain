@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.0
+
+- Coordinate writes, undo, and backups across CM1B profiles that share a local vault. Update and restart all participating clients and backup runners. Existing undo records remain usable from their original profile.
+- Add the optional `evidence` argument to `obsidian_search` for questions that span several sources. It combines keyword and semantic results when a semantic index and provider are available.
+
 ## 1.3.2
 
 - Refresh the local semantic index only after its contents are parsed and its file identity is verified. Failed refreshes fall back to keyword search until the index becomes readable again.

@@ -52,6 +52,7 @@ payload/vault_skeleton/README.md
 pyproject.toml
 setup.py
 tests/__init__.py
+tests/filesystem.py
 tests/test_cron_compatibility.py
 tests/test_desktop_integrations.py
 tests/test_desktop_window.py

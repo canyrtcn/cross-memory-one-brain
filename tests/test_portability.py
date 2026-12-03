@@ -6,21 +6,22 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 import yaml
 
 import setup
-from payload.scripts.osb_platform import file_lock
+from payload.scripts.osb_platform import file_lock, vault_write_lock
+from tests.filesystem import TemporaryDirectory
 
 ROOT = setup.PKG
 
 
 class PlatformIntegration(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="obsidian-platform-")
+        temp = TemporaryDirectory(prefix="obsidian-platform-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.vault = self.root / "Example vault \u00e9"
@@ -180,6 +181,41 @@ class PlatformIntegration(unittest.TestCase):
         self.assertEqual(busy.returncode, 3, busy.stderr)
         ready = subprocess.run(child, cwd=ROOT, env=self.env, capture_output=True, timeout=10)
         self.assertEqual(ready.returncode, 0, ready.stderr)
+
+    def test_vault_lock_serializes_profiles_and_retains_legacy_coordination(self):
+        self.vault.mkdir()
+        another_vault = self.root / "Another vault"
+        another_vault.mkdir()
+        alternate = self.env | {
+            name: str(self.root / "Other profile" / name)
+            for name in ("HOME", "USERPROFILE", "LOCALAPPDATA")
+        }
+        snippet = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from payload.scripts.osb_platform import file_lock, vault_lock_path, vault_write_lock\n"
+            "vault = Path(sys.argv[1])\n"
+            "try:\n"
+            "    lock = (file_lock(vault_lock_path(vault), timeout=0.12) if sys.argv[2] == 'legacy'\n"
+            "            else vault_write_lock(vault, timeout=0.12))\n"
+            "    with lock:\n"
+            "        pass\n"
+            "except TimeoutError:\n"
+            "    sys.exit(3)\n"
+        )
+
+        def assert_lock(vault, env, expected, protocol="shared"):
+            result = subprocess.run([sys.executable, "-B", "-c", snippet, str(vault), protocol],
+                                    cwd=ROOT, env=env, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, expected, result.stderr)
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with vault_write_lock(self.vault):
+                assert_lock(self.vault, alternate, 3)
+                assert_lock(self.vault, self.env, 3, "legacy")
+                assert_lock(another_vault, alternate, 0)
+            assert_lock(self.vault, alternate, 0)
+        self.assertEqual(list(self.vault.iterdir()), [])
 
     def test_maintenance_launchers_preserve_the_explicit_profile_path(self):
         scripts = self.profile / "scripts"

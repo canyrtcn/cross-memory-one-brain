@@ -40,23 +40,21 @@ def _atomic_bytes(path, data):
         Path(name).unlink(missing_ok=True)
 
 
-def history_base(vault, lock_path=None):
-    # Use the SAME stable owner as vault_ops._lock_path, independent of TEMP.
-    if lock_path is None:
-        import vault_ops as V
-        lock_path = V._lock_path
+def history_base(vault):
+    # Existing undo IDs are profile-local, independent of write coordination.
+    from osb_platform import vault_lock_path
+
     key = hashlib.sha256(str(vault.resolve()).casefold().encode()).hexdigest()[:24]
-    return lock_path(vault).parent / 'obsidian-undo' / key
+    return vault_lock_path(vault).parent / 'obsidian-undo' / key
 
 
 def tracked(fn):
     @functools.wraps(fn)
     def wrapped(*args, **kwargs):
-        ops = fn.__globals__
-        vault = ops['resolve_vault']().resolve()
+        vault = fn.__globals__['resolve_vault']().resolve()
         state = {'operation': uuid.uuid4().hex, 'vault': str(vault),
                  'action': fn.__name__, 'entries': []}
-        token = _ACTIVE.set((state, ops))
+        token = _ACTIVE.set(state)
         try:
             result = fn(*args, **kwargs)
             if isinstance(result, dict) and state['entries']:
@@ -73,10 +71,9 @@ def before_write(path, intended_bytes):
     Do not guess whether a failed write committed. Undo later compares actual
     bytes against the intended effect. A prepare error aborts before that effect.
     """
-    active = _ACTIVE.get()
-    if active is None:
+    state = _ACTIVE.get()
+    if state is None:
         return
-    state, ops = active
     vault = Path(state['vault']).resolve()
     path = Path(path)
     resolved = path.resolve()
@@ -84,7 +81,7 @@ def before_write(path, intended_bytes):
         raise ValueError('history path outside vault')
     rel = resolved.relative_to(vault).as_posix()
     previous = _bytes(path)
-    base = history_base(vault, ops['_lock_path']) / state['operation']
+    base = history_base(vault) / state['operation']
     base.mkdir(parents=True, exist_ok=True)
     slot = len(state['entries'])
     image = None

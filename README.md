@@ -205,6 +205,8 @@ Add a local stdio server in your client's MCP settings. Use the generated `comma
 
 Ask one client to save a test note to `Inbox/cm1b-test.md` using its MCP tools. In another connected client, search for the note by title and read it back. Both clients must point to the same vault. You can also open the file directly in Obsidian.
 
+For a question whose answer spans several notes, call `obsidian_search` with `"evidence": true` and a limit above one. With a working semantic index and embedding endpoint, this option combines keyword and semantic results for broader coverage. Use the default ranking for a single note or a direct lookup. Text search remains available when the semantic provider is unavailable.
+
 ## Disable or uninstall
 
 | Client | Disable | Remove the connection |

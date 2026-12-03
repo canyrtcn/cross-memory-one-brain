@@ -9,7 +9,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -20,12 +19,13 @@ import yaml
 import setup
 from payload.scripts import vault_backup as backup
 from payload.scripts import vault_drive_backup as drive
+from tests.filesystem import TemporaryDirectory
 from tools.release_manifest import check_manifest, expected_manifest, export
 
 
 class ReleaseMetadataLayout(unittest.TestCase):
     def test_verifies_and_exports_legacy_and_current_packages(self):
-        with tempfile.TemporaryDirectory(prefix="cm1b-release-layout-") as temp:
+        with TemporaryDirectory(prefix="cm1b-release-layout-") as temp:
             workspace = Path(temp).resolve()
             for label, metadata_dir in (("legacy", Path(".")), ("current", Path("distribution"))):
                 with self.subTest(layout=label):
@@ -53,7 +53,7 @@ class ReleaseMetadataLayout(unittest.TestCase):
 
 class VaultScope(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="release-backups-")
+        tmp = TemporaryDirectory(prefix="release-backups-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.a, self.b = self.root / "vault-a", self.root / "vault-b"
@@ -197,7 +197,7 @@ class DriveVerification(unittest.TestCase):
     shared = {"permissions": [{"type": "anyone", "role": "reader"}]}
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="release-drive-")
+        tmp = TemporaryDirectory(prefix="release-drive-")
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
         self.vault = root / "vault"
@@ -311,7 +311,7 @@ class DriveVerification(unittest.TestCase):
 
 class HermesTransaction(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="release-hermes-")
+        tmp = TemporaryDirectory(prefix="release-hermes-")
         self.addCleanup(self.clean_workspace, tmp)
         self.root = Path(tmp.name).resolve()
         self.home = self.root / "profile"

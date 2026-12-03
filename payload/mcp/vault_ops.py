@@ -26,6 +26,7 @@ from collections import OrderedDict
 from functools import lru_cache
 from datetime import datetime
 import difflib
+from itertools import zip_longest
 from pathlib import Path, PurePosixPath
 from threading import Lock
 import importlib.util as _history_importlib
@@ -575,7 +576,7 @@ if not (_ENV_DIR / "osb_env.py").is_file():
     _ENV_DIR = _PLATFORM_DIR = _HERE.parents[1] / "scripts"
 sys.path[:0] = list(dict.fromkeys(map(str, (_ENV_DIR, _PLATFORM_DIR))))
 import osb_env  # noqa: E402
-from osb_platform import file_lock, vault_lock_path  # noqa: E402
+from osb_platform import vault_write_lock  # noqa: E402
 
 
 def resolve_vault() -> Path:
@@ -899,14 +900,35 @@ def _semantic_fuse(
         return None  # any failure -> pure lexical, never break search
 
 
-def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None) -> List[Dict[str, Any]]:
+def _evidence_order(lexical, hybrid, limit):
+    """Keep the lexical lead and fill later slots from both ranked lists."""
+    ordered = lexical[:1]
+    seen = {os.path.normcase(os.path.normpath(ordered[0]["path"]))}
+    for pair in zip_longest(hybrid, lexical[1:]):
+        for result in pair:
+            if result is None:
+                continue
+            path = os.path.normcase(os.path.normpath(result["path"]))
+            if path in seen:
+                continue
+            seen.add(path)
+            ordered.append(result)
+            if len(ordered) == limit:
+                return ordered
+    return ordered
+
+
+def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
+           evidence: bool = False) -> List[Dict[str, Any]]:
     """Bounded keyword search over vault markdown, fused with local semantic search
     when an embedding index + Ollama are available (else pure lexical).
 
     semantic: force fusion on/off for this call. None (the default, what the MCP
     serves) follows OBSIDIAN_SEARCH_SEMANTIC. The eval harness passes False to get
     a genuinely pure lexical ranking - before this switch existed, "--mode lexical"
-    silently measured the fused blend under a false label (stress-test fix 10/24)."""
+    silently measured the fused blend under a false label (stress-test fix 10/24).
+    Evidence mode gives multiple source notes a chance to appear when both rankings
+    are available. A single result uses the ordinary relevance ranking."""
     vault = resolve_vault()
     q_fold = _fold(query).strip()
     identifiers = tuple(dict.fromkeys(_IDENTIFIER_RE.findall(q_fold)))
@@ -1093,6 +1115,10 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None) -> L
     if not identifier_priority:
         fused = _semantic_fuse(query, scored, vault, limit, enabled=semantic, scanned=seen)
         if fused is not None:
+            if evidence and limit > 1 and scored:
+                fused = _evidence_order(scored[:limit], fused, limit)
+                for result in fused:
+                    result.pop("score", None)
             return _freshness_rerank(fused, vault, current_intent)
     top = scored[:limit]
     for r in top:
@@ -2798,12 +2824,8 @@ def _write_atomic(path: Path, text: str, *, create_only: bool = False) -> bool:
     return True
 
 
-def _lock_path(vault: Path) -> Path:
-    return vault_lock_path(vault)
-
-
 def _vault_lock(vault: Path):
-    return file_lock(_lock_path(vault), timeout=10.0)
+    return vault_write_lock(vault, timeout=10.0)
 
 
 # Mirrors scripts/note_io.NoteChangedError and write_exact_if_unchanged (#217).

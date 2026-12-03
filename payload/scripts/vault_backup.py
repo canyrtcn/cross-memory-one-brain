@@ -20,9 +20,9 @@ from collections import Counter
 from pathlib import Path
 
 if __package__:
-    from .osb_platform import file_lock, vault_lock_path
+    from .osb_platform import file_lock, vault_write_lock
 else:
-    from osb_platform import file_lock, vault_lock_path
+    from osb_platform import file_lock, vault_write_lock
 
 SETTINGS_NAME = "obsidian_backup_config.json"
 VAULT: Path
@@ -83,12 +83,8 @@ def configure(vault: Path | None = None) -> None:
     PROFILE_STATE = scripts.parent / "cache" / "obsidian_processed_sessions.json" if owns_profile else None
 
 
-def _lock_path() -> Path:
-    return vault_lock_path(VAULT)
-
-
 def _vault_lock(timeout: float = 20.0):
-    return file_lock(_lock_path(), timeout=timeout)
+    return vault_write_lock(VAULT, timeout=timeout)
 
 
 def prepare_destination() -> None:

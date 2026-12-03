@@ -4,17 +4,17 @@ import json
 from pathlib import Path
 import shlex
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
 import setup
+from tests.filesystem import TemporaryDirectory
 import verify
 
 
 class CronP1Compatibility(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="obsidian-cron-test-")
+        temp = TemporaryDirectory(prefix="obsidian-cron-test-")
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve() / "Example profile's $ \u00e9"
         self.home.mkdir()

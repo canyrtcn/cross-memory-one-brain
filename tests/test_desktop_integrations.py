@@ -4,7 +4,6 @@ import json
 from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -17,12 +16,13 @@ from cm1b_install.desktop.app import sandbox_desktop
 from cm1b_install.desktop.clients import Client, find_clients
 from cm1b_install.desktop.connections import Configuration, change_integration, client_status, parked_path
 from setup import payload_mapping
+from tests.filesystem import TemporaryDirectory
 from verify import call_tool
 
 
 class DesktopIntegrations(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="cm1b-desktop-test-")
+        temp = TemporaryDirectory(prefix="cm1b-desktop-test-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.desktop = sandbox_desktop(self.root / "sandbox")

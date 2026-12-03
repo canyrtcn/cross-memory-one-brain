@@ -66,15 +66,17 @@ def _closed_tool():
 
 
 @_closed_tool()
-def obsidian_search(query: str, limit: int = 10) -> str:
+def obsidian_search(query: str, limit: int = 10, evidence: bool = False) -> str:
     """Search the Obsidian vault for relevant notes.
 
     Returns ranked snippets and vault-relative paths. Copy results[].path
     verbatim to obsidian_read_note; never reconstruct a path from a title.
     Select by topic and matched_terms, not rank alone. For summaries, read the
     best relevant match before searching again; repeat only for missing facts.
+    Set evidence=true for questions that need multiple source notes when a local
+    semantic index is configured.
     """
-    return json.dumps({"results": vault_ops.search(query, limit=limit)})
+    return json.dumps({"results": vault_ops.search(query, limit=limit, evidence=evidence)})
 
 
 @_closed_tool()

@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | Core vault, MCP and backup | Python 3.10+ | Python 3.10+ | Python 3.10+ |
 | Default Hermes profile | `%LOCALAPPDATA%/hermes` | `~/.hermes` | `~/.hermes` |
-| Cross-process locks | `msvcrt` byte lock | `fcntl.flock` | `fcntl.flock` |
+| Vault coordination | Win32 named mutex | Vault directory `flock` | Vault directory `flock` |
 | Optional scheduler | Hermes CLI and local scheduler | Hermes CLI and local scheduler | Hermes CLI and local scheduler |
 | Optional Drive backup | Locked `drive` extra | Locked `drive` extra | Locked `drive` extra |
 
@@ -14,7 +14,7 @@ The project uses native `pathlib` paths for local filesystem and process calls. 
 
 The locked MCP dependency chain includes `cryptography`. Its current macOS wheels target Apple Silicon. A locked, binary-only install on Intel macOS fails during dependency resolution. Intel macOS still needs a supported dependency stack and a native runtime test. [Cryptography platform changes](https://cryptography.io/en/50.0.2/changelog/#v49-0-0)
 
-The profile and file-lock adapters live in `payload/scripts/osb_platform.py`. An installed MCP server and backup script share a per-user lock path derived from the resolved vault path. Use the same account and filesystem path for concurrent local writers. The lock location must be writable. Cooperating operations time out when they cannot acquire a lock. Obsidian and other editors can still edit files independently.
+On the same host and OS, MCP writes, undo and vault backups lock the same physical vault even when they use different application profiles. Windows uses a named mutex based on the vault directory identity. Linux and macOS lock the vault directory with `flock`. Use the same OS account for local cooperating clients. Coordination creates no files in the vault and retains the legacy profile lock during upgrades. Obsidian and other editors can still edit files independently. Each client must use the updated runtime to coordinate across profiles. [Upgrade steps](upgrading.md)
 
 Use a local filesystem with advisory locks, atomic replace and hard links. New-note creation uses a same-filesystem hard link. Shared volumes, some removable media, synchronized vaults and case-sensitive or Unicode-normalizing volumes need separate validation. Keep vault-relative names unique across case and normalization rules when moving between platforms. The local backup format preserves file bytes. Restore permissions and ACLs separately as required.
 

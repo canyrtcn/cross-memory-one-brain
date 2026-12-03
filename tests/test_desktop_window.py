@@ -1,13 +1,13 @@
 """Drive the desktop widgets against disposable app settings and Obsidian vaults."""
 from pathlib import Path
 import subprocess
-import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
 from cm1b_install.desktop.app import sandbox_desktop
 from cm1b_install.desktop.connections import Configuration
+from tests.filesystem import TemporaryDirectory
 
 
 class DesktopWindowTests(unittest.TestCase):
@@ -24,7 +24,7 @@ class DesktopWindowTests(unittest.TestCase):
         self.addCleanup(self.window.destroy)
         self.callback_errors = []
         self.window.report_callback_exception = lambda _, error, __: self.callback_errors.append(error)
-        temporary = tempfile.TemporaryDirectory(prefix="cm1b-ui-test-")
+        temporary = TemporaryDirectory(prefix="cm1b-ui-test-")
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name).resolve()
         from cm1b_install.desktop.window import IntegrationWindow

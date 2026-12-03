@@ -10,11 +10,11 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
 from payload.mcp import vault_ops as V
+from tests.filesystem import TemporaryDirectory
 
 
 DEDUPE = Path(__file__).resolve().parents[1] / "payload" / "scripts" / "session_dedupe.py"
@@ -22,7 +22,7 @@ DEDUPE = Path(__file__).resolve().parents[1] / "payload" / "scripts" / "session_
 
 class VaultP1(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="obsidian-p1-")
+        self.tmp = TemporaryDirectory(prefix="obsidian-p1-")
         self.root = Path(self.tmp.name).resolve()
         self.addCleanup(self.tmp.cleanup)
         env = mock.patch.dict(os.environ, {"HOME": str(self.root), "USERPROFILE": str(self.root),
@@ -55,7 +55,7 @@ class VaultP1(unittest.TestCase):
         self.assertIn("ex-71", short["matched_terms"])
         self.assertIn("EX-71", short["snippet"])
         with mock.patch.object(V, "_semantic_fuse") as fuse:
-            first = V.search("what changed for NWC-417", limit=1, semantic=True)[0]
+            first = V.search("what changed for NWC-417", limit=5, semantic=True, evidence=True)[0]
             self.assertEqual(first["path"], "wiki/Cutover.md")
             fuse.assert_not_called()
 
@@ -92,7 +92,7 @@ class VaultP1(unittest.TestCase):
     def test_semantic_index_uses_live_eligible_note_paths(self):
         self.put("wiki/Present.md", "A walk through the quarry.")
         self.put(".obsidian/Settings.md", "Excluded fixture contents.")
-        with tempfile.TemporaryDirectory(prefix="cm1b-search-outside-") as outside:
+        with TemporaryDirectory(prefix="cm1b-search-outside-") as outside:
             external = Path(outside) / "Outside.md"
             external.write_text("date: 2026-01-01", encoding="utf-8")
             self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {
@@ -103,7 +103,45 @@ class VaultP1(unittest.TestCase):
             }}))
             with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]):
                 results = V.search("mountain ridge", semantic=True)
+                self.assertEqual(V.search("mountain ridge", semantic=True, evidence=True), results)
         self.assertEqual([row["path"] for row in results], ["wiki/Present.md"])
+
+    def test_evidence_search_mixes_sources_with_one_embedding(self):
+        query = "cobalt relay"
+        lexical_head = "wiki/Cobalt Relay.md"
+        lexical_other = "wiki/Checklist.md"
+        semantic_head = "wiki/Hardware.md"
+        semantic_other = "wiki/Transcript.md"
+        self.put(lexical_head, "The cobalt relay is installed.")
+        self.put(lexical_other, "Inspect the cobalt relay.")
+        self.put(semantic_head, "A switch used in the field.")
+        self.put(semantic_other, "Yesterday's review of the switch.")
+        self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {
+            semantic_head: {"vec": [1.0, 0.0]},
+            semantic_other: {"vec": [0.8, 0.6]},
+        }}))
+        with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]) as embed:
+            results = V.search(query, limit=3, semantic=True, evidence=True)
+            embed.assert_called_once()
+            self.assertEqual([row["path"] for row in results],
+                             [lexical_head, semantic_head, lexical_other])
+            self.assertNotIn("score", results[0])
+            ordinary = V.search(query, limit=1, semantic=True)
+            self.assertEqual(ordinary[0]["path"], semantic_head)
+            self.assertEqual(V.search(query, limit=1, semantic=True, evidence=True), ordinary)
+        with mock.patch.object(V, "_embed_query", return_value=None):
+            self.assertEqual(V.search(query, semantic=True, evidence=True),
+                             V.search(query, semantic=False))
+
+    def test_evidence_search_respects_supersession_across_sources(self):
+        old = "wiki/Old Plan.md"
+        replacement = "wiki/New Plan.md"
+        self.put(old, "The cobalt relay is installed.")
+        self.put(replacement, '---\nsupersedes: "[[Old Plan]]"\n---\nUse the new switch.')
+        self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {replacement: {"vec": [1.0, 0.0]}}}))
+        with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]):
+            results = V.search("cobalt relay", limit=2, semantic=True, evidence=True)
+        self.assertEqual([row["path"] for row in results], [replacement, old])
 
     def test_semantic_index_never_reuses_an_old_snapshot_for_a_broken_refresh(self):
         path = self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {"one.md": {"vec": [1.0, 0.0]}}}))
@@ -323,7 +361,7 @@ class VaultP1(unittest.TestCase):
 
     def test_114_indirect_paths_reject_junctions_and_non_notes(self):
         import subprocess
-        outside = tempfile.TemporaryDirectory(prefix="obsidian-outside-")
+        outside = TemporaryDirectory(prefix="obsidian-outside-")
         self.addCleanup(outside.cleanup)
         out = Path(outside.name)
         sentinel = out / "foreign.md"
@@ -449,7 +487,7 @@ class MaintenanceP1(unittest.TestCase):
     NOW = 1_800_000_000.0
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="obsidian-maint-p1-")
+        self.tmp = TemporaryDirectory(prefix="obsidian-maint-p1-")
         self.root = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
         spec = importlib.util.spec_from_file_location("payload.scripts.session_dedupe_p1", DEDUPE)
@@ -630,7 +668,7 @@ class MaintenanceP1(unittest.TestCase):
 
 class Backup114(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="obsidian-backup-114-")
+        self.tmp = TemporaryDirectory(prefix="obsidian-backup-114-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         spec = importlib.util.spec_from_file_location("payload.scripts.backup114", DEDUPE.with_name("vault_backup.py"))
