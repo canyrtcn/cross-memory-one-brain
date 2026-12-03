@@ -168,12 +168,13 @@ def _windows_lock_security(api):
 
 
 def _windows_open_lock_namespace(api, name, sid, attributes, deadline):
-    from ctypes import WinError, byref, c_ubyte, get_last_error, wintypes
+    from ctypes import WinDLL, WinError, byref, c_ubyte, c_void_p, get_last_error, wintypes
 
     api.CreateBoundaryDescriptorW.argtypes = (wintypes.LPCWSTR, wintypes.ULONG)
     api.CreateBoundaryDescriptorW.restype = wintypes.HANDLE
-    api.AddSIDToBoundaryDescriptor.argtypes = (wintypes.LPHANDLE, wintypes.LPVOID)
-    api.AddSIDToBoundaryDescriptor.restype = wintypes.BOOL
+    for function in (api.AddSIDToBoundaryDescriptor, api.AddIntegrityLabelToBoundaryDescriptor):
+        function.argtypes = (wintypes.LPHANDLE, wintypes.LPVOID)
+        function.restype = wintypes.BOOL
     api.DeleteBoundaryDescriptor.argtypes = (wintypes.HANDLE,)
     api.DeleteBoundaryDescriptor.restype = None
     api.CreatePrivateNamespaceW.argtypes = (wintypes.LPVOID, wintypes.LPVOID, wintypes.LPCWSTR)
@@ -189,6 +190,18 @@ def _windows_open_lock_namespace(api, name, sid, attributes, deadline):
     try:
         if not api.AddSIDToBoundaryDescriptor(byref(boundary), sid):
             raise WinError(get_last_error())
+        convert_sid = WinDLL("advapi32", use_last_error=True).ConvertStringSidToSidW
+        convert_sid.argtypes = (wintypes.LPCWSTR, wintypes.LPVOID)
+        convert_sid.restype = wintypes.BOOL
+        medium = c_void_p()
+        if not convert_sid("S-1-16-8192", byref(medium)):
+            raise WinError(get_last_error())
+        try:
+            # Both standard and elevated tokens share a namespace that low-integrity callers cannot create.
+            if not api.AddIntegrityLabelToBoundaryDescriptor(byref(boundary), medium):
+                raise WinError(get_last_error())
+        finally:
+            api.LocalFree(medium)
         while True:
             handle = api.CreatePrivateNamespaceW(byref(attributes), boundary, name)
             if not handle and get_last_error() == 183:  # ERROR_ALREADY_EXISTS

@@ -229,8 +229,21 @@ class PlatformIntegration(unittest.TestCase):
             integrity = win32security.GetTokenInformation(token, win32security.TokenIntegrityLevel)[0]
             if int(win32security.ConvertSidToStringSid(integrity).rsplit("-", 1)[-1]) < 12288:
                 self.skipTest("A high-integrity parent is required to test a restricted child")
+            account = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
         finally:
             token.Close()
+        # Runner temp folders can grant access through the Administrators group alone.
+        # Use a fixture owned by this test account that both of its tokens can write.
+        account_sid = win32security.ConvertSidToStringSid(account)
+        descriptor = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            f"D:P(A;OICI;FA;;;{account_sid})S:(ML;OICI;NW;;;ME)", 1
+        )
+        win32security.SetNamedSecurityInfo(
+            str(self.root), win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION | win32security.PROTECTED_DACL_SECURITY_INFORMATION
+            | win32security.LABEL_SECURITY_INFORMATION,
+            None, None, descriptor.GetSecurityDescriptorDacl(), descriptor.GetSecurityDescriptorSacl(),
+        )
         self.vault.mkdir()
         ready = self.root / "ready"
         release = self.root / "release"
