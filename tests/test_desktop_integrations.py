@@ -44,7 +44,12 @@ class DesktopIntegrations(unittest.TestCase):
                    return_value=({"antigravity", "codex", "claude"}, [package])):
             detected = find_clients(desktop)
         self.assertIn(Client("claude-desktop", "Claude", "Desktop app", config, True), detected)
-        self.assertTrue(any(client.config == legacy and client.installed for client in detected))
+        antigravity = [client for client in detected if client.kind == "antigravity"]
+        self.assertEqual(antigravity, [
+            Client("antigravity", "Antigravity", "Global settings",
+                   desktop.home / ".gemini/config/mcp_config.json", True),
+            Client("antigravity", "Antigravity", "Legacy IDE settings", legacy, True),
+        ])
         self.assertEqual({path.name for path in desktop.vaults()}, {"Project Notes", "Personal Vault"})
 
     def test_reads_current_status_and_preserves_client_settings_through_every_action(self):
@@ -98,7 +103,7 @@ class DesktopIntegrations(unittest.TestCase):
         parked = parked_path(self.desktop, client)
         before = (client.config.read_bytes(), parked.read_bytes())
         with patch("setup.command_output", return_value=failing):
-            with self.assertRaisesRegex(RuntimeError, "rolled back"):
+            with self.assertRaisesRegex(RuntimeError, "were not changed"):
                 change_integration(self.desktop, client, "connect", self.other_vault)
         self.assertEqual((client.config.read_bytes(), parked.read_bytes()), before)
         self.assertEqual(list(self.other_vault.iterdir()), [])
@@ -115,6 +120,39 @@ class DesktopIntegrations(unittest.TestCase):
             self.assertEqual(change_integration(self.desktop, client, "disable").state, "Disabled")
             self.assertEqual(change_integration(self.desktop, client, "enable", self.vault).state, "Connected")
         self.assertEqual(Configuration(client).servers["obsidian"], {**entry, "enabled": True})
+        with patch("setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            change_integration(self.desktop, client, "connect", self.other_vault)
+        saved = Configuration(client).servers["obsidian"]
+        self.assertIn(str(server), saved["args"])
+        self.assertEqual(saved["env"]["OBSIDIAN_VAULT_PATH"], str(self.other_vault))
+
+    def test_reenabling_keeps_settings_when_the_saved_server_cannot_start(self):
+        client = self.clients["hermes"]
+        server = payload_mapping(client.config.parent)[0][1]
+        server.parent.mkdir(parents=True)
+        server.write_text("raise SystemExit(1)\n", encoding="utf-8")
+        entry = {"command": sys.executable, "args": [str(server), "--vault", str(self.vault)], "enabled": False}
+        original = yaml.safe_dump({"mcp_servers": {"obsidian": entry}}).encode("utf-8")
+        client.config.write_bytes(original)
+        with self.assertRaisesRegex(RuntimeError, "were not changed"):
+            change_integration(self.desktop, client, "enable", self.vault)
+        self.assertEqual(client.config.read_bytes(), original)
+        self.assertEqual(client_status(self.desktop, client).state, "Disabled")
+
+    def test_managed_hermes_profile_keeps_mcp_and_backups_on_the_same_vault(self):
+        client = self.clients["hermes"]
+        settings = client.config.parent / "scripts/obsidian_backup_config.json"
+        settings.parent.mkdir()
+        original_settings = json.dumps({"vault": str(self.vault)}).encode("utf-8")
+        settings.write_bytes(original_settings)
+        original_config = client.config.read_bytes()
+        status = client_status(self.desktop, client)
+        self.assertEqual(status.backup_vault, self.vault)
+        with self.assertRaisesRegex(ValueError, "paired with another vault"):
+            change_integration(self.desktop, client, "connect", self.other_vault)
+        self.assertEqual(client.config.read_bytes(), original_config)
+        self.assertEqual(settings.read_bytes(), original_settings)
+        self.assertFalse(list(self.other_vault.iterdir()))
 
     def test_hermes_json_style_yaml_preserves_quoted_windows_paths(self):
         client = self.clients["hermes"]

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Adopt same-vault Hermes connections created by the desktop app when installing the managed profile. Keep the managed server when editing its desktop connection.
+- Install into empty and flow-style Hermes YAML configurations, and keep managed Hermes profiles paired with their backup vault.
+- Verify the saved interpreter and server before writing client settings when enabling a connection.
+- Recognize Antigravity's global MCP settings even when an older IDE configuration exists.
+- Keep transient Windows Hermes cleanup from invalidating scheduler capability checks, and identify missing scheduler options.
+- Report window initialization failures and verify Tk can open a window before launching the Windows app in the background.
+
 ## 1.4.0
 
 - Coordinate writes, undo, and backups across CM1B profiles that share a local vault. Update and restart all participating clients and backup runners. Existing undo records remain usable from their original profile.

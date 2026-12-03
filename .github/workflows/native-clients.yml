@@ -1,0 +1,45 @@
+name: Native MCP clients on macOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-clients:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.12.17"
+          python-version: "3.10"
+          enable-cache: false
+      - name: Install signed-out CLI clients
+        shell: bash
+        run: |
+          npm --prefix "$RUNNER_TEMP/mcp-clients" install --no-audit --no-fund \
+            @openai/codex@0.172.0 @anthropic-ai/claude-code@2.1.266
+          mkdir -p "$RUNNER_TEMP/agy-home" "$RUNNER_TEMP/mcp-bin"
+          curl -fsSLo "$RUNNER_TEMP/agy-install.sh" https://antigravity.google/cli/install.sh
+          HOME="$RUNNER_TEMP/agy-home" bash "$RUNNER_TEMP/agy-install.sh" --dir "$RUNNER_TEMP/mcp-bin"
+          printf '%s\n' "$RUNNER_TEMP/mcp-bin" "$RUNNER_TEMP/mcp-clients/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Install the pinned Hermes CLI and MCP dependencies
+        shell: bash
+        env:
+          HERMES_REV: a6d60eda2aa6d0bf59189a79647ca8e35600a141 # Hermes v0.23.6
+        run: |
+          hermes_source="$RUNNER_TEMP/hermes-source"
+          git init --quiet "$hermes_source"
+          git -C "$hermes_source" -c credential.helper= fetch --depth 1 https://github.com/NousResearch/hermes-agent.git "$HERMES_REV"
+          git -C "$hermes_source" -c advice.detachedHead=false checkout --detach FETCH_HEAD
+          test "$(git -C "$hermes_source" rev-parse HEAD)" = "$HERMES_REV"
+          export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/hermes-venv"
+          uv sync --project "$hermes_source" --locked --no-dev --extra mcp --extra cron --python 3.14
+          printf 'CM1B_TEST_HERMES=%s/bin/hermes\n' "$UV_PROJECT_ENVIRONMENT" >> "$GITHUB_ENV"
+      - name: Exercise manual, quick-start, and desktop routes
+        run: uv run --python 3.10 --locked python -B -m tests.native_clients

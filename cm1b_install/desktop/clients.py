@@ -163,17 +163,17 @@ def find_clients(desktop: Desktop) -> list[Client]:
     google_home = home / ".gemini"
     standard = google_home / "config/mcp_config.json"
     desktop_mcp = google_home / "antigravity/mcp_config.json"
-    antigravity_cli = executable("agy", "Antigravity", "Google/Antigravity") or "antigravity cli" in names
+    antigravity_cli = (
+        desktop.command_exists("agy", local / "agy/bin")
+        or executable("agy", "Antigravity", "Google/Antigravity") or "antigravity cli" in names
+    )
     antigravity_gui = (
         executable("antigravity", "Antigravity", "Google/Antigravity", "Antigravity IDE")
         or any("antigravity" in name and "cli" not in name for name in names)
         or mac_app("Antigravity", "Antigravity IDE")
     )
+    clients.append(Client("antigravity", "Antigravity", "Global settings", standard,
+                          antigravity_cli or antigravity_gui))
     if antigravity_gui and desktop_mcp.is_file():
-        clients.append(Client("antigravity", "Antigravity", "Desktop settings", desktop_mcp, True))
-        if antigravity_cli:
-            clients.append(Client("antigravity", "Antigravity", "CLI settings", standard, True))
-    else:
-        clients.append(Client("antigravity", "Antigravity", "User settings", standard,
-                              antigravity_cli or antigravity_gui))
+        clients.append(Client("antigravity", "Antigravity", "Legacy IDE settings", desktop_mcp, True))
     return clients

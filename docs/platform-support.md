@@ -24,8 +24,12 @@ Optional post-write hooks can use the MCP server environment variable `OBSIDIAN_
 
 The core integration and manual backups require only Python and the MCP client. Hermes scheduling is optional. The installer registers jobs through the Hermes CLI. The maintenance prompt contains an argv vector and launcher prefixes for Bash and PowerShell on the local host. The backup job uses Hermes' Python script runner and standard-library dependencies. Managed cron profiles need the chosen interpreter, a host-local terminal and access to the vault. [Hermes installation](https://hermes-agent.nousresearch.com/docs/getting-started/installation) ? [Hermes script-only cron](https://hermes-agent.nousresearch.com/docs/guides/cron-script-only)
 
+If your Hermes CLI lacks an option reported by the preview, use a compatible build or apply the integration without `--with-cron`.
+
 ## Automated coverage
 
 The CI matrix covers Windows, Ubuntu and Apple Silicon macOS with Python 3.10 and 3.14. Each job tests the core environment before adding Drive dependencies and running the full suites and release verification. Tests cover a temporary Hermes configuration, real MCP stdio, local backup and verification, paths with Unicode and spaces, process lock contention, and scheduler registration and rollback with synthetic responses. [GitHub-hosted runner architectures](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 
-Real Hermes scheduler execution with a model provider, client-specific GUI launches, network filesystems and authenticated Drive round-trips require integration environments. Use a temporary profile and vault for those checks.
+Run `uv run --locked python -B -m tests.native_clients` with a Tk-enabled Python and the four client CLIs installed to exercise the manual, quick-start, and desktop routes using disposable profiles. The [native client workflow](../.github/workflows/native-clients.yml) runs these checks on demand on Apple Silicon macOS. The checks exercise native MCP discovery in Codex, Claude Code and Hermes, confirm Antigravity loads the registered configuration, and use the saved launchers for a cross-client note handoff.
+
+Real Hermes scheduler execution with a model provider, the Antigravity IDE session, network filesystems and authenticated Drive round-trips require dedicated integration environments. Use a temporary profile and vault for those checks.

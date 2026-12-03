@@ -493,3 +493,32 @@ class HermesTransaction(unittest.TestCase):
         expected["mcp_servers"]["obsidian"]["command"] = replacement
         self.assertEqual(yaml.safe_load(result), expected)
         self.assertIn("# own comment", result)
+
+    def test_profile_install_adopts_the_desktop_server_for_the_same_vault(self):
+        source, installed = setup.payload_mapping(self.home)[0]
+        entry = {"command": sys.executable, "args": ["-B", str(source), "--vault", str(self.vault)],
+                 "timeout": 180, "env": {"EXAMPLE_SETTING": "keep"}}
+        original = "# Keep this profile comment\n" + yaml.safe_dump({"mcp_servers": {"obsidian": entry}})
+        result = setup.config_with_server(original, self.vault, sys.executable, installed)
+        expected = yaml.safe_load(original)
+        expected["mcp_servers"]["obsidian"]["args"][1] = str(installed)
+        self.assertEqual(yaml.safe_load(result), expected)
+        self.assertTrue(result.startswith("# Keep this profile comment\n"))
+        self.assertEqual(setup.config_with_server(result, self.vault, sys.executable, installed), result)
+        entry["env"]["OBSIDIAN_VAULT_PATH"] = str(self.root / "another vault")
+        conflicting = yaml.safe_dump({"mcp_servers": {"obsidian": entry}})
+        with self.assertRaisesRegex(ValueError, "vault settings"):
+            setup.config_with_server(conflicting, self.vault, sys.executable, installed)
+
+    def test_profile_install_adds_the_server_to_existing_flow_mappings(self):
+        installed = setup.payload_mapping(self.home)[0][1]
+        for original in ("{}\n", "{example: true,}\n", "{mcp_servers: null}\n",
+                         "mcp_servers: {other: {enabled: false}} # keep this comment\n"):
+            with self.subTest(original=original):
+                expected = yaml.safe_load(original)
+                servers = expected.get("mcp_servers") or {}
+                result = setup.config_with_server(original, self.vault, sys.executable, installed)
+                servers["obsidian"] = {"command": sys.executable, "args": [str(installed)],
+                                       "env": {"OBSIDIAN_VAULT_PATH": str(self.vault)}, "timeout": 120}
+                self.assertEqual(yaml.safe_load(result), {**expected, "mcp_servers": servers})
+                self.assertEqual("# keep this comment" in original, "# keep this comment" in result)

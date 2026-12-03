@@ -1,0 +1,260 @@
+"""Run documented installation paths against locally installed, signed-out clients."""
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import shutil
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+from time import monotonic, sleep
+from unittest.mock import patch
+
+import anyio
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from cm1b_install.desktop.clients import Desktop, find_clients
+from cm1b_install.desktop.connections import Configuration
+from cm1b_install.setup_cli import CORE_MCP_TOOLS, PKG
+from cm1b_install.verify_installation import call_tool
+
+
+CLIENTS = {"codex": "codex", "claude-code": "claude", "hermes": "hermes", "antigravity": "agy"}
+CREATE_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def executables() -> dict[str, str]:
+    commands = {}
+    for kind, name in CLIENTS.items():
+        command = os.environ.get(f"CM1B_TEST_{name.upper()}") or shutil.which(name)
+        if not command:
+            raise RuntimeError(f"Install {name} or set CM1B_TEST_{name.upper()} to its executable")
+        commands[kind] = str(Path(command).absolute())
+    return commands
+
+
+def isolated_environment(root: Path, commands: dict[str, str]) -> dict[str, str]:
+    keep = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG", "LC_ALL", "DISPLAY",
+            "XAUTHORITY", "LD_LIBRARY_PATH", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432"}
+    env = {key: value for key, value in os.environ.items() if key.upper() in keep}
+    for name, folder in {
+        "HOME": "home", "USERPROFILE": "home", "APPDATA": "roaming", "LOCALAPPDATA": "local",
+        "XDG_CONFIG_HOME": "config", "XDG_STATE_HOME": "state", "XDG_CACHE_HOME": "cache",
+        "XDG_DATA_HOME": "data", "XDG_RUNTIME_DIR": "runtime", "TMP": "tmp", "TEMP": "tmp", "TMPDIR": "tmp",
+        "CLAUDE_CONFIG_DIR": "claude", "CODEX_HOME": "codex", "HERMES_HOME": "hermes",
+        "HERMES_RUNTIME_DIR": "hermes-runtime", "OBSIDIAN_LOG_DIR": "logs",
+    }.items():
+        path = root / folder
+        path.mkdir(mode=0o700, exist_ok=True)
+        env[name] = str(path)
+    env["PATH"] = os.pathsep.join([*(str(Path(exe).parent) for exe in commands.values()), env.get("PATH", "")])
+    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", CI="1", NO_COLOR="1",
+               OBSIDIAN_ENV_FILE=str(root / "unused.env"), OBSIDIAN_SEARCH_SEMANTIC="0",
+               OBSIDIAN_POST_WRITE_CMD="", OBSIDIAN_POST_WRITE_ARGV="",
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1")
+    (Path(env["HERMES_HOME"]) / "config.yaml").write_text("{}\n", encoding="utf-8")
+    return env
+
+
+def run(argv: list[str], cwd: Path, *, timeout: int = 90) -> str:
+    result = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=timeout, creationflags=CREATE_FLAGS)
+    if result.returncode:
+        raise RuntimeError(f"{Path(argv[0]).name} exited {result.returncode}\n{result.stdout}\n{result.stderr}")
+    return result.stdout
+
+
+@contextmanager
+def codex_rpc(command: str, project: Path) -> Iterator:
+    with subprocess.Popen([command, "app-server"], cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                          creationflags=CREATE_FLAGS) as process:
+        lines = Queue()
+
+        def receive():
+            for line in process.stdout:
+                lines.put(json.loads(line))
+            lines.put({})
+
+        Thread(target=receive, daemon=True).start()
+
+        def send(method, params=None, *, request=None):
+            message = {"method": method}
+            if params is not None:
+                message["params"] = params
+            if request is not None:
+                message["id"] = request
+            process.stdin.write(json.dumps(message) + "\n")
+            process.stdin.flush()
+            if request is not None:
+                deadline = monotonic() + 40
+                while monotonic() < deadline:
+                    reply = lines.get(timeout=max(0.1, deadline - monotonic()))
+                    if not reply or reply.get("id") == request:
+                        return reply["result"]
+                raise TimeoutError(f"Codex timed out during {method}")
+
+        try:
+            send("initialize", {"clientInfo": {"name": "cm1b-native-check", "version": "1"}}, request=1)
+            send("initialized")
+            yield send
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def connect_manually(kind, command, project, entry):
+    launcher = [entry["command"], *entry["args"]]
+    if kind == "claude-code":
+        run([command, "mcp", "add", "--scope", "local", "--transport", "stdio", "cm1b", "--", *launcher], project)
+    elif kind == "codex":
+        run([command, "mcp", "add", "cm1b", "--", *launcher], project)
+    elif kind == "antigravity":
+        path = Path.home() / ".gemini/config/mcp_config.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"mcpServers": {"cm1b": entry}}), encoding="utf-8")
+
+
+def verify_native(kind, command, project):
+    if kind == "codex":
+        with codex_rpc(command, project) as send:
+            status = send("mcpServerStatus/list", {"serverName": "cm1b"}, request=2)
+        tools = status["data"][0]["tools"]
+        assert set(CORE_MCP_TOOLS) <= set(tools), status
+        return f"native MCP discovery ({len(tools)} tools)"
+    if kind == "hermes":
+        result = run([command, "mcp", "test", "obsidian"], project)
+        assert all(name in result for name in CORE_MCP_TOOLS), result
+        return "native MCP discovery (core tools)"
+    result = run([command, "mcp", "list"], project)
+    row = next((line for line in result.splitlines() if "cm1b" in line), "")
+    assert row and "disabled" not in row.casefold(), result
+    if kind == "claude-code":
+        assert "connected" in row.casefold(), result
+        return "native MCP handshake"
+    return "native settings read; MCP stdio independently checked"
+
+
+def register_from_desktop(clients: dict, desktop: Desktop) -> None:
+    import tkinter as tk
+
+    from cm1b_install.desktop.window import IntegrationWindow
+
+    root = tk.Tk()
+    root.withdraw()
+    app = IntegrationWindow(root, desktop)
+    errors = []
+    root.report_callback_exception = lambda _, error, __: errors.append(error)
+
+    def settle():
+        deadline = monotonic() + 70
+        while app.busy:
+            root.update()
+            assert monotonic() < deadline, app.feedback.get()
+            sleep(0.01)
+        root.update()
+        assert not errors, errors
+
+    try:
+        settle()
+        for kind, client in clients.items():
+            assert client.installed, kind
+            item = next(item for item, (candidate, _) in app.rows.items() if candidate == client)
+            app.apps.selection_set(item)
+            root.update()
+            app.primary.invoke()
+            settle()
+            assert app.app_state.get() == "Connected", app.feedback.get()
+            app.disable.invoke()
+            settle()
+            assert app.app_state.get() == "Disabled", app.feedback.get()
+            app.primary.invoke()
+            settle()
+            assert app.app_state.get() == "Connected", app.feedback.get()
+    finally:
+        app.worker.shutdown()
+        root.destroy()
+
+
+async def handoff(entries: dict, project: Path, vault: Path) -> None:
+    with anyio.fail_after(55):
+        for index, entry in enumerate(entries.values()):
+            params = StdioServerParameters(command=entry["command"], args=entry["args"], cwd=project,
+                                           env={**os.environ, **entry.get("env", {})})
+            async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
+                await client.initialize()
+                assert set(CORE_MCP_TOOLS) <= {tool.name for tool in (await client.list_tools()).tools}
+                if index:
+                    old = f"Inbox/example-{index - 1}.md"
+                    read = await call_tool(client, "obsidian_read_note", {"path": old})
+                    assert f"Independent sample {index - 1}." in read["content"], read
+                path = f"Inbox/example-{index}.md"
+                note = {"title": f"Fixture {index}", "path": path, "content": f"Independent sample {index}."}
+                assert (await call_tool(client, "obsidian_save_note", note))["saved"] == path
+    assert len(list((vault / "Inbox").glob("example-*.md"))) == len(entries)
+
+
+def run_route(route: str, root: Path, commands: dict[str, str]) -> dict[str, str]:
+    env = isolated_environment(root, commands)
+    project, vault = root / "work", root / "Example Vault's café & notes"
+    project.mkdir()
+    vault.mkdir()
+    setup = [sys.executable, "-B", "setup.py", "--vault", str(vault)]
+    with patch.dict(os.environ, env, clear=True):
+        desktop = replace(Desktop.current(), sandbox=root)
+        clients = {client.kind: client for client in find_clients(desktop) if client.kind in commands}
+        if route == "desktop":
+            setting = desktop.roaming / "obsidian/obsidian.json"
+            setting.parent.mkdir(parents=True)
+            setting.write_text(json.dumps({"vaults": {"audit": {"path": str(vault)}}}), encoding="utf-8")
+            register_from_desktop(clients, desktop)
+        else:
+            setup += ["--quick-start" if route == "agent" else "--vault-only"]
+            run([*setup, "--dry-run"], PKG)
+            run([*setup, "--apply"], PKG)
+            run([sys.executable, "-B", "verify.py", "--vault", str(vault), "--vault-only"], PKG)
+            entry = json.loads(run([sys.executable, "-B", "setup.py", "--vault", str(vault), "--print-mcp-config"],
+                                   PKG))["mcpServers"]["obsidian"]
+            for kind, command in commands.items():
+                connect_manually(kind, command, project, entry)
+            hermes_setup = [sys.executable, "-B", "setup.py", "--vault", str(vault), "--hermes-home",
+                            str(clients["hermes"].config.parent)]
+            if route == "agent":
+                hermes_setup += ["--quick-start", "--skip-soul"]
+            run([*hermes_setup, "--dry-run"], PKG)
+            run([*hermes_setup, "--apply"], PKG)
+
+        results = {kind: verify_native(kind, command, project) for kind, command in commands.items()}
+        entries = {}
+        for kind, client in clients.items():
+            if kind == "claude-code" and route != "desktop":
+                data = json.loads(client.config.read_bytes())["projects"]
+                servers = next(row["mcpServers"] for row in data.values() if "cm1b" in row.get("mcpServers", {}))
+            else:
+                servers = Configuration(client).servers
+            entries[kind] = servers["obsidian" if kind == "hermes" else "cm1b"]
+        anyio.run(handoff, entries, project, vault)
+        return results
+
+
+def main() -> None:
+    commands = executables()
+    for route in ("manual", "agent", "desktop"):
+        print(f"Checking {route}", flush=True)
+        with tempfile.TemporaryDirectory(prefix=f"cm1b-{route}-", ignore_cleanup_errors=True) as directory:
+            results = run_route(route, Path(directory).resolve(), commands)
+        print(json.dumps({"platform": sys.platform, "route": route, "clients": results,
+                          "cross_client_writes_and_reads": True}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

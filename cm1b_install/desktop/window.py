@@ -51,6 +51,8 @@ def next_step(client: Client, status: Status, target: Path | None, vaults: list[
         return f"{status.detail} Refresh apps after setup.", None
     if not client.installed:
         return "Install this app on this computer, then refresh apps.", None
+    if target is not None and status.backup_vault is not None and target != status.backup_vault:
+        return "This Hermes profile is paired with another vault for backups. Choose its vault or a separate profile.", None
     if state == "Ready to install":
         if target is None:
             return "Choose a target vault to install this connection.", choose

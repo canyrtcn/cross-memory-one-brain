@@ -139,7 +139,50 @@ def mcp_runtime(command: str) -> tuple[bool, str]:
     return result.returncode == 0, f"Python dependency check (exit {result.returncode})"
 
 
-def config_entry(config: dict, vault: Path, server: Path) -> dict | None:
+def stdio_target(entry: object) -> tuple[Path, int, Path] | None:
+    """Read the script and vault selected by a local MCP registration."""
+    if not isinstance(entry, dict) or any(key in entry for key in ("url", "serverUrl", "httpUrl")):
+        return None
+    args, env = entry.get("args"), entry.get("env", {})
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args) or not isinstance(env, dict):
+        return None
+    index = next((i for i, arg in enumerate(args) if not arg.startswith("-")), len(args))
+    if index == len(args):
+        return None
+    script = Path(args[index]).expanduser()
+    if not script.is_absolute():
+        return None
+    from_env = env.get("OBSIDIAN_VAULT_PATH")
+    tail = args[index + 1:]
+    if not tail:
+        selected = from_env
+    elif len(tail) == 2 and tail[0] == "--vault":
+        selected = tail[1]
+    elif len(tail) == 1 and tail[0].startswith("--vault="):
+        selected = tail[0].split("=", 1)[1]
+    else:
+        return None
+    if not isinstance(selected, str) or not Path(selected).expanduser().is_absolute():
+        return None
+    vault = Path(selected).expanduser().resolve()
+    if from_env is not None:
+        if not isinstance(from_env, str):
+            return None
+        env_vault = Path(from_env).expanduser()
+        if not env_vault.is_absolute() or env_vault.resolve() != vault:
+            return None
+    return script, index, vault
+
+
+def checkout_server(script: Path) -> bool:
+    """Identify the checkout layout used by the desktop and quick start."""
+    return (script == PAYLOAD / "mcp/server.py"
+            or (tuple(part.casefold() for part in script.parts[-3:]) == ("payload", "mcp", "server.py")
+                and all((script.parent / name).is_file()
+                        for name in ("server.py", "vault_ops.py", "write_history.py"))))
+
+
+def config_entry(config: dict, vault: Path, server: Path, *, allow_checkout: bool = False) -> dict | None:
     servers = config.get("mcp_servers")
     if servers is None:
         return None
@@ -148,20 +191,14 @@ def config_entry(config: dict, vault: Path, server: Path) -> dict | None:
     if "obsidian" not in servers:
         return None
     entry = servers["obsidian"]
-    if not isinstance(entry, dict) or not isinstance(entry.get("env"), dict):
-        raise ValueError("Check the existing obsidian entry")
-    path = entry["env"].get("OBSIDIAN_VAULT_PATH")
-    if not isinstance(path, str) or Path(path).expanduser().resolve() != vault:
+    target = stdio_target(entry)
+    if target is None:
+        raise ValueError("Check the existing obsidian launcher and its vault settings")
+    script, _, selected = target
+    if selected != vault:
         raise ValueError("The existing obsidian entry is linked to another vault")
-    args = entry.get("args")
-    if not isinstance(args, list) or not all(isinstance(part, str) for part in args):
-        raise ValueError("The existing obsidian entry requires a list of strings in args")
-    script_index = next((i for i, item in enumerate(args) if not item.startswith("-")), None)
-    if script_index is None or Path(args[script_index]).expanduser().resolve() != server:
+    if script.resolve() != server and not (allow_checkout and checkout_server(script)):
         raise ValueError("The existing obsidian entry does not point to the managed MCP server")
-    rest = args[script_index + 1:]
-    if rest and (len(rest) != 2 or rest[0] != "--vault" or Path(rest[1]).expanduser().resolve() != vault):
-        raise ValueError("Check the arguments in the existing obsidian entry")
     return entry
 
 
@@ -177,29 +214,55 @@ def config_with_server(text: str, vault: Path, python_exe: str, server: Path, *,
         config = {}
     if not isinstance(config, dict):
         raise ValueError("config.yaml must be a YAML mapping")
-    existing = config_entry(config, vault, server)
+    existing = config_entry(config, vault, server, allow_checkout=True)
     if existing is not None:
         previous = existing.get("command")
-        if previous == python_exe:
-            return text
-        if not upgrade:
+        script, index, _ = stdio_target(existing)
+        command_change = previous != python_exe and upgrade
+        script_change = script.resolve() != server
+        if script_change and ("cwd" in existing
+                              or {"PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"} & existing.get("env", {}).keys()
+                              or any(arg not in ("-B", "-u") for arg in existing["args"][:index])):
+            raise ValueError("Review the custom MCP launch settings before adopting this checkout connection")
+        if previous != python_exe and not upgrade:
             if not mcp_runtime(previous)[0]:
                 raise ValueError("The existing MCP Python command failed. Use --upgrade to update it")
+        if not (command_change or script_change):
             return text
-        node = yaml_child(yaml_child(yaml_child(yaml.compose(text), "mcp_servers"), "obsidian"), "command")
-        if not isinstance(node, yaml.ScalarNode):
-            raise ValueError("Set the MCP command field to a single YAML value")
-        replacement = json.dumps(python_exe, ensure_ascii=False)
-        updated = text[:node.start_mark.index] + replacement + text[node.end_mark.index:]
-        entry = {**existing, "command": python_exe}
+        node = yaml_child(yaml_child(yaml.compose(text), "mcp_servers"), "obsidian")
+        entry = dict(existing)
+        changes = []
+        if command_change:
+            command = yaml_child(node, "command")
+            if not isinstance(command, yaml.ScalarNode):
+                raise ValueError("Set the MCP command field to a single YAML value")
+            changes.append((command.start_mark.index, command.end_mark.index, python_exe))
+            entry["command"] = python_exe
+        if script_change:
+            args = yaml_child(node, "args")
+            if not isinstance(args, yaml.SequenceNode) or not isinstance(args.value[index], yaml.ScalarNode):
+                raise ValueError("Set the MCP args field to a YAML list of strings")
+            item = args.value[index]
+            changes.append((item.start_mark.index, item.end_mark.index, str(server)))
+            entry["args"] = list(existing["args"])
+            entry["args"][index] = str(server)
+        updated = text
+        for start, end, value in sorted(changes, reverse=True):
+            updated = updated[:start] + json.dumps(value, ensure_ascii=False) + updated[end:]
     else:
         entry = {"command": python_exe, "args": [str(server)],
                  "env": {"OBSIDIAN_VAULT_PATH": str(vault)}, "timeout": 120}
         newline = "\r\n" if "\r\n" in text else "\n"
         block = indent(yaml.safe_dump({"obsidian": entry}, allow_unicode=True, sort_keys=False), "  ")
         block = block.replace("\n", newline)
+        root = yaml.compose(text)
+        namespace = yaml_child(root, "mcp_servers")
         header = re.search(r"(?m)^(?:\ufeff)?mcp_servers:[ \t]*(\{\}|null|~)?[ \t]*(?:#[^\r\n]*)?(?=\r?$)", text)
-        if header:
+        if isinstance(namespace, yaml.MappingNode) and namespace.flow_style:
+            updated = yaml_with_key(text, namespace, "obsidian", entry)
+        elif isinstance(root, yaml.MappingNode) and root.flow_style and config.get("mcp_servers") is None:
+            updated = yaml_with_key(text, root, "mcp_servers", {"obsidian": entry})
+        elif header:
             line = header[0]
             if header[1]:
                 start, stop = header.span(1)
@@ -465,19 +528,36 @@ def plan_crons(home: Path, python_exe: str, deliver: str, *, has_soul: bool, exe
     candidates = hermes_cli(home, executable)
     if not candidates:
         raise ValueError("Hermes CLI not found. Check PATH before configuring cron")
-    with tempfile.TemporaryDirectory(prefix="obsidian-cron-probe-") as isolated:
-        flags = ("--name", "--catch-up", "--deliver", "--script", "--no-agent")
+    # Some Hermes versions briefly hold package-manager leases after --help exits.
+    # Cleanup of the disposable probe must not override its capability result.
+    with tempfile.TemporaryDirectory(prefix="obsidian-cron-probe-", ignore_cleanup_errors=True) as isolated:
+        flags = {"--name", "--catch-up", "--deliver", "--script", "--no-agent"}
+        closest_missing = None
         for cli in candidates:
             try:
                 create = command_output([cli, "cron", "create", "--help"], Path(isolated))
-                if create.returncode or any(flag not in create.stdout for flag in flags):
+                if create.returncode:
+                    continue
+                options = set(re.findall(r"(?<![\w-])--[\w-]+", create.stdout + "\n" + create.stderr))
+                missing = flags - options
+                if closest_missing is None or len(missing) < len(closest_missing):
+                    closest_missing = missing
+                if missing:
                     continue
                 remove = command_output([cli, "cron", "remove", "--help"], Path(isolated))
                 if remove.returncode == 0:
                     return cli, {job["id"] for job in existing}, commands
             except (OSError, subprocess.SubprocessError):
                 continue
-    raise ValueError("No compatible Hermes cron CLI found. Choose the executable with --hermes-cli")
+    if closest_missing is None:
+        requirement = "a CLI that can run cron create --help"
+    elif closest_missing:
+        requirement = f"cron create options {', '.join(sorted(closest_missing))}"
+    else:
+        requirement = "cron remove"
+    raise ValueError(f"Hermes scheduling requires {requirement}. "
+                     "Upgrade Hermes, choose a compatible executable with --hermes-cli, "
+                     "or install without --with-cron")
 
 
 def apply_install(home: Path | None, folders: list[Path], changes: list[FileChange], cli: str | None,

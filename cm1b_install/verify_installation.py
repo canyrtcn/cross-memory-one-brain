@@ -86,7 +86,9 @@ def smoke_runtime(exe: str, server: Path, session_script: Path | None = None) ->
         env = {
             "HERMES_HOME": str(root / "hermes"),
             "HOME": str(root), "USERPROFILE": str(root),
-            "LOCALAPPDATA": str(root / "local"),
+            "APPDATA": str(root / "roaming"), "LOCALAPPDATA": str(root / "local"),
+            "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache"),
+            "XDG_DATA_HOME": str(root / "data"), "XDG_STATE_HOME": str(root / "state"),
             "OBSIDIAN_VAULT_PATH": str(root / "example vault"),
             "OBSIDIAN_LOG_DIR": str(root / "logs"),
             "OBSIDIAN_ENV_FILE": str(root / ".env"),
@@ -110,6 +112,7 @@ def main() -> int:
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--hermes", type=Path, help="Verify an installed Hermes profile")
     scope.add_argument("--vault-only", action="store_true", help="Verify the vault skeleton and standalone MCP server")
+    parser.add_argument("--mcp-server", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--with-cron", action="store_true")
     parser.add_argument("--skip-soul", action="store_true")
     parser.add_argument("--hermes-direct-tools", nargs="?", const="core", choices=("core", "all"),
@@ -117,12 +120,17 @@ def main() -> int:
     args = parser.parse_args()
     if args.hermes_direct_tools and args.vault_only:
         parser.error("--hermes-direct-tools requires verifying a Hermes profile")
+    if args.mcp_server and not args.vault_only:
+        parser.error("--mcp-server requires --vault-only")
     home = (args.hermes or setup.hermes_home()).expanduser().resolve() if not args.vault_only else None
     vault = args.vault.expanduser().resolve()
 
     try:
         manifest = check_manifest(setup.PKG)
         check(True, f"Release manifest ({len(manifest['files'])} SHA-256)")
+        if args.mcp_server:
+            smoke_runtime(sys.executable, args.mcp_server)
+            return summary()
         for name in setup.VAULT_DIRS:
             check((vault / name).is_dir(), f"Vault directory: {name}")
         if home is None:

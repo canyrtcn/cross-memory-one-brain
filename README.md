@@ -65,7 +65,7 @@ uv run --locked python -B -m cm1b_install.desktop
 2. Select an app to see its connection and next step. Use **Install connection** to set it up, **Switch vault** to change an active connection, or **Disable** and **Enable** to pause and restore it.
 3. Reopen the app or reload its MCP servers.
 
-The window manages local MCP settings for Codex, Claude Desktop, Claude Code, Hermes, and Antigravity. It uses user settings for Codex, Claude Code and Antigravity, and the initialized profile selected by `HERMES_HOME` or the platform default for Hermes. Use the [client instructions](#connect-a-client) for project-specific settings or optional Hermes maintenance and direct tool loading.
+The window manages local MCP settings for Codex, Claude Desktop, Claude Code, Hermes, and Antigravity. It uses user settings for Codex, Claude Code and Antigravity, and the initialized profile selected by `HERMES_HOME` or the platform default for Hermes. Use a separate Hermes profile when connecting another vault alongside a managed profile with backup settings. Use the [client instructions](#connect-a-client) for project-specific settings or optional Hermes maintenance and direct tool loading.
 
 To try the app with disposable vaults and settings, run `CM1B.cmd --sandbox` from the extracted Windows ZIP or run this command from a source checkout.
 
@@ -149,7 +149,7 @@ Open a new session and check `/mcp`. The command writes a user-level entry. For 
 Merge the generated entry into `mcpServers`. Rename the entry to `cm1b` and keep its generated `command` and `args` alongside existing entries.
 
 - **CLI** uses `.agents/mcp_config.json` in the workspace or `~/.gemini/config/mcp_config.json` for all workspaces. Open `/mcp` to reload and check the connection.
-- **IDE** opens the config from **MCP Servers → Manage MCP Servers → View raw config**. Check the connection in the MCP server list. [Antigravity MCP setup](https://antigravity.google/docs/mcp?tab=cli)
+- **IDE** opens the config from **MCP Servers → Manage MCP Servers → View raw config**. Current builds share the global and workspace paths above. If an older IDE opens a different file, select **Legacy IDE settings** in CM1B or edit the file the IDE opens. Check the connection in the MCP server list. [Antigravity MCP setup](https://antigravity.google/docs/mcp?tab=cli)
 
 ### Claude Code
 
@@ -184,7 +184,7 @@ uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_
 uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --apply
 ```
 
-Both flows install the integration files, add the `obsidian` server to `config.yaml`, and add a managed block to `SOUL.md`. The installer backs up changed profile files and verifies the installed integration. Add `--skip-soul` to both commands to skip installing the block. Add `--with-cron` to both commands if you want Hermes to schedule maintenance and backups. Open a new session after applying. [Hermes MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) · [Hermes scheduled tasks](https://hermes-agent.nousresearch.com/docs/user-guide/features/cron)
+Both flows install the integration files, register the `obsidian` server in `config.yaml`, and add a managed block to `SOUL.md`. The installer can adopt an existing desktop app connection to the same vault. It backs up changed profile files and verifies the installed integration. Add `--skip-soul` to both commands to skip the block. Add `--with-cron` to both commands to schedule maintenance and backups with a compatible Hermes CLI. If the preview reports missing cron options, upgrade Hermes or apply the core integration without `--with-cron`. Open a new session after applying. [Hermes MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) · [Hermes scheduled tasks](https://hermes-agent.nousresearch.com/docs/user-guide/features/cron)
 
 #### Direct tool loading
 

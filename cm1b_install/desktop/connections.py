@@ -33,6 +33,7 @@ class Status:
     state: str
     vault: Path | None = None
     detail: str = ""
+    backup_vault: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -134,38 +135,20 @@ class Configuration:
 
 
 def existing_connection(client: Client, name: str, entry) -> Connection | None:
-    if not isinstance(entry, dict) or any(key in entry for key in ("url", "serverUrl", "httpUrl")):
+    target = setup.stdio_target(entry)
+    if target is None:
         return None
-    args = entry.get("args")
-    env = entry.get("env", {})
-    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args) or not isinstance(env, dict):
+    script, index, vault = target
+    if any(arg not in ("-B", "-u") for arg in entry["args"][:index]):
         return None
-    index = next((i for i, arg in enumerate(args) if not arg.startswith("-")), len(args))
-    if index == len(args) or any(arg not in ("-B", "-u") for arg in args[:index]):
-        return None
-    script = Path(args[index]).expanduser()
     parts = tuple(part.casefold() for part in script.parts)
-    from_checkout = script == SERVER or (
+    from_checkout = setup.checkout_server(script) or (
         parts[-3:] == ("payload", "mcp", "server.py")
-        and (all((script.parent / file).is_file() for file in ("vault_ops.py", "write_history.py"))
-             or parts[-4:-3] == ("cross-memory-one-brain",)
-             or name == "cm1b" and not script.is_file())
+        and not script.is_file() and (parts[-4:-3] == ("cross-memory-one-brain",) or name == "cm1b")
     )
     from_profile = client.kind == "hermes" and script == setup.payload_mapping(client.config.parent)[0][1]
-    if not script.is_absolute() or not (from_checkout or from_profile):
+    if not (from_checkout or from_profile):
         return None
-    remaining = args[index + 1:]
-    if not remaining:
-        vault_path = env.get("OBSIDIAN_VAULT_PATH")
-    elif len(remaining) == 2 and remaining[0] == "--vault":
-        vault_path = remaining[1]
-    elif len(remaining) == 1 and remaining[0].startswith("--vault="):
-        vault_path = remaining[0].split("=", 1)[1]
-    else:
-        return None
-    if not isinstance(vault_path, str) or not Path(vault_path).expanduser().is_absolute():
-        return None
-    vault = Path(vault_path).expanduser().resolve()
     key, value = DISABLE_FLAGS.get(client.kind, (None, None))
     enabled = key is None or entry.get(key) is not value
     return Connection(name, entry, vault, script, enabled)
@@ -214,22 +197,32 @@ def locate_connection(client: Client, config: Configuration, parked: bytes | Non
     raise ValueError(f"The app already uses the {primary} server name.")
 
 
+def backup_vault(client: Client) -> Path | None:
+    if client.kind == "hermes":
+        path = client.config.parent / "scripts" / setup.vault_backup.SETTINGS_NAME
+        settings = setup.vault_backup.read_settings(path)
+        if settings:
+            return Path(settings["vault"]).expanduser().resolve()
+    return None
+
+
 def client_status(desktop: Desktop, client: Client) -> Status:
     try:
         config = Configuration(client)
+        backup = backup_vault(client)
         parked = setup.read_existing(parked_path(desktop, client)) if client.kind not in DISABLE_FLAGS else None
         _, connection = locate_connection(client, config, parked)
         if connection:
             if not connection.enabled:
-                return Status("Disabled", connection.vault)
+                return Status("Disabled", connection.vault, backup_vault=backup)
             if not connection.vault.is_dir() or not launcher_available(desktop, connection):
-                return Status("Needs repair", connection.vault)
-            return Status("Connected", connection.vault)
+                return Status("Needs repair", connection.vault, backup_vault=backup)
+            return Status("Connected", connection.vault, backup_vault=backup)
         if not client.installed:
             return Status("App not detected")
         if client.kind == "hermes" and config.before is None:
             return Status("Setup needed", detail="Initialize your Hermes profile first.")
-        return Status("Ready to install")
+        return Status("Ready to install", backup_vault=backup)
     except (OSError, ValueError, RuntimeError) as error:
         return Status("Check settings", detail=str(error))
 
@@ -253,7 +246,12 @@ def integration_entry(client: Client, vault: Path, connection: Connection | None
     if python.name.casefold() == "pythonw.exe":
         python = python.with_name("python.exe")
     entry = dict(connection.entry) if connection else {}
-    entry.update(command=str(python), args=["-B", str(SERVER), "--vault", str(vault)])
+    server = SERVER
+    if client.kind == "hermes" and connection:
+        managed = setup.payload_mapping(client.config.parent)[0][1]
+        if connection.script == managed and managed.is_file():
+            server = managed
+    entry.update(command=str(python), args=["-B", str(server), "--vault", str(vault)])
     if client.kind == "claude-code":
         entry["type"] = "stdio"
     if "OBSIDIAN_VAULT_PATH" in entry.get("env", {}):
@@ -291,6 +289,9 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
         config = Configuration(client)
         if client.kind == "hermes" and config.before is None:
             raise ValueError("Initialize your Hermes profile first.")
+        if vault is not None and (backup := backup_vault(client)) is not None and backup != vault:
+            raise ValueError("This Hermes profile is paired with another vault for backups. "
+                             "Select that vault or use a separate Hermes profile.")
         if any(folder.is_symlink() or folder.resolve() != folder for folder in folders):
             raise ValueError("Choose a vault whose CM1B folders are regular directories.")
         flag = DISABLE_FLAGS.get(client.kind)
@@ -312,17 +313,28 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             if action in ("enable", "install") and connection and connection.vault != vault:
                 raise ValueError("The app uses another vault. Refresh apps to review the connection.")
             python, entry = integration_entry(client, vault, connection)
+            script = Path(entry["args"][1])
             if action == "enable" and connection and launcher_available(desktop, connection):
                 entry = dict(connection.entry)
                 if flag is not None:
                     entry[flag[0]] = not flag[1]
-            verifier = [str(python), "-B", str(setup.PKG / "verify.py"), "--vault", str(vault), "--vault-only"]
+                python = setup.resolve_python(entry["command"])
+                if python is None:
+                    raise ValueError("The saved MCP Python executable could not be located.")
+                script = connection.script
+            verifier = [str(python), "-B", str(setup.PKG / "verify.py"), "--vault", str(vault), "--vault-only",
+                        "--mcp-server", str(script)]
 
         after = config.edit(name, entry)
         if after != config.before:
             changes.append(setup.FileChange(client.config, config.before, after))
         if action != "disable" and flag is None and parked not in (None, b"null\n"):
             changes.append(setup.FileChange(state, parked, b"null\n"))
+        if verifier:
+            result = setup.command_output(verifier)
+            print(result.stdout.strip() or result.stderr.strip())
+            if result.returncode:
+                raise RuntimeError("MCP server verification failed. Client settings were not changed.")
         if changes or any(not folder.is_dir() for folder in folders):
-            setup.apply_install(None, folders, changes, None, set(), [], verifier)
+            setup.apply_install(None, folders, changes, None, set(), [], None)
         return client_status(desktop, client)

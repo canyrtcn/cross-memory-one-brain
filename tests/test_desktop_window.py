@@ -130,7 +130,7 @@ class DesktopWindowTests(unittest.TestCase):
         failure = subprocess.CompletedProcess([], 1, "", "Verification failed.")
         with patch("setup.command_output", return_value=failure):
             self.invoke(self.app.primary, "Install connection")
-        self.assertIn("rolled back", self.app.feedback.get())
+        self.assertIn("were not changed", self.app.feedback.get())
         self.assertEqual(client.config.read_bytes(), original)
         self.assertEqual(list(self.personal.iterdir()), [self.personal / ".obsidian"])
         self.invoke(self.app.primary, "Install connection")
