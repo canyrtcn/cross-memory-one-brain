@@ -35,11 +35,9 @@ Include your MCP client if it differs from the agent you're asking. For a Hermes
 
 Each client launches CM1B as a local subprocess with the same vault path. The server reads and writes Markdown and searches note text and aliases, including Unicode text. Obsidian opens those same files. [Model Context Protocol transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
 
-### Example Obsidian graph
+[![Brain-shaped network of linked sample notes about setup, handoffs, decisions, vault maintenance, releases, and recovery.](docs/assets/obsidian-graph-example.svg)](docs/assets/obsidian-graph-example.svg)
 
-![Purple, cyan, and amber nodes linked into the shape of a brain](docs/assets/obsidian-graph-example.svg)
-
-Each dot represents a fictional note, and each line represents a link between notes.
+Each dot represents a fictional note. Wikilinks connect setup guides, client handoffs, decisions, vault maintenance, release checks, and recovery notes.
 
 ## Everyday workflows
 
@@ -118,6 +116,8 @@ uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --print-mcp-
 ```
 
 ## Platform support
+
+[![Supported platforms and MCP clients for CM1B v1.5.0. Windows, Linux, and macOS are shown alongside Claude Code, Codex, Hermes, and Antigravity.](https://raw.githubusercontent.com/canyrtcn/cross-memory-one-brain/main/docs/assets/platform-support.png)](docs/platform-support.md)
 
 | Operating system | Terminal for setup | Default Hermes profile | File locking |
 | --- | --- | --- | --- |
@@ -237,6 +237,16 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 - MCP transport is local stdio. A cloud-backed client can send note content or maintenance context to its model provider. A configured external embedding endpoint can receive search queries when semantic search is active.
 - Create a local backup with `uv run --no-sync python -B payload/scripts/vault_backup.py --vault "VAULT_PATH"`. Repeat with `--verify` to check the latest archive. The default destination is a vault-specific folder under `Backups/auto/` alongside the vault. On Linux and macOS, each backup run restricts this directory to its owner and creates archives with mode `0600`. On Windows, keep the unencrypted ZIPs in a folder protected by your account's filesystem permissions.
 - Drive backup is optional. Install its dependencies with `uv sync --locked --extra drive`. Use `uv run --no-sync python -B payload/scripts/vault_drive_backup.py --vault "VAULT_PATH" --dry-run` to review the archive before supplying a private Drive folder and an authorized-user OAuth file. The script checks access before and after sending the ZIP. A failed new upload is permanently deleted. Exit code `3` reports the Drive file ID when deletion could not be confirmed.
+
+## Benchmark snapshot
+
+The LoCoMo comparison covers 1,533 questions across 272 session notes. The CM1B results come from the v1.4.0 release candidate. [LoCoMo dataset](https://github.com/snap-research/locomo)
+
+[![LoCoMo top-five evidence coverage and median query latency for seven search profiles.](https://raw.githubusercontent.com/canyrtcn/cross-memory-one-brain/main/docs/assets/benchmarks/v1.4.0/quality-speed.png)](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md)
+
+*Development is ongoing; benchmark results are likely to improve over time.*
+
+[See all four benchmark figures and metric definitions](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md).
 
 ## Further reading
 

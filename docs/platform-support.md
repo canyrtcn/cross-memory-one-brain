@@ -44,3 +44,7 @@ The CI matrix covers Windows, Ubuntu and Apple Silicon macOS with Python 3.10 an
 Run `uv run --locked python -B -m tests.native_clients` with a Tk-enabled Python and the four client CLIs installed to exercise the manual, quick-start, and desktop routes using disposable profiles. The [native client workflow](../.github/workflows/native-clients.yml) runs these checks on demand on Apple Silicon macOS. It compares the full tool lists from Codex, Claude Code, and Hermes with the tools returned by each saved launcher. Antigravity also reports a native tool list when it can open a local ACP session. If Google sign-in is required, it reports the independently verified stdio list and still runs the note handoff. [Claude Agent SDK MCP status](https://code.claude.com/docs/en/agent-sdk/typescript#mcpserverstatus) · [Antigravity ACP authentication](https://antigravity.google/docs/ide/extensions/acp)
 
 Real Hermes scheduler execution with a model provider, the Antigravity IDE session, network filesystems and authenticated Drive round-trips require dedicated integration environments. Use a temporary profile and vault for those checks.
+
+## Platform banner credits
+
+The operating system icons come from Devicon. Larry Ewing created the Linux penguin, Tux, using GIMP. The client icons are the assets bundled with the CM1B desktop integration manager. [Devicon](https://github.com/devicons/devicon/tree/master/icons) · [Tux credit](https://www.kernel.org/faq.html) · [Client icon sources](../cm1b_install/desktop/assets/providers/SOURCES.md)
