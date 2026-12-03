@@ -6,7 +6,7 @@
     ".github/CONTRIBUTING.md": "a1256157af81d8bee802fd481e87926926d987e7167392ab6b34d09c14a65492",
     ".github/PULL_REQUEST_TEMPLATE.md": "989af985a0a4bfda1101ddc769e648b29d72fd0f52a77711485b29d79f97a79f",
     ".github/RELEASING.md": "5dcb38dc2561e104630f6705f58c9719c3fef060f405d2b04120553821da21b9",
-    ".github/workflows/ci.yml": "96a870fb88048fb1bcbf6503b900d0b1d30e02a143de2844a97d24336eb272ad",
+    ".github/workflows/ci.yml": "95c33d1974df58d89ec482b22f0692b8ec75a052e89121bea271ea7d2b067e22",
     ".github/workflows/native-clients.yml": "5367eafa7bc03b6900f0ab814c2fa15a7e8685de8c66ef486ac071d0b3ebe714",
     ".gitignore": "9b9a10fbbb90991e642c11e2540e12b3bf3555c6892effa9d645a1ba154b6eca",
     "AGENTS.md": "ba4b3ff865a705a5f42e9925f8ca053419ec2d8584b515c14b08277bd157e0a8",
