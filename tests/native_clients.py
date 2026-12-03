@@ -72,8 +72,8 @@ def run(argv: list[str], cwd: Path, *, timeout: int = 90) -> str:
 
 
 @contextmanager
-def codex_rpc(command: str, project: Path) -> Iterator:
-    with subprocess.Popen([command, "app-server"], cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+def native_rpc(argv: list[str], project: Path) -> Iterator:
+    with subprocess.Popen(argv, cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
                           creationflags=CREATE_FLAGS) as process:
         lines = Queue()
@@ -86,7 +86,7 @@ def codex_rpc(command: str, project: Path) -> Iterator:
         Thread(target=receive, daemon=True).start()
 
         def send(method, params=None, *, request=None):
-            message = {"method": method}
+            message = {"jsonrpc": "2.0", "method": method}
             if params is not None:
                 message["params"] = params
             if request is not None:
@@ -97,13 +97,15 @@ def codex_rpc(command: str, project: Path) -> Iterator:
                 deadline = monotonic() + 40
                 while monotonic() < deadline:
                     reply = lines.get(timeout=max(0.1, deadline - monotonic()))
-                    if not reply or reply.get("id") == request:
+                    if not reply:
+                        raise RuntimeError(f"{Path(argv[0]).name} stopped during {method}")
+                    if reply.get("id") == request:
+                        if "error" in reply:
+                            raise RuntimeError(f"{Path(argv[0]).name} rejected {method}: {reply['error']}")
                         return reply["result"]
-                raise TimeoutError(f"Codex timed out during {method}")
+                raise TimeoutError(f"{Path(argv[0]).name} timed out during {method}")
 
         try:
-            send("initialize", {"clientInfo": {"name": "cm1b-native-check", "version": "1"}}, request=1)
-            send("initialized")
             yield send
         finally:
             process.stdin.close()
@@ -128,7 +130,9 @@ def connect_manually(kind, command, project, entry):
 
 def verify_native(kind, command, project):
     if kind == "codex":
-        with codex_rpc(command, project) as send:
+        with native_rpc([command, "app-server"], project) as send:
+            send("initialize", {"clientInfo": {"name": "cm1b-native-check", "version": "1"}}, request=1)
+            send("initialized")
             status = send("mcpServerStatus/list", {"serverName": "cm1b"}, request=2)
         tools = status["data"][0]["tools"]
         assert set(CORE_MCP_TOOLS) <= set(tools), status
@@ -141,10 +145,28 @@ def verify_native(kind, command, project):
     result = run([command, "mcp", "list"], project)
     row = next((line for line in result.splitlines() if "cm1b" in line), "")
     assert row and "disabled" not in row.casefold(), result
-    if kind == "claude-code":
-        assert "connected" in row.casefold(), result
-        return "native MCP handshake"
-    return "native settings read; MCP stdio independently checked"
+    if kind == "antigravity":
+        return verify_antigravity(command, project)
+    assert "connected" in row.casefold(), result
+    return "native MCP handshake"
+
+
+def verify_antigravity(command: str, project: Path) -> str:
+    settings = Path.home() / ".gemini"
+    cache = settings / "antigravity-cli/mcp/cm1b"
+    argv = [command, "acp", "--stdio", "--disable-telemetry", "--sandbox",
+            "--include-default-customizations=false", "--gemini-dir", str(settings)]
+    with native_rpc(argv, project) as send:
+        send("initialize", {"protocolVersion": 1, "clientCapabilities": {},
+                            "clientInfo": {"name": "cm1b-native-check", "version": "1"}}, request=1)
+        send("session/new", {"cwd": str(project), "mcpServers": []}, request=2)
+        deadline = monotonic() + 45
+        while monotonic() < deadline:
+            tools = {path.stem for path in cache.glob("obsidian_*.json")}
+            if set(CORE_MCP_TOOLS) <= tools:
+                return f"native MCP discovery ({len(tools)} tools)"
+            sleep(0.2)
+    raise RuntimeError("Antigravity did not discover the CM1B MCP tools")
 
 
 def register_from_desktop(clients: dict, desktop: Desktop) -> None:
