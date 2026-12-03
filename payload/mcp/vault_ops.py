@@ -576,7 +576,7 @@ if not (_ENV_DIR / "osb_env.py").is_file():
     _ENV_DIR = _PLATFORM_DIR = _HERE.parents[1] / "scripts"
 sys.path[:0] = list(dict.fromkeys(map(str, (_ENV_DIR, _PLATFORM_DIR))))
 import osb_env  # noqa: E402
-from osb_platform import vault_write_lock  # noqa: E402
+from osb_platform import vault_lock_path, vault_write_lock  # noqa: E402
 
 
 def resolve_vault() -> Path:
@@ -2822,6 +2822,10 @@ def _write_atomic(path: Path, text: str, *, create_only: bool = False) -> bool:
         # The write has committed. Report the verification failure without replaying it.
         return False
     return True
+
+
+def _lock_path(vault: Path) -> Path:
+    return vault_lock_path(vault)
 
 
 def _vault_lock(vault: Path):

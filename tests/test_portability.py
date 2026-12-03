@@ -1,11 +1,13 @@
 """Exercise native process, path, lock, install and backup behavior."""
 import base64
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 import zipfile
@@ -215,6 +217,84 @@ class PlatformIntegration(unittest.TestCase):
                 assert_lock(self.vault, self.env, 3, "legacy")
                 assert_lock(another_vault, alternate, 0)
             assert_lock(self.vault, alternate, 0)
+        self.assertEqual(list(self.vault.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows process integrity levels")
+    def test_vault_lock_crosses_integrity_levels_for_the_same_account(self):
+        import win32api
+        import win32con
+        import win32event
+        import win32process
+        import win32security
+
+        with ExitStack() as handles:
+            rights = (win32con.TOKEN_QUERY | win32con.TOKEN_DUPLICATE | win32con.TOKEN_ASSIGN_PRIMARY
+                      | win32con.TOKEN_ADJUST_DEFAULT)
+            token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), rights)
+            handles.callback(token.Close)
+            integrity = win32security.GetTokenInformation(token, win32security.TokenIntegrityLevel)[0]
+            if int(win32security.ConvertSidToStringSid(integrity).rsplit("-", 1)[-1]) < 12288:
+                self.skipTest("A high-integrity parent is required to test a restricted child")
+            administrators = win32security.CreateWellKnownSid(win32security.WinBuiltinAdministratorsSid, None)
+            limited = win32security.CreateRestrictedToken(token, win32security.DISABLE_MAX_PRIVILEGE,
+                                                          [(administrators, 0)], [], [])
+            handles.callback(limited.Close)
+            medium = win32security.ConvertStringSidToSid("S-1-16-8192")
+            win32security.SetTokenInformation(limited, win32security.TokenIntegrityLevel, (medium, 0x20))
+            self.vault.mkdir()
+            ready = self.root / "ready"
+            release = self.root / "release"
+            snippet = """
+from pathlib import Path
+import sys
+import time
+from payload.scripts.osb_platform import vault_write_lock
+vault, ready, release = map(Path, sys.argv[1:])
+try:
+    with vault_write_lock(vault, timeout=0.25):
+        ready.touch()
+        deadline = time.monotonic() + 10
+        while not release.exists():
+            if time.monotonic() >= deadline:
+                sys.exit(4)
+            time.sleep(0.01)
+except TimeoutError:
+    sys.exit(3)
+"""
+            command = subprocess.list2cmdline([sys.executable, "-B", "-c", snippet, str(self.vault),
+                                               str(ready), str(release)])
+            alternate = self.env | {"LOCALAPPDATA": str(self.root / "Other profile")}
+
+            def launch():
+                process, thread, _, _ = win32process.CreateProcessAsUser(
+                    limited, None, command, None, None, False,
+                    win32con.CREATE_NO_WINDOW | win32con.CREATE_UNICODE_ENVIRONMENT, alternate, str(ROOT),
+                    win32process.STARTUPINFO(),
+                )
+                thread.Close()
+                handles.callback(process.Close)
+                return process
+
+            def wait(process):
+                self.assertEqual(win32event.WaitForSingleObject(process, 15000), win32event.WAIT_OBJECT_0)
+                return win32process.GetExitCodeProcess(process)
+
+            with mock.patch.dict(os.environ, self.env, clear=True):
+                with vault_write_lock(self.vault):
+                    process = launch()
+                    self.assertEqual(wait(process), 3)
+                    self.assertFalse(ready.exists())
+                process = launch()
+                try:
+                    deadline = time.monotonic() + 10
+                    while not ready.exists():
+                        self.assertEqual(win32event.WaitForSingleObject(process, 10), win32event.WAIT_TIMEOUT)
+                        self.assertLess(time.monotonic(), deadline)
+                    with self.assertRaises(TimeoutError), vault_write_lock(self.vault, timeout=0.25):
+                        pass
+                finally:
+                    release.touch()
+                self.assertEqual(wait(process), 0)
         self.assertEqual(list(self.vault.iterdir()), [])
 
     def test_maintenance_launchers_preserve_the_explicit_profile_path(self):

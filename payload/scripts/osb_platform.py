@@ -1,4 +1,5 @@
 """Platform-specific paths, executable discovery, and advisory locks."""
+import atexit
 from contextlib import contextmanager
 import errno
 from functools import lru_cache
@@ -7,7 +8,12 @@ import os
 from pathlib import Path
 import shutil
 import stat
+from threading import Lock
 import time
+
+
+_WINDOWS_NAMESPACE_LOCK = Lock()
+_WINDOWS_NAMESPACE = None
 
 
 def hermes_home() -> Path:
@@ -99,14 +105,118 @@ def _windows_api():
     api.CreateFileW.restype = wintypes.HANDLE
     api.GetFileInformationByHandleEx.argtypes = (wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD)
     api.GetFileInformationByHandleEx.restype = wintypes.BOOL
-    api.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
-    api.CreateMutexW.restype = wintypes.HANDLE
+    api.CreateMutexExW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD)
+    api.CreateMutexExW.restype = wintypes.HANDLE
     api.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     api.WaitForSingleObject.restype = wintypes.DWORD
     for function in (api.ReleaseMutex, api.CloseHandle):
         function.argtypes = (wintypes.HANDLE,)
         function.restype = wintypes.BOOL
     return api, FileIdInfo
+
+
+@contextmanager
+def _windows_lock_security(api):
+    from ctypes import Structure, WinDLL, WinError, byref, c_void_p, create_string_buffer, get_last_error, sizeof, wintypes
+
+    class SecurityAttributes(Structure):
+        _fields_ = [("length", wintypes.DWORD), ("descriptor", wintypes.LPVOID), ("inherit", wintypes.BOOL)]
+
+    advapi = WinDLL("advapi32", use_last_error=True)
+    advapi.GetTokenInformation.argtypes = (wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD,
+                                          wintypes.LPDWORD)
+    advapi.GetTokenInformation.restype = wintypes.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = (wintypes.LPVOID, wintypes.LPVOID)
+    advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
+    make_descriptor = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    make_descriptor.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID, wintypes.LPDWORD)
+    make_descriptor.restype = wintypes.BOOL
+    api.LocalFree.argtypes = (wintypes.HLOCAL,)
+    api.LocalFree.restype = wintypes.HLOCAL
+
+    # The Win32 process-token pseudo handle does not depend on the environment or elevation.
+    token = wintypes.HANDLE(-4)
+    size = wintypes.DWORD()
+    advapi.GetTokenInformation(token, 1, None, 0, byref(size))  # TokenUser
+    if not size.value:
+        raise WinError(get_last_error())
+    info = create_string_buffer(size.value)
+    if not advapi.GetTokenInformation(token, 1, info, size, byref(size)):
+        raise WinError(get_last_error())
+    sid = c_void_p.from_buffer(info)
+    account = wintypes.LPWSTR()
+    if not advapi.ConvertSidToStringSidW(sid, byref(account)):
+        raise WinError(get_last_error())
+    try:
+        name = "CM1B-vault-" + hashlib.sha256(account.value.encode("ascii")).hexdigest()[:24]
+        # The account owns both ends of the lock, regardless of which UAC token creates it.
+        sddl = f"D:P(A;;GA;;;{account.value})S:(ML;;NW;;;ME)"
+        descriptor = c_void_p()
+        if not make_descriptor(sddl, 1, byref(descriptor), None):
+            raise WinError(get_last_error())
+    finally:
+        api.LocalFree(account)
+    attributes = SecurityAttributes(sizeof(SecurityAttributes), descriptor, False)
+    try:
+        yield name, sid, attributes
+    except BaseException:
+        api.LocalFree(descriptor)
+        raise
+    else:
+        # Reuse the security descriptor for subsequent mutexes in this process.
+        atexit.register(api.LocalFree, descriptor)
+
+
+def _windows_open_lock_namespace(api, name, sid, attributes, deadline):
+    from ctypes import WinError, byref, c_ubyte, get_last_error, wintypes
+
+    api.CreateBoundaryDescriptorW.argtypes = (wintypes.LPCWSTR, wintypes.ULONG)
+    api.CreateBoundaryDescriptorW.restype = wintypes.HANDLE
+    api.AddSIDToBoundaryDescriptor.argtypes = (wintypes.LPHANDLE, wintypes.LPVOID)
+    api.AddSIDToBoundaryDescriptor.restype = wintypes.BOOL
+    api.DeleteBoundaryDescriptor.argtypes = (wintypes.HANDLE,)
+    api.DeleteBoundaryDescriptor.restype = None
+    api.CreatePrivateNamespaceW.argtypes = (wintypes.LPVOID, wintypes.LPVOID, wintypes.LPCWSTR)
+    api.CreatePrivateNamespaceW.restype = wintypes.HANDLE
+    api.OpenPrivateNamespaceW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    api.OpenPrivateNamespaceW.restype = wintypes.HANDLE
+    api.ClosePrivateNamespace.argtypes = (wintypes.HANDLE, wintypes.ULONG)
+    api.ClosePrivateNamespace.restype = c_ubyte
+
+    boundary = wintypes.HANDLE(api.CreateBoundaryDescriptorW(name, 0))
+    if not boundary:
+        raise WinError(get_last_error())
+    try:
+        if not api.AddSIDToBoundaryDescriptor(byref(boundary), sid):
+            raise WinError(get_last_error())
+        while True:
+            handle = api.CreatePrivateNamespaceW(byref(attributes), boundary, name)
+            if not handle and get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+                handle = api.OpenPrivateNamespaceW(boundary, name)
+            if handle:
+                atexit.register(api.ClosePrivateNamespace, handle, 0)
+                return
+            error = get_last_error()
+            if error == 52:  # ERROR_DUP_NAME: another import already bound this alias in the process.
+                return
+            if error not in (2, 3):  # Another process closed the namespace before open.
+                raise WinError(error)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out opening the vault lock namespace")
+            time.sleep(min(0.01, remaining))
+    finally:
+        api.DeleteBoundaryDescriptor(boundary)
+
+
+def _windows_lock_namespace(api, deadline):
+    global _WINDOWS_NAMESPACE
+    with _WINDOWS_NAMESPACE_LOCK:
+        if _WINDOWS_NAMESPACE is None:
+            with _windows_lock_security(api) as (name, sid, attributes):
+                _windows_open_lock_namespace(api, name, sid, attributes, deadline)
+                _WINDOWS_NAMESPACE = name, attributes
+        return _WINDOWS_NAMESPACE
 
 
 def _windows_vault_identity(api, file_id, vault):
@@ -133,13 +243,15 @@ def _windows_vault_identity(api, file_id, vault):
 
 @contextmanager
 def _windows_vault_mutex(vault, deadline):
-    from ctypes import WinError, get_last_error
+    from ctypes import WinError, byref, get_last_error
     from math import ceil
 
     api, file_id = _windows_api()
     identity = _windows_vault_identity(api, file_id(), vault)
     key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-    handle = api.CreateMutexW(None, False, f"Global\\CM1B-vault-{key}")
+    name, attributes = _windows_lock_namespace(api, deadline)
+    # SYNCHRONIZE | MUTEX_MODIFY_STATE. The namespace is private to the account SID.
+    handle = api.CreateMutexExW(byref(attributes), f"{name}\\{key}", 0, 0x00100001)
     if not handle:
         raise WinError(get_last_error())
     try:

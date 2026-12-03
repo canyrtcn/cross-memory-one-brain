@@ -40,12 +40,15 @@ def _atomic_bytes(path, data):
         Path(name).unlink(missing_ok=True)
 
 
-def history_base(vault):
+def history_base(vault, lock_path=None):
     # Existing undo IDs are profile-local, independent of write coordination.
-    from osb_platform import vault_lock_path
+    if lock_path is None:
+        # This also initializes the platform module path for direct CLI imports.
+        import vault_ops as V
+        lock_path = V._lock_path
 
     key = hashlib.sha256(str(vault.resolve()).casefold().encode()).hexdigest()[:24]
-    return vault_lock_path(vault).parent / 'obsidian-undo' / key
+    return lock_path(vault).parent / 'obsidian-undo' / key
 
 
 def tracked(fn):
