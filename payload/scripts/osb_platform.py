@@ -73,6 +73,19 @@ def file_lock(path: Path, *, timeout: float = 20.0):
         yield
 
 
+def remove_empty_directory(directory: Path, *, deadline: float) -> None:
+    """Allow a Windows directory removal to wait for delete-pending entries."""
+    while True:
+        try:
+            directory.rmdir()
+            return
+        except OSError as error:
+            remaining = deadline - time.monotonic()
+            if getattr(error, "winerror", None) != 145 or remaining <= 0:
+                raise
+            time.sleep(min(0.01, remaining))
+
+
 @lru_cache(maxsize=1)
 def _windows_api():
     from ctypes import Structure, WinDLL, c_ubyte, c_ulonglong, wintypes

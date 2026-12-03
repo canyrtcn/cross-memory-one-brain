@@ -4,6 +4,8 @@ from pathlib import Path
 import tempfile
 import time
 
+from payload.scripts.osb_platform import remove_empty_directory
+
 
 class TemporaryDirectory(tempfile.TemporaryDirectory):
     def cleanup(self):
@@ -22,15 +24,4 @@ class TemporaryDirectory(tempfile.TemporaryDirectory):
 
                 # Windows can keep unlinked directory entries pending until their last
                 # handle closes. Retry only rmdir so a newly written file still fails.
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise error
-                    time.sleep(min(0.01, remaining))
-                    try:
-                        failed.rmdir()
-                    except OSError as retry:
-                        if getattr(retry, "winerror", None) != 145:
-                            raise
-                    else:
-                        break
+                remove_empty_directory(failed, deadline=deadline)

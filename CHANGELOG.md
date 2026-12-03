@@ -4,6 +4,7 @@
 
 - Coordinate writes, undo, and backups across CM1B profiles that share a local vault. Update and restart all participating clients and backup runners. Existing undo records remain usable from their original profile.
 - Add the optional `evidence` argument to `obsidian_search` for questions that span several sources. It combines keyword and semantic results when a semantic index and provider are available.
+- Allow pending Windows file deletions to finish before removing empty directories created by a failed installation.
 
 ## 1.3.2
 

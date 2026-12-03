@@ -1,5 +1,6 @@
 """Release regressions with synthetic vaults, profiles and Drive responses."""
 from contextlib import redirect_stderr, redirect_stdout
+import errno
 import hashlib
 import io
 import json
@@ -403,6 +404,30 @@ class HermesTransaction(unittest.TestCase):
                     self.assertEqual(self.run_setup("--apply", *flags), 1)
                     self.assertEqual(before, self.tree())
         self.assertIn("verification failed", self.log.getvalue())
+
+    def test_failed_install_waits_for_pending_directory_removal(self):
+        before = self.tree()
+        target = self.home / "scripts"
+        rmdir = Path.rmdir
+        attempts = 0
+
+        def delayed_rmdir(directory):
+            nonlocal attempts
+            if directory == target:
+                attempts += 1
+                if attempts == 1:
+                    error = OSError(errno.ENOTEMPTY, "Directory is waiting for deletion", str(directory))
+                    error.winerror = 145
+                    raise error
+            return rmdir(directory)
+
+        failure = subprocess.CompletedProcess([], 1, "", "Simulated verification failure")
+        with patch.object(setup, "command_output", return_value=failure), \
+                patch.object(Path, "rmdir", new=delayed_rmdir):
+            self.assertEqual(self.run_setup("--apply", "--skip-soul"), 1)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(before, self.tree())
+        self.assertIn("Installation changes were rolled back.", self.log.getvalue())
 
     def test_profile_wide_direct_loading_accepts_a_legacy_boolean(self):
         original = "tools: {tool_search: true, connectors: {enabled: false}} # own comment\n"

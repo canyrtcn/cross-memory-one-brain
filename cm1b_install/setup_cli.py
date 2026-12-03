@@ -15,13 +15,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from textwrap import indent
 from typing import NamedTuple
 
 import yaml
 
 from payload.scripts import vault_backup
-from payload.scripts.osb_platform import file_lock, hermes_cli, hermes_home
+from payload.scripts.osb_platform import file_lock, hermes_cli, hermes_home, remove_empty_directory
 from tools.release_manifest import check_manifest
 
 PKG = Path(__file__).resolve().parents[1]
@@ -544,9 +545,10 @@ def apply_install(home: Path | None, folders: list[Path], changes: list[FileChan
                     path.unlink()
                 except OSError:
                     remaining.append(str(path))
+        cleanup_deadline = time.monotonic() + 0.25
         for directory in reversed(created_dirs):
             try:
-                directory.rmdir()
+                remove_empty_directory(directory, deadline=cleanup_deadline)
             except FileNotFoundError:
                 pass
             except OSError:
