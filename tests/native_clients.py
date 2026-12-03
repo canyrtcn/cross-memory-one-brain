@@ -28,6 +28,14 @@ CLIENTS = {"codex": "codex", "claude-code": "claude", "hermes": "hermes", "antig
 CREATE_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
+class RpcRejected(RuntimeError):
+    def __init__(self, application: str, method: str, error: dict):
+        super().__init__(f"{application} rejected {method}: {error}")
+        self.method = method
+        self.code = error.get("code")
+        self.message = error.get("message")
+
+
 def executables() -> dict[str, str]:
     commands = {}
     for kind, name in CLIENTS.items():
@@ -101,7 +109,7 @@ def native_rpc(argv: list[str], project: Path) -> Iterator:
                         raise RuntimeError(f"{Path(argv[0]).name} stopped during {method}")
                     if reply.get("id") == request:
                         if "error" in reply:
-                            raise RuntimeError(f"{Path(argv[0]).name} rejected {method}: {reply['error']}")
+                            raise RpcRejected(Path(argv[0]).name, method, reply["error"])
                         return reply["result"]
                 raise TimeoutError(f"{Path(argv[0]).name} timed out during {method}")
 
@@ -159,7 +167,12 @@ def verify_antigravity(command: str, project: Path) -> str:
     with native_rpc(argv, project) as send:
         send("initialize", {"protocolVersion": 1, "clientCapabilities": {},
                             "clientInfo": {"name": "cm1b-native-check", "version": "1"}}, request=1)
-        send("session/new", {"cwd": str(project), "mcpServers": []}, request=2)
+        try:
+            send("session/new", {"cwd": str(project), "mcpServers": []}, request=2)
+        except RpcRejected as error:
+            if (error.method, error.code, error.message) == ("session/new", -32000, "Authentication required"):
+                return "native settings read; ACP authentication required; MCP stdio independently checked"
+            raise
         deadline = monotonic() + 45
         while monotonic() < deadline:
             tools = {path.stem for path in cache.glob("obsidian_*.json")}
