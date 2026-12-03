@@ -41,12 +41,10 @@ def _atomic_bytes(path, data):
 
 
 def history_base(vault, lock_path=None):
-    # Existing undo IDs are profile-local, independent of write coordination.
+    # Use the SAME stable owner as vault_ops._lock_path, independent of TEMP.
     if lock_path is None:
-        # This also initializes the platform module path for direct CLI imports.
         import vault_ops as V
         lock_path = V._lock_path
-
     key = hashlib.sha256(str(vault.resolve()).casefold().encode()).hexdigest()[:24]
     return lock_path(vault).parent / 'obsidian-undo' / key
 
@@ -54,10 +52,11 @@ def history_base(vault, lock_path=None):
 def tracked(fn):
     @functools.wraps(fn)
     def wrapped(*args, **kwargs):
-        vault = fn.__globals__['resolve_vault']().resolve()
+        ops = fn.__globals__
+        vault = ops['resolve_vault']().resolve()
         state = {'operation': uuid.uuid4().hex, 'vault': str(vault),
                  'action': fn.__name__, 'entries': []}
-        token = _ACTIVE.set(state)
+        token = _ACTIVE.set((state, ops))
         try:
             result = fn(*args, **kwargs)
             if isinstance(result, dict) and state['entries']:
@@ -74,9 +73,10 @@ def before_write(path, intended_bytes):
     Do not guess whether a failed write committed. Undo later compares actual
     bytes against the intended effect. A prepare error aborts before that effect.
     """
-    state = _ACTIVE.get()
-    if state is None:
+    active = _ACTIVE.get()
+    if active is None:
         return
+    state, ops = active
     vault = Path(state['vault']).resolve()
     path = Path(path)
     resolved = path.resolve()
@@ -84,7 +84,7 @@ def before_write(path, intended_bytes):
         raise ValueError('history path outside vault')
     rel = resolved.relative_to(vault).as_posix()
     previous = _bytes(path)
-    base = history_base(vault) / state['operation']
+    base = history_base(vault, ops['_lock_path']) / state['operation']
     base.mkdir(parents=True, exist_ok=True)
     slot = len(state['entries'])
     image = None
