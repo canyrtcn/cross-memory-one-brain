@@ -61,6 +61,7 @@ tests/test_desktop_window.py
 tests/test_portability.py
 tests/test_release_safety.py
 tests/test_vault_maintenance.py
+tests/test_write_history.py
 tools/__init__.py
 tools/privacy_check.py
 tools/release_manifest.py

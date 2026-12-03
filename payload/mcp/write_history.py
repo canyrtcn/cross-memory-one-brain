@@ -10,10 +10,20 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 import uuid
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 _ACTIVE = contextvars.ContextVar('obsidian_write_history', default=None)
+_RECOVERY_FILE = 'undo-recovery.zip'
+_RECEIPT_FILE = 'undo_receipt.json'
+
+
+class UndoError(OSError):
+    def __init__(self, message, *, state_restored):
+        super().__init__(message)
+        self.state_restored = state_restored
 
 
 def digest(data):
@@ -97,7 +107,7 @@ def before_write(path, intended_bytes):
                   sort_keys=True).encode('utf-8'))
 
 
-def _load_plan(vault, operation):
+def _load_operation(vault, operation):
     import vault_ops as V
     if len(operation) != 32 or any(c not in '0123456789abcdef' for c in operation):
         raise ValueError('invalid operation id')
@@ -122,6 +132,10 @@ def _load_plan(vault, operation):
             raise ValueError('before-image checksum mismatch')
         grouped[e['path']] = {'path':p, 'before':prev['before'] if prev else image,
                                'after':e['after']}
+    return base, grouped
+
+
+def _plan(grouped):
     plan = []
     for rel, e in grouped.items():
         current = digest(_bytes(e['path']))
@@ -133,28 +147,184 @@ def _load_plan(vault, operation):
         else:
             raise ValueError(f'file changed after this operation: {rel}; rollback refused')
         plan.append((rel, e, action))
-    return base, plan
+    return plan
+
+
+def _retry_io(action, *args, **kwargs):
+    for delay in (0.025, 0.1):
+        try:
+            return action(*args, **kwargs)
+        except OSError:
+            time.sleep(delay)
+    return action(*args, **kwargs)
+
+
+def _check_undo_path(vault, rel, path):
+    import vault_ops as V
+    if V._resolve_in_vault(vault, rel) != path:
+        raise ValueError(f'unsafe undo path: {rel}')
+
+
+def _prepare_recovery(vault, base, changes):
+    """Save the post-mutation bytes outside the vault before changing any file."""
+    transaction = uuid.uuid4().hex
+    fd, name = tempfile.mkstemp(prefix='.undo-recovery-', suffix='.tmp', dir=base)
+    try:
+        with os.fdopen(fd, 'w+b') as stream:
+            with ZipFile(stream, 'w') as archive:
+                for index, (rel, entry) in enumerate(changes):
+                    _check_undo_path(vault, rel, entry['path'])
+                    current = _bytes(entry['path'])
+                    if digest(current) != entry['after']:
+                        raise ValueError(f'file changed after preflight: {rel}')
+                    if current is not None:
+                        archive.writestr(str(index), current)
+                archive.writestr('plan.json', json.dumps({
+                    'transaction': transaction, 'paths': [rel for rel, _entry in changes],
+                }))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, base / _RECOVERY_FILE)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return transaction
+
+
+def _restore_file(vault, rel, path, expected, contents):
+    _check_undo_path(vault, rel, path)
+    current = digest(_bytes(path))
+    target = digest(contents)
+    if current == target:
+        return
+    if current != expected:
+        raise ValueError(f'file changed during undo: {rel}')
+    if contents is None:
+        path.unlink()
+    else:
+        _atomic_bytes(path, contents)
+    if digest(_bytes(path)) != target:
+        raise OSError(f'undo read-back failed: {rel}')
+
+
+def _recovery_entries(base, grouped):
+    with ZipFile(base / _RECOVERY_FILE) as archive:
+        record = json.loads(archive.read('plan.json'))
+        receipt = json.loads(_bytes(base / _RECEIPT_FILE) or b'{}')
+        if not isinstance(record, dict) or not isinstance(receipt, dict):
+            raise ValueError('invalid undo recovery metadata')
+        transaction = record.get('transaction')
+        if not isinstance(transaction, str) or len(transaction) != 32:
+            raise ValueError('invalid undo recovery transaction')
+        if receipt.get('verified') is True and receipt.get('transaction') == transaction:
+            return None
+        paths = record.get('paths')
+        if (not isinstance(paths, list) or not paths
+                or any(not isinstance(rel, str) or rel not in grouped for rel in paths)
+                or len(set(paths)) != len(paths)):
+            raise ValueError('invalid undo recovery paths')
+        saved = []
+        for index, rel in enumerate(paths):
+            entry = grouped[rel]
+            contents = archive.read(str(index)) if entry['after'] is not None else None
+            if digest(contents) != entry['after']:
+                raise ValueError(f'undo recovery checksum mismatch: {rel}')
+            saved.append((rel, entry, contents))
+    return saved
+
+
+def _recover(vault, base, grouped):
+    """Return whether the saved transaction committed, or restore its starting bytes."""
+    try:
+        saved = _retry_io(_recovery_entries, base, grouped)
+    except (BadZipFile, KeyError) as exc:
+        raise ValueError('invalid undo recovery archive') from exc
+    if saved is None:
+        return True
+    error = None
+    # Restore copies before removing files created by the failed undo.
+    for rel, entry, contents in sorted(saved, key=lambda item: item[2] is None):
+        try:
+            _retry_io(_restore_file, vault, rel, entry['path'], digest(entry['before']), contents)
+        except (ValueError, OSError) as exc:
+            error = error or exc
+    if error is not None:
+        raise error
+    return False
+
+
+def _clear_recovery(base):
+    try:
+        _retry_io((base / _RECOVERY_FILE).unlink, missing_ok=True)
+    except OSError:
+        # A verified receipt or the starting bytes permit cleanup on a later call.
+        pass
+
+
+def _verify_and_record(vault, base, operation, plan, public, transaction=None):
+    for rel, entry, _action in plan:
+        _check_undo_path(vault, rel, entry['path'])
+        if digest(_retry_io(_bytes, entry['path'])) != digest(entry['before']):
+            raise OSError(f'undo read-back failed: {rel}')
+    receipt = {'operation': operation, 'verified': True, 'files': public}
+    if transaction is not None:
+        receipt['transaction'] = transaction
+    _retry_io(_atomic_bytes, base / _RECEIPT_FILE, json.dumps(receipt).encode())
+
+
+def _apply(vault, base, operation, grouped, plan, public):
+    changes = [(rel, entry) for rel, entry, action in plan if action != 'already_before']
+    if not changes:
+        _verify_and_record(vault, base, operation, plan, public)
+        return
+
+    try:
+        transaction = _retry_io(_prepare_recovery, vault, base, changes)
+    except OSError as exc:
+        raise UndoError('Undo could not save its recovery data. Starting contents preserved.',
+                        state_restored=True) from exc
+    try:
+        # Keep the original copy until its replacement is restored.
+        for rel, entry in sorted(changes, key=lambda item: item[1]['before'] is None):
+            _retry_io(_restore_file, vault, rel, entry['path'], entry['after'], entry['before'])
+        _verify_and_record(vault, base, operation, plan, public, transaction)
+    except (Exception, KeyboardInterrupt) as exc:
+        try:
+            committed = _recover(vault, base, grouped)
+        except (OSError, ValueError, KeyboardInterrupt) as recovery_error:
+            raise UndoError('Undo recovery is pending. Retry the same operation after resolving the error.',
+                            state_restored=False) from recovery_error
+        _clear_recovery(base)
+        if not committed:
+            if isinstance(exc, (OSError, ValueError)):
+                raise UndoError(f'Undo failed ({type(exc).__name__}). Starting contents restored.',
+                                state_restored=True) from exc
+            raise
+        return
+    _clear_recovery(base)
 
 
 def rollback(vault, operation, apply=False):
     import vault_ops as V
     vault = Path(vault).resolve()
     with V._vault_lock(vault):
-        base, plan = _load_plan(vault, operation)  # Preflight ALL files before ANY mutation.
+        base, grouped = _retry_io(_load_operation, vault, operation)
+        pending = base / _RECOVERY_FILE
+        if apply and pending.exists():
+            try:
+                _recover(vault, base, grouped)
+                _retry_io(pending.unlink)
+            except (OSError, ValueError) as exc:
+                raise UndoError('Undo recovery is pending. Retry the same operation after resolving the error.',
+                                state_restored=False) from exc
+        plan = _retry_io(_plan, grouped)  # Preflight all files before a new undo.
         public = [{'path':rel, 'action':action, 'before_sha256':digest(e['before']),
                    'expected_after_sha256':e['after']} for rel, e, action in plan]
         if apply:
-            for _rel, e, action in plan:
-                if action == 'remove_created':
-                    e['path'].unlink()
-                elif action == 'restore':
-                    _atomic_bytes(e['path'], e['before'])
-            for _rel, e, _action in plan:
-                if digest(_bytes(e['path'])) != digest(e['before']):
-                    raise OSError('undo read-back failed; inspect before retrying')
-            _atomic_bytes(base/'undo_receipt.json', json.dumps({'operation':operation,
-                          'verified':True,'files':public}).encode())
-        return {'operation':operation,'applied':apply,'files':public}
+            _apply(vault, base, operation, grouped, plan, public)
+        result = {'operation': operation, 'applied': apply, 'files': public}
+        if not apply and pending.exists():
+            result['reconcile_required'] = True
+        return result
 
 
 def main():

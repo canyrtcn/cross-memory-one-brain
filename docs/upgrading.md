@@ -26,6 +26,12 @@ Compatible cron jobs retain their names, IDs, schedules, delivery settings and e
 - If a Drive backup exits with code `3`, use the file ID in the error to check the unverified upload in Drive. This code means permanent deletion could not be confirmed.
 - Maintenance watermarks, queue and operation journal keep their existing profile paths. The installed backup script includes them only for its configured vault. For a standalone backup, you can explicitly supply `OBSIDIAN_SESSION_STATE` for that vault.
 
+## Recover an interrupted note undo
+
+CM1B saves the affected files' starting contents before applying an undo. It retries file I/O while holding the vault write lock. If the undo fails, CM1B restores those starting contents and reports the failure.
+
+If the response reports `reconcile_required`, resolve the filesystem problem and apply the same undo operation again. CM1B settles its saved recovery record before applying a new undo. Previewing the operation leaves the recovery record and vault files in place. Keep the existing undo history until the recovery completes.
+
 ## Roll back
 
 In the desktop integration manager, use **Disable** to pause a connection. To return a connected app to its previous vault, select that folder as the target and use **Switch vault**. To restore client settings directly, compare the timestamped `.bak` copies beside the client config. Reopen the client to load the restored settings.

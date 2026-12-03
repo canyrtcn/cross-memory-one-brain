@@ -294,12 +294,18 @@ def obsidian_undo_operation(operation_id: str, apply: bool = False) -> str:
     Use the exact undo_operation from a mutation result. Default apply=false is
     read-only planning; apply=true restores only if every affected file still
     has this operation's expected bytes. Later edits cause a complete preflight
-    refusal. Undo is recovery work: inspect partial/errors and verify read-back.
+    refusal. Temporary I/O failures are retried. A failed undo restores its
+    starting state when possible. If reconcile_required is true, clear the
+    filesystem error and retry the same operation to settle its recovery record.
     """
     try:
         result = vault_ops._write_history.rollback(vault_ops.resolve_vault(), operation_id, apply)
     except ValueError as exc:
         result = {"error": str(exc), "written": False}
+    except vault_ops._write_history.UndoError as exc:
+        result = {"error": str(exc), "verified": False, "applied": False,
+                  "state_restored": exc.state_restored, "reconcile_required": not exc.state_restored,
+                  "apply_requested": apply}
     except OSError as exc:
         result = {"error": str(exc), "verified": False, "reconcile_required": True,
                   "apply_requested": apply}
