@@ -47,13 +47,15 @@ def isolated_environment(root: Path, commands: dict[str, str]) -> dict[str, str]
         "XDG_CONFIG_HOME": "config", "XDG_STATE_HOME": "state", "XDG_CACHE_HOME": "cache",
         "XDG_DATA_HOME": "data", "XDG_RUNTIME_DIR": "runtime", "TMP": "tmp", "TEMP": "tmp", "TMPDIR": "tmp",
         "CLAUDE_CONFIG_DIR": "claude", "CODEX_HOME": "codex", "HERMES_HOME": "hermes",
-        "HERMES_RUNTIME_DIR": "hermes-runtime", "OBSIDIAN_LOG_DIR": "logs",
+        "OBSIDIAN_LOG_DIR": "logs",
     }.items():
         path = root / folder
         path.mkdir(mode=0o700, exist_ok=True)
         env[name] = str(path)
     env["PATH"] = os.pathsep.join([*(str(Path(exe).parent) for exe in commands.values()), env.get("PATH", "")])
     env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", CI="1", NO_COLOR="1",
+               PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
+               UV_CACHE_DIR=str(root.parent / "uv-cache"), UV_NO_PROGRESS="1",
                OBSIDIAN_ENV_FILE=str(root / "unused.env"), OBSIDIAN_SEARCH_SEMANTIC="0",
                OBSIDIAN_POST_WRITE_CMD="", OBSIDIAN_POST_WRITE_ARGV="",
                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1")
@@ -132,7 +134,8 @@ def verify_native(kind, command, project):
         assert set(CORE_MCP_TOOLS) <= set(tools), status
         return f"native MCP discovery ({len(tools)} tools)"
     if kind == "hermes":
-        result = run([command, "mcp", "test", "obsidian"], project)
+        # A new profile may provision its isolated Hermes runtime before MCP starts.
+        result = run([command, "mcp", "test", "obsidian"], project, timeout=180)
         assert all(name in result for name in CORE_MCP_TOOLS), result
         return "native MCP discovery (core tools)"
     result = run([command, "mcp", "list"], project)
@@ -248,12 +251,15 @@ def run_route(route: str, root: Path, commands: dict[str, str]) -> dict[str, str
 
 def main() -> None:
     commands = executables()
-    for route in ("manual", "agent", "desktop"):
-        print(f"Checking {route}", flush=True)
-        with tempfile.TemporaryDirectory(prefix=f"cm1b-{route}-", ignore_cleanup_errors=True) as directory:
-            results = run_route(route, Path(directory).resolve(), commands)
-        print(json.dumps({"platform": sys.platform, "route": route, "clients": results,
-                          "cross_client_writes_and_reads": True}), flush=True)
+    with tempfile.TemporaryDirectory(prefix="cm1b-native-", ignore_cleanup_errors=True) as directory:
+        workspace = Path(directory).resolve()
+        for route in ("manual", "agent", "desktop"):
+            print(f"Checking {route}", flush=True)
+            root = workspace / route
+            root.mkdir()
+            results = run_route(route, root, commands)
+            print(json.dumps({"platform": sys.platform, "route": route, "clients": results,
+                              "cross_client_writes_and_reads": True}), flush=True)
 
 
 if __name__ == "__main__":

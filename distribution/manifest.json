@@ -58,7 +58,7 @@
     "setup.py": "a290b1947d3e1602a067ada36b58328379ac894a5b9f3c7f020b0a8536de1aee",
     "tests/__init__.py": "b114afc174a3fe390da0432be164a78b6cf6f63ef3b024f1644a202085bafc14",
     "tests/filesystem.py": "6639a3b875d1f872212257d53742a8d72447f27d67e527472fff4ad53aa8dad0",
-    "tests/native_clients.py": "f136a82af8c8010bc277530a889f57b395ea53fcb43aa5ae257bbcb2d0722734",
+    "tests/native_clients.py": "8d8557338f287148daa5ff6662ae58ffefcad4d3a691f5f54a1a5376c0b273b9",
     "tests/test_cron_compatibility.py": "c0ceb8f467dda76d81d0879050ac4941881b0739ff1db75b38c439676a30ef49",
     "tests/test_desktop_integrations.py": "ec7f50a98f1de5b1918a3c23656d18046dd34ba7fbc1c59d358e544a3ccbc45f",
     "tests/test_desktop_window.py": "a37d343811d43018093368f6aa3593c98a894e8108cde589dc46ea5dfd1f0b65",
