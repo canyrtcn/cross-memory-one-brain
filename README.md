@@ -242,7 +242,7 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 The LoCoMo comparison covers 1,533 questions across 272 session notes. The CM1B results come from the v1.4.0 release candidate. [LoCoMo dataset](https://github.com/snap-research/locomo)
 
-[![LoCoMo top-five evidence coverage and median query latency for seven search profiles.](https://raw.githubusercontent.com/canyrtcn/cross-memory-one-brain/main/docs/assets/benchmarks/v1.4.0/quality-speed.png)](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md)
+[![LoCoMo scorecard showing Hit@1, All@5, micro F1@5, nDCG@5, and p50 and p95 latency for seven search profiles.](https://raw.githubusercontent.com/canyrtcn/cross-memory-one-brain/main/docs/assets/benchmarks/v1.4.0/scorecard.png)](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md#metric-scorecard)
 
 *Development is ongoing; benchmark results are likely to improve over time.*
 
