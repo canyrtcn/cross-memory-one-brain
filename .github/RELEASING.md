@@ -21,15 +21,15 @@ Pass `--terms-file` for environment-specific terms. Use an external JSON object 
 ## Release notes template
 
 ~~~text
-vX.Y.Z
-
-Changes
+## Changes
 - User-facing behavior
 
-Compatibility
+## Compatibility
 - Versions tested and upgrade steps
 - Configuration or data changes and rollback steps
 
-Verification
+## Verification
 - Test environments, outcomes, manifest SHA-256 and privacy scan results
 ~~~
+
+Set the version title in GitHub's release title field and start the notes with the first section.

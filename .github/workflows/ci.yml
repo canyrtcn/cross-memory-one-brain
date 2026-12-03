@@ -11,12 +11,18 @@ permissions:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
-        python: ["3.10", "3.14"]
+        include:
+          - {os: windows-latest, python: "3.10"}
+          - {os: windows-latest, python: "3.14"}
+          - {os: ubuntu-latest, python: "3.10"}
+          - {os: ubuntu-latest, python: "3.14"}
+          - {os: macos-15, python: "3.10"}
+          - {os: macos-26, python: "3.14"}
+          - {os: macos-15-intel, python: "3.14"}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -26,6 +32,17 @@ jobs:
           version: "0.12.17"
           python-version: "${{ matrix.python }}"
           enable-cache: false
+      - name: Build the locked cryptography dependency on Intel macOS
+        if: matrix.os == 'macos-15-intel'
+        shell: bash
+        run: |
+          test "$(uname -m)" = x86_64
+          xcode-select -p
+          rustc --version
+          export OPENSSL_DIR="$(brew --prefix openssl@3)"
+          test -f "$OPENSSL_DIR/include/openssl/ssl.h"
+          uv sync --locked --no-binary-package cryptography
+          uv run --no-sync python -B -c 'import cryptography, platform; from cryptography.hazmat.backends.openssl.backend import backend; assert platform.machine() == "x86_64"; print(platform.machine(), cryptography.__version__, backend.openssl_version_text())'
       - name: Verify automatic setup from a clean checkout
         run: uv run --locked python -B setup.py --quick-start --vault "../CM1B Example Vault" --apply
       - name: Verify the core installation

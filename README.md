@@ -121,13 +121,13 @@ uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --print-mcp-
 
 | Operating system | Terminal for setup | Default Hermes profile | File locking |
 | --- | --- | --- | --- |
-| Windows | PowerShell | `%LOCALAPPDATA%\hermes` | `msvcrt` |
+| Windows | PowerShell | `%LOCALAPPDATA%\hermes` | Win32 named mutex |
 | Linux | Bash | `~/.hermes` | `fcntl.flock` |
 | macOS (Apple Silicon) | zsh or Bash | `~/.hermes` | `fcntl.flock` |
 
 `uv sync --locked` installs the dependencies from `uv.lock`. The Python installer resolves native filesystem paths and emits an absolute executable path and a separate argument array for each client to launch the server. In WSL, run the client and Python in the same OS environment. [Platform details](docs/platform-support.md)
 
-CI runs on Windows, Ubuntu, and Apple Silicon macOS with Python 3.10 and 3.14. Intel macOS needs a different dependency stack and separate verification because the locked `cryptography` release ships only Apple Silicon wheels for macOS. [CI workflow](.github/workflows/ci.yml) · [Cryptography platform changes](https://cryptography.io/en/50.0.2/changelog/#v49-0-0)
+CI runs on Windows, Ubuntu, and Apple Silicon macOS with Python 3.10 and 3.14. Intel macOS needs a local build of the same locked `cryptography` dependency. The CI source-build job uses macOS 15 Intel and Python 3.14. [Intel macOS setup](docs/platform-support.md#intel-macos-source-installation) · [CI workflow](.github/workflows/ci.yml)
 
 ## Connect a client
 

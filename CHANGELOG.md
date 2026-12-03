@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0
 
 - Adopt same-vault Hermes connections created by the desktop app when installing the managed profile. Keep the managed server when editing its desktop connection.
 - Install into empty and flow-style Hermes YAML configurations, and keep managed Hermes profiles paired with their backup vault.
@@ -8,6 +8,8 @@
 - Recognize Antigravity's global MCP settings even when an older IDE configuration exists.
 - Keep transient Windows Hermes cleanup from invalidating scheduler capability checks, and identify missing scheduler options.
 - Report window initialization failures and verify Tk can open a window before launching the Windows app in the background.
+- Document source installation with locked dependencies on Intel macOS and exercise it on a native runner.
+- Compare the full MCP tool lists reported by the clients with the tools exposed by their registered launchers.
 
 ## 1.4.0
 

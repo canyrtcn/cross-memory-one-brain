@@ -6,7 +6,7 @@ Follow this guide when the user asks you to install CM1B. Use the terminal on th
 
 1. Use the client the user names or the current client if it supports local stdio MCP. If you cannot identify a compatible client, ask which one to connect.
 2. Use the vault path the user provides. For a new vault, choose an unused directory such as `../CM1B Example Vault`. Keep the vault, source checkout, and any Hermes profile in separate directories. Keep the checkout in a stable location because the client settings contain absolute paths.
-3. Run the setup commands from the root of the checkout or extracted release, where `setup.py` and `uv.lock` are located. Use uv and 64-bit Python 3.10 or later on Windows, Linux, or Apple Silicon macOS. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Platform details](docs/platform-support.md)
+3. Run the setup commands from the root of the checkout or extracted release, where `setup.py` and `uv.lock` are located. Use uv and 64-bit Python 3.10 or later. On Intel macOS, build the locked dependencies in the project environment before running setup. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Intel macOS source installation](docs/platform-support.md#intel-macos-source-installation)
 
 ## Install for Codex, Claude Code, Antigravity, or another stdio client
 

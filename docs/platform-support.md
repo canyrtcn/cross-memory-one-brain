@@ -12,7 +12,18 @@
 
 The project uses native `pathlib` paths for local filesystem and process calls. MCP note paths and ZIP entries use forward slashes. The installer writes an executable and argument array for MCP stdio. Keep the interpreter and scripts reachable from the client host. When using WSL, run Python and the MCP client in the same OS environment or configure an explicit bridge.
 
-The locked MCP dependency chain includes `cryptography`. Its current macOS wheels target Apple Silicon. A locked, binary-only install on Intel macOS fails during dependency resolution. Intel macOS still needs a supported dependency stack and a native runtime test. [Cryptography platform changes](https://cryptography.io/en/50.0.2/changelog/#v49-0-0)
+## Intel macOS source installation
+
+Intel Macs need to build the locked `cryptography` dependency locally. Its upstream macOS wheels target Apple Silicon. Use a native 64-bit Intel Python and Xcode Command Line Tools, then install OpenSSL and Rust with Homebrew. Run these commands from the CM1B source directory. [Cryptography platform changes](https://cryptography.io/en/50.0.2/changelog/#v49-0-0) · [Cryptography build prerequisites](https://cryptography.io/en/50.0.2/installation/#building-cryptography-on-macos)
+
+```sh
+brew install openssl@3 rust
+OPENSSL_DIR="$(brew --prefix openssl@3)" uv sync --locked --no-binary-package cryptography
+```
+
+After the build, use the ordinary setup commands with the same project environment. Add `--extra drive` to the sync command if you use Drive backup. Keep OpenSSL current through Homebrew. The desktop app also requires a Tk-enabled Python and a graphical session.
+
+## Vault coordination
 
 On the same host and OS, MCP writes, undo and vault backups lock the same physical vault even when they use different application profiles. Windows uses a mutex in an account-private namespace with explicit access for that account's standard and elevated processes. Linux and macOS lock the vault directory with `flock`. Use the same OS account for local cooperating clients. Coordination creates no files in the vault. The existing profile lock and undo directory still need to be writable. Windows volumes without stable file identifiers use the resolved path for coordination. Obsidian and other editors can still edit files independently. Each client must use the updated runtime to coordinate across profiles. [Upgrade steps](upgrading.md)
 
@@ -28,8 +39,8 @@ If your Hermes CLI lacks an option reported by the preview, use a compatible bui
 
 ## Automated coverage
 
-The CI matrix covers Windows, Ubuntu and Apple Silicon macOS with Python 3.10 and 3.14. Each job tests the core environment before adding Drive dependencies and running the full suites and release verification. Tests cover a temporary Hermes configuration, real MCP stdio, local backup and verification, paths with Unicode and spaces, process lock contention, and scheduler registration and rollback with synthetic responses. [GitHub-hosted runner architectures](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+The CI matrix covers Windows, Ubuntu and Apple Silicon macOS with Python 3.10 and 3.14, plus the source build on macOS 15 Intel with Python 3.14. Each job tests the core environment before adding Drive dependencies and running the full suite and release verification. Tests cover a temporary Hermes configuration, real MCP stdio, local backup and verification, paths with Unicode and spaces, process lock contention, and scheduler registration and rollback with synthetic responses. [GitHub-hosted runner architectures](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 
-Run `uv run --locked python -B -m tests.native_clients` with a Tk-enabled Python and the four client CLIs installed to exercise the manual, quick-start, and desktop routes using disposable profiles. The [native client workflow](../.github/workflows/native-clients.yml) runs these checks on demand on Apple Silicon macOS. The checks exercise native MCP discovery or a handshake in Codex, Claude Code and Hermes. They also check Antigravity's native settings and attempt discovery in a local ACP session, reporting when Google sign-in is required. The note handoff always runs with the saved launchers, regardless of ACP sign-in. [Antigravity ACP authentication](https://antigravity.google/docs/ide/extensions/acp)
+Run `uv run --locked python -B -m tests.native_clients` with a Tk-enabled Python and the four client CLIs installed to exercise the manual, quick-start, and desktop routes using disposable profiles. The [native client workflow](../.github/workflows/native-clients.yml) runs these checks on demand on Apple Silicon macOS. It compares the full tool lists from Codex, Claude Code, and Hermes with the tools returned by each saved launcher. Antigravity also reports a native tool list when it can open a local ACP session. If Google sign-in is required, it reports the independently verified stdio list and still runs the note handoff. [Claude Agent SDK MCP status](https://code.claude.com/docs/en/agent-sdk/typescript#mcpserverstatus) · [Antigravity ACP authentication](https://antigravity.google/docs/ide/extensions/acp)
 
 Real Hermes scheduler execution with a model provider, the Antigravity IDE session, network filesystems and authenticated Drive round-trips require dedicated integration environments. Use a temporary profile and vault for those checks.
