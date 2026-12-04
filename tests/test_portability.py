@@ -15,6 +15,7 @@ import yaml
 
 import setup
 from payload.scripts.osb_platform import file_lock, vault_write_lock
+from payload.skills.scripts import osb_env
 from tests.filesystem import TemporaryDirectory
 
 ROOT = setup.PKG
@@ -48,6 +49,23 @@ class PlatformIntegration(unittest.TestCase):
                                 capture_output=True, encoding="utf-8", timeout=90)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
+
+    def test_legacy_environment_file_preserves_assignment_precedence(self):
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            legacy = self.root / ".config" / "obsidian-second-brain" / ".env"
+            self.assertEqual(osb_env.env_file(), legacy)
+            legacy.parent.mkdir(parents=True)
+            legacy.write_bytes(
+                b"\xef\xbb\xbfOBSIDIAN_VAULT_PATH=first\r\n"
+                b"export OBSIDIAN_VAULT_PATH='second=value # literal'\r\n"
+                b"# OBSIDIAN_VAULT_PATH=comment\r\n"
+            )
+            self.assertEqual(osb_env.vault_path(), "second=value # literal")
+            with mock.patch.dict(os.environ, {"OBSIDIAN_VAULT_PATH": "  process value  "}):
+                self.assertEqual(osb_env.vault_path(), "process value")
+            with legacy.open("ab") as config:
+                config.write(b"OBSIDIAN_VAULT_PATH=''\r\n")
+            self.assertEqual(osb_env.env_value("OBSIDIAN_VAULT_PATH", "fallback"), "fallback")
 
     def test_setup_and_backups_from_an_unrelated_working_directory(self):
         vault_args = ("--vault", self.vault)
