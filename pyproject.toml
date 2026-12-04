@@ -4,7 +4,7 @@ version = "1.5.0"
 description = "A local MCP server for a shared Obsidian vault"
 requires-python = ">=3.10"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "licenses/obsidian-second-brain.MIT.txt"]
 dependencies = [
     "mcp>=1.29.1,<2",
     "PyYAML>=6.0.2",

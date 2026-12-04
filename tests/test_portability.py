@@ -66,6 +66,10 @@ class PlatformIntegration(unittest.TestCase):
             "setup.py", *vault_args, "--hermes-home", self.profile, "--apply"))
         self.assertTrue(config.read_bytes().startswith(b"model: example\n# Keep this setting and comment\n"))
         self.assertFalse(Path(self.env["HERMES_HOME"]).exists())
+        licenses = self.profile / "skills/obsidian-brain/licenses"
+        self.assertEqual((licenses / "cm1b.MIT.txt").read_bytes(), (ROOT / "LICENSE").read_bytes())
+        self.assertEqual((licenses / "obsidian-second-brain.MIT.txt").read_bytes(),
+                         (ROOT / "licenses/obsidian-second-brain.MIT.txt").read_bytes())
 
         note = self.vault / "Inbox" / "note \u00e9.md"
         content = "Example content \u00e9\n".encode()

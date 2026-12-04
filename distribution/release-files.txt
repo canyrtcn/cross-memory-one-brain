@@ -38,6 +38,7 @@ docs/assets/cm1b-system-map.svg
 docs/assets/obsidian-graph-example.svg
 docs/platform-support.md
 docs/upgrading.md
+licenses/obsidian-second-brain.MIT.txt
 payload/cron/maintenance_prompt.txt
 payload/mcp/server.py
 payload/mcp/vault_ops.py

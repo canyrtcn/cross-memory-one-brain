@@ -61,11 +61,14 @@ class FileChange(NamedTuple):
 def payload_mapping(home: Path) -> list[tuple[Path, Path]]:
     skill = home / "skills/obsidian-brain"
     server = skill / "integrations/obsidian-mcp-server"
+    licenses = skill / "licenses"
     return [
         *((PAYLOAD / "mcp" / name, server / name) for name in
           ("server.py", "vault_ops.py", "write_history.py")),
         (PAYLOAD / "skills/scripts/osb_env.py", skill / "scripts/osb_env.py"),
         (PAYLOAD / "scripts/osb_platform.py", skill / "scripts/osb_platform.py"),
+        (PKG / "LICENSE", licenses / "cm1b.MIT.txt"),
+        (PKG / "licenses/obsidian-second-brain.MIT.txt", licenses / "obsidian-second-brain.MIT.txt"),
         *((PAYLOAD / "scripts" / name, home / "scripts" / name)
           for name in ("coverage_gate.py", "osb_platform.py", "session_dedupe.py",
                        "vault_backup.py", "vault_drive_backup.py")),
