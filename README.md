@@ -255,6 +255,6 @@ The LoCoMo comparison covers 1,533 questions across 272 session notes. The CM1B 
 - [Changelog](CHANGELOG.md)
 - [Contributing](.github/CONTRIBUTING.md)
 
-## License and credits
+## License
 
-CM1B adapts the MCP server and vault engine from Eugeniu Ghelbur's Obsidian Second Brain. Avenox's setup guide informed the example vault and cross-client read-back check. [MIT license](LICENSE) · [Obsidian Second Brain](https://github.com/eugeniughelbur/obsidian-second-brain) · [Avenox setup guide](https://github.com/avenoxai/avenoxbeyin)
+CM1B is released under the MIT license. See [LICENSE](LICENSE) for details.
