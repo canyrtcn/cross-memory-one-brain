@@ -240,13 +240,13 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 ## Benchmark snapshot
 
-The LoCoMo comparison covers 1,533 questions across 272 session notes. The CM1B results come from the v1.4.0 release candidate. [LoCoMo dataset](https://github.com/snap-research/locomo)
+The LoCoMo comparison measures evidence retrieval on 1,533 questions across 272 session notes. It shows the CM1B v1.6.0 default and evidence modes, the v1.5.0 reference, and six other systems. Answer quality was unmeasured. [LoCoMo dataset](https://github.com/snap-research/locomo)
 
-[![LoCoMo scorecard showing Hit@1, All@5, micro F1@5, nDCG@5, and p50 and p95 latency for seven search profiles.](https://raw.githubusercontent.com/canyrtcn/cross-memory-one-brain/main/docs/assets/benchmarks/v1.4.0/scorecard.png)](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md#metric-scorecard)
+[![LoCoMo scorecard showing Hit@1, All@5, All@10, multi-source All@5, and p50 and p95 query latency for nine search profiles.](https://raw.githubusercontent.com/canyrtcn/cross-memory-one-brain/main/docs/assets/benchmarks/v1.6.0/scorecard.png)](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md#metric-scorecard)
 
 *Development is ongoing; benchmark results are likely to improve over time.*
 
-[See all four benchmark figures and metric definitions](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md).
+[See the benchmark method, metric definitions, and earlier figures](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md).
 
 ## Further reading
 
