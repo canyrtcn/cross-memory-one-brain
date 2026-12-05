@@ -256,12 +256,12 @@ def _unique_target(stamp: str) -> Path:
     raise OSError("could not find a free backup name")
 
 
-def backup(*, force: bool = False) -> tuple[Path, int]:
+def backup(*, force: bool = False, include_profile_state: bool = True) -> tuple[Path, int]:
     with _vault_lock():
-        return _backup_locked(force=force)
+        return _backup_locked(force=force, include_profile_state=include_profile_state)
 
 
-def _backup_locked(*, force: bool = False) -> tuple[Path, int]:
+def _backup_locked(*, force: bool = False, include_profile_state: bool = True) -> tuple[Path, int]:
     if not VAULT.is_dir():
         raise OSError(f"vault path is not a directory: {VAULT}")
     if DEST.resolve().is_relative_to(VAULT.resolve()):
@@ -293,13 +293,14 @@ def _backup_locked(*, force: bool = False) -> tuple[Path, int]:
             if os.name == "posix" and os.fstat(stream.fileno()).st_mode & 0o077:
                 raise OSError("backup archive must support owner-only permissions")
             with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-                manifest, payload, skipped = _write_archive(z, files, stamp)
+                manifest, payload, skipped = _write_archive(z, files, stamp, include_profile_state=include_profile_state)
         return _finish_backup(tmp, target, manifest, payload, skipped, prev, prev_man, force)
     finally:
         tmp.unlink(missing_ok=True)
 
 
-def _write_archive(z: zipfile.ZipFile, files: list[Path], stamp: str) -> tuple[dict, dict[str, bytes], list[str]]:
+def _write_archive(z: zipfile.ZipFile, files: list[Path], stamp: str, *, include_profile_state: bool = True
+                   ) -> tuple[dict, dict[str, bytes], list[str]]:
     manifest, payload = {}, {}
     skipped = []
     for p in files:
@@ -315,7 +316,7 @@ def _write_archive(z: zipfile.ZipFile, files: list[Path], stamp: str) -> tuple[d
         manifest[rel] = {"sha256": _sha_bytes(data), "bytes": len(data), "lines": lines}
     state_override = os.environ.get("OBSIDIAN_SESSION_STATE")
     state = Path(state_override).expanduser() if state_override else PROFILE_STATE
-    if state is not None:
+    if include_profile_state and state is not None:
         for state_rel, state_data in _read_maintenance_state(state, skipped).items():
             z.writestr(state_rel, state_data)
             manifest[state_rel] = {"sha256": _sha_bytes(state_data),

@@ -6,10 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, font, ttk
+from tkinter import filedialog, font, simpledialog, ttk
 from typing import Callable
 import webbrowser
 
+from ..maintenance import manage as manage_daily_backup
 from .clients import Client, Desktop, find_clients
 from .connections import Status, change_integration, client_status, validate_vault
 
@@ -59,6 +60,9 @@ def next_step(client: Client, status: Status, target: Path | None, vaults: list[
         return f"Set up this app to use {target.name or target}.", Action("Install connection", "install", target)
 
     saved = status.vault if status.vault in vaults else None
+    if status.upgrade_available and saved is not None and target in (None, saved):
+        return ("Use this CM1B package with the existing vault. Close the client before continuing.",
+                Action("Update connection", "upgrade", saved))
     if state == "Needs repair":
         if target is None and saved is None:
             return "Choose an existing vault folder to repair this connection.", choose
@@ -520,8 +524,10 @@ class IntegrationWindow:
         self.vault_picker.bind("<<ComboboxSelected>>", self.select_vault)
         self.browse_button = ttk.Button(panel, text="Choose folder…", command=self.browse)
         self.browse_button.grid(row=0, column=3, padx=(self.px(8), 0), sticky="e")
+        self.backup_button = ttk.Button(panel, text="Daily backup…", command=self.daily_backup)
+        self.backup_button.grid(row=0, column=4, padx=(self.px(8), 0), sticky="e")
         self.vault_path, path_field = self.path_field(panel)
-        path_field.grid(row=1, column=2, columnspan=2, sticky="ew", pady=(self.px(3), 0))
+        path_field.grid(row=1, column=2, columnspan=3, sticky="ew", pady=(self.px(3), 0))
 
     def build_apps(self, workspace: tk.Frame) -> None:
         panel = tk.Frame(workspace, background=CARD)
@@ -707,6 +713,7 @@ class IntegrationWindow:
         state = "disabled" if self.busy else "normal"
         self.refresh_button.configure(state=state)
         self.browse_button.configure(state=state)
+        self.backup_button.configure(state=state if self.vault is not None and self.desktop.sandbox is None else "disabled")
         captions = [str(vault) if sum(item.name == vault.name for item in self.vaults) > 1
                     else vault.name or str(vault) for vault in self.vaults]
         self.vault_picker.configure(state="readonly" if captions and not self.busy else "disabled",
@@ -799,6 +806,35 @@ class IntegrationWindow:
 
         self.root.after(60, finish)
 
+    def daily_backup(self) -> None:
+        vault = self.vault
+        if vault is None or self.desktop.sandbox is not None:
+            return
+
+        def show(result) -> None:
+            selected = result["time"]
+            last = (result["last_result"] or {}).get("status", "no recorded run")
+            active = f"Daily at {selected}" if result["registered"] and selected else "Off"
+            requested = simpledialog.askstring(
+                "Daily local backup", f"{vault.name} · {active}\nLast result: {last}\n\n"
+                "Enter a local time (HH:MM) or off to remove the schedule.",
+                initialvalue=selected or "", parent=self.root,
+            )
+            if requested is None:
+                return
+            time = requested.strip()
+            remove = time.lower() == "off"
+
+            def saved(status) -> None:
+                message = "Daily backup schedule removed." if remove else f"Daily local backup scheduled at {status['time']}."
+                self.notice_text(message)
+
+            self.run(lambda: manage_daily_backup(vault, "remove" if remove else "set", None if remove else time),
+                     saved, "Updating the backup schedule…", "Could not update the backup schedule.")
+
+        self.run(lambda: manage_daily_backup(vault, "status"), show,
+                 "Reading the backup schedule…", "Could not read the backup schedule.")
+
     def refresh(self) -> None:
         previous = self.vault
 
@@ -840,17 +876,19 @@ class IntegrationWindow:
                      "Checking the selected vault…", "Could not choose that vault.")
 
     def apply(self, item: str, action: Action) -> None:
-        client, _ = self.rows[item]
+        client, previous = self.rows[item]
 
         def show(status: Status) -> None:
             self.rows[item] = client, status
             self.apps.set(item, "status", status.state)
-            expected = "Disabled" if action.operation == "disable" else "Connected"
+            stays_disabled = action.operation == "upgrade" and previous.state == "Disabled"
+            expected = "Disabled" if action.operation == "disable" or stays_disabled else "Connected"
             if status.state != expected:
                 raise RuntimeError(status.detail or f"{client.name} reports {status.state}. Refresh apps to review.")
             self.notice_text(f"{client.name} · {status.state}. Reopen the app or reload its MCP servers.")
 
-        progress = {"install": "Installing", "connect": "Connecting", "enable": "Enabling", "disable": "Disabling"}
+        progress = {"install": "Installing", "connect": "Connecting", "enable": "Enabling", "disable": "Disabling",
+                    "upgrade": "Updating"}
         self.run(lambda: change_integration(self.desktop, client, action.operation, action.vault), show,
                  f"{progress[action.operation]} the {client.name} connection…",
                  f"Could not update the {client.name} connection.")

@@ -10,7 +10,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from threading import Thread
 from time import monotonic, sleep
 from unittest.mock import patch
@@ -24,6 +23,7 @@ from cm1b_install.desktop.clients import Desktop, find_clients
 from cm1b_install.desktop.connections import Configuration
 from cm1b_install.setup_cli import PKG
 from cm1b_install.verify_installation import call_tool
+from tests.filesystem import TemporaryDirectory
 
 
 CLIENTS = {"codex": "codex", "claude-code": "claude", "hermes": "hermes", "antigravity": "agy"}
@@ -355,7 +355,7 @@ def run_route(route: str, root: Path, commands: dict[str, str]) -> tuple[dict[st
 
 def main() -> None:
     commands = executables()
-    with tempfile.TemporaryDirectory(prefix="cm1b-native-", ignore_cleanup_errors=True) as directory:
+    with TemporaryDirectory(prefix="cm1b-native-") as directory:
         workspace = Path(directory).resolve()
         for route in ("manual", "agent", "desktop"):
             print(f"Checking {route}", flush=True)

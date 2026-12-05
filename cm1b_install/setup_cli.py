@@ -17,10 +17,11 @@ import sys
 import tempfile
 import time
 from textwrap import indent
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import yaml
 
+from cm1b_install.maintenance import manage as manage_daily_backup, parse_time
 from payload.scripts import vault_backup
 from payload.scripts.osb_platform import file_lock, hermes_cli, hermes_home, remove_empty_directory
 from tools.release_manifest import check_manifest
@@ -61,14 +62,11 @@ class FileChange(NamedTuple):
 def payload_mapping(home: Path) -> list[tuple[Path, Path]]:
     skill = home / "skills/obsidian-brain"
     server = skill / "integrations/obsidian-mcp-server"
-    licenses = skill / "licenses"
     return [
         *((PAYLOAD / "mcp" / name, server / name) for name in
-          ("server.py", "vault_ops.py", "write_history.py")),
+          ("server.py", "vault_ops.py", "write_history.py", "live_capture.py")),
         (PAYLOAD / "skills/scripts/osb_env.py", skill / "scripts/osb_env.py"),
         (PAYLOAD / "scripts/osb_platform.py", skill / "scripts/osb_platform.py"),
-        (PKG / "LICENSE", licenses / "cm1b.MIT.txt"),
-        (PKG / "licenses/obsidian-second-brain.MIT.txt", licenses / "obsidian-second-brain.MIT.txt"),
         *((PAYLOAD / "scripts" / name, home / "scripts" / name)
           for name in ("coverage_gate.py", "osb_platform.py", "session_dedupe.py",
                        "vault_backup.py", "vault_drive_backup.py")),
@@ -507,7 +505,8 @@ def matching_cron_jobs(jobs: list[dict], name: str) -> list[dict]:
     return [job for job in jobs if job.get("name") in (name, LEGACY_CRON_NAMES[name])]
 
 
-def plan_crons(home: Path, python_exe: str, deliver: str, *, has_soul: bool, executable: Path | None):
+def plan_crons(home: Path, python_exe: str, deliver: str, *, has_soul: bool, executable: Path | None,
+               maintenance_time: str | None = None):
     existing = cron_jobs(home)
     commands = []
     for name, schedule, kind, payload in CRON_JOBS:
@@ -518,7 +517,12 @@ def plan_crons(home: Path, python_exe: str, deliver: str, *, has_soul: bool, exe
             valid, detail = cron_job_matches(home, matches[0], kind, payload, has_soul=has_soul)
             if not valid:
                 raise ValueError(f"{name}: {detail}")
+            if kind == "agent" and maintenance_time:
+                print(f"Keeping existing Hermes archive job {matches[0]['id']} at {matches[0]['schedule']['expr']}.")
             continue
+        if kind == "agent" and maintenance_time:
+            hour, minute = map(int, parse_time(maintenance_time).split(":"))
+            schedule = f"{minute} {hour} * * *"
         args = ["create", schedule]
         if kind == "agent":
             args.append(render_prompt(home, python_exe))
@@ -564,7 +568,8 @@ def plan_crons(home: Path, python_exe: str, deliver: str, *, has_soul: bool, exe
 
 
 def apply_install(home: Path | None, folders: list[Path], changes: list[FileChange], cli: str | None,
-                  old_job_ids: set[str], cron_commands: list, verify_cmd: list[str] | None) -> None:
+                  old_job_ids: set[str], cron_commands: list, verify_cmd: list[str] | None,
+                  on_verified: Callable[[], object] | None = None) -> None:
     created_dirs: list[Path] = []
     applied: list[FileChange] = []
     snapshots: list[Path] = []
@@ -597,6 +602,8 @@ def apply_install(home: Path | None, folders: list[Path], changes: list[FileChan
             print(result.stdout.strip() or result.stderr.strip())
             if result.returncode:
                 raise RuntimeError("Installation verification failed")
+        if on_verified:
+            on_verified()
     except (Exception, KeyboardInterrupt) as error:
         remaining = []
         if attempted:
@@ -667,6 +674,10 @@ def main() -> int:
     cron.add_argument("--with-cron", action="store_true", help="Schedule Hermes maintenance and local backups")
     cron.add_argument("--skip-cron", dest="with_cron", action="store_false")
     ap.set_defaults(with_cron=False)
+    ap.add_argument("--hermes-maintenance-time", type=parse_time, metavar="HH:MM",
+                    help="Local start time for a new Hermes archive job created with --with-cron")
+    ap.add_argument("--daily-backup", type=parse_time, metavar="HH:MM",
+                    help="Schedule a verified local backup for this vault with the host scheduler")
     ap.add_argument("--deliver", default="local", help="Delivery target for new cron jobs")
     ap.add_argument("--skip-soul", action="store_true")
     ap.add_argument("--hermes-direct-tools", nargs="?", const="core", choices=("core", "all"),
@@ -675,6 +686,10 @@ def main() -> int:
     args = ap.parse_args()
     if args.print_mcp_config and args.apply:
         ap.error("--print-mcp-config cannot be combined with --apply")
+    if args.print_mcp_config and args.daily_backup:
+        ap.error("--daily-backup requires an installation, not --print-mcp-config")
+    if args.hermes_maintenance_time and not args.with_cron:
+        ap.error("--hermes-maintenance-time requires --with-cron")
     if args.hermes_direct_tools and (args.vault_only or args.print_mcp_config):
         ap.error("--hermes-direct-tools requires a Hermes profile installation")
     if args.quick_start and args.hermes_home is None and (
@@ -688,6 +703,8 @@ def main() -> int:
         if args.print_mcp_config:
             print_mcp_config(vault)
             return 0
+        if args.daily_backup:
+            manage_daily_backup(vault, "set", args.daily_backup, preview=True)
         folders = [vault / name for name in VAULT_DIRS]
         profile = None
         if args.quick_start:
@@ -725,7 +742,8 @@ def main() -> int:
                     soul = home / "SOUL.md"
                     has_soul = not args.skip_soul or (soul.is_file() and MARK_BEGIN in soul.read_text(encoding="utf-8"))
                     cli, prior_ids, commands = plan_crons(
-                        home, sys.executable, args.deliver, has_soul=has_soul, executable=args.hermes_cli)
+                        home, sys.executable, args.deliver, has_soul=has_soul, executable=args.hermes_cli,
+                        maintenance_time=args.hermes_maintenance_time)
                     verifier.append("--with-cron")
                 if args.skip_soul:
                     verifier.append("--skip-soul")
@@ -752,8 +770,14 @@ def main() -> int:
                 print(f"{'Update' if change.before is not None else 'Create'}: {change.path}")
             for name, _ in commands:
                 print(f"Cron: {name}")
+            if args.daily_backup:
+                print(f"Daily local backup: {args.daily_backup} (local time)")
             if args.apply:
-                apply_install(home, folders, changes, cli, prior_ids, commands, verifier)
+                def schedule_backup():
+                    manage_daily_backup(vault, "set", args.daily_backup)
+
+                apply_install(home, folders, changes, cli, prior_ids, commands, verifier,
+                              schedule_backup if args.daily_backup else None)
         if not args.apply:
             print("Preview complete. Add --apply to install.")
         elif verifier is None:

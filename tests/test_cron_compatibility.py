@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import shlex
+from subprocess import CompletedProcess
 import sys
 import unittest
 from unittest import mock
@@ -74,7 +75,7 @@ class CronP1Compatibility(unittest.TestCase):
         store.write_text(original, encoding="utf-8")
         with mock.patch.object(setup, "hermes_cli") as discovery:
             cli, ids, commands = setup.plan_crons(
-                self.home, sys.executable, "local", has_soul=False, executable=None)
+                self.home, sys.executable, "local", has_soul=False, executable=None, maintenance_time="08:10")
         discovery.assert_not_called()
         self.assertIsNone(cli)
         self.assertEqual(ids, {"maintenance", "backup"})
@@ -84,6 +85,15 @@ class CronP1Compatibility(unittest.TestCase):
         store.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Duplicate cron name"):
             setup.plan_crons(self.home, sys.executable, "local", has_soul=False, executable=None)
+
+    def test_new_archive_job_uses_the_chosen_time(self):
+        capabilities = CompletedProcess([], 0, "--name --catch-up --deliver --script --no-agent", "")
+        with (mock.patch("cm1b_install.setup_cli.hermes_cli", return_value=[sys.executable]),
+              mock.patch("cm1b_install.setup_cli.command_output", return_value=capabilities)):
+            _, _, commands = setup.plan_crons(self.home, sys.executable, "local", has_soul=True,
+                                              executable=None, maintenance_time="07:03")
+        self.assertEqual(commands[0][1][1], "3 7 * * *")
+        self.assertEqual(commands[1][1][1], setup.CRON_JOBS[1][1])
 
 
 if __name__ == "__main__":

@@ -207,6 +207,24 @@ Ask one client to save a test note to `Inbox/cm1b-test.md` using its MCP tools. 
 
 For a question whose answer spans several notes, call `obsidian_search` with `"evidence": true` and a limit above one. With a working semantic index and embedding endpoint, this option combines keyword and semantic results for broader coverage. Use the default ranking for a single note or a direct lookup. Text search remains available when the semantic provider is unavailable.
 
+For opt-in takeaways saved during a conversation, see [Live capture](docs/live-capture.md).
+
+### Project memory in a shared vault
+
+Give each code repository a stable folder such as `wiki/projects/checkout-api`. Put that folder in the repository's `AGENTS.md` for Codex or `CLAUDE.md` for Claude Code so the agent can load the right context when a new session starts.
+
+- Open the project's overview by its exact path. For a specific question, pass the project folder as `folder` to `obsidian_search` and read the returned note paths.
+- Save durable decisions, verified test results, and handoffs under that folder when the project has something new to retain. Include a Git commit or pull request as evidence when available.
+- Before extending an existing note, read it and pass its `rev` as `expected_rev` to `obsidian_update_note`.
+
+The folder scopes search results. To isolate client access, configure a separate vault for that client.
+
+Use the optional Git project memory command to bind a checkout, record a verified checkpoint, or load a short startup brief. Linked worktrees share the binding. [Git project memory and startup hooks](docs/project-memory.md)
+
+## Daily maintenance
+
+Schedule a verified local vault backup from the desktop app, from setup, or with an agent. The [daily maintenance guide](docs/maintenance.md) covers the host scheduler, the last-run receipt, and Hermes conversation archive scheduling.
+
 ## Disable or uninstall
 
 | Client | Disable | Remove the connection |
@@ -242,7 +260,7 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 The LoCoMo comparison measures evidence retrieval on 1,533 questions across 272 session notes. It shows the CM1B v1.6.0 default and evidence modes, the v1.5.0 reference, and six other systems. Answer quality was unmeasured. [LoCoMo dataset](https://github.com/snap-research/locomo)
 
-[![LoCoMo scorecard showing Hit@1, All@5, All@10, multi-source All@5, and p50 and p95 query latency for nine search profiles.](https://raw.githubusercontent.com/canyrtcn/cross-memory-one-brain/main/docs/assets/benchmarks/v1.6.0/scorecard.png)](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md#metric-scorecard)
+[![LoCoMo scorecard showing Hit@1, All@5, All@10, multi-source All@5, and p50 and p95 query latency for nine search profiles.](docs/assets/benchmarks/v1.6.0/scorecard.png)](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md#metric-scorecard)
 
 *Development is ongoing; benchmark results are likely to improve over time.*
 

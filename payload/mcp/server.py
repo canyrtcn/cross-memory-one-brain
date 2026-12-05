@@ -40,21 +40,29 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Literal
 
 # Make `vault_ops` importable regardless of the working directory the client
 # launches us from.
 sys.path.insert(0, Path(__file__).parent.as_posix())
 
 import vault_ops  # noqa: E402
+import live_capture  # noqa: E402
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
-mcp = FastMCP("obsidian-second-brain")
+READ_ONLY = os.environ.get("OBSIDIAN_READ_ONLY") == "1"
+READ_ONLY_TOOLS = frozenset({"obsidian_search", "obsidian_read_note", "obsidian_validate_note", "obsidian_backlinks",
+                             "obsidian_vault_health", "obsidian_list_skills", "obsidian_get_skill"})
+mcp = FastMCP("obsidian-second-brain",
+              instructions=live_capture.INSTRUCTIONS if not READ_ONLY and live_capture.enabled() else None)
 
 
 
 def _closed_tool():
     """Publish and enforce closed top-level arguments on the installed MCP 1.x."""
     def register(fn):
+        if READ_ONLY and fn.__name__ not in READ_ONLY_TOOLS:
+            return fn
         mcp.tool()(fn)
         tool = mcp._tool_manager.get_tool(fn.__name__)
         model = tool.fn_metadata.arg_model
@@ -66,7 +74,7 @@ def _closed_tool():
 
 
 @_closed_tool()
-def obsidian_search(query: str, limit: int = 10, evidence: bool = False) -> str:
+def obsidian_search(query: str, limit: int = 10, evidence: bool = False, folder: str | None = None) -> str:
     """Search the Obsidian vault for relevant notes.
 
     Returns ranked snippets and vault-relative paths. Copy results[].path
@@ -75,8 +83,14 @@ def obsidian_search(query: str, limit: int = 10, evidence: bool = False) -> str:
     best relevant match before searching again; repeat only for missing facts.
     Set evidence=true for questions that need multiple source notes when a local
     semantic index is configured.
+    Set folder to a vault-relative directory such as "wiki/projects/example"
+    to search that project. Omit folder for a vault-wide search.
     """
-    return json.dumps({"results": vault_ops.search(query, limit=limit, evidence=evidence)})
+    try:
+        results = vault_ops.search(query, limit=limit, evidence=evidence, folder=folder)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+    return json.dumps({"results": results})
 
 
 @_closed_tool()
@@ -142,13 +156,25 @@ def obsidian_save_note(
 
 
 @_closed_tool()
-def obsidian_capture(text: str, tags: list[str] | None = None) -> str:
+def obsidian_capture(
+    text: str, tags: list[str] | None = None,
+    live_type: Literal["decision", "preference", "project_fact"] | None = None,
+) -> str:
     """Quick-capture an idea or thought as a lightweight note (type: idea) in the vault.
 
     Bookkeeping is done by the server and reported alongside `saved`: validation,
     an index.md entry when the catalog has an `## Inbox/` section, the operation-log
     line, and the outcome of the configured post-write hook.
+
+    Supply live_type only for opt-in in-turn capture of one user-confirmed
+    durable decision, work preference, or project fact. Skip sensitive material
+    and conversation excerpts. This mode assigns the tags and destination.
+    Only status "saved" with a revision confirms a new write.
     """
+    if live_type is not None:
+        if tags is not None:
+            return json.dumps({"status": "skipped", "reason": "live_capture_assigns_tags", "written": False})
+        return json.dumps(live_capture.capture(text, live_type))
     return json.dumps(vault_ops.capture_idea(text, tags=tags))
 
 

@@ -15,7 +15,7 @@ import yaml
 from cm1b_install.desktop.app import sandbox_desktop
 from cm1b_install.desktop.clients import Client, find_clients
 from cm1b_install.desktop.connections import Configuration, change_integration, client_status, parked_path
-from setup import payload_mapping
+from setup import apply_install, payload_mapping, plan_files
 from tests.filesystem import TemporaryDirectory
 from verify import call_tool
 
@@ -180,6 +180,62 @@ class DesktopIntegrations(unittest.TestCase):
             status = change_integration(self.desktop, client, "enable", broken.vault)
         self.assertEqual((status.state, status.vault), ("Connected", broken.vault))
         self.assertEqual(Configuration(client).servers["cm1b"]["command"], sys.executable)
+
+    def test_upgrading_a_parked_claude_connection_keeps_it_disabled(self):
+        client = self.clients["claude-code"]
+        previous = self.desktop.sandbox / "previous/payload/mcp"
+        previous.mkdir(parents=True)
+        for name in ("server.py", "vault_ops.py", "write_history.py"):
+            (previous / name).touch()
+        entry = {"command": sys.executable, "type": "stdio",
+                 "args": ["-B", str(previous / "server.py"), "--vault", str(self.vault)],
+                 "env": {"CM1B_TEST_SETTING": "preserved"}}
+        client.config.write_text(json.dumps({"theme": "system", "mcpServers": {"cm1b": entry}}), encoding="utf-8")
+        change_integration(self.desktop, client, "disable")
+        settings = client.config.read_bytes()
+        state_path = parked_path(self.desktop, client)
+        parked = state_path.read_bytes()
+        self.assertTrue(client_status(self.desktop, client).upgrade_available)
+        with self.assertRaisesRegex(ValueError, "current vault"):
+            change_integration(self.desktop, client, "upgrade", self.other_vault)
+        failure = subprocess.CompletedProcess([], 1, "", "Verification failed.")
+        with patch("setup.command_output", return_value=failure):
+            with self.assertRaisesRegex(RuntimeError, "were not changed"):
+                change_integration(self.desktop, client, "upgrade", self.vault)
+        self.assertEqual(state_path.read_bytes(), parked)
+        status = change_integration(self.desktop, client, "upgrade", self.vault)
+        self.assertEqual((status.state, status.upgrade_available), ("Disabled", False))
+        self.assertEqual(client.config.read_bytes(), settings)
+        saved = json.loads(state_path.read_bytes())["entry"]
+        self.assertEqual(saved["env"], entry["env"])
+        self.assertEqual(saved["args"][-2:], entry["args"][-2:])
+        self.assertNotEqual(saved["args"][1], entry["args"][1])
+
+    def test_failed_managed_hermes_upgrade_restores_the_old_profile(self):
+        client = self.clients["hermes"]
+        home = client.config.parent
+        client.config.write_text("# Preserve this profile\nmodel: example\n", encoding="utf-8")
+        changes, backup = plan_files(home, self.vault, sys.executable, upgrade=False, skip_soul=True)
+        apply_install(home, [backup], changes, None, set(), [], None)
+        files = payload_mapping(home)
+        old_server = files[0][1]
+        old_server.write_bytes(old_server.read_bytes() + b"\n# Previous package\n")
+        before = {path: path.read_bytes() for path in (client.config, *(target for _, target in files))}
+        self.assertTrue(client_status(self.desktop, client).upgrade_available)
+
+        def fail_verification(_):
+            self.assertEqual(old_server.read_bytes(), files[0][0].read_bytes())
+            return subprocess.CompletedProcess([], 1, "", "Verification failed.")
+
+        with patch("setup.command_output", side_effect=fail_verification):
+            with self.assertRaisesRegex(RuntimeError, "verification failed"):
+                change_integration(self.desktop, client, "upgrade", self.vault)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertFalse((home / "SOUL.md").exists())
+        updated = change_integration(self.desktop, client, "upgrade", self.vault)
+        self.assertEqual((updated.state, updated.upgrade_available), ("Connected", False))
+        self.assertIn(before[old_server], [path.read_bytes() for path in old_server.parent.glob("server.py.*.bak")])
+        self.assertEqual(client.config.read_bytes(), before[client.config])
 
     def test_two_registered_clients_share_an_obsidian_note(self):
         codex, claude = (self.clients[kind] for kind in ("codex", "claude-code"))

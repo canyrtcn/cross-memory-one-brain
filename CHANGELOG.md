@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.6.0
+
+- Schedule a verified local backup from the desktop app or setup. View the daily schedule and the last run independently of the MCP client.
+- Set a local start time for a new Hermes archive job. Installed jobs retain their schedules.
+- Enable opt-in in-turn capture or a read-only MCP connection without changing the default tool set.
+- Bind a Git checkout to a vault and share verified checkpoints across linked worktrees and clients. Generate a project-specific startup hook for Codex or Claude Code.
+- Limit keyword and semantic search to a selected vault-relative folder.
+- Update an existing desktop connection in place. Preserve its vault and enabled state, and back up and verify managed Hermes files.
+- Recover a multi-file undo after a transient I/O failure without discarding the operation's journal.
+
 ## 1.5.0
 
 - Adopt same-vault Hermes connections created by the desktop app when installing the managed profile. Keep the managed server when editing its desktop connection.

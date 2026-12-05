@@ -7,7 +7,7 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sqlite3
 import sys
 import unittest
@@ -105,6 +105,44 @@ class VaultP1(unittest.TestCase):
                 results = V.search("mountain ridge", semantic=True)
                 self.assertEqual(V.search("mountain ridge", semantic=True, evidence=True), results)
         self.assertEqual([row["path"] for row in results], ["wiki/Present.md"])
+
+    def test_scoped_search_filters_before_the_scan_limit(self):
+        alpha = "wiki/projects/alpha/Decision.md"
+        beta = "wiki/projects/alpha-next/Decision.md"
+        older = self.put(alpha, "Decision ENG-426 is current in alpha.")
+        newer = self.put(beta, "Decision ENG-426 is current in alpha-next.")
+        os.utime(older, (1_600_000_000, 1_600_000_000))
+        os.utime(newer, (1_600_000_100, 1_600_000_100))
+        with mock.patch.object(V, "_MAX_FILES_SCANNED", 1), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(V.search("ENG-426", semantic=False)[0]["path"], beta)
+            only, = V.search("ENG-426", folder="wiki/projects/alpha/", semantic=False)
+            self.assertEqual(only["path"], alpha)
+
+    def test_scoped_evidence_only_uses_notes_inside_the_folder(self):
+        lexical = "wiki/projects/alpha/Cobalt Relay.md"
+        semantic = "wiki/projects/alpha/Supporting Note.md"
+        other = "wiki/projects/beta/Other.md"
+        self.put(lexical, "The cobalt relay is installed.")
+        self.put(semantic, "Bench validation ran in alpha.")
+        self.put(other, "Cobalt relay cobalt relay.")
+        self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {
+            other: {"vec": [1.0, 0.0]},
+            "wiki/projects/alpha/../beta/Other.md": {"vec": [1.0, 0.0]},
+            semantic: {"vec": [0.8, 0.6]},
+        }}))
+        with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]) as embed:
+            results = V.search("cobalt relay", folder="wiki/projects/alpha",
+                               limit=5, semantic=True, evidence=True)
+        embed.assert_called_once()
+        self.assertEqual([row["path"] for row in results], [lexical, semantic])
+
+    def test_unknown_or_unsafe_search_folders_never_fall_back_to_whole_vault(self):
+        self.put("wiki/projects/alpha/Decision.md", "Cobalt relay decision.")
+        self.assertEqual(V.search("cobalt relay", folder="wiki/projects/absent"), [])
+        for folder in ("", ".", "wiki/projects/../projects", ".obsidian", "wiki/Local Templates",
+                       str(self.root / "wiki"), str(PureWindowsPath("D:", "/", "another-vault"))):
+            with self.subTest(folder=folder), self.assertRaises(ValueError):
+                V.search("cobalt relay", folder=folder)
 
     def test_evidence_search_mixes_sources_with_one_embedding(self):
         query = "cobalt relay"

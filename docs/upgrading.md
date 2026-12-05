@@ -17,6 +17,12 @@ Update and restart every CM1B writer and backup runner for a shared vault before
 
 Compatible cron jobs retain their names, IDs, schedules, delivery settings and enabled states. Older maintenance prompts can still point to a previous Python environment. Keep that environment available or update the job with the new launcher before moving it. Preview reports unrecognized or conflicting cron jobs for review.
 
+## Update with the desktop app
+
+Back up the vault and client settings. Close the client and, for Hermes, its gateway. Keep the new release in a stable location and open its desktop app. Select the app and its current vault, then choose **Update connection**. The desktop app preserves the existing vault, other client settings, and a connection's disabled state. For a managed Hermes connection, it reuses the installer to back up and verify updated files. Reopen the client and confirm that its enabled CM1B tools load.
+
+Use the command-line upgrade steps when you also need to review cron or direct-tool settings. Keep the previous package and the timestamped backups until your clients work with the new version.
+
 ## Legacy archives and state
 
 - New local backups use `Backups/auto/vault-<id>/`. Set `OBSIDIAN_BACKUP_DIR` to choose a different backup parent. Moving a vault to another location or operating system can change its identity and start a new archive series.

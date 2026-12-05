@@ -18,6 +18,8 @@ from ruamel.yaml.error import YAMLError
 import tomlkit
 import yaml
 
+from tools.release_manifest import check_manifest
+
 from .. import setup_cli as setup
 from .clients import Client, Desktop
 
@@ -34,6 +36,7 @@ class Status:
     vault: Path | None = None
     detail: str = ""
     backup_vault: Path | None = None
+    upgrade_available: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,6 +209,26 @@ def backup_vault(client: Client) -> Path | None:
     return None
 
 
+def integration_python() -> Path:
+    python = Path(sys.executable)
+    return python.with_name("python.exe") if python.name.casefold() == "pythonw.exe" else python
+
+
+def managed_hermes(client: Client, connection: Connection) -> bool:
+    return (client.kind == "hermes" and connection.name == "obsidian"
+            and connection.script == setup.payload_mapping(client.config.parent)[0][1])
+
+
+def needs_upgrade(client: Client, connection: Connection) -> bool:
+    command = setup.resolve_python(connection.entry.get("command"))
+    if command is None or Path(command).absolute() != integration_python().absolute():
+        return True
+    if managed_hermes(client, connection):
+        return any(setup.read_existing(target) != source.read_bytes()
+                   for source, target in setup.payload_mapping(client.config.parent))
+    return connection.script != SERVER
+
+
 def client_status(desktop: Desktop, client: Client) -> Status:
     try:
         config = Configuration(client)
@@ -213,11 +236,12 @@ def client_status(desktop: Desktop, client: Client) -> Status:
         parked = setup.read_existing(parked_path(desktop, client)) if client.kind not in DISABLE_FLAGS else None
         _, connection = locate_connection(client, config, parked)
         if connection:
+            has_vault = connection.vault.is_dir()
+            update = has_vault and needs_upgrade(client, connection)
             if not connection.enabled:
-                return Status("Disabled", connection.vault, backup_vault=backup)
-            if not connection.vault.is_dir() or not launcher_available(desktop, connection):
-                return Status("Needs repair", connection.vault, backup_vault=backup)
-            return Status("Connected", connection.vault, backup_vault=backup)
+                return Status("Disabled", connection.vault, backup_vault=backup, upgrade_available=update)
+            state = "Connected" if has_vault and launcher_available(desktop, connection) else "Needs repair"
+            return Status(state, connection.vault, backup_vault=backup, upgrade_available=update)
         if not client.installed:
             return Status("App not detected")
         if client.kind == "hermes" and config.before is None:
@@ -242,9 +266,7 @@ def validate_vault(desktop: Desktop, vault: Path) -> Path:
 
 
 def integration_entry(client: Client, vault: Path, connection: Connection | None) -> tuple[Path, dict]:
-    python = Path(sys.executable)
-    if python.name.casefold() == "pythonw.exe":
-        python = python.with_name("python.exe")
+    python = integration_python()
     entry = dict(connection.entry) if connection else {}
     server = SERVER
     if client.kind == "hermes" and connection:
@@ -263,8 +285,25 @@ def integration_entry(client: Client, vault: Path, connection: Connection | None
     return python, entry
 
 
+def upgrade_hermes(desktop: Desktop, client: Client, vault: Path, folders: list[Path]) -> None:
+    home = client.config.parent
+    if vault.is_relative_to(home) or home.is_relative_to(setup.PKG) or setup.PKG.is_relative_to(home):
+        raise ValueError("Choose separate directories for the CM1B source, vault, and Hermes profile.")
+    check_manifest(setup.PKG)
+    soul = setup.read_existing(home / "SOUL.md") or b""
+    skip_soul = not any(mark.encode("utf-8") in soul for mark in (setup.MARK_BEGIN, setup.MARK_END))
+    python = str(integration_python())
+    changes, backup = setup.plan_files(home, vault, python, upgrade=True, skip_soul=skip_soul)
+    if desktop.sandbox is not None and not backup.is_relative_to(desktop.sandbox):
+        raise ValueError("Choose a backup folder inside the CM1B sandbox.")
+    verify = [python, "-B", str(setup.PKG / "verify.py"), "--vault", str(vault), "--hermes", str(home)]
+    if skip_soul:
+        verify.append("--skip-soul")
+    setup.apply_install(home, [*folders, backup], changes, None, set(), [], verify)
+
+
 def change_integration(desktop: Desktop, client: Client, action: str, vault: Path | None = None) -> Status:
-    if action not in ("install", "connect", "enable", "disable"):
+    if action not in ("install", "connect", "enable", "disable", "upgrade"):
         raise ValueError("Choose an integration action.")
     state = parked_path(desktop, client)
     if desktop.sandbox is not None and any(
@@ -299,6 +338,16 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
         name, connection = locate_connection(client, config, parked)
         changes = []
         verifier = None
+        if action == "upgrade":
+            if connection is None or connection.vault != vault:
+                raise ValueError("Refresh apps and choose the connection's current vault.")
+            if not needs_upgrade(client, connection):
+                return client_status(desktop, client)
+            if {"PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"} & connection.entry.get("env", {}).keys():
+                raise ValueError("Review the custom Python environment before upgrading this connection.")
+            if managed_hermes(client, connection):
+                upgrade_hermes(desktop, client, vault, folders)
+                return client_status(desktop, client)
         if action == "disable":
             if connection is None or not connection.enabled:
                 return client_status(desktop, client)
@@ -312,8 +361,15 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
                 raise ValueError("The saved connection is missing. Refresh apps and install it again.")
             if action in ("enable", "install") and connection and connection.vault != vault:
                 raise ValueError("The app uses another vault. Refresh apps to review the connection.")
-            python, entry = integration_entry(client, vault, connection)
-            script = Path(entry["args"][1])
+            if action == "upgrade":
+                python, script = integration_python(), SERVER
+                _, index, _ = setup.stdio_target(connection.entry)
+                args = list(connection.entry["args"])
+                args[index] = str(script)
+                entry = {**connection.entry, "command": str(python), "args": args}
+            else:
+                python, entry = integration_entry(client, vault, connection)
+                script = Path(entry["args"][1])
             if action == "enable" and connection and launcher_available(desktop, connection):
                 entry = dict(connection.entry)
                 if flag is not None:
@@ -325,10 +381,13 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             verifier = [str(python), "-B", str(setup.PKG / "verify.py"), "--vault", str(vault), "--vault-only",
                         "--mcp-server", str(script)]
 
-        after = config.edit(name, entry)
+        is_parked_upgrade = action == "upgrade" and not connection.enabled and flag is None
+        after = config.before if is_parked_upgrade else config.edit(name, entry)
         if after != config.before:
             changes.append(setup.FileChange(client.config, config.before, after))
-        if action != "disable" and flag is None and parked not in (None, b"null\n"):
+        if is_parked_upgrade:
+            changes.append(setup.FileChange(state, parked, json_bytes({"name": name, "entry": entry})))
+        elif action != "disable" and flag is None and parked not in (None, b"null\n"):
             changes.append(setup.FileChange(state, parked, b"null\n"))
         if verifier:
             result = setup.command_output(verifier)

@@ -1,0 +1,38 @@
+# Daily maintenance
+
+## Verified local backups
+
+Choose a daily local time for a vault. The job takes a local backup, checks its file manifest and SHA-256 digests, and records a short result. It uses the same vault lock as CM1B writes and keeps the last good backup if a new archive is incomplete or suspicious. It works independently of the connected client and leaves the live notes as they are. The backup contains vault files and excludes the Hermes conversation cursor and draft state.
+
+- **Desktop app.** Choose the target vault, open **Daily backup**, enter a local time such as `19:30`, and submit. Enter `off` to remove the schedule.
+- **Manual install.** Add `--daily-backup 19:30` to the usual `setup.py` preview and apply commands. Set a time only for a vault you have selected.
+- **Agent-assisted install.** Give the agent the vault and local time to use. The instructions in [AGENTS.md](../AGENTS.md) use the same preview and apply steps.
+
+To manage the schedule after setup, run from the installed checkout or extracted package.
+
+```sh
+uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" --dry-run set 19:30
+uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" set 19:30
+uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" status
+uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" remove
+```
+
+`status` displays registration and the last verified run receipt. The local result reports the archive name, status, and exit code. Check the first run after setting up or moving an installation. The schedule points to the Python interpreter and CM1B checkout used to register it. Running `set` from the replacement installation updates the owned schedule. Removing the schedule keeps the verified backups. The backup worker stores archives in the current user's CM1B application data directory, below `maintenance/<vault-job>/archives`.
+
+| Host | Scheduler | Requirements |
+| --- | --- | --- |
+| Windows | Task Scheduler | Current user with an interactive session and a PowerShell policy that permits the bundled script. The scheduler can catch up missed starts when it can run the task. |
+| Linux | systemd user timer | A running systemd user manager. A persistent timer catches up when the user manager restarts. |
+| macOS | launchd LaunchAgent | Current user with a graphical login and filesystem access to the chosen vault. Vaults in protected folders may need macOS permission for the saved interpreter. |
+
+The host applies its own daylight saving and missed-start rules. The job uses the same vault lock as normal CM1B operations. Schedule backups once per vault when possible. A Hermes local backup and an OS backup have separate retention stores and can both create archives if both are enabled.
+
+## Hermes conversation archive
+
+Hermes has an additional opt-in agent job that reviews its own conversation archive and can update the vault. It needs a compatible Hermes CLI, a running scheduler, and an active model configuration. For a new Hermes schedule, combine `--with-cron` with `--hermes-maintenance-time 22:30`. An upgrade preserves an existing job and its schedule. Review or edit an existing job by ID using the Hermes CLI.
+
+Codex, Claude Code and Antigravity can use the local daily backup schedule and opt-in [in-turn live capture](live-capture.md). Their historical conversation archives have their own storage and lifecycle. The portable backup schedule leaves them untouched.
+
+## Vault access
+
+Set `OBSIDIAN_READ_ONLY=1` in a server connection's environment to expose only the seven read-only MCP tools. Remove the flag and reload the connection to restore ordinary capabilities. Keep personal vaults and team vaults on separate connections when they need different access. The [project folder search filter](project-memory.md) narrows retrieval results within a connection.

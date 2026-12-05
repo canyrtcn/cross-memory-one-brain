@@ -8,6 +8,14 @@ Follow this guide when the user asks you to install CM1B. Use the terminal on th
 2. Use the vault path the user provides. For a new vault, choose an unused directory such as `../CM1B Example Vault`. Keep the vault, source checkout, and any Hermes profile in separate directories. Keep the checkout in a stable location because the client settings contain absolute paths.
 3. Run the setup commands from the root of the checkout or extracted release, where `setup.py` and `uv.lock` are located. Use uv and 64-bit Python 3.10 or later. On Intel macOS, build the locked dependencies in the project environment before running setup. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Intel macOS source installation](docs/platform-support.md#intel-macos-source-installation)
 
+## Update an existing installation
+
+Identify the current vault and client configuration scope. Back up the vault and the selected client settings or Hermes profile, keep the previous package, and close the clients and Hermes gateway that use the vault before applying changes.
+
+For an existing Hermes profile, use the two Hermes commands below with `--upgrade` and the original installation options on both invocations. Review the preview for the same vault and profile. For an existing stdio registration, run the stdio preview and apply commands below using the same vault. Update the recognized entry in place using the new Python executable and server path, while preserving its existing name, vault arguments, environment, and other settings. Keep a disabled connection disabled.
+
+Verify the updated clients before resuming shared writes. See the [upgrade and rollback guide](docs/upgrading.md).
+
 ## Install for Codex, Claude Code, Antigravity, or another stdio client
 
 Replace `VAULT_PATH` with the selected path. Run the preview first. If it resolves to the intended vault, run the apply command. It installs the locked dependencies, prepares the vault directories, verifies the server, and prints the client settings.
@@ -40,6 +48,10 @@ uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-h
 The installer registers the MCP server as `obsidian` and verifies the selected profile. To install the managed `SOUL.md` block, omit `--skip-soul` from both commands. For optional maintenance jobs, see the [Hermes setup instructions](README.md#hermes). Follow the [upgrade guide](docs/upgrading.md) when updating an existing managed installation.
 
 If the user asks for direct tool loading, add `--hermes-direct-tools` to both commands. This gives the model the full schemas for search, read, and save without a skill on Hermes builds that support `tools.tool_search.keep`. Use `--hermes-direct-tools=all` for profile-wide direct loading when requested. [Direct tool loading](README.md#direct-tool-loading)
+
+## Daily backup
+
+Add `--daily-backup HH:MM` to both the preview and apply commands when the user requests a local backup schedule. Use the requested local time. Check the resulting registration with `uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" status`. Check the first run receipt before claiming a backup has occurred. Follow the [daily maintenance guide](docs/maintenance.md) for supported host schedulers and Hermes conversation archives.
 
 ## Confirm the connection
 

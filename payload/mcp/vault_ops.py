@@ -826,6 +826,7 @@ def _warn_if_index_stale(vault: Path, scanned: List[str], notes: Dict[str, Any])
 def _semantic_fuse(
     query: str, lexical: List[Dict[str, Any]], vault: Path, limit: int,
     enabled: Optional[bool] = None, scanned: Optional[List[str]] = None,
+    folder: Optional[Path] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Fuse lexical results with local semantic ranking via RRF. Returns None (so the
     caller uses pure lexical) whenever semantic is unavailable or anything fails.
@@ -840,7 +841,8 @@ def _semantic_fuse(
         notes = index.get("notes") or {}
         if not notes:
             return None
-        _warn_if_index_stale(vault, scanned or [], notes)
+        if folder is None:
+            _warn_if_index_stale(vault, scanned or [], notes)
         # The query MUST be embedded with the model the index was built with -
         # vectors from different models live in different spaces (fix 16/24).
         qvec = _embed_query(query, model=index.get("model") or _EMBED_MODEL)
@@ -863,15 +865,18 @@ def _semantic_fuse(
             return max((_dot(qunit, v) for v in units), default=0.0)
 
         scanned_paths = set(scanned or ())
+        relative_folder = folder.relative_to(vault) if folder is not None else None
 
         def live_source(rel: str) -> bool:
             if rel in scanned_paths:
                 return True
             # An index can outlive files or include files beyond the lexical scan cap.
-            if _excluded_note(Path(rel)):
+            relative = Path(rel)
+            if _excluded_note(relative) or (relative_folder is not None and
+                                            not relative.is_relative_to(relative_folder)):
                 return False
             path = _resolve_in_vault(vault, rel)
-            return path is not None and path.is_file()
+            return path is not None and (folder is None or path.is_relative_to(folder)) and path.is_file()
 
         sem = sorted(
             ({"path": rel, "title": n.get("title", rel), "score": _note_score(rel, n)}
@@ -919,7 +924,7 @@ def _evidence_order(lexical, hybrid, limit):
 
 
 def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
-           evidence: bool = False) -> List[Dict[str, Any]]:
+           evidence: bool = False, folder: Optional[str] = None) -> List[Dict[str, Any]]:
     """Bounded keyword search over vault markdown, fused with local semantic search
     when an embedding index + Ollama are available (else pure lexical).
 
@@ -928,8 +933,13 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     a genuinely pure lexical ranking - before this switch existed, "--mode lexical"
     silently measured the fused blend under a false label (stress-test fix 10/24).
     Evidence mode gives multiple source notes a chance to appear when both rankings
-    are available. A single result uses the ordinary relevance ranking."""
+    are available. A single result uses the ordinary relevance ranking.
+
+    A vault-relative folder confines the lexical scan and semantic candidates."""
     vault = resolve_vault()
+    scope = _resolve_search_folder(vault, folder) if folder is not None else None
+    if scope is not None and not scope.is_dir():
+        return []
     q_fold = _fold(query).strip()
     identifiers = tuple(dict.fromkeys(_IDENTIFIER_RE.findall(q_fold)))
     terms = _query_terms(query)
@@ -970,7 +980,7 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     seen: List[str] = []
     truncated = False
     candidates: List[Any] = []
-    for i, note in enumerate(_scan_notes(vault)):
+    for i, note in enumerate(_scan_notes(vault, folder=scope)):
         if i >= _MAX_FILES_SCANNED:
             truncated = True
             break
@@ -1113,7 +1123,7 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     scored.sort(key=lambda r: (identifier_priority.get(r["path"], 0), r["score"]), reverse=True)
     # An explicit identifier match stays ahead of fuzzy candidates.
     if not identifier_priority:
-        fused = _semantic_fuse(query, scored, vault, limit, enabled=semantic, scanned=seen)
+        fused = _semantic_fuse(query, scored, vault, limit, enabled=semantic, scanned=seen, folder=scope)
         if fused is not None:
             if evidence and limit > 1 and scored:
                 fused = _evidence_order(scored[:limit], fused, limit)
@@ -1790,6 +1800,7 @@ def save_note(
     set_fields: Optional[Dict[str, str]] = None,
     aliases: Optional[List[str]] = None,
     allow_duplicate: bool = False,
+    review_similar: bool = False,
 ) -> Dict[str, Any]:
     """Write an AI-first note to Inbox or an explicit vault-relative path.
 
@@ -1878,6 +1889,8 @@ def save_note(
         gate = _duplicate_gate(vault, title, body, rel, clean_aliases, allow_duplicate)
         if gate.get("blocked"):
             return gate
+        if review_similar and gate.get("candidates"):
+            return {"blocked": True, "written": False, "duplicate_candidates": gate["candidates"]}
         refusal = _refuse_if_invalid(rel, body)
         if refusal:
             return refusal
@@ -2640,10 +2653,10 @@ class _NoteFile(NamedTuple):
     info: os.stat_result
 
 
-def _scan_notes(vault: Path, *, strict: bool = False) -> List[_NoteFile]:
+def _scan_notes(vault: Path, *, strict: bool = False, folder: Optional[Path] = None) -> List[_NoteFile]:
     """Walk ordinary directories and collect current note identities, newest first."""
     found = []
-    stack = [(vault, "")]
+    stack = [(vault, "")] if folder is None else [(folder, folder.relative_to(vault).as_posix() + "/")]
     while stack:
         directory, prefix = stack.pop()
         children = []
@@ -2862,7 +2875,18 @@ def _unchanged_since(path: Path, expected: str) -> bool:
     return current is not None and not getattr(current, "read_truncated", False) and current == expected
 
 
-def _resolve_in_vault(vault: Path, rel: str) -> Optional[Path]:
+def _resolve_search_folder(vault: Path, folder: str) -> Path:
+    relative = folder.replace("\\", "/").rstrip("/")
+    parts = relative.split("/")
+    if any(part in ("", ".", "..") or _skip_note_component(part) for part in parts):
+        raise ValueError("folder must be a visible vault-relative directory")
+    scope = _resolve_in_vault(vault, relative, markdown_only=False)
+    if scope is None or scope == vault:
+        raise ValueError("folder must be a visible vault-relative directory")
+    return scope
+
+
+def _resolve_in_vault(vault: Path, rel: str, *, markdown_only: bool = True) -> Optional[Path]:
     """Resolve a vault-relative path, refusing anything that escapes the vault.
 
     A security boundary, so it lives in exactly one place. It was previously
@@ -2870,7 +2894,7 @@ def _resolve_in_vault(vault: Path, rel: str) -> Optional[Path]:
     tool to forget a line would have reintroduced traversal silently.
     """
     raw = Path(rel)
-    if raw.is_absolute() or ":" in rel or "\x00" in rel or raw.suffix.lower() != ".md":
+    if raw.is_absolute() or ":" in rel or "\x00" in rel or (markdown_only and raw.suffix.lower() != ".md"):
         return None
     candidate = vault / raw
     try:

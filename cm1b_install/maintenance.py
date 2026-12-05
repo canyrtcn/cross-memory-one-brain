@@ -1,0 +1,223 @@
+"""Manage a verified daily local vault backup independently of the MCP client."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from uuid import uuid4
+from zipfile import BadZipFile
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from cm1b_install.maintenance_scheduler import owned_bytes, scheduler, write_bytes
+from payload.scripts import vault_backup
+from payload.scripts.osb_platform import file_lock
+
+
+def _state_root() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library/Application Support"
+    else:
+        override = Path(os.environ.get("XDG_STATE_HOME", ""))
+        base = override if override.is_absolute() else Path.home() / ".local/state"
+    return base.expanduser().resolve() / "CM1B/maintenance"
+
+
+def parse_time(value: str) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value) is None:
+        raise ValueError("Use a local time in HH:MM format")
+    return value
+
+
+def _scope(vault: Path) -> tuple[Path, str, Path]:
+    vault = vault.expanduser().resolve()
+    job_id = "cm1b-vault-" + vault_backup.vault_id(vault)[:24]
+    root = _state_root() / job_id
+    if root.resolve() != root or root.is_relative_to(vault):
+        raise ValueError("Schedule storage must be outside the vault and cannot be redirected")
+    return vault, job_id, root
+
+
+def _read_plan(path: Path, vault: Path) -> dict | None:
+    raw = owned_bytes(path)
+    return _validate_plan(json.loads(raw), path, vault) if raw is not None else None
+
+
+def _validate_plan(plan, path: Path, vault: Path) -> dict | None:
+    if plan is None:
+        return None
+    if not isinstance(plan, dict) or set(plan) != {"vault", "owner", "time", "argv"}:
+        raise ValueError("The saved daily backup configuration is invalid")
+    if (plan["vault"] != str(vault) or not isinstance(plan["owner"], str)
+            or re.fullmatch(r"[0-9a-f]{32}", plan["owner"]) is None):
+        raise ValueError("The daily backup configuration belongs to another vault")
+    parse_time(plan["time"])
+    args = plan["argv"]
+    if (not isinstance(args, list) or len(args) != 7 or not all(isinstance(item, str) for item in args)
+            or not Path(args[0]).is_absolute() or not Path(args[3]).is_absolute()
+            or args[1:3] != ["-IB", "-Xutf8"] or args[4:] != ["--execute", str(path), plan["owner"]]):
+        raise ValueError("The daily backup command is invalid")
+    return plan
+
+
+def _json(value: dict) -> bytes:
+    return (json.dumps(value, ensure_ascii=True, sort_keys=True) + "\n").encode()
+
+
+def _status(previous: dict | None, root: Path, platform_state: dict) -> dict:
+    try:
+        receipt = owned_bytes(root / "last-run.json")
+        last_result = json.loads(receipt) if receipt else None
+    except (OSError, ValueError):
+        last_result = {"status": "unreadable"}
+    return {**platform_state, "time": previous["time"] if previous else None,
+            "last_result": last_result}
+
+
+def _receipt_path(config: Path) -> Path:
+    return config.with_name("schedule.pending.json")
+
+
+def _transition(config: Path, vault: Path):
+    raw = owned_bytes(_receipt_path(config))
+    if raw is None:
+        return None
+    data = json.loads(raw)
+    if not isinstance(data, dict) or set(data) != {"before", "after"}:
+        raise ValueError("The daily backup transaction is invalid")
+    return tuple(_validate_plan(data[key], config, vault) for key in ("before", "after"))
+
+
+def _commit(config: Path, plan):
+    if plan is None:
+        config.unlink(missing_ok=True)
+    else:
+        write_bytes(config, _json(plan))
+    _receipt_path(config).unlink(missing_ok=True)
+
+
+def _observed(config: Path, vault: Path, job_id: str, *, recover=False):
+    saved = _read_plan(config, vault)
+    transition = _transition(config, vault)
+    if transition is None:
+        return saved, scheduler("status", saved, None, job_id)
+    before, after = transition
+    if saved not in (before, after):
+        raise ValueError("The daily backup configuration changed during scheduling")
+    try:
+        observed = scheduler("status", after, None, job_id)
+        current = after if observed["registered"] or after is None else before
+    except (ValueError, RuntimeError):
+        observed = scheduler("status", before, None, job_id)
+        current = before
+    if recover:
+        _commit(config, current)
+    return current, observed
+
+
+def manage(vault: Path, operation: str, time: str | None = None, *, preview: bool = False) -> dict:
+    vault, job_id, root = _scope(vault)
+    if operation == "set":
+        parse_time(time)
+        if not vault.is_dir() and not preview:
+            raise ValueError("Choose an existing vault before scheduling a backup")
+    config = root / "schedule.json"
+    if preview or operation == "status":
+        previous, platform_state = _observed(config, vault, job_id)
+        status = _status(previous, root, platform_state)
+        return {**status, "preview": preview, "proposed_time": time}
+    if operation not in {"set", "remove"}:
+        raise ValueError("Unknown daily backup operation")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with file_lock(root / "schedule.lock"):
+        previous, _ = _observed(config, vault, job_id, recover=True)
+        updated = None
+        if operation == "set":
+            owner = previous["owner"] if previous else uuid4().hex
+            executable = Path(sys.executable).absolute()
+            if sys.platform == "win32" and executable.with_name("pythonw.exe").is_file():
+                executable = executable.with_name("pythonw.exe")
+            updated = {"vault": str(vault), "time": time, "owner": owner,
+                       "argv": [str(executable), "-IB", "-Xutf8", str(Path(__file__).resolve()),
+                                "--execute", str(config), owner]}
+        write_bytes(_receipt_path(config), _json({"before": previous, "after": updated}))
+        status = scheduler(operation, previous, updated, job_id)
+        _commit(config, updated)
+        return _status(updated, root, status)
+
+
+def execute(config: Path, owner: str) -> int:
+    if (not config.is_absolute() or config.resolve() != config or len(config.parts) < 5
+            or tuple(part.casefold() for part in config.parts[-4:-2]) != ("cm1b", "maintenance")
+            or config.name != "schedule.json" or not config.parent.is_dir()):
+        raise ValueError("The scheduled backup configuration is invalid")
+    root = config.parent
+    with file_lock(root / "schedule.lock"):
+        saved = owned_bytes(config)
+        if saved is None:
+            pending = owned_bytes(_receipt_path(config))
+            raw = json.loads(pending)["after"] if pending else None
+        else:
+            raw = json.loads(saved)
+        if raw is None:
+            raise ValueError("The backup request has no active vault binding")
+        vault = Path(raw["vault"]).resolve()
+        job_id = "cm1b-vault-" + vault_backup.vault_id(vault)[:24]
+        if root.name != job_id or root.is_relative_to(vault):
+            raise ValueError("The scheduled backup target changed")
+        plan = _validate_plan(raw, config, vault)
+        if plan["owner"] != owner:
+            raise ValueError("The backup request has no active vault binding")
+        current = datetime.now(timezone.utc)
+        receipt = {"started_at": current.isoformat()}
+        try:
+            vault_backup.VAULT = vault
+            vault_backup.DEST = vault_backup.backup_destination(vault, root / "archives")
+            vault_backup.PROFILE_STATE = None
+            with redirect_stdout(StringIO()):
+                archive, code = vault_backup.backup(include_profile_state=False)
+            receipt.update(status="verified" if code == 0 else "held", archive=archive.name, exit_code=code)
+        except (OSError, RuntimeError, ValueError, BadZipFile) as error:
+            code = 1
+            receipt.update(status="failed", error=type(error).__name__, exit_code=code)
+        receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
+        write_bytes(root / "last-run.json", _json(receipt))
+        return code
+
+
+def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "--execute":
+        try:
+            return execute(Path(sys.argv[2]), sys.argv[3])
+        except (OSError, RuntimeError, ValueError, KeyError):
+            return 1
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vault", type=Path, required=True)
+    parser.add_argument("--dry-run", action="store_true")
+    actions = parser.add_subparsers(dest="operation", required=True)
+    actions.add_parser("set").add_argument("time", type=parse_time)
+    actions.add_parser("status")
+    actions.add_parser("remove")
+    args = parser.parse_args()
+    try:
+        result = manage(args.vault, args.operation, getattr(args, "time", None), preview=args.dry_run)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

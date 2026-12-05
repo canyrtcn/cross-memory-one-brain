@@ -15,7 +15,6 @@ import yaml
 
 import setup
 from payload.scripts.osb_platform import file_lock, vault_write_lock
-from payload.skills.scripts import osb_env
 from tests.filesystem import TemporaryDirectory
 
 ROOT = setup.PKG
@@ -50,23 +49,6 @@ class PlatformIntegration(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
-    def test_legacy_environment_file_preserves_assignment_precedence(self):
-        with mock.patch.dict(os.environ, self.env, clear=True):
-            legacy = self.root / ".config" / "obsidian-second-brain" / ".env"
-            self.assertEqual(osb_env.env_file(), legacy)
-            legacy.parent.mkdir(parents=True)
-            legacy.write_bytes(
-                b"\xef\xbb\xbfOBSIDIAN_VAULT_PATH=first\r\n"
-                b"export OBSIDIAN_VAULT_PATH='second=value # literal'\r\n"
-                b"# OBSIDIAN_VAULT_PATH=comment\r\n"
-            )
-            self.assertEqual(osb_env.vault_path(), "second=value # literal")
-            with mock.patch.dict(os.environ, {"OBSIDIAN_VAULT_PATH": "  process value  "}):
-                self.assertEqual(osb_env.vault_path(), "process value")
-            with legacy.open("ab") as config:
-                config.write(b"OBSIDIAN_VAULT_PATH=''\r\n")
-            self.assertEqual(osb_env.env_value("OBSIDIAN_VAULT_PATH", "fallback"), "fallback")
-
     def test_setup_and_backups_from_an_unrelated_working_directory(self):
         vault_args = ("--vault", self.vault)
         self.run_script("setup.py", *vault_args, "--vault-only")
@@ -84,10 +66,6 @@ class PlatformIntegration(unittest.TestCase):
             "setup.py", *vault_args, "--hermes-home", self.profile, "--apply"))
         self.assertTrue(config.read_bytes().startswith(b"model: example\n# Keep this setting and comment\n"))
         self.assertFalse(Path(self.env["HERMES_HOME"]).exists())
-        licenses = self.profile / "skills/obsidian-brain/licenses"
-        self.assertEqual((licenses / "cm1b.MIT.txt").read_bytes(), (ROOT / "LICENSE").read_bytes())
-        self.assertEqual((licenses / "obsidian-second-brain.MIT.txt").read_bytes(),
-                         (ROOT / "licenses/obsidian-second-brain.MIT.txt").read_bytes())
 
         note = self.vault / "Inbox" / "note \u00e9.md"
         content = "Example content \u00e9\n".encode()

@@ -6,14 +6,17 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import time
 import unittest
 from unittest.mock import Mock, patch
 import zipfile
+import zlib
 
 import yaml
 
@@ -21,10 +24,57 @@ import setup
 from payload.scripts import vault_backup as backup
 from payload.scripts import vault_drive_backup as drive
 from tests.filesystem import TemporaryDirectory
+from tools.privacy_check import PNG_SIGNATURE, RULES, scan
 from tools.release_manifest import check_manifest, expected_manifest, export
 
 
 class ReleaseMetadataLayout(unittest.TestCase):
+    def test_privacy_scan_distinguishes_local_config_from_network_hostname(self):
+        machine_name = re.compile(RULES["machine_name"])
+        self.assertIsNone(machine_name.search("settings.local.json"))
+        hostname = ".".join(("fixture-host", "internal"))
+        self.assertIsNotNone(machine_name.search(f"SSH host {hostname}."))
+
+    def test_release_png_requires_clean_image_chunks_without_metadata(self):
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        header = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+        compressed = zlib.compress(b"\0\xff\xff\xff\xff")
+        pixels = chunk(b"IDAT", compressed)
+        end = chunk(b"IEND", b"")
+        clean = PNG_SIGNATURE + header + pixels + end
+        indexed = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))
+        palette = chunk(b"PLTE", b"\xff\xff\xff")
+        indexed_pixels = chunk(b"IDAT", zlib.compress(b"\0\0"))
+        with TemporaryDirectory(prefix="cm1b-release-png-") as temp:
+            root = Path(temp).resolve()
+            (root / "distribution").mkdir()
+            for name in ("pyproject.toml", "uv.lock"):
+                shutil.copyfile(setup.PKG / name, root / name)
+            files = "distribution/release-files.txt\nimage.png\npyproject.toml\nuv.lock\n"
+            (root / "distribution/release-files.txt").write_text(files, encoding="utf-8")
+            for label, raw in (
+                ("clean", clean),
+                ("clean indexed", PNG_SIGNATURE + indexed + palette + indexed_pixels + end),
+                ("text metadata", PNG_SIGNATURE + header + chunk(b"tEXt", b"Comment\0fixture") + pixels + end),
+                ("EXIF metadata", PNG_SIGNATURE + header + chunk(b"eXIf", b"fixture") + pixels + end),
+                ("trailing payload", clean + b"fixture"),
+                ("bad image stream", PNG_SIGNATURE + header + chunk(b"IDAT", b"fixture") + end),
+                ("extra bytes in stream", PNG_SIGNATURE + header + chunk(b"IDAT", compressed + b"fixture") + end),
+                ("wrong decoded size", PNG_SIGNATURE + header + chunk(b"IDAT", zlib.compress(b"\0")) + end),
+                ("duplicate palette", PNG_SIGNATURE + indexed + palette + palette + indexed_pixels + end),
+                ("corrupt chunk", clean[:-1] + bytes([clean[-1] ^ 1])),
+                ("renamed binary", b"\x00\x94fixture"),
+            ):
+                with self.subTest(png=label):
+                    (root / "image.png").write_bytes(raw)
+                    manifest = json.dumps(expected_manifest(root))
+                    (root / "distribution/manifest.json").write_text(manifest, encoding="utf-8")
+                    result = scan(root, {})
+                    self.assertEqual(result["forbidden"], {} if label.startswith("clean") else {"png_metadata_or_invalid": 1})
+                    self.assertEqual(result["missing"], 0)
+
     def test_verifies_and_exports_legacy_and_current_packages(self):
         with TemporaryDirectory(prefix="cm1b-release-layout-") as temp:
             workspace = Path(temp).resolve()
@@ -140,10 +190,10 @@ class VaultScope(unittest.TestCase):
         backup.DEST.chmod(0o755)
         write_archive = backup._write_archive
 
-        def check_permissions(archive, *args):
+        def check_permissions(archive, *args, **kwargs):
             self.assertEqual(stat.S_IMODE(backup.DEST.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.fstat(archive.fp.fileno()).st_mode), 0o600)
-            return write_archive(archive, *args)
+            return write_archive(archive, *args, **kwargs)
 
         umask = os.umask(0)
         try:
