@@ -68,7 +68,7 @@ def payload_mapping(home: Path) -> list[tuple[Path, Path]]:
         (PAYLOAD / "skills/scripts/osb_env.py", skill / "scripts/osb_env.py"),
         (PAYLOAD / "scripts/osb_platform.py", skill / "scripts/osb_platform.py"),
         *((PAYLOAD / "scripts" / name, home / "scripts" / name)
-          for name in ("coverage_gate.py", "osb_platform.py", "session_dedupe.py",
+          for name in ("coverage_gate.py", "osb_platform.py", "review_queue.py", "session_dedupe.py",
                        "vault_backup.py", "vault_drive_backup.py")),
     ]
 
@@ -447,13 +447,17 @@ def cron_jobs(home: Path) -> list[dict]:
     return jobs
 
 
-def render_prompt(home: Path, python_exe: str, payload: Path = PAYLOAD) -> str:
-    template = (payload / "cron/maintenance_prompt.txt").read_text(encoding="utf-8")
+def render_session_command(home: Path, python_exe: str) -> str:
     argv = [Path(python_exe).as_posix(), "-B", (home / SESSION_SCRIPT).as_posix(),
             "--hermes-home", home.as_posix()]
     powershell = "& " + " ".join(f"'{arg.translate(POWERSHELL_APOSTROPHES)}'" for arg in argv)
     command = {"argv": argv, "bash": shlex.join(argv), "powershell": powershell}
-    return template.replace("__SESSION_COMMAND__", json.dumps(command, ensure_ascii=False))
+    return json.dumps(command, ensure_ascii=False)
+
+
+def render_prompt(home: Path, python_exe: str, payload: Path = PAYLOAD) -> str:
+    template = (payload / "cron/maintenance_prompt.txt").read_text(encoding="utf-8")
+    return template.replace("__SESSION_COMMAND__", render_session_command(home, python_exe))
 
 
 def maintenance_prompt_matches(payload: Path, home: Path, prompt: str, *, has_soul: bool = True) -> tuple[bool, str]:
@@ -466,6 +470,10 @@ def maintenance_prompt_matches(payload: Path, home: Path, prompt: str, *, has_so
                 python = json.loads(line.removeprefix(COMMAND_PREFIX))["argv"][0]
                 if isinstance(python, str) and prompt == render_prompt(home, python, payload).strip():
                     return mcp_runtime(python)
+                if isinstance(python, str) and line == COMMAND_PREFIX + render_session_command(home, python):
+                    normalized = prompt.replace(line, COMMAND_PREFIX + "__SESSION_COMMAND__", 1)
+                    if hashlib.sha256(normalized.encode("utf-8")).hexdigest() == "7a612bb018513894d7b0737f0da905162746e4d02eb026b8e3fa65ac629aea61":
+                        return mcp_runtime(python)
             except (ValueError, TypeError, KeyError, IndexError):
                 break
     # Verify historical templates after restoring their two path placeholders.

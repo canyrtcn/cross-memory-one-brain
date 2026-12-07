@@ -624,6 +624,106 @@ def prune(days: int) -> int:
     return 0
 
 
+def _review_queue(profile: Path):
+    if __package__:
+        from .review_queue import Queue
+        from .vault_backup import SETTINGS_NAME, read_settings
+    else:
+        from review_queue import Queue
+        from vault_backup import SETTINGS_NAME, read_settings
+
+    settings = read_settings(profile / "scripts" / SETTINGS_NAME)
+    if "vault" not in settings:
+        raise StateError("The Hermes profile has no configured vault.")
+    return Queue(Path(settings["vault"]))
+
+
+def _review_proof(profile: Path, oid: str, vault_key: str) -> str:
+    """Fingerprint one pending transcript interval while keeping its text on-device."""
+    queue = _review_queue(profile)
+    if queue.key != vault_key:
+        raise StateError("The configured vault changed.")
+    with file_lock(LOCK):
+        work = _load_work()
+        seen = _load()
+        _reconcile_work(work, seen)
+        operation = work["operations"].get(oid)
+        if operation is None or operation["phase"] != "pending":
+            raise StateError("This source interval is no longer pending.")
+        sid, upto = operation["session_id"], operation["upto"]
+        if work["pending"].get(sid, {}).get("operation_id") != oid:
+            raise StateError("The queued source interval changed.")
+        wm = _watermark(seen.get(sid))
+        guard, baseline = ("id", wm["id"]) if wm["id"] is not None else ("timestamp", wm["timestamp"])
+        proof = hashlib.sha256()
+        with contextlib.closing(_db()) as con:
+            con.execute("BEGIN")
+            session = con.execute("select source from sessions where id=?", (sid,)).fetchone()
+            if not session or not _source_allowed(sid, session[0], _source_overrides()):
+                raise StateError("This source is unavailable or private.")
+            prefix = json.dumps([sid, wm, upto, session[0]], ensure_ascii=True)
+            proof.update(prefix.encode("ascii"))
+            last = None
+            for row in con.execute(
+                "select id, role, content, timestamp from messages where session_id=? "
+                "and role in ('user','assistant') and " + guard + ">? and id<=? order by id",
+                (sid, baseline, upto),
+            ):
+                proof.update(json.dumps(row, ensure_ascii=True).encode("ascii") + b"\n")
+                last = row[0]
+            if last != upto:
+                raise StateError("This source interval was truncated or withdrawn.")
+        return proof.hexdigest()
+
+
+def review_command(profile: Path, args) -> int:
+    if __package__:
+        from .review_queue import ReviewError, notify_desktop
+    else:
+        from review_queue import ReviewError, notify_desktop
+
+    try:
+        queue = _review_queue(profile)
+        if args.cmd == "review-source":
+            proof = _review_proof(profile, args.operation_id, args.vault_key)
+            _emit({"sha256": proof})
+        elif args.cmd == "stage-review":
+            data = json.loads(sys.stdin.read(180_000))
+            if not isinstance(data, dict) or set(data) != {"title", "body"}:
+                raise ReviewError("Provide only title and body as JSON.")
+            proof = _review_proof(profile, args.operation_id, queue.key)
+            source = {"kind": "hermes", "profile": str(profile), "operation": args.operation_id, "sha256": proof}
+            key = queue.add(data["title"], data["body"], source)
+            _emit({"review_id": key, "status": "pending"})
+        elif args.cmd == "review-status":
+            data = queue.read()
+            items = [(key, item) for key, item in data["drafts"].items()
+                     if item["source"].get("operation") == args.operation_id
+                     and item["source"].get("profile") == str(profile)]
+            if len(items) > 1:
+                raise ReviewError("Multiple draft versions need review for this source.")
+            if not items:
+                _emit({"status": "unlisted"})
+            else:
+                key, item = items[0]
+                if item["source"]["sha256"] != _review_proof(profile, args.operation_id, queue.key):
+                    raise ReviewError("The reviewed archive source changed.")
+                _emit({"status": item["status"], "review_id": key,
+                       "path": (item.get("approval") or {}).get("path")})
+        else:
+            data = queue.read()
+            ids = ["draft:" + key for key, item in data["drafts"].items() if item["status"] == "pending"]
+            count, sent = queue.notification(ids, notify_desktop)
+            _emit({"pending_count": len(ids), "notification_attempted": bool(count),
+                   "notification_sent": sent})
+    except (ReviewError, StateError, OSError, ValueError, sqlite3.Error) as error:
+        message = str(error) if isinstance(error, (ReviewError, StateError)) else "Could not read the review inputs."
+        _emit({"error": message, "fail_closed": True})
+        return 2
+    return 0
+
+
+
 def main() -> int:
     global STATE, LOCK, BAK, DB
 
@@ -661,7 +761,21 @@ def main() -> int:
     ca.add_argument("--window-days", type=int, default=14)
     sub.add_parser("list")
     p = sub.add_parser("prune"); p.add_argument("--days", type=int, default=365)
+    stage = sub.add_parser("stage-review", help="Stage an eligible draft from JSON on standard input")
+    stage.add_argument("--operation-id", required=True)
+    proof = sub.add_parser("review-source", help=argparse.SUPPRESS)
+    proof.add_argument("--operation-id", required=True)
+    proof.add_argument("--vault-key", required=True)
+    status = sub.add_parser("review-status", help="Show whether an interval has a draft")
+    status.add_argument("--operation-id", required=True)
+    sub.add_parser("review-notify", help="Send one count-only review notification")
     a = ap.parse_args()
+    profile = (a.hermes_home or hermes_home()).expanduser().resolve()
+    if a.cmd in ("stage-review", "review-source", "review-status", "review-notify"):
+        # Review proofs must use this profile's own source database and journal.
+        STATE = profile / "cache" / "obsidian_processed_sessions.json"
+        LOCK, BAK, DB = STATE.with_suffix(".lock"), Path(str(STATE) + ".bak"), profile / "state.db"
+        return review_command(profile, a)
     if a.hermes_home is not None:
         STATE, LOCK, BAK, DB = state_paths(a.hermes_home.expanduser().resolve())
     try:

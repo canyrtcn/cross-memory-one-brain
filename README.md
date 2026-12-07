@@ -51,7 +51,7 @@ Install uv and a 64-bit build of Python 3.10 or later. Get the Windows ZIP below
 
 ### Desktop setup
 
-On Windows, extract the ZIP to a folder you plan to keep and double-click **CM1B.cmd**. The launcher uses uv to install the locked dependencies on first run and needs a Python installation with Tk support. [Download the Windows ZIP](https://github.com/canyrtcn/cross-memory-one-brain/releases/latest/download/CM1B-Windows.zip)
+On Windows x64, extract `CM1B-Windows-x64.zip` to a folder you plan to keep and double-click **CM1B.exe**. The package includes Python and its dependencies. From a source ZIP, open **CM1B.cmd** after installing uv and Python with Tk support. [Downloads](https://github.com/canyrtcn/cross-memory-one-brain/releases) · [Windows EXE guide](docs/windows-exe.md)
 
 From a source checkout, use this command with Tk-enabled Python.
 
@@ -60,12 +60,14 @@ uv run --locked python -B -m cm1b_install.desktop
 ```
 
 1. Select a **Target vault** or use **Choose folder** to browse for an Obsidian vault.
-2. Select an app to see its connection and next step. Use **Install connection** to set it up, **Switch vault** to change an active connection, or **Disable** and **Enable** to pause and restore it.
+2. Open **Integrations** and select an app to see its connection and next step. Use **Install connection** to set it up, **Switch vault** to change an active connection, or **Disable** and **Enable** to pause and restore it.
 3. Reopen the app or reload its MCP servers.
 
 The window manages local MCP settings for Codex, Claude Desktop, Claude Code, Hermes, and Antigravity. It uses user settings for Codex, Claude Code and Antigravity, and the initialized profile selected by `HERMES_HOME` or the platform default for Hermes. Use a separate Hermes profile when connecting another vault alongside a managed profile with backup settings. Use the [client instructions](#connect-a-client) for project-specific settings or optional Hermes maintenance and direct tool loading.
 
-To try the app with disposable vaults and settings, run `CM1B.cmd --sandbox` from the extracted Windows ZIP or run this command from a source checkout.
+Open **Pending Notes** in the same window to review a maintenance draft, choose its destination, and track whether it has been saved. The [review guide](docs/pending-notes.md) covers the terminal menu, notifications, window controls, and backup recovery.
+
+To try the app with disposable vaults, draft notes, and settings, run `CM1B.exe --sandbox` from the Windows x64 package, `CM1B.cmd --sandbox` from the source ZIP, or this command from a source checkout.
 
 ```text
 uv run --locked python -B -m cm1b_install.desktop --sandbox

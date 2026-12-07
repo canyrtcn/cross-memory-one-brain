@@ -32,6 +32,11 @@ from pathlib import Path, PurePosixPath
 from threading import Lock
 import importlib.util as _history_importlib
 
+try:
+    import sqlite3
+except ImportError:  # Bundled Python builds can omit SQLite entirely.
+    sqlite3 = None
+
 # Also supports verify.py's file-based import without changing sys.path.
 _history_spec = _history_importlib.spec_from_file_location(
     "obsidian_write_history", Path(__file__).with_name("write_history.py"))
@@ -1041,6 +1046,126 @@ def _passage_tail(fused, lexical, semantic, sources, terms):
     return _blend_sources(head, remaining, passage_order, len(fused))
 
 
+_SECTION_INDEX_LIMIT = 8_000_000
+_SECTION_SCOPE_LIMIT = 3
+_section_lock = Lock()
+_section_indexes = OrderedDict()
+
+
+class _PassageIndex(NamedTuple):
+    db: sqlite3.Connection
+    documents: Dict[str, tuple[str, int, int]]
+    next_row: int
+    characters: int
+
+
+def _refresh_passages(state, fingerprints, sources, characters):
+    documents = state.documents
+    removed = documents.keys() - fingerprints.keys()
+    changed = [rel for rel, fingerprint in fingerprints.items()
+               if rel not in documents or documents[rel][0] != fingerprint]
+    if not removed and not changed:
+        return state
+    first = state.next_row
+    updated = dict(documents)
+    with state.db:
+        for rel in removed.union(changed):
+            if rel in updated:
+                _, start, stop = updated.pop(rel)
+                state.db.execute("DELETE FROM passages WHERE rowid >= ? AND rowid < ?", (start, stop))
+        for rel in changed:
+            entry = sources[rel]
+            start = 4 + len(entry.frontmatter) + 3 if entry.frontmatter else 0
+            title = PurePosixPath(rel).stem
+            rows = []
+            for section in re.split(r"(?m)(?=^#{1,6}\s)", entry.text[start:]):
+                words = section.split()
+                rows.extend(" ".join(words[i:i + 160]) for i in range(0, len(words), 120))
+            state.db.executemany("INSERT INTO passages(rowid, title, body, path) VALUES (?, ?, ?, ?)",
+                                 ((rowid, title, body, rel) for rowid, body in enumerate(rows, first)))
+            updated[rel] = fingerprints[rel], first, first + len(rows)
+            first += len(rows)
+    return _PassageIndex(state.db, updated, first, characters)
+
+
+def _lexical_passages(vault, scope, sources, terms, limit):
+    """Query bounded in-memory indexes based on the current scoped scan."""
+    size = sum(len(entry.text) for entry in sources.values())
+    if sqlite3 is None or size > _SECTION_INDEX_LIMIT:
+        return []
+    fingerprints = {rel: entry.fingerprint for rel, entry in sources.items()}
+    if any(fingerprint is None for fingerprint in fingerprints.values()):
+        return []
+    query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+    key = (vault, scope)
+    with _section_lock:
+        state = _section_indexes.pop(key, None)
+        while len(_section_indexes) >= _SECTION_SCOPE_LIMIT or (
+            size + sum(index.characters for index in _section_indexes.values()) > _SECTION_INDEX_LIMIT
+        ):
+            _section_indexes.popitem(last=False)[1].db.close()
+        db = state.db if state is not None else None
+        try:
+            if state is None:
+                db = sqlite3.connect(":memory:", check_same_thread=False)
+                db.execute("PRAGMA temp_store=MEMORY")
+                db.execute("CREATE VIRTUAL TABLE passages USING fts5(title, body, path UNINDEXED, tokenize='porter unicode61')")
+                state = _PassageIndex(db, {}, 1, 0)
+            state = _refresh_passages(state, fingerprints, sources, size)
+            ranked = db.execute("SELECT path FROM passages WHERE passages MATCH ? ORDER BY bm25(passages, 4, 1), path",
+                                (query,))
+            selected = {}
+            for (path,) in ranked:
+                selected[path] = None
+                if len(selected) >= 4 * limit:
+                    break
+            _section_indexes[key] = state
+            return list(selected)
+        except sqlite3.Error:
+            if db is not None:
+                db.close()
+            return []
+
+
+def _lexical_section_tail(vault, scope, scored, sources, terms, limit):
+    """Add supported passages after the leading ordinary lexical matches."""
+    original = scored[:limit]
+    if len(original) <= _RELEVANCE_HEAD or len(terms) < 2 or any(r["match_source"] == "title" for r in original):
+        return original
+    terms = tuple(terms[:32])
+    passages = _lexical_passages(vault, scope, sources, terms, limit)
+    if not passages:
+        return original
+    by_path = {row["path"]: row for row in scored}
+    head = original[:_RELEVANCE_HEAD]
+    leading = {row["path"] for row in head}
+    section_rows = [by_path.get(rel) or {"path": rel, "title": PurePosixPath(rel).stem, "match": "keyword",
+                                         "match_source": "body"} for rel in passages if rel not in leading]
+    revised = _blend_sources(head, scored[_RELEVANCE_HEAD:max(20, limit * 2)], section_rows, limit)
+    known = {row["path"] for row in original}
+    pattern = _passage_pattern(terms)
+    selected = []
+    for row in revised:
+        rel = row["path"]
+        entry = sources[rel]
+        if rel in known:
+            selected.append(row)
+            continue
+        start = _snippet_body_start(entry)
+        body = entry.low[start:] if len(entry.low) == len(entry.text) else _fold(entry.text[start:])
+        if pattern.search(body):
+            selected.append(row)
+    if all(row["path"] in known for row in selected):
+        return original
+    revised = _blend_sources(selected, original, [], limit) if len(selected) < limit else selected
+    # Keep the original candidate scope for lifecycle-sensitive queries. A
+    # new passage must never displace a status-bearing or superseding source.
+    if any(sources[row["path"]].status or _SUPERSEDES_RE.search(sources[row["path"]].frontmatter)
+           for row in original + revised):
+        return original
+    return revised
+
+
 def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
            evidence: bool = False, folder: Optional[str] = None) -> List[Dict[str, Any]]:
     """Bounded keyword search over vault markdown, fused with local semantic search
@@ -1053,7 +1178,8 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     Evidence mode gives multiple source notes a chance to appear when both rankings
     are available. A single result uses the ordinary relevance ranking.
     Longer default hybrid lists supplement the strongest matches with lexical
-    and semantic evidence.
+    and semantic evidence. Longer default lexical lists can add passages with
+    a literal query match after the leading results.
 
     A vault-relative folder confines the lexical scan and semantic candidates."""
     vault = resolve_vault()
@@ -1246,9 +1372,15 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
         if fused is not None and scored and limit > 1:
             if evidence:
                 fused = _blend_sources(scored[:1], fused, scored[1:limit], limit)
+    original = scored[:limit]
+    selected = fused if fused is not None else original
+    if fused is None and not identifier_priority and not current_intent and not evidence:
+        selected = _lexical_section_tail(vault, scope, scored, sources, terms, limit)
+    verified = _freshness_rerank(selected, vault, current_intent, sources)
+    if fused is None and selected != original and len(verified) < len(selected):
+        verified = _freshness_rerank(original, vault, current_intent, sources)
     ranked = []
-    for result, entry in _freshness_rerank(fused if fused is not None else scored[:limit],
-                                          vault, current_intent, sources):
+    for result, entry in verified:
         rel = result["path"]
         item = {key: value for key, value in result.items() if key not in {"score", "_snippet_terms"}}
         details = lexical_details.get(rel)
@@ -1261,7 +1393,7 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
                 ("keyword" if (k := _match_kind(combined, t)) == "exact" else k for t in score_terms),
                 key=lambda k: {"keyword": 0, "prefix": 1, "semantic": 1, "stem": 2, "none": 3}[k],
                 default="none"))
-        else:
+        elif "match" not in item:
             item["match"] = "semantic"
         ranked.append(item)
     if identifier_priority:

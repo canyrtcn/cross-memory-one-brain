@@ -4,6 +4,8 @@
 
 The v1.7.0 release check compared both CM1B versions on the same LoCoMo panel, using 1,533 evidence-labeled questions, 272 session notes and a shared local BGE index. Queries alternated between the two releases over MCP stdio. The default and evidence modes each returned the same first five sources across versions. Default All@10 rose from 81.93% to 88.13%. Evidence All@10 stayed at 88.13%.
 
+With vector search explicitly disabled, the default v1.7.0 search returned the same rankings as the v1.6.0 lexical baseline on all 1,533 questions (84.80% All@10). Compare versions within the same index configuration. The shared BGE check and the lexical-only check measure two distinct search paths.
+
 [![CM1B v1.7.0 and v1.6.0 paired LoCoMo retrieval and Memora current-source recall.](assets/benchmarks/v1.7.0/scorecard.png)](assets/benchmarks/v1.7.0/scorecard.png)
 
 *Development is ongoing; benchmark results are likely to improve over time.*

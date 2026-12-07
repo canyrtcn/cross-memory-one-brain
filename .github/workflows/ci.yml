@@ -51,8 +51,20 @@ jobs:
         run: uv run --no-sync python -B -m cm1b_install.desktop --help
       - name: Install optional Drive dependencies
         run: uv sync --locked --extra drive
+      - name: Install an X11 window manager for Linux window tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get install --no-install-recommends -y openbox xvfb xauth
+      - name: Run the full suite in a Linux graphical session
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          xvfb-run -a -s '-screen 0 1440x1000x24' bash -c 'openbox >/tmp/cm1b-openbox.log 2>&1 & sleep 1; uv run --no-sync python -B -m unittest discover -v'
       - name: Run the full test suite
+        if: runner.os != 'Linux'
         run: uv run --no-sync python -B -m unittest discover -v
+      - name: Require graphical verification on Windows and macOS
+        if: runner.os != 'Linux'
+        run: uv run --no-sync python -B -c "import tkinter; root = tkinter.Tk(); print(root.tk.call('tk', 'windowingsystem')); root.destroy()"
       - name: Check the clean release export
         run: |
           uv run --no-sync python -B -m tools.release_manifest --check

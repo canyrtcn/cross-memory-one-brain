@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.0
+
+- Open the Windows x64 desktop package with `CM1B.exe` using the included Python runtime and locked dependencies.
+- Review pending notes and manage client integrations in the same desktop app. Review, approve, and save drafts as separate steps, with a terminal review menu and verified draft backups.
+- Add passage matches to longer default keyword searches. Keep the first five results and preserve exact identifier, scope, and freshness handling.
+
 ## 1.7.0
 
 - Use complementary passages alongside ranked notes in longer searches. Keep the leading relevance results and add supporting passages to the evidence returned to the client.

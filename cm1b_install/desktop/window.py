@@ -7,26 +7,31 @@ from dataclasses import dataclass
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, font, simpledialog, ttk
-from typing import Callable
 import webbrowser
 
 from ..maintenance import manage as manage_daily_backup
+from .appearance import button_style, combobox_style, glyph, round_panel
 from .clients import Client, Desktop, find_clients
 from .connections import Status, change_integration, client_status, validate_vault
 
 # The paper and clay of the README system map, and the obsidian and copper of its hero.
-PAPER = "#F5F1E9"
-CARD = "#FFFDF8"
-INK = "#1C1D21"
-MUTED = "#625D58"
-RULE = "#D9D0C3"
-OUTLINE = "#867A6E"
+PAPER = "#F8F4ED"
+CARD = "#FFFCF7"
+INK = "#242125"
+MUTED = "#6D615C"
+RULE = "#E5DDD2"
+OUTLINE = "#94857A"
 CLAY = "#9B5032"
 CLAY_DEEP = "#824128"
-SELECTED = "#ECE1D7"  # Paper tinted with clay.
-OBSIDIAN = "#151619"
-ASH = "#B6B0A6"
-COPPER = "#D99771"
+SELECTED = "#EFE0D3"
+RAIL = "#EEE7DF"
+OBSIDIAN = "#252328"
+GRAPHITE = "#201E23"
+DARK_WELL = "#302D33"
+DARK_LINE = "#4B464B"
+ASH = "#C7B9B1"
+COPPER = "#E3A784"
+BRIGHT = "#FCF1E8"
 ASSETS = Path(__file__).resolve().with_name("assets")
 APP_ICON = ASSETS / "cm1b-app-icon.png.b64"
 GITHUB_ICON = ASSETS / "github-mark.png.b64"
@@ -105,160 +110,6 @@ def scan(desktop: Desktop, previous: Path | None) -> tuple[list[tuple[Client, St
     return entries, vaults, target
 
 
-def use_windows_header(root: tk.Tk, header: tk.Frame, controls: tk.Frame,
-                       maximize: ttk.Button) -> Callable[[int], None] | None:
-    """Put the Tk header in the caption area and retain the native window frame."""
-    import ctypes as ct
-    from ctypes import wintypes as win
-
-    class HighContrast(ct.Structure):
-        _fields_ = [("size", win.UINT), ("flags", win.DWORD), ("scheme", win.LPWSTR)]
-
-    class MouseTracking(ct.Structure):
-        _fields_ = [("size", win.DWORD), ("flags", win.DWORD), ("window", win.HWND), ("hover_time", win.DWORD)]
-
-    def api(library, name, result, *parameters):
-        function = getattr(library, name)
-        function.restype, function.argtypes = result, parameters
-        return function
-
-    user, common = ct.windll.user32, ct.windll.comctl32
-    system_parameters = api(user, "SystemParametersInfoW", win.BOOL, win.UINT, win.UINT, ct.c_void_p, win.UINT)
-    contrast = HighContrast(size=ct.sizeof(HighContrast))
-    # SPI_GETHIGHCONTRAST and HCF_HIGHCONTRASTON.
-    if not system_parameters(0x0042, contrast.size, ct.byref(contrast), 0) or contrast.flags & 1:
-        return None
-
-    subclass = ct.WINFUNCTYPE(ct.c_ssize_t, win.HWND, win.UINT, win.WPARAM, win.LPARAM, ct.c_size_t, ct.c_size_t)
-    install = api(common, "SetWindowSubclass", win.BOOL, win.HWND, subclass, ct.c_size_t, ct.c_size_t)
-    remove = api(common, "RemoveWindowSubclass", win.BOOL, win.HWND, subclass, ct.c_size_t)
-    forward = api(common, "DefSubclassProc", ct.c_ssize_t, win.HWND, win.UINT, win.WPARAM, win.LPARAM)
-    get_rect = api(user, "GetWindowRect", win.BOOL, win.HWND, ct.POINTER(win.RECT))
-    is_zoomed = api(user, "IsZoomed", win.BOOL, win.HWND)
-    post = api(user, "PostMessageW", win.BOOL, win.HWND, win.UINT, win.WPARAM, win.LPARAM)
-    track_mouse = api(user, "TrackMouseEvent", win.BOOL, ct.POINTER(MouseTracking))
-    capture_mouse = api(user, "SetCapture", win.HWND, win.HWND)
-    release_mouse = api(user, "ReleaseCapture", win.BOOL)
-    to_screen = api(user, "ClientToScreen", win.BOOL, win.HWND, ct.POINTER(win.POINT))
-    set_position = api(user, "SetWindowPos", win.BOOL, win.HWND, win.HWND, ct.c_int, ct.c_int, ct.c_int,
-                       ct.c_int, win.UINT)
-
-    root.update_idletasks()  # Tk creates the outer HWND during idle processing.
-    window = int(root.frame(), 0)
-    header_window, controls_window, maximize_window = header.winfo_id(), controls.winfo_id(), maximize.winfo_id()
-    resize_hits = range(10, 18)
-    caption_hit, client_hit, maximize_hit = 2, 1, 9  # HTCAPTION, HTCLIENT, HTMAXBUTTON.
-    hovered = pressed = False
-
-    def contains(hwnd, x, y):
-        rect = win.RECT()
-        return get_rect(hwnd, ct.byref(rect)) and rect.left <= x < rect.right and rect.top <= y < rect.bottom
-
-    def header_hit(x, y):
-        if not contains(header_window, x, y):
-            return None
-        if not is_zoomed(window):
-            outer, header_rect = win.RECT(), win.RECT()
-            if get_rect(window, ct.byref(outer)) and get_rect(header_window, ct.byref(header_rect)):
-                inset = header_rect.left - outer.left
-                if y - outer.top < inset:
-                    if x - outer.left < inset * 2:
-                        return 13  # HTTOPLEFT
-                    if outer.right - x <= inset * 2:
-                        return 14  # HTTOPRIGHT
-                    return 12  # HTTOP
-        if contains(maximize_window, x, y):
-            return maximize_hit  # Windows 11 uses this target for Snap Layouts.
-        if contains(controls_window, x, y):
-            return client_hit  # Minimize and close are regular Tk buttons.
-        return caption_hit  # Drag, double-click and system menu use the native caption.
-
-    def set_maximize_hover(active):
-        nonlocal hovered
-        if hovered != active:
-            hovered = active
-            if maximize.winfo_exists():
-                maximize.state(("active" if active else "!active",))
-            if active:
-                # TME_NONCLIENT | TME_LEAVE.
-                tracker = MouseTracking(size=ct.sizeof(MouseTracking), flags=0x0012, window=window)
-                track_mouse(ct.byref(tracker))
-
-    def header_windows(widget):
-        yield widget.winfo_id()
-        for child in widget.winfo_children():
-            yield from header_windows(child)
-
-    def point(lparam):
-        return win.POINT(ct.c_short(lparam & 0xFFFF).value, ct.c_short(lparam >> 16).value)
-
-    def system_command(command: int) -> None:
-        post(window, 0x0112, command, 0)  # WM_SYSCOMMAND
-
-    @subclass
-    def window_proc(hwnd, message, wparam, lparam, identifier, _data):
-        nonlocal pressed
-        if message == 0x0083 and hwnd == window:  # WM_NCCALCSIZE
-            rect = win.RECT.from_address(lparam)  # The first RECT for either value of wParam.
-            left, top = rect.left, rect.top
-            forward(hwnd, message, wparam, lparam)
-            # The app paints to the top edge. Maximized windows extend the
-            # resize borders outside the work area, so keep that inset there.
-            rect.top = top + (rect.left - left if is_zoomed(hwnd) else 0)
-            return 0
-        if message == 0x0084:  # WM_NCHITTEST
-            location = point(lparam)
-            custom_hit = header_hit(location.x, location.y)
-            if hwnd == window:
-                native_hit = forward(hwnd, message, wparam, lparam)
-                if native_hit in resize_hits or custom_hit is None:
-                    return native_hit
-                return custom_hit
-            # Tk's header widgets are child HWNDs. Let non-client events reach the wrapper.
-            if custom_hit not in (None, client_hit):
-                return -1  # HTTRANSPARENT
-        if hwnd == window:
-            if message == 0x00A0:  # WM_NCMOUSEMOVE
-                set_maximize_hover(wparam == maximize_hit)
-            elif message == 0x02A2:  # WM_NCMOUSELEAVE
-                set_maximize_hover(False)
-            elif message in (0x00A1, 0x00A3) and wparam == maximize_hit:  # WM_NCLBUTTONDOWN / DBLCLK
-                # Snap uses the non-client hit target. The app handles its own button press.
-                capture_mouse(hwnd)
-                pressed = True
-                maximize.state(("pressed",))
-                return 0
-            elif pressed and message == 0x0202:  # WM_LBUTTONUP while captured.
-                pressed = False
-                maximize.state(("!pressed",))
-                release_mouse()
-                location = point(lparam)
-                if to_screen(hwnd, ct.byref(location)) and contains(maximize_window, location.x, location.y):
-                    system_command(0xF120 if is_zoomed(hwnd) else 0xF030)  # SC_RESTORE / SC_MAXIMIZE
-                return 0
-            elif pressed and message == 0x0215:  # WM_CAPTURECHANGED
-                pressed = False
-                if maximize.winfo_exists():
-                    maximize.state(("!pressed",))
-        if message == 0x0082:  # WM_NCDESTROY
-            remove(hwnd, window_proc, identifier)
-        return forward(hwnd, message, wparam, lparam)
-
-    installed = []
-    for hwnd in (window, root.winfo_id(), *header_windows(header)):
-        if not install(hwnd, window_proc, 0, 0):
-            break
-        installed.append(hwnd)
-    else:
-        # SWP_FRAMECHANGED without moving, resizing, reordering or activating the window.
-        if set_position(window, None, 0, 0, 0, 0, 0x0037):
-            root._windows_header_proc = window_proc  # Keep the native callbacks alive.
-            return system_command
-    for hwnd in reversed(installed):
-        remove(hwnd, window_proc, 0)
-    return None
-
-
 class IntegrationWindow:
     def __init__(self, root: tk.Tk, desktop: Desktop):
         self.root, self.desktop = root, desktop
@@ -267,156 +118,221 @@ class IntegrationWindow:
         self.vault: Path | None = None
         self.vaults: list[Path] = []
         self.rows: dict[str, tuple[Client, Status]] = {}
-        self.family = next((name for name in ("Helvetica Neue", "Arial") if name in font.families(root)),
-                           "TkDefaultFont")
+        available = {name.casefold(): name for name in font.families(root)}
+        faces = ("Inter", "Segoe UI Variable Text", "Helvetica Neue", "Segoe UI", "Cantarell", "Noto Sans", "Liberation Sans")
+        self.family = next((available[name.casefold()] for name in faces if name.casefold() in available),
+                           font.nametofont("TkDefaultFont", root=root).actual("family"))
+        display = ("Instrument Serif", "Georgia", "Noto Serif", "DejaVu Serif", "Liberation Serif")
+        self.display_family = next((available[name.casefold()] for name in display if name.casefold() in available), self.family)
         self.path_font = font.Font(root=root, family=self.family, size=9)
+        self.list_font = font.Font(root=root, family=self.family, size=10)
         # Keep the row and icon proportions when Tk is running on a high-DPI display.
         self.scale = float(root.tk.call("tk", "scaling")) * 0.75
-        root.title("CM1B – App integrations")
-        root.geometry(f"{self.px(1112)}x{self.px(672)}")
-        root.minsize(self.px(738), self.px(630))
+        title = "CM1B — Cross Memory One Brain"
+        if desktop.sandbox is not None:
+            title += " · Sandbox preview"
+        root.title(title)
+        width = min(self.px(1180), round(root.winfo_screenwidth() * 0.94))
+        height = min(self.px(768), round(root.winfo_screenheight() * 0.90))
+        root.geometry(f"{width}x{height}")
+        root.minsize(min(width, self.px(690)), min(height, self.px(600)))
         root.configure(background=PAPER)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.styles()
         # Tk reads the original brand PNG from base64, keeping the release asset text-based.
         logo = tk.PhotoImage(master=root, data=APP_ICON.read_text(encoding="ascii"), format="png")
-        self.logo = logo.subsample(max(1, round(logo.width() / self.px(40))))
+        self.logo = logo.subsample(max(1, round(logo.width() / self.px(41))))
         root.iconphoto(False, logo.subsample(8), logo.subsample(16), logo.subsample(32), logo.subsample(64))
         self.images = self.make_images()
         self.build()
+        self.window_menu()
         self.refresh()
+        self.review_timer = root.after(750, self.poll_reviews)
+        root.bind("<Destroy>", self.window_destroyed, add="+")
+
+    def window_menu(self) -> None:
+        self.root.bind("<F11>", self.toggle_fullscreen)
+        if self.root.tk.call("tk", "windowingsystem") == "aqua":
+            window = tk.Menu(self.root)
+            view = tk.Menu(window, tearoff=False)
+            view.add_command(label="Full Screen", command=self.toggle_fullscreen, accelerator="Ctrl+Cmd+F")
+            view.add_command(label="Exit Full Screen", command=self.exit_fullscreen, accelerator="Esc")
+            window.add_cascade(label="View", menu=view)
+            self.root.configure(menu=window)
+            self.root.bind("<Control-Command-f>", self.toggle_fullscreen)
+        self.root.bind("<Escape>", self.exit_fullscreen)
+        self.root.bind("<Control-Tab>", self.switch_view)
+        self.root.bind("<Control-Shift-Tab>", self.switch_view)
+
+    def switch_view(self, _event=None) -> str:
+        destination = self.integrations if self.active_view is self.review else self.review
+        self.open_view(destination)
+        self.navigation[destination].focus_set()
+        return "break"
+
+    def toggle_fullscreen(self, _event=None) -> str:
+        fullscreen = not self.root.attributes("-fullscreen")
+        self.root.attributes("-fullscreen", fullscreen)
+        self.fullscreen_button.configure(text="Exit full screen" if fullscreen else "Full screen")
+        return "break"
+
+    def exit_fullscreen(self, _event=None) -> str | None:
+        if self.root.attributes("-fullscreen"):
+            return self.toggle_fullscreen()
+        return None
+
+    def poll_reviews(self) -> None:
+        self.review.refresh(background=True)
+        self.review_timer = self.root.after(20000, self.poll_reviews)
+
+    def window_destroyed(self, event) -> None:
+        if event.widget is self.root:
+            self.root.after_cancel(self.review_timer)
+            self.review.close()
 
     def px(self, pixels: int) -> int:
         return round(pixels * self.scale)
 
-    def label(self, parent, text="", *, variable=None, size=10, bold=False, color=INK, background=CARD):
+    def label(self, parent, text="", *, variable=None, size=10, bold=False, display=False, color=INK, background=CARD):
         return tk.Label(parent, text=text, textvariable=variable, anchor="w", justify="left",
-                        font=(self.family, size, "bold" if bold else "normal"),
+                        font=(self.display_family if display else self.family, size, "bold" if bold else "normal"),
                         foreground=color, background=background, padx=0, pady=0)
 
     def styles(self) -> None:
         style = ttk.Style(self.root)
         style.theme_use("clam")
-        style.configure("TButton", font=(self.family, 10, "bold"), padding=(self.px(12), self.px(8)),
-                        foreground=INK, background=CARD, bordercolor=OUTLINE, lightcolor=OUTLINE,
-                        darkcolor=OUTLINE, focuscolor=CLAY, relief="solid", borderwidth=1)
-        style.map("TButton", background=[("disabled", PAPER), ("pressed", SELECTED), ("active", PAPER)],
-                  foreground=[("disabled", MUTED)],
-                  bordercolor=[("disabled", RULE), ("focus", CLAY), ("active", CLAY)],
-                  lightcolor=[("pressed", CLAY)], darkcolor=[("pressed", CLAY)])
-        style.configure("Primary.TButton", background=CLAY, foreground=CARD, bordercolor=CLAY,
-                        lightcolor=CLAY, darkcolor=CLAY, focuscolor=CARD)
-        style.map("Primary.TButton", background=[("disabled", PAPER), ("pressed", CLAY_DEEP), ("active", CLAY_DEEP)],
-                  foreground=[("disabled", MUTED)], bordercolor=[("disabled", RULE), ("focus", INK)])
-        style.configure("Profile.TButton", font=(self.family, 9), padding=(self.px(6), self.px(3)),
-                        foreground=MUTED, background=CARD, bordercolor=CARD, lightcolor=CARD, darkcolor=CARD)
-        style.map("Profile.TButton", foreground=[("active", INK)])
-        style.configure("Vault.TCombobox", padding=(self.px(10), self.px(7)), bordercolor=OUTLINE,
-                        lightcolor=CARD, darkcolor=CARD, background=CARD, fieldbackground=CARD, arrowcolor=CLAY)
-        style.map("Vault.TCombobox", fieldbackground=[("disabled", PAPER), ("readonly", CARD)],
-                  foreground=[("disabled", MUTED), ("readonly", INK)], arrowcolor=[("disabled", MUTED)],
-                  background=[("disabled", PAPER), ("pressed", SELECTED), ("active", PAPER)],
-                  bordercolor=[("disabled", RULE), ("focus", CLAY)], selectbackground=[("readonly", CARD)],
-                  selectforeground=[("readonly", INK)])
+        small = (self.px(9), self.px(5))
+        regular = (self.px(13), self.px(8))
+        disabled = ("disabled", DARK_WELL, DARK_WELL, 0)
+        self.style_images = []
+        for name, size, padding, color, surfaces, changes in (
+            ("Quiet", 10, regular, INK, ((None, RAIL, RAIL, 0), ("disabled", PAPER, RULE, 1),
+                                         ("focus", CARD, CLAY, 2), ("pressed", SELECTED, CLAY, 1),
+                                         ("active", SELECTED, SELECTED, 0)),
+             (("disabled", MUTED),)),
+            ("Primary", 10, (self.px(16), self.px(9)), GRAPHITE, ((None, COPPER, COPPER, 0), disabled,
+                                            ("focus", COPPER, BRIGHT, 2), ("active", "#F2BA97", "#F2BA97", 0)),
+             (("disabled", ASH),)),
+            ("Reader", 10, regular, BRIGHT, ((None, DARK_WELL, DARK_WELL, 0), disabled,
+                                           ("focus", DARK_WELL, COPPER, 2), ("active", DARK_LINE, DARK_LINE, 0)),
+             (("disabled", "#9E9291"),)),
+            ("Profile", 9, small, MUTED, ((None, PAPER, PAPER, 0), ("focus", CARD, CLAY, 2),
+                                          ("active", SELECTED, SELECTED, 0)), (("active", INK),)),
+            ("Navigation", 10, regular, MUTED, ((None, RAIL, RAIL, 0),
+                                                ("focus selected", CARD, CLAY, 2),
+                                                ("focus", PAPER, CLAY, 2),
+                                                ("selected", CARD, CARD, 0),
+                                                ("active", PAPER, PAPER, 0)), (("selected", INK),)),
+        ):
+            self.style_images.extend(button_style(style, self.root, name, max(4, self.px(10)), padding,
+                                                   (self.family, size, "bold"), color, surfaces, changes))
+        style.configure("Primary.TButton", background=OBSIDIAN)
+        style.configure("Reader.TButton", background=OBSIDIAN)
+        style.configure("Quiet.TButton", background=PAPER)
+        for name, ground in (("Primary", OBSIDIAN), ("Reader", OBSIDIAN), ("Quiet", PAPER),
+                             ("Navigation", RAIL), ("Profile", PAPER)):
+            style.map(f"{name}.TButton", background=[("disabled", ground), ("!disabled", ground)])
+        style.configure("Navigation.TButton", anchor="w")
+        for name, palette in (("Vault", (PAPER, CARD, INK, CLAY, RAIL)),
+                              ("Reader", (OBSIDIAN, DARK_WELL, BRIGHT, COPPER, DARK_WELL))):
+            self.style_images.extend(combobox_style(style, self.root, name, max(4, self.px(9)),
+                                                     (self.family, 10), (self.px(9), self.px(6)), palette))
         style.configure("ComboboxPopdownFrame", bordercolor=OUTLINE)
         self.root.option_add("*TCombobox*Listbox.font", (self.family, 10))
         self.root.option_add("*TCombobox*Listbox.background", CARD)
         self.root.option_add("*TCombobox*Listbox.foreground", INK)
         self.root.option_add("*TCombobox*Listbox.selectBackground", CLAY)
         self.root.option_add("*TCombobox*Listbox.selectForeground", CARD)
-        style.configure("Path.TEntry", font=self.path_font, padding=(self.px(8), self.px(3)), foreground=MUTED,
-                        borderwidth=1,
-                        fieldbackground=PAPER, bordercolor=RULE, lightcolor=RULE, darkcolor=RULE,
-                        insertcolor=INK)
-        style.map("Path.TEntry", fieldbackground=[("readonly", PAPER)], bordercolor=[("focus", CLAY)],
-                  lightcolor=[("focus", CLAY)], darkcolor=[("focus", CLAY)],
-                  selectbackground=[("focus", CLAY)], selectforeground=[("focus", CARD)])
-        style.configure("Apps.Treeview", font=(self.family, 10), rowheight=self.px(59),
-                        background=CARD, fieldbackground=CARD, foreground=INK,
-                        borderwidth=0, relief="flat", bordercolor=CARD, lightcolor=CARD, darkcolor=CARD)
-        style.map("Apps.Treeview", background=[("selected", SELECTED)],
-                  foreground=[("selected", CLAY_DEEP)], focuscolor=[("focus", CLAY)])
-        style.configure("Apps.Treeview.Heading", font=(self.family, 9, "bold"),
-                        padding=(self.px(12), self.px(8)), foreground=MUTED, background=PAPER,
-                        relief="flat", borderwidth=0, lightcolor=PAPER, darkcolor=PAPER, bordercolor=PAPER)
-        style.map("Apps.Treeview.Heading", background=[("active", PAPER), ("pressed", PAPER)])
-        style.layout("Apps.Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
-            ("Treeitem.image", {"side": "left", "sticky": ""}), ("Treeitem.text", {"sticky": "w"})]})])
+        for name, height in (("Apps.Treeview", 56), ("Review.Treeview", 51)):
+            style.layout(name, [("Treeview.treearea", {"sticky": "nswe"})])
+            style.configure(name, font=(self.family, 10), rowheight=self.px(height), background=PAPER,
+                            fieldbackground=PAPER, foreground=INK, borderwidth=0, relief="flat")
+            style.map(name, background=[("selected", SELECTED)], foreground=[("selected", CLAY_DEEP)])
+            style.layout(f"{name}.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
+                ("Treeitem.image", {"side": "left", "sticky": ""}), ("Treeitem.text", {"sticky": "w"})]})])
         style.layout("Apps.Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
             ("Vertical.Scrollbar.thumb", {"sticky": "nswe"})]})])
         style.configure("Apps.Vertical.TScrollbar", background=OUTLINE, troughcolor=PAPER,
                         arrowsize=self.px(8), borderwidth=0, lightcolor=OUTLINE, darkcolor=OUTLINE)
         style.map("Apps.Vertical.TScrollbar", background=[("pressed", CLAY_DEEP), ("active", MUTED)])
+        style.layout("Ink.Vertical.TScrollbar", style.layout("Apps.Vertical.TScrollbar"))
+        style.configure("Ink.Vertical.TScrollbar", background=ASH, troughcolor=OBSIDIAN,
+                        arrowsize=self.px(5), borderwidth=0, lightcolor=ASH, darkcolor=ASH)
         style.configure("Work.Horizontal.TProgressbar", background=CLAY, troughcolor=SELECTED,
                         bordercolor=SELECTED, lightcolor=CLAY, darkcolor=CLAY, thickness=self.px(4))
 
     def make_images(self) -> dict[tuple[str, bool], tk.PhotoImage]:
-        tile_size = self.px(32)
-        vault = tk.PhotoImage(master=self.root, width=tile_size, height=tile_size)
-        vault.put(SELECTED, to=(0, 0, tile_size, tile_size))
-        for box in ((7, 9, 15, 11), (7, 11, 25, 13), (7, 13, 9, 23), (23, 13, 25, 23), (7, 23, 25, 25)):
-            vault.put(CLAY, to=tuple(self.px(value) for value in box))
-        images = {("vault", False): vault}
+        images = {(name, False): glyph(self.root, name, self.px(size), CLAY if name != "expand" else INK)
+                  for name, size in (("vault", 21), ("notes", 18), ("link", 18), ("expand", 15))}
+        note = images["notes", False]
+        note_row = tk.PhotoImage(master=self.root, width=self.px(36), height=note.height())
+        self.root.tk.call(note_row, "copy", note, "-to", self.px(8), 0)
+        images["draft", False] = note_row
 
         # Each asset contains antialiased sizes from left to right for Tk's DPI scales.
         size = min(PROVIDER_ICON_SIZES, key=lambda value: abs(value - self.px(24)))
         offset = sum(value for value in PROVIDER_ICON_SIZES if value < size)
-        left, top = self.px(12), self.px(13)
-        inset = (tile_size - size) // 2
+        left, top = self.px(10), self.px(9)
         for name in PROVIDER_ICONS:
             path = ASSETS / "providers" / f"{name}.png.b64"
             try:
                 logo = tk.PhotoImage(master=self.root, data=path.read_text(encoding="ascii"), format="png")
             except (OSError, UnicodeError, tk.TclError):
                 logo = None
-            for selected in (False, True):
-                icon = tk.PhotoImage(master=self.root, width=self.px(56), height=self.px(59))
-                if selected:
-                    icon.put(CLAY, to=(0, 0, self.px(3), icon.height()))
-                if logo is not None:
-                    icon.put(CARD if selected else SELECTED, to=(left, top, left + tile_size, top + tile_size))
-                    self.root.tk.call(icon, "copy", logo, "-from", offset, 0, offset + size, size,
-                                      "-to", left + inset, top + inset, "-compositingrule", "overlay")
-                images[name, selected] = icon
+            icon = tk.PhotoImage(master=self.root, width=self.px(48), height=size + top * 2)
+            if logo is not None:
+                self.root.tk.call(icon, "copy", logo, "-from", offset, 0, offset + size, size,
+                                  "-to", left, top, "-compositingrule", "overlay")
+            images[name, False] = icon
         return images
 
     def build(self) -> None:
         pad = self.px(28)
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(2, weight=1)
-        self.build_brand_header(pad)
+        from .review_panel import ReviewPanel
 
-        main = tk.Frame(self.root, background=PAPER, padx=pad, pady=self.px(21))
-        main.grid(row=2, column=0, sticky="nsew")
+        self.compact: bool | None = None
+        self.short_window: bool | None = None
+        self.page_titles = []
+        self.active_view: tk.Frame | None = None
+        self.rail = tk.Frame(self.root, background=RAIL, padx=self.px(16), pady=self.px(13))
+        self.main = main = tk.Frame(self.root, background=PAPER, padx=pad, pady=self.px(16))
         main.columnconfigure(0, weight=1)
-        main.rowconfigure(2, weight=1)
-
-        heading = tk.Frame(main, background=PAPER)
-        heading.grid(row=0, column=0, sticky="ew", pady=(0, self.px(17)))
-        heading.columnconfigure(0, weight=1)
-        self.label(heading, "App integrations", size=27, bold=True, background=PAPER).grid(
-            row=0, column=0, sticky="w")
-        self.refresh_button = ttk.Button(heading, text="Refresh apps", command=self.refresh)
-        self.refresh_button.grid(row=0, column=1, rowspan=2, sticky="e")
-        self.label(heading, "Connect your apps to an Obsidian vault.", color=MUTED, background=PAPER).grid(
-            row=1, column=0, sticky="w", pady=(self.px(3), 0))
+        main.rowconfigure(1, weight=1)
         self.build_vault(main)
 
-        workspace = tk.Frame(main, background=RULE, highlightbackground=RULE, highlightthickness=1)
-        workspace.grid(row=2, column=0, sticky="nsew", pady=(self.px(17), 0))
-        workspace.columnconfigure(0, weight=3, minsize=self.px(350))
-        workspace.columnconfigure(1, weight=2, minsize=self.px(298))
+        self.views = views = tk.Frame(main, background=PAPER)
+        views.grid(row=1, column=0, sticky="nsew")
+        views.columnconfigure(0, weight=1)
+        views.rowconfigure(0, weight=1)
+        self.integrations = integrations = tk.Frame(views, background=PAPER)
+        integrations.columnconfigure(0, weight=1)
+        integrations.rowconfigure(1, weight=1)
+
+        self.integrations_heading = heading = self.page_heading(integrations, "Integrations")
+        self.refresh_button = ttk.Button(heading, text="Refresh apps", command=self.refresh, style="Quiet.TButton")
+        self.refresh_button.grid(row=0, column=1, rowspan=2, sticky="e")
+        self.label(heading, "Manage access to this Obsidian vault.", size=11, color=MUTED, background=PAPER).grid(
+            row=1, column=0, sticky="w", pady=(self.px(5), 0))
+
+        workspace = tk.Frame(integrations, background=PAPER)
+        workspace.grid(row=1, column=0, sticky="nsew")
+        workspace.columnconfigure(0, weight=1, minsize=self.px(248))
+        workspace.columnconfigure(1, weight=2, minsize=self.px(312))
         workspace.rowconfigure(0, weight=1)
         workspace.grid_propagate(False)
         self.build_apps(workspace)
         self.build_inspector(workspace)
 
-        footer = tk.Frame(self.root, background=CARD, padx=pad, pady=self.px(9))
-        tk.Frame(self.root, background=RULE, height=1).grid(row=3, column=0, sticky="ew")
-        footer.grid(row=4, column=0, sticky="ew")
+        self.review = ReviewPanel(views, self)
+        self.build_navigation()
+        self.root.bind("<Configure>", self.resize_workspace, add="+")
+        self.resize_workspace()
+
+        footer = tk.Frame(main, background=PAPER, pady=self.px(5))
+        footer.grid(row=2, column=0, sticky="ew", pady=(self.px(7), 0))
         footer.columnconfigure(0, weight=1)
         self.feedback = tk.StringVar()
-        self.notice = self.label(footer, variable=self.feedback, color=MUTED, size=9)
+        self.notice = self.label(footer, variable=self.feedback, color=MUTED, size=9, background=PAPER)
         self.notice.grid(row=0, column=0, sticky="ew")
         self.progress = ttk.Progressbar(footer, style="Work.Horizontal.TProgressbar", mode="indeterminate",
                                         length=self.px(72))
@@ -429,195 +345,207 @@ class IntegrationWindow:
         offset = sum(value for value in GITHUB_ICON_SIZES if value < size)
         self.github_icon = tk.PhotoImage(master=self.root, width=size, height=size)
         self.root.tk.call(self.github_icon, "copy", marks, "-from", offset, 0, offset + size, size)
-        self.github_button = ttk.Button(footer, text="GitHub · @canyrtcn", image=self.github_icon,
+        self.github_button = ttk.Button(footer, text="GitHub", image=self.github_icon,
                                         compound="left", cursor="hand2", style="Profile.TButton",
                                         command=self.open_github_profile)
         self.github_button.grid(row=0, column=2, sticky="e", padx=(self.px(12), 0))
+        self.open_view(self.integrations)
 
-    def build_brand_header(self, pad: int) -> None:
-        top = tk.Frame(self.root, background=OBSIDIAN)
-        top.grid(row=0, column=0, sticky="ew")
-        top.columnconfigure(1, weight=1)
-        brand = tk.Frame(top, background=OBSIDIAN)
-        brand.grid(row=0, column=0, padx=(pad, 0), pady=self.px(8))
-        tk.Label(brand, image=self.logo, background=OBSIDIAN, borderwidth=0).pack(side="left")
-        self.label(brand, "CM1B", size=13, bold=True, color=PAPER, background=OBSIDIAN).pack(
-            side="left", padx=(self.px(10), self.px(14)))
-        self.label(brand, "Cross Memory One Brain", size=9, color=ASH, background=OBSIDIAN).pack(side="left")
-        if self.desktop.sandbox is not None:
-            self.label(top, "Sandbox preview", size=9, color=COPPER, bold=True, background=OBSIDIAN).grid(
-                row=0, column=1, padx=pad, sticky="e")
-        tk.Frame(self.root, background=RULE, height=1).grid(row=1, column=0, sticky="ew")
-        if self.root.tk.call("tk", "windowingsystem") == "win32":
-            self.build_window_controls(top, pad)
+    def page_heading(self, parent, title: str) -> tk.Frame:
+        heading = tk.Frame(parent, background=PAPER)
+        heading.grid(row=0, column=0, sticky="ew", pady=(self.px(5), self.px(17)))
+        heading.columnconfigure(0, weight=1)
+        display = self.label(heading, title, size=30, display=True, background=PAPER)
+        display.grid(row=0, column=0, sticky="w")
+        self.page_titles.append(display)
+        return heading
 
-    def build_window_controls(self, header: tk.Frame, pad: int) -> None:
-        root = self.root
-        style = ttk.Style(root)
-        for name, hover, pressed in (("Window.TButton", "#2D2D31", "#3C3B3F"),
-                                     ("Close.Window.TButton", CLAY_DEEP, CLAY)):
-            style.configure(name, background=OBSIDIAN, bordercolor=OBSIDIAN, lightcolor=OBSIDIAN,
-                            darkcolor=OBSIDIAN, borderwidth=1, padding=(self.px(13), self.px(9)), focuscolor=COPPER)
-            style.map(name, background=[("pressed", pressed), ("active", hover)],
-                      bordercolor=[("focus", COPPER)], lightcolor=[], darkcolor=[])
+    def build_navigation(self) -> None:
+        self.brand = tk.Frame(self.rail, background=RAIL)
+        tk.Label(self.brand, image=self.logo, background=RAIL, borderwidth=0).grid(row=0, column=0, rowspan=2)
+        self.label(self.brand, "CM1B", size=14, bold=True, color=INK, background=RAIL).grid(
+            row=0, column=1, sticky="sw", padx=(self.px(10), 0))
+        self.brand_subtitle = self.label(self.brand, "Cross Memory One Brain", size=8, color=MUTED, background=RAIL)
+        self.brand_subtitle.grid(row=1, column=1, sticky="nw", padx=(self.px(10), 0))
+        self.navigation = {}
+        for page, name, image in ((self.review, "Pending Notes", "notes"), (self.integrations, "Integrations", "link")):
+            button = ttk.Button(self.rail, text=name, style="Navigation.TButton", compound="left",
+                                image=self.images[image, False],
+                                command=lambda page=page: self.open_view(page))
+            self.navigation[page] = button
 
-        # Use pixel-aligned versions of the standard window symbols at Tk's scale.
-        square = ((1, 1, 11, 2), (1, 10, 11, 11), (1, 2, 2, 10), (10, 2, 11, 10))
-        restore = ((4, 0, 12, 1), (4, 1, 5, 3), (11, 1, 12, 8), (9, 7, 11, 8),
-                   (0, 3, 9, 4), (0, 11, 9, 12), (0, 4, 1, 11), (8, 4, 9, 11))
-        cross = tuple((x, y, x + 1, y + 1) for x in range(1, 11) for y in (x, 11 - x))
-        symbols = {"Minimize": ((1, 6, 11, 7),), "Maximize": square, "Restore": restore, "Close": cross}
-        self.window_icons = {}
-        for name, boxes in symbols.items():
-            icon = tk.PhotoImage(master=root, width=self.px(12), height=self.px(12))
-            for box in boxes:
-                icon.put(PAPER, to=tuple(self.px(value) for value in box))
-            self.window_icons[name] = icon
-
-        controls = tk.Frame(header, background=OBSIDIAN)
-        controls.grid(row=0, column=2, padx=(0, pad), sticky="e")
-
-        buttons = {}
-        for name in ("Minimize", "Maximize", "Close"):
-            button = ttk.Button(controls, text=name, image=self.window_icons[name],
-                                style="Close.Window.TButton" if name == "Close" else "Window.TButton")
-            button.pack(side="left")
-            buttons[name] = button
-        maximize = buttons["Maximize"]
-        system_command = use_windows_header(root, header, controls, maximize)
-        if system_command is None:
-            controls.destroy()
+    def resize_workspace(self, event=None) -> None:
+        if event is not None and event.widget is not self.root:
             return
-        buttons["Minimize"].configure(command=lambda: system_command(0xF020))  # SC_MINIMIZE
-        maximize.configure(command=lambda: system_command(0xF120 if root.state() == "zoomed" else 0xF030))
-        buttons["Close"].configure(command=self.close)
+        width, height = (event.width, event.height) if event is not None else (0, 0)
+        compact = width < self.px(980)
+        short = height < self.px(618)
+        if compact == self.compact and short == self.short_window:
+            return
+        if short != self.short_window:
+            self.short_window = short
+            self.rail.configure(pady=self.px(7 if short else 12))
+            self.vault_bar.configure(pady=self.px(5 if short else 8))
+            self.views.grid_configure(pady=(self.px(9 if short else 12), 0))
+            for heading in (self.integrations_heading, self.review.heading):
+                heading.grid_configure(pady=(self.px(3 if short else 5), self.px(11 if short else 17)))
+        self.main.configure(pady=self.px(9 if short else 12 if compact else 16))
+        if compact == self.compact:
+            return
+        self.compact = compact
+        for title in self.page_titles:
+            title.configure(font=(self.display_family, 25 if compact else 30))
+        self.root.columnconfigure(0, weight=int(compact), minsize=0 if compact else self.px(205))
+        self.root.columnconfigure(1, weight=int(not compact))
+        self.root.rowconfigure(0, weight=int(not compact))
+        self.root.rowconfigure(1, weight=int(compact))
+        self.rail.grid(row=0, column=0, sticky="nsew")
+        self.main.grid(row=int(compact), column=int(not compact), sticky="nsew")
+        self.main.configure(padx=self.px(18 if compact else 28))
+        self.rail.columnconfigure(0, weight=int(not compact))
+        self.rail.columnconfigure(3, weight=int(compact))
+        self.brand.grid(row=0, column=0, sticky="w", padx=self.px(3),
+                        pady=(0, 0 if compact else self.px(25)))
+        if compact:
+            self.brand_subtitle.grid_remove()
+        else:
+            self.brand_subtitle.grid()
+        for index, button in enumerate(self.navigation.values(), start=1):
+            button.grid(row=0 if compact else index, column=index if compact else 0, sticky="ew",
+                        padx=(self.px(12) if compact else 0, 0), pady=(0, 0 if compact else self.px(5)))
+    def open_view(self, selected: tk.Frame) -> None:
+        if self.active_view is selected:
+            return
+        if self.active_view is not None:
+            self.active_view.grid_remove()
+        selected.grid(row=0, column=0, sticky="nsew")
+        self.active_view = selected
+        for view, button in self.navigation.items():
+            button.state(["selected" if view is selected else "!selected"])
+        if selected is self.review:
+            self.review.refresh(force=self.review.vault != self.vault)
+        elif not self.busy and self.vault is not None:
+            self.notice_text("Reopen an app to load connection changes.")
 
-        def update_maximize(event) -> None:
-            if event.widget is root:
-                name = "Restore" if root.state() == "zoomed" else "Maximize"
-                maximize.configure(text=name, image=self.window_icons[name])
-
-        root.bind("<Configure>", update_maximize, add="+")
-        title = "CM1B – Cross Memory One Brain"
-        if self.desktop.sandbox is not None:
-            title += " · Sandbox preview"
-        root.title(title)
-        # The custom header is inside the client area, so include its height in the minimum.
-        root.minsize(self.px(738), self.px(656))
-        root.geometry(f"{self.px(1112)}x{self.px(722)}")
+    def show_pending_count(self, count: int) -> None:
+        self.navigation[self.review].configure(text=f"Pending Notes ({count})" if count else "Pending Notes")
 
     def build_vault(self, main: tk.Frame) -> None:
-        panel = tk.Frame(main, background=CARD, highlightbackground=RULE, highlightthickness=1,
-                         padx=self.px(16), pady=self.px(13))
-        panel.grid(row=1, column=0, sticky="ew")
+        self.vault_bar = panel = tk.Frame(main, background=PAPER, pady=self.px(8))
+        panel.grid(row=0, column=0, sticky="ew")
         panel.columnconfigure(2, weight=1)
-        tk.Label(panel, image=self.images["vault", False], borderwidth=0, background=CARD).grid(
-            row=0, column=0, sticky="w", padx=(0, self.px(11)))
-        context = tk.Frame(panel, background=CARD)
-        context.grid(row=0, column=1, rowspan=2, sticky="nw", padx=(0, self.px(24)))
-        self.label(context, "Target vault", size=12, bold=True).pack(anchor="w")
-        self.label(context, "Obsidian folder", size=9, color=MUTED).pack(anchor="w", pady=(self.px(3), 0))
+        tk.Label(panel, image=self.images["vault", False], borderwidth=0, background=PAPER).grid(
+            row=0, column=0, sticky="w", padx=(0, self.px(7)))
+        self.label(panel, "Vault", size=10, bold=True, background=PAPER).grid(
+            row=0, column=1, sticky="w", padx=(0, self.px(12)))
 
         self.vault_picker = ttk.Combobox(panel, state="readonly", width=1, style="Vault.TCombobox",
                                          font=(self.family, 10))
         self.vault_picker.grid(row=0, column=2, sticky="ew")
         self.vault_picker.bind("<<ComboboxSelected>>", self.select_vault)
-        self.browse_button = ttk.Button(panel, text="Choose folder…", command=self.browse)
+        self.browse_button = ttk.Button(panel, text="Choose folder…", command=self.browse, style="Quiet.TButton")
         self.browse_button.grid(row=0, column=3, padx=(self.px(8), 0), sticky="e")
-        self.backup_button = ttk.Button(panel, text="Daily backup…", command=self.daily_backup)
+        self.backup_button = ttk.Button(panel, text="Daily backup…", command=self.daily_backup, style="Quiet.TButton")
         self.backup_button.grid(row=0, column=4, padx=(self.px(8), 0), sticky="e")
+        self.fullscreen_button = ttk.Button(panel, text="Full screen", command=self.toggle_fullscreen,
+                                           style="Quiet.TButton", image=self.images["expand", False], compound="left")
+        self.fullscreen_button.grid(row=0, column=5, padx=(self.px(8), 0), sticky="e")
         self.vault_path, path_field = self.path_field(panel)
-        path_field.grid(row=1, column=2, columnspan=3, sticky="ew", pady=(self.px(3), 0))
+        path_field.grid(row=1, column=2, columnspan=4, sticky="ew", pady=(self.px(1), 0))
 
     def build_apps(self, workspace: tk.Frame) -> None:
-        panel = tk.Frame(workspace, background=CARD)
-        panel.grid(row=0, column=0, sticky="nsew", padx=(0, 1))
+        panel = tk.Frame(workspace, background=PAPER)
+        panel.grid(row=0, column=0, sticky="nsew", padx=(0, self.px(23)))
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(1, weight=1)
-        header = tk.Frame(panel, background=CARD, padx=self.px(16), pady=self.px(13))
+        header = tk.Frame(panel, background=PAPER, padx=self.px(8), pady=self.px(10))
         header.grid(row=0, column=0, sticky="ew")
-        self.label(header, "Apps on this computer", size=13, bold=True).pack(side="left")
+        self.label(header, "Applications", size=12, bold=True, background=PAPER).pack(side="left")
         self.app_count = tk.StringVar()
-        self.label(header, variable=self.app_count, size=9, color=MUTED).pack(side="right")
+        self.label(header, variable=self.app_count, size=9, color=MUTED, background=PAPER).pack(side="right")
 
-        list_panel = tk.Frame(panel, background=CARD, padx=self.px(10))
+        list_panel = tk.Frame(panel, background=PAPER)
         list_panel.grid(row=1, column=0, sticky="nsew")
         list_panel.columnconfigure(0, weight=1)
+        list_panel.columnconfigure(1, minsize=self.px(9))
         list_panel.rowconfigure(0, weight=1)
-        self.apps = ttk.Treeview(list_panel, columns=("status",), show="tree headings",
+        self.apps = ttk.Treeview(list_panel, columns=("status",), show="tree",
                                  selectmode="browse", height=4, style="Apps.Treeview")
         self.apps.grid(row=0, column=0, sticky="nsew")
-        for name, caption, width, minimum in (("#0", "App", 270, 192), ("status", "Connection", 175, 120)):
-            self.apps.heading(name, text=caption, anchor="w")
-            self.apps.column(name, anchor="w", width=self.px(width), minwidth=self.px(minimum))
+        self.apps.column("#0", anchor="w", width=self.px(210), minwidth=self.px(130))
+        self.apps.column("status", anchor="w", stretch=False, width=self.px(105), minwidth=self.px(105))
         self.apps.bind("<<TreeviewSelect>>", lambda _: self.render_inspector())
         self.apps.bind("<Button-1>", self.keep_columns, add="+")
-        self.scroll = ttk.Scrollbar(list_panel, orient="vertical", command=self.apps.yview,
-                                    style="Apps.Vertical.TScrollbar")
-        self.scroll.grid(row=0, column=1, sticky="ns")
-        self.apps.configure(yscrollcommand=self.scroll_apps)
+        scroll = ttk.Scrollbar(list_panel, orient="vertical", command=self.apps.yview,
+                               style="Apps.Vertical.TScrollbar")
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.apps.configure(yscrollcommand=lambda start, end: self.show_scrollbar(scroll, start, end))
 
     def build_inspector(self, workspace: tk.Frame) -> None:
-        pad = self.px(18)
-        panel = tk.Frame(workspace, background=CARD, padx=pad, pady=self.px(14))
+        pad = self.px(23)
+        panel = tk.Frame(workspace, background=OBSIDIAN, padx=pad, pady=self.px(18))
         panel.grid(row=0, column=1, sticky="nsew")
+        round_panel(panel, self.px(17), PAPER)
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(5, weight=1)
         self.app_name = tk.StringVar()
         self.app_state = tk.StringVar()
         self.app_scope = tk.StringVar()
-        self.label(panel, variable=self.app_name, size=17, bold=True).grid(row=0, column=0, sticky="ew")
-        state = tk.Frame(panel, background=CARD)
-        state.grid(row=1, column=0, sticky="ew", pady=(self.px(5), 0))
-        self.state_label = self.label(state, variable=self.app_state, size=9, bold=True, color=MUTED,
-                                      background=PAPER)
-        self.state_label.configure(padx=self.px(7), pady=self.px(3))
+        self.label(panel, variable=self.app_name, size=23, display=True, color=BRIGHT, background=OBSIDIAN).grid(
+            row=0, column=0, sticky="ew")
+        state = tk.Frame(panel, background=OBSIDIAN)
+        state.grid(row=1, column=0, sticky="ew", pady=(self.px(7), 0))
+        self.state_label = self.label(state, variable=self.app_state, size=9, bold=True, color=COPPER,
+                                      background=OBSIDIAN)
         self.state_label.pack(side="left", padx=(0, self.px(9)))
-        self.label(state, variable=self.app_scope, size=9, color=MUTED).pack(side="left")
+        self.label(state, variable=self.app_scope, size=9, color=ASH, background=OBSIDIAN).pack(side="right")
 
-        guide = tk.Frame(panel, background=PAPER)
-        guide.grid(row=2, column=0, sticky="ew", pady=(self.px(11), self.px(8)))
-        guide.columnconfigure(1, weight=1)
-        tk.Frame(guide, width=self.px(3), background=CLAY).grid(row=0, column=0, sticky="ns")
+        guide = tk.Frame(panel, background=OBSIDIAN)
+        guide.grid(row=2, column=0, sticky="ew", pady=(self.px(15), self.px(14)))
+        guide.columnconfigure(0, weight=1)
         self.hint = tk.StringVar()
-        hint_label = self.label(guide, variable=self.hint, background=PAPER, color=INK)
-        hint_label.grid(row=0, column=1, sticky="ew", padx=self.px(10), pady=self.px(8))
-        guide.bind("<Configure>", lambda event: self.wrap(hint_label, event.width - self.px(23)))
+        hint_label = self.label(guide, variable=self.hint, size=11, background=OBSIDIAN, color=BRIGHT)
+        hint_label.grid(row=0, column=0, sticky="ew")
+        guide.bind("<Configure>", lambda event: self.wrap(hint_label, event.width))
 
         self.linked_vault_label = tk.StringVar()
-        self.linked_vault_group = tk.Frame(panel, background=CARD)
+        self.linked_vault_group = tk.Frame(panel, background=OBSIDIAN)
         self.linked_vault_group.grid(row=3, column=0, sticky="ew", pady=(0, self.px(6)))
-        self.label(self.linked_vault_group, variable=self.linked_vault_label, size=9, bold=True).pack(fill="x")
-        self.linked_vault_path, linked_path = self.path_field(self.linked_vault_group)
+        self.label(self.linked_vault_group, variable=self.linked_vault_label, size=9, bold=True,
+                   color=BRIGHT, background=OBSIDIAN).pack(fill="x")
+        self.linked_vault_path, linked_path = self.path_field(self.linked_vault_group, dark=True)
         linked_path.pack(fill="x")
-        self.config = tk.Frame(panel, background=CARD)
+        self.config = tk.Frame(panel, background=OBSIDIAN)
         self.config.grid(row=4, column=0, sticky="ew")
-        self.label(self.config, "Settings file", size=9, bold=True).pack(fill="x")
-        self.config_path, config_path = self.path_field(self.config)
+        self.label(self.config, "Settings file", size=9, bold=True, color=BRIGHT, background=OBSIDIAN).pack(fill="x")
+        self.config_path, config_path = self.path_field(self.config, dark=True)
         config_path.pack(fill="x")
 
-        self.actions = tk.Frame(panel, background=CARD)
+        self.actions = tk.Frame(panel, background=OBSIDIAN)
         self.actions.grid(row=6, column=0, sticky="ew", pady=(self.px(8), 0))
-        tk.Frame(self.actions, height=1, background=RULE).grid(
-            row=0, column=0, columnspan=2, sticky="ew", pady=(0, self.px(8)))
+        tk.Frame(self.actions, height=1, background=DARK_LINE).grid(
+            row=0, column=0, columnspan=2, sticky="ew", pady=(0, self.px(12)))
         self.actions.columnconfigure(1, weight=1)
         self.primary = ttk.Button(self.actions, style="Primary.TButton")
         self.primary.grid(row=1, column=0, sticky="w", padx=(0, self.px(8)))
-        self.disable = ttk.Button(self.actions, text="Disable")
+        self.disable = ttk.Button(self.actions, text="Disable", style="Reader.TButton")
         self.disable.grid(row=1, column=1, sticky="w")
 
-    def path_field(self, parent) -> tuple[tk.StringVar, ttk.Entry]:
+    def path_field(self, parent, *, dark=False) -> tuple[tk.StringVar, tk.Entry]:
         value = tk.StringVar()
         displayed = tk.StringVar()
-        entry = ttk.Entry(parent, textvariable=displayed, width=1, state="readonly", style="Path.TEntry",
-                          font=self.path_font)
+        ground, tone, focus = (OBSIDIAN, ASH, COPPER) if dark else (PAPER, MUTED, CLAY)
+        entry = tk.Entry(parent, textvariable=displayed, width=1, state="readonly", borderwidth=0,
+                         relief="flat", background=ground, readonlybackground=ground, foreground=tone,
+                         selectbackground=CLAY, selectforeground=BRIGHT, font=self.path_font,
+                         highlightthickness=1, highlightbackground=ground, highlightcolor=focus)
         entry.bind("<Control-a>", self.select_path)
         entry.bind("<Command-a>", self.select_path)
 
         def show_path(*_):
             text = value.get()
             if entry.focus_get() is not entry:
-                text = self.fit_path(text, entry.winfo_width() - 2 * (self.px(8) + 2))
+                text = self.fit_path(text, entry.winfo_width() - self.px(4))
             if displayed.get() != text:
                 displayed.set(text)
                 entry.selection_clear()
@@ -628,6 +556,18 @@ class IntegrationWindow:
         entry.bind("<FocusIn>", show_path)
         entry.bind("<FocusOut>", show_path)
         return value, entry
+
+    def fit_caption(self, value: str, width: int) -> str:
+        if self.list_font.measure(value) <= width:
+            return value
+        left, right = 0, len(value)
+        while left < right:
+            pivot = (left + right + 1) // 2
+            if self.list_font.measure(value[:pivot] + "…") <= width:
+                left = pivot
+            else:
+                right = pivot - 1
+        return value[:left].rstrip() + "…"
 
     def fit_path(self, path: str, width: int) -> str:
         measure = self.path_font.measure
@@ -670,12 +610,15 @@ class IntegrationWindow:
             return "break"
         return None
 
-    def scroll_apps(self, start: str, end: str) -> None:
-        self.scroll.set(start, end)
-        if float(start) == 0 and float(end) == 1:
-            self.scroll.grid_remove()
-        else:
-            self.scroll.grid()
+    @staticmethod
+    def show_scrollbar(scrollbar: ttk.Scrollbar, start: str, end: str) -> None:
+        scrollbar.set(start, end)
+        required = float(start) > 0 or float(end) < 1
+        if required != bool(scrollbar.winfo_manager()):
+            if required:
+                scrollbar.grid()
+            else:
+                scrollbar.grid_remove()
 
     def selected(self) -> tuple[str, Client, Status] | None:
         selection = self.apps.selection()
@@ -725,6 +668,7 @@ class IntegrationWindow:
             self.vault_picker.current(self.vaults.index(self.vault))
             self.vault_path.set(str(self.vault))
         self.render_inspector()
+        self.review.refresh_controls()
 
     def render_inspector(self) -> None:
         self.primary.grid_remove()
@@ -741,14 +685,11 @@ class IntegrationWindow:
             return
 
         item, client, status = selected
-        for row, (app, _) in self.rows.items():
-            self.apps.item(row, image=self.images[app.kind, row == item])
         self.app_name.set(client.name)
         self.app_state.set(status.state)
         self.app_scope.set(client.scope)
         connected = status.state == "Connected"
-        self.state_label.configure(foreground=CLAY_DEEP if connected else MUTED,
-                                   background=SELECTED if connected else PAPER)
+        self.state_label.configure(foreground=BRIGHT if connected else COPPER)
         guide, action = next_step(client, status, self.vault, self.vaults)
         self.hint.set(guide)
         if status.vault is not None:
@@ -779,7 +720,7 @@ class IntegrationWindow:
                 return
         except (OSError, webbrowser.Error):
             pass
-        self.notice_text(f"Could not open a browser. Visit {GITHUB_PROFILE}.", error=True)
+        self.notice_text("Could not open GitHub in your browser.", error=True)
 
     def run(self, work, complete, progress: str, failure: str) -> None:
         if self.busy:
@@ -862,6 +803,8 @@ class IntegrationWindow:
 
     def set_vault(self, vault: Path) -> None:
         self.vault = vault
+        if self.active_view is self.review:
+            self.review.refresh(force=True)
         self.vaults = sorted({*self.vaults, vault}, key=vault_order)
         self.notice_text(f"Target vault set to {vault.name or vault}.")
 

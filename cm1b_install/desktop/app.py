@@ -1,4 +1,4 @@
-"""Open the CM1B desktop integration manager."""
+"""Open the CM1B desktop workspace."""
 from __future__ import annotations
 
 import argparse
@@ -60,7 +60,18 @@ def main() -> int:
     root.withdraw()
     if args.sandbox:
         with tempfile.TemporaryDirectory(prefix="cm1b-desktop-") as path:
-            IntegrationWindow(root, sandbox_desktop(Path(path)))
+            from payload.scripts.review_queue import Queue
+
+            desktop = sandbox_desktop(Path(path))
+            queue = Queue(desktop.sandbox / "Personal Vault", desktop.state_dir)
+            queue.add("Parser compatibility decision",
+                      "Keep the existing input format during the migration.\n\n"
+                      "## Verification\n\n- Replay the old fixtures against the new parser.\n"
+                      "- Document the deprecation window before changing defaults.", {"kind": "local"})
+            queue.add("Release documentation checklist",
+                      "Check the upgrade and rollback instructions before creating a release package.",
+                      {"kind": "local"})
+            IntegrationWindow(root, desktop)
             root.deiconify()
             root.mainloop()
     else:

@@ -10,6 +10,8 @@
 | Optional scheduler | Hermes CLI and local scheduler | Hermes CLI and local scheduler | Hermes CLI and local scheduler |
 | Optional Drive backup | Locked `drive` extra | Locked `drive` extra | Locked `drive` extra |
 
+The [desktop and terminal guide](pending-notes.md) lists how to resize, minimize, maximize, and use full screen on each desktop. A graphical session and Tk are required for the desktop app. The terminal review menu uses the same vault-scoped backend.
+
 The project uses native `pathlib` paths for local filesystem and process calls. MCP note paths and ZIP entries use forward slashes. The installer writes an executable and argument array for MCP stdio. Keep the interpreter and scripts reachable from the client host. When using WSL, run Python and the MCP client in the same OS environment or configure an explicit bridge.
 
 ## Intel macOS source installation

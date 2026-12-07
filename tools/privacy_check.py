@@ -47,6 +47,11 @@ FIXTURE_DIGESTS = {
     "windows_absolute_path": "dd83f4938ee894bd8e7ec6d44a1b96357d6b3fa2e96a3eb91e93b305dff1b5fc",
     "machine_name": "7afc0fae1ba6e4f412891052bddfbdaf86dc9eaf4966c8bf8e5abdcc7e105d02",
 }
+# The complete upstream notices are pinned so arbitrary text from these paths still gets scanned.
+PUBLIC_NOTICE_DIGESTS = {
+    "licenses/windows/bzip2.txt": "1f38bbc7caacafd65169276d759c0d88c991b753b643ce35d0e45ea1971dd441",
+    "licenses/windows/zlib.txt": "818922b2620f12801a12bf78e399644a30990e66824abd8ca8ec24d451d6f92c",
+}
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_FORMATS = {0: (1, {1, 2, 4, 8, 16}), 2: (3, {8, 16}), 3: (1, {1, 2, 4, 8}),
                4: (2, {8, 16}), 6: (4, {8, 16})}
@@ -150,6 +155,7 @@ def scan(root: Path, terms: dict[str, list[str]]) -> dict:
     patterns = {name: re.compile(value) for name, value in {**RULES, **term_patterns(terms)}.items()}
     found = []
     synthetic = []
+    public = []
     forbidden = Counter()
     actual = set()
     size = 0
@@ -189,15 +195,22 @@ def scan(root: Path, terms: dict[str, list[str]]) -> dict:
             if "\0" in content or raw.startswith(b"SQLite format 3"):
                 forbidden["binary_or_database"] += 1
                 continue
+            notice = PUBLIC_NOTICE_DIGESTS.get(rel)
+            public_notice = notice is not None and hashlib.sha256(raw).hexdigest() == notice
             for index, line in enumerate([rel, *content.splitlines()]):
                 for rule, pattern in patterns.items():
                     if pattern.search(line):
+                        finding = {"rule": rule, "file": rel if index else "<path redacted>", "line": index}
+                        if rule == "email" and public_notice:
+                            public.append(finding)
+                            continue
                         fingerprint = FIXTURE_DIGESTS.get(rule) if rel in FIXTURE_PATHS else None
                         target = (synthetic if fingerprint == hashlib.sha256(line.strip().encode()).hexdigest()
                                   else found)
-                        target.append({"rule": rule, "file": rel if index else "<path redacted>", "line": index})
+                        target.append(finding)
     return {"files": len(actual), "bytes": size, "rules": sorted(patterns), "missing": len(expected - actual),
-            "forbidden": dict(forbidden), "findings": found, "reviewed_fixture": synthetic}
+            "forbidden": dict(forbidden), "findings": found, "reviewed_fixture": synthetic,
+            "reviewed_public_notice": public}
 
 
 def main() -> int:

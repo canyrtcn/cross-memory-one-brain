@@ -72,6 +72,51 @@ class VaultP1(unittest.TestCase):
         self.assertFalse(V.search("EX-71", semantic=False))
         self.assertEqual(V.search("EX-72", semantic=False)[0]["path"], "wiki/Relay.md")
 
+    def test_lexical_passages_refresh_and_respect_the_scanned_scope(self):
+        with sqlite3.connect(":memory:") as db:
+            try:
+                db.execute("CREATE VIRTUAL TABLE fixture USING fts5(text)")
+            except sqlite3.OperationalError:
+                self.skipTest("SQLite FTS5 is unavailable")
+        alpha = self.put("wiki/alpha/Watch.md", "The network relay sends an alert.")
+        self.put("wiki/beta/Watch.md", "The network relay has a separate runbook.")
+        scope = alpha.parent
+
+        def matches(words, folder=scope):
+            notes = {note.relative: V._scan_entry(note, self.root) for note in V._scan_notes(self.root, folder=folder)}
+            return V._lexical_passages(self.root, folder, notes, words, 10)
+
+        self.assertEqual(matches(("network",)), ["wiki/alpha/Watch.md"])
+        connection = V._section_indexes[self.root, scope].db
+        self.assertEqual(matches(("network",), self.root / "wiki/beta"), ["wiki/beta/Watch.md"])
+        info = alpha.stat()
+        replacement = self.put("replacement.tmp", "The gateway relay sends an alert.")
+        os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+        os.replace(replacement, alpha)
+        self.assertEqual(matches(("network",)), [])
+        self.assertEqual(matches(("gateway",)), ["wiki/alpha/Watch.md"])
+        self.assertIs(V._section_indexes[self.root, scope].db, connection)
+        alpha.unlink()
+        self.assertEqual(matches(("gateway",)), [])
+
+    def test_lexical_tail_preserves_prefix_and_requires_a_live_query_anchor(self):
+        for i in range(11):
+            self.put(f"wiki/Sensor oxide procedure {i}.md", "A sensor oxide maintenance guide.")
+        extra = "wiki/Archive.md"
+        self.put(extra, "Oxidation is documented in an old lab report.")
+        with mock.patch.object(V, "_lexical_passages", return_value=[]):
+            original = V.search("sensor oxide", semantic=False)
+        self.assertEqual(len(original), 10)
+        with mock.patch.object(V, "_lexical_passages", return_value=[extra]):
+            self.assertEqual(V.search("sensor oxide", semantic=False), original)
+            self.put(extra, "The sensor failed during an early field trial.")
+            ranked = V.search("sensor oxide", semantic=False)
+            self.assertEqual(ranked[:5], original[:5])
+            self.assertEqual(len(ranked), 10)
+            self.assertIn(extra, [row["path"] for row in ranked])
+            self.put(extra, "---\nstatus: superseded\n---\nThe sensor failed during an early field trial.")
+            self.assertEqual(V.search("sensor oxide", semantic=False), original)
+
     def test_search_scans_the_newest_eligible_note_after_external_changes(self):
         def put(rel, day):
             note = self.put(rel, "An identical routing checklist.")

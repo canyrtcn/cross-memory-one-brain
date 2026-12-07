@@ -36,3 +36,6 @@ Codex, Claude Code and Antigravity can use the local daily backup schedule and o
 ## Vault access
 
 Set `OBSIDIAN_READ_ONLY=1` in a server connection's environment to expose only the seven read-only MCP tools. Remove the flag and reload the connection to restore ordinary capabilities. Keep personal vaults and team vaults on separate connections when they need different access. The [project folder search filter](project-memory.md) narrows retrieval results within a connection.
+
+
+Review deferred drafts and verify their local backup from [Pending Notes](pending-notes.md). The daily local backup receipt records draft snapshot errors separately from the vault archive.

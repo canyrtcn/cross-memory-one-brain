@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+from sqlite3 import Error as SQLiteError
 import subprocess
 import sys
 from uuid import uuid4
@@ -20,7 +21,9 @@ if __package__ in (None, ""):
 
 from cm1b_install.maintenance_scheduler import owned_bytes, scheduler, write_bytes
 from payload.scripts import vault_backup
-from payload.scripts.osb_platform import file_lock
+from payload.scripts.osb_platform import file_lock, hermes_home
+from payload.scripts.review_queue import Queue
+from cm1b_install.guarded_review import GuardedReview
 
 
 def _state_root() -> Path:
@@ -191,6 +194,15 @@ def execute(config: Path, owner: str) -> int:
         except (OSError, RuntimeError, ValueError, BadZipFile) as error:
             code = 1
             receipt.update(status="failed", error=type(error).__name__, exit_code=code)
+        try:
+            review = Queue(vault)
+            provider = GuardedReview(review, hermes_home())
+            result = review.snapshot() if review.path.is_file() else None
+            guarded = provider.backup()
+            if result or guarded:
+                receipt["review"] = {"status": "verified", "portable": result, "guarded": guarded}
+        except (OSError, RuntimeError, ValueError, BadZipFile, SQLiteError, subprocess.SubprocessError) as error:
+            receipt["review"] = {"status": "failed", "error": type(error).__name__}
         receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
         write_bytes(root / "last-run.json", _json(receipt))
         return code

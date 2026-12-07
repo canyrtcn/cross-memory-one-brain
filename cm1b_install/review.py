@@ -1,0 +1,360 @@
+"""Review an archived draft through the ordinary CM1B vault writer."""
+from __future__ import annotations
+
+import argparse
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import unicodedata
+import sys
+
+import anyio
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from payload.scripts.review_queue import (HEX, Queue, ReviewError, clean_content, digest, notify_desktop,
+                                          target_path, timestamp)
+from . import setup_cli as setup
+from .guarded_review import GuardedReview
+from .verify_installation import call_tool
+
+
+@dataclass(frozen=True)
+class Draft:
+    id: str
+    title: str
+    status: str
+    origin: str
+    path: str
+    body: str = field(default="", repr=False)
+    suggestions: tuple[str, ...] = ()
+    approved_kind: str = ""
+
+
+@dataclass(frozen=True)
+class Preview:
+    id: str
+    title: str
+    body: str = field(repr=False)
+    kind: str
+    path: str
+    rev: str | None
+    confirmation: str = field(repr=False)
+    current: str = field(default="", repr=False)
+
+
+class Review:
+    def __init__(self, vault: Path, *, root: Path | None = None, profile: Path | None = None):
+        self.queue = Queue(vault, root)
+        self.guarded = GuardedReview(self.queue, profile) if profile is not None else None
+
+    def list(self) -> tuple[list[Draft], str]:
+        data = self.queue.read()
+        rows = [self._draft(key, value) for key, value in data["drafts"].items()]
+        warning = ""
+        if self.guarded:
+            guarded, warning = self.guarded.list()
+            for key, value in guarded.items():
+                rows.append(Draft("guarded:" + key, "Archive draft " + key[:8], value["status"], "Guarded archive",
+                                  value.get("path", ""), suggestions=tuple(value.get("suggestions", ()))))
+        rows.sort(key=lambda row: ({"pending": 0, "approved": 1, "saved": 2}[row.status],
+                                   row.title.casefold(), row.id))
+        return rows, warning
+
+    @staticmethod
+    def _draft(key, item) -> Draft:
+        name = re.sub(r"[^\w .-]", "-", item["title"]).strip(" .-")[:96] or "Capture"
+        default = f"Inbox/review/{key[:8]} - {name}.md"
+        plan = item.get("approval") or {}
+        origin = "Hermes maintenance" if item["source"].get("kind") == "hermes" else "Local draft"
+        return Draft(key, item["title"], item["status"], origin, plan.get("path", default), item["body"],
+                     approved_kind=plan.get("kind", ""))
+
+    def _get(self, key: str, data=None) -> dict:
+        data = self.queue.read() if data is None else data
+        if not HEX.fullmatch(key) or key not in data["drafts"]:
+            raise ReviewError("This draft is no longer available. Refresh the list.")
+        return data["drafts"][key]
+
+    def _verify_source(self, source: dict) -> None:
+        if source == {"kind": "local"}:
+            return
+        if source.get("kind") != "hermes":
+            raise ReviewError("This draft has no recognized source.")
+        try:
+            command = [sys.executable, "-EB", "-Xutf8", str(setup.PAYLOAD / "scripts/session_dedupe.py"),
+                       "--hermes-home", source["profile"], "review-source",
+                       "--operation-id", source["operation"], "--vault-key", self.queue.key]
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, encoding="utf-8", timeout=15, check=True,
+                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            if source["sha256"] == json.loads(result.stdout)["sha256"]:
+                return
+        except (OSError, UnicodeError, ValueError, KeyError, subprocess.SubprocessError):
+            pass
+        raise ReviewError("The source changed or is unavailable. Leave this draft pending for review.")
+
+    @asynccontextmanager
+    async def _writer(self):
+        # Run the packaged writer using a vault argument and only the relevant environment.
+        keep = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "HOME", "USERPROFILE",
+                "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL", "XDG_STATE_HOME", "TMP", "TEMP", "TMPDIR"}
+        env = {key: val for key, val in os.environ.items() if key.upper() in keep}
+        env.update(OBSIDIAN_SEARCH_SEMANTIC="0", OBSIDIAN_POST_WRITE_CMD="", OBSIDIAN_POST_WRITE_ARGV="",
+                   OBSIDIAN_ENV_FILE=str(self.queue.root / ".unused.env"), OBSIDIAN_READ_ONLY="0",
+                   OBSIDIAN_STRICT_DUPLICATE_GUARD="1", PYTHONIOENCODING="utf-8")
+        params = StdioServerParameters(command=sys.executable, args=[
+            "-B", "-Xutf8", str(setup.PAYLOAD / "mcp/server.py"), "--vault", str(self.queue.vault)], env=env)
+        with anyio.fail_after(45):
+            # The server's diagnostics can contain a private path. Surface bounded UI errors below.
+            with open(os.devnull, "w", encoding="utf-8") as errors:
+                async with stdio_client(params, errlog=errors) as (reader, writer):
+                    async with ClientSession(reader, writer) as client:
+                        await client.initialize()
+                        yield client
+
+    @staticmethod
+    async def _read(client, path: str) -> tuple[str | None, str]:
+        rev, expected, offset, chunks = None, None, 0, []
+        while True:
+            result = await call_tool(client, "obsidian_read_note", {"path": path, "offset": offset})
+            if offset == 0 and result.get("error_code") == "note_not_found":
+                return None, ""
+            found = result.get("rev")
+            content = result.get("content")
+            total = result.get("total_chars")
+            if (result.get("error") or not isinstance(found, str) or not found
+                    or not isinstance(content, str) or type(total) is not int or total > 1_000_000
+                    or result.get("offset") != offset or (offset and (found != rev or expected != total))):
+                raise ReviewError("The target could not be read completely. No write was approved.")
+            rev, expected = found, total
+            chunks.append(content)
+            end = offset + len(content)
+            if end == total and not result.get("truncated"):
+                return rev, "".join(chunks)
+            if result.get("next_offset") != end or not offset < end < total:
+                raise ReviewError("The target could not be read completely. No write was approved.")
+            offset = end
+
+    def preview(self, key: str, kind: str, path: str) -> Preview:
+        if key.startswith("guarded:") and self.guarded:
+            result = self.guarded.preview(key.removeprefix("guarded:"), kind, path)
+            return Preview(key, "Archive draft", result["draft"], kind, result["path"],
+                           result.get("expected_rev"), result["confirm"])
+        item = self._get(key)
+        if item["status"] == "saved":
+            raise ReviewError("This draft was already saved.")
+        if kind not in ("new", "existing"):
+            raise ReviewError("Select a new note or an existing note.")
+        path = target_path(path)
+        title, body = clean_content(item["title"], item["body"])
+        self._verify_source(item["source"])
+
+        async def inspect():
+            async with self._writer() as client:
+                return await self._read(client, path)
+
+        rev, current = run_writer(inspect)
+        if (rev is None) != (kind == "new"):
+            raise ReviewError("This note already exists. Choose Append to note." if rev else
+                              "This note does not exist. Choose Create note or select an existing note.")
+        token = digest([self.queue.key, key, kind, path, rev])
+        return Preview(key, title, body, kind, path, rev, token, current)
+
+    def approve(self, preview: Preview) -> None:
+        if preview.id.startswith("guarded:") and self.guarded:
+            self.guarded.approve(preview.id.removeprefix("guarded:"), preview.kind, preview.path,
+                                 preview.confirmation)
+            return
+        # Recheck source, destination and revision before persisting the approval.
+        fresh = self.preview(preview.id, preview.kind, preview.path)
+        if fresh.confirmation != preview.confirmation or fresh.body != preview.body:
+            raise ReviewError("The draft or target changed. Open a fresh preview before approving.")
+        with self.queue.edit() as data:
+            item = self._get(preview.id, data)
+            if item["status"] == "saved":
+                raise ReviewError("This draft was already saved.")
+            item.update(status="approved", approval={"kind": fresh.kind, "path": fresh.path,
+                        "rev": fresh.rev, "confirmation": fresh.confirmation, "at": timestamp()})
+
+    def save(self, key: str) -> bool:
+        with self.queue.edit() as data:
+            item = self._get(key, data)
+            if item["status"] == "saved":
+                return bool(item.get("bookkeeping_warning"))
+            plan = item.get("approval")
+            if item["status"] != "approved" or not isinstance(plan, dict):
+                raise ReviewError("Inspect and approve this draft before saving.")
+            kind, path, rev = plan["kind"], target_path(plan["path"]), plan["rev"]
+            if (kind not in ("new", "existing")
+                    or plan["confirmation"] != digest([self.queue.key, key, kind, path, rev])):
+                raise ReviewError("Open a new preview and approve this draft again.")
+            title, body = clean_content(item["title"], item["body"])
+            marker = f"<!-- cm1b-review:{digest([self.queue.key, key, path])} -->"
+            section = f"{body}\n\n{marker}"
+            write = {"path": path, "append": section, "expected_rev": rev} if kind == "existing" else {
+                "path": path, "title": title, "content": section, "summary": title,
+            }
+
+            async def write_and_verify():
+                async with self._writer() as client:
+                    before, current = await self._read(client, path)
+                    if before and ("\n" + section + "\n") in ("\n" + current + "\n"):
+                        # A previous write committed before its queue receipt reached disk.
+                        return before, False
+                    if before != rev:
+                        raise ReviewError("The target changed after approval. Review it again before saving.")
+                    self._verify_source(item["source"])
+                    tool = "obsidian_update_note" if kind == "existing" else "obsidian_save_note"
+                    outcome = await call_tool(client, tool, write)
+                    if outcome.get("blocked"):
+                        raise ReviewError("A similar note already exists. Preview an existing target before saving.")
+                    after, readback = await self._read(client, path)
+                    if not after or ("\n" + section + "\n") not in ("\n" + readback + "\n"):
+                        raise ReviewError("CM1B could not verify the saved note. Refresh before trying again.")
+                    warning = bool(outcome.get("bookkeeping_error") or outcome.get("write_warning")
+                                   or outcome.get("error"))
+                    return after, warning
+
+            verified, warning = run_writer(write_and_verify)
+            item.update(status="saved", saved_at=timestamp(), saved_rev=verified, bookkeeping_warning=warning)
+        return warning
+
+    def notify(self, rows: list[Draft], sender=notify_desktop) -> dict:
+        ids = ["draft:" + row.id if not row.id.startswith("guarded:") else row.id
+               for row in rows if row.status == "pending"]
+        count, sent = self.queue.notification(ids, sender)
+        return {"pending": len(ids), "attempted": bool(count), "sent": sent}
+
+    def backup(self) -> dict:
+        result = self.queue.snapshot()
+        if self.guarded:
+            result["guarded_snapshot"] = self.guarded.backup()
+        return result
+
+
+def run_writer(operation):
+    try:
+        return anyio.run(operation)
+    except ReviewError:
+        raise
+    except Exception as error:
+        pending = [error]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, ReviewError):
+                raise item from None
+            pending.extend(getattr(item, "exceptions", ()))
+        raise ReviewError("CM1B could not complete the local vault operation. Refresh before retrying.") from None
+
+
+def terminal_text(text: str) -> str:
+    return "".join(char for char in text if char in "\n\t"
+                   or unicodedata.category(char) not in ("Cc", "Cf"))
+
+
+def terminal(review: Review) -> int:
+    """An interactive menu that works with a terminal or screen reader."""
+    while True:
+        rows, warning = review.list()
+        print("\nCM1B Pending Notes")
+        if warning:
+            print(warning)
+        if not rows:
+            print("No drafts for this vault.")
+        for index, row in enumerate(rows, 1):
+            print(f"{index:>3}  {row.status.title():<8} {terminal_text(row.title)} [{row.origin}]")
+        action = input("Open a draft by number, [b]ackup, [r]efresh, or [q]uit: ").strip().lower()
+        if action in ("", "q"):
+            return 0
+        if action == "r":
+            continue
+        if action == "b":
+            print(json.dumps(review.backup(), ensure_ascii=False))
+            continue
+        if not action.isdecimal() or not 1 <= int(action) <= len(rows):
+            print("Choose a displayed number.")
+            continue
+        row = rows[int(action) - 1]
+        try:
+            if row.status == "saved":
+                print(f"Saved to {row.path}")
+                continue
+            if row.status == "approved" and input("Already approved. [p]review again or [s]ave? ") == "s":
+                if row.id.startswith("guarded:"):
+                    print("Approved. The guarded archive saves this draft on its next run.")
+                else:
+                    warning = review.save(row.id)
+                    print(f"Saved to {row.path}")
+                    if warning:
+                        print("The note was verified. Review the separate bookkeeping warning.")
+                continue
+            print("Suggested target:", row.path)
+            for suggestion in row.suggestions:
+                print("Existing note:", suggestion)
+            path = input("Vault-relative Markdown path (Enter for suggestion): ").strip() or row.path
+            kind = input("[n]ew note or append to [e]xisting note (Enter cancels): ").strip().lower()
+            if kind not in ("n", "e"):
+                continue
+            plan = review.preview(row.id, "new" if kind == "n" else "existing", path)
+            print(f"\n{terminal_text(plan.path)}\n\n{terminal_text(plan.body)}")
+            if plan.current and input("Show the current note? [y/N] ").strip().lower() == "y":
+                print(terminal_text(plan.current))
+            if input("Approve this exact draft and target? Type approve: ").strip() == "approve":
+                review.approve(plan)
+                print("Approved. Guarded maintenance will save it on a subsequent run." if row.id.startswith("guarded:")
+                      else "Approved. Open this draft again to save it.")
+        except ReviewError as error:
+            print(error)
+
+
+def cli(argv=None) -> int:
+    from payload.scripts.osb_platform import hermes_home
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vault", type=Path, required=True)
+    parser.add_argument("--hermes-home", type=Path, help="Guarded archive profile, if installed")
+    sub = parser.add_subparsers(dest="action")
+    sub.add_parser("list", help="List review status as JSON, without note bodies")
+    sub.add_parser("tui", help="Review and approve drafts in an interactive menu")
+    sub.add_parser("notify", help="Send a count-only desktop notification")
+    sub.add_parser("backup", help="Create and verify a local review snapshot")
+    sub.add_parser("restore", help="Restore a missing portable queue; re-approval is required")
+    stage = sub.add_parser("add", help="Stage a local, user-supplied Markdown draft from standard input")
+    stage.add_argument("--title", required=True)
+    args = parser.parse_args(argv)
+    try:
+        review = Review(args.vault, profile=args.hermes_home or hermes_home())
+        action = args.action or "tui"
+        if action == "tui":
+            return terminal(review)
+        if action == "backup":
+            result = review.backup()
+        elif action == "restore":
+            result = {"restored": review.queue.restore()}
+        elif action == "add":
+            result = {"id": review.queue.add(args.title, sys.stdin.read(32_001), {"kind": "local"})}
+        else:
+            rows, warning = review.list()
+            if action == "notify":
+                result = review.notify(rows)
+            else:
+                result = {"drafts": [{key: value for key, value in vars(row).items() if key != "body"}
+                                     for row in rows], "warning": warning}
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except (EOFError, KeyboardInterrupt):
+        return 0
+    except ReviewError as error:
+        print(error, file=sys.stderr)
+    except (OSError, ValueError, TimeoutError):
+        print("CM1B could not access the local review state. Check the selected vault and try again.", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli())
