@@ -258,9 +258,9 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 ## Benchmark snapshot
 
-The LoCoMo comparison measures evidence retrieval on 1,533 questions across 272 session notes. It shows the CM1B v1.6.0 default and evidence modes, the v1.5.0 reference, and six other systems. Answer quality was unmeasured. [LoCoMo dataset](https://github.com/snap-research/locomo)
+The paired v1.7.0 comparison tracks evidence retrieval on LoCoMo and current-source recall on Memora. It compares both CM1B search modes with v1.6.0. The full benchmark page also has the earlier comparison with six other systems.
 
-[![LoCoMo scorecard showing Hit@1, All@5, All@10, multi-source All@5, and p50 and p95 query latency for nine search profiles.](docs/assets/benchmarks/v1.6.0/scorecard.png)](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md#metric-scorecard)
+[![CM1B v1.7.0 and v1.6.0 paired LoCoMo and Memora retrieval scorecard.](docs/assets/benchmarks/v1.7.0/scorecard.png)](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md#metric-scorecard)
 
 *Development is ongoing; benchmark results are likely to improve over time.*
 

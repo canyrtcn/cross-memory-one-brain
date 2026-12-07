@@ -81,6 +81,9 @@ def obsidian_search(query: str, limit: int = 10, evidence: bool = False, folder:
     verbatim to obsidian_read_note; never reconstruct a path from a title.
     Select by topic and matched_terms, not rank alone. For summaries, read the
     best relevant match before searching again; repeat only for missing facts.
+    For current facts, check status and superseded_by when present. Verify
+    the active source, use superseded notes as history, and treat a pending-review
+    capture as a suggestion until confirmed. State when current evidence is missing.
     Set evidence=true for questions that need multiple source notes when a local
     semantic index is configured.
     Set folder to a vault-relative directory such as "wiki/projects/example"

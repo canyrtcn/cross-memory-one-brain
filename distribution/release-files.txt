@@ -37,6 +37,7 @@ docs/assets/badges/mcp.svg
 docs/assets/badges/platforms.svg
 docs/assets/badges/python.svg
 docs/assets/benchmarks/v1.6.0/scorecard.png
+docs/assets/benchmarks/v1.7.0/scorecard.png
 docs/assets/cm1b-brand-hero.svg
 docs/assets/cm1b-system-map.svg
 docs/assets/obsidian-graph-example.svg

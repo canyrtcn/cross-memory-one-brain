@@ -10,6 +10,7 @@ with type/date/tags/ai-first, a `## For future agent` preamble, and a
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import math
@@ -22,7 +23,7 @@ import subprocess
 import sys
 import unicodedata
 import urllib.request
-from collections import OrderedDict
+from collections import Counter, OrderedDict, deque
 from functools import lru_cache
 from datetime import datetime
 import difflib
@@ -383,15 +384,24 @@ _STATUS_RE = re.compile(r"(?m)^status:\s*['\"]?([^\s'\"#]+)")
 _SUPERSEDES_RE = re.compile(r"(?m)^supersedes:\s*(.+)$")
 _WIKILINK_TARGET_RE = re.compile(r"\[\[([^\]|#]+)")
 _DATE_RE_FM = re.compile(r"(?m)^(?:updated|date):\s*['\"]?(\d{4})-(\d{2})-(\d{2})")
+_UNCONFIRMED_STATUSES = {"draft", "proposed", "pending-review", "declined", "rejected"}
 _CURRENT_INTENT = {"current", "currently", "now", "today", "still", "latest", "actual",
                    "şimdi", "simdi", "güncel", "guncel", "hâlâ", "halen", "hala",
                    "bugün", "bugun", "artık", "artik"}
 _STATUS_FADE = float(os.environ.get("OBSIDIAN_SEARCH_STATUS_FADE") or "0.6")
 
 
-def _note_age_days(text: str, md: Path) -> float:
+def _search_frontmatter(text: str) -> str:
+    """Read only a delimited frontmatter header, never quoted note content."""
+    if not text.startswith("---\n"):
+        return ""
+    end = re.search(r"(?m)^---[ \t]*(?:\n|$)", text[4:4000])
+    return text[4:4 + end.start()] if end else ""
+
+
+def _note_age_days(frontmatter: str, md: Path) -> float:
     """Days since the note last held true: updated: > date: > file mtime."""
-    dates = _DATE_RE_FM.findall(text[:400])
+    dates = _DATE_RE_FM.findall(frontmatter)
     if dates:
         y, mo, d = max(dates)
         try:
@@ -405,13 +415,10 @@ def _note_age_days(text: str, md: Path) -> float:
         return 0.0
 
 
-def _frontmatter_dates(text: str) -> Dict[str, str]:
+def _frontmatter_dates(frontmatter: str) -> Dict[str, str]:
     """Extract `date` and `updated` scalar values from YAML frontmatter when present."""
-    fm_lines, _, had_fm = _split_frontmatter(text)
-    if not had_fm:
-        return {}
     out: Dict[str, str] = {}
-    for line in fm_lines:
+    for line in frontmatter.splitlines():
         m = re.match(r"^(date|updated):\s*(.+?)\s*$", line, re.I)
         if m:
             key = m.group(1).lower()
@@ -421,50 +428,65 @@ def _frontmatter_dates(text: str) -> Dict[str, str]:
     return out
 
 
-def _freshness_rerank(results, vault: Path, current_intent: bool):
-    """Post-fusion re-rank: the semantic arm knows nothing about time or status,
-    so fusion happily served a superseded note above the one that still holds for
-    a "what is current now" query. Reads only the top results' frontmatter heads
-    (cheap): stale-status notes step back always (their own metadata says they
-    no longer hold); recency reorders only when the query asks about the
-    present. Rank-derived base scores keep this a reorder, never a rewrite."""
-    # Pass 1: read heads once; collect every note some OTHER candidate claims
-    # to supersede (by wikilink target stem, lowercased).
+def _freshness_rerank(results, vault: Path, current_intent: bool, sources):
+    """Rerank live candidates using their own frontmatter and unambiguous links."""
     readable = []
-    superseded_targets: set = set()
+    links = []
     for r in results:
-        path = _resolve_in_vault(vault, r["path"])
-        if path is None:
-            continue
+        path = vault / r["path"]
         try:
-            if not path.is_file():
+            info = path.lstat()
+            if _linked(info) or not stat.S_ISREG(info.st_mode):
                 continue
-            with path.open(encoding="utf-8-sig", errors="ignore") as stream:
-                head = stream.read(4000)
+            entry = _scan_entry(_NoteFile(path, r["path"], info), vault, verify_bytes=True)
         except OSError:
             continue
-        readable.append((r, path, head))
-        for line in _SUPERSEDES_RE.findall(head[:800]):
+        scored_entry = sources[r["path"]]
+        if entry is None or entry.fingerprint != scored_entry.fingerprint:
+            continue
+        if entry.fingerprint is None and entry.text != scored_entry.text:
+            continue
+        readable.append((r, entry))
+        if _fold(entry.status) in _UNCONFIRMED_STATUSES:
+            continue
+        for line in _SUPERSEDES_RE.findall(entry.frontmatter):
             for target in _WIKILINK_TARGET_RE.findall(line):
-                superseded_targets.add(PurePosixPath(target.strip()).stem.lower())
+                links.append((r["path"], target.strip().replace("\\", "/")))
+
+    superseded_by = {}
+    if links:
+        full_paths: Dict[str, List[str]] = {}
+        stems: Dict[str, List[str]] = {}
+        for rel in dict.fromkeys([*sources, *(r["path"] for r, _ in readable)]):
+            full_paths.setdefault(rel.casefold(), []).append(rel)
+            stems.setdefault(PurePosixPath(rel).stem.casefold(), []).append(rel)
+        for successor, target in links:
+            if "/" in target:
+                path_key = target if target.casefold().endswith(".md") else target + ".md"
+                matches = full_paths.get(path_key.casefold(), [])
+            else:
+                stem = target[:-3] if target.casefold().endswith(".md") else target
+                matches = stems.get(stem.casefold(), [])
+            if len(matches) == 1 and matches[0] != successor:
+                superseded_by.setdefault(matches[0], successor)
 
     rescored = []
-    for i, (r, path, head) in enumerate(readable):
-        for k, v in _frontmatter_dates(head).items():
+    for i, (r, entry) in enumerate(readable):
+        for k, v in _frontmatter_dates(entry.frontmatter).items():
             r[k] = v
         weight = 1.0
-        sm = _STATUS_RE.search(head[:800])
-        if sm and _fold(sm.group(1)) in _STALE_STATUSES:
+        successor = superseded_by.get(r["path"])
+        if entry.status:
+            r["status"] = entry.status
+        if successor:
+            r["superseded_by"] = successor
+        if successor or _fold(entry.status) in _STALE_STATUSES:
             weight *= _STATUS_FADE
-        # Reverse edge: a candidate that another candidate supersedes steps
-        # back even when its own status was never updated.
-        if superseded_targets and PurePosixPath(r["path"]).stem.lower() in superseded_targets:
-            weight *= _STATUS_FADE
-        if current_intent and head:
-            weight *= _freshness_weight(_note_age_days(head, path), True)
-        rescored.append((weight / (_RRF_K + i), r))
+        if current_intent:
+            weight *= _freshness_weight(entry.age_days, True)
+        rescored.append((weight / (_RRF_K + i), r, entry))
     rescored.sort(key=lambda t: t[0], reverse=True)
-    return [r for _, r in rescored]
+    return [(r, entry) for _, r, entry in rescored]
 
 
 def _freshness_weight(age_days: float, current_intent: bool) -> float:
@@ -509,6 +531,7 @@ _EMBED_KEY = os.environ.get("OBSIDIAN_EMBED_KEY", "")
 _SEMANTIC_ENABLED = os.environ.get("OBSIDIAN_SEARCH_SEMANTIC", "1") != "0"
 _RRF_K = 60
 _FUSE_DEPTH = 25  # how many from each ranking feed the fusion
+_RELEVANCE_HEAD = 5  # larger result sets leave room for complementary matches
 # Semantic votes count more than lexical ones in the fusion. Measured on the
 # straightened ruler (fix 11/24): flat 1:1 fusion let noisy term-dense log
 # notes demote answers pure semantic had ranked #1 (paraphrase recall@1
@@ -681,17 +704,28 @@ _INDEX_CACHE_LOCK = Lock()
 # replaced note is re-read on the next search.
 # Bounded by total cached characters, evicting oldest-first, so a very large
 # vault degrades to the previous behaviour instead of growing without limit.
-_SCAN_CACHE: "OrderedDict[str, Any]" = OrderedDict()
+class _SearchEntry(NamedTuple):
+    low: str
+    title: str
+    length_norm: float
+    weight: float
+    age_days: float
+    text: str
+    fingerprint: Optional[str]
+    modified_ns: int
+    frontmatter: str
+    status: str
+
+
+_SCAN_CACHE: "OrderedDict[str, tuple]" = OrderedDict()
 _SCAN_CACHE_MAX_CHARS = int(os.environ.get("OBSIDIAN_SCAN_CACHE_CHARS") or "40000000")
 _scan_cache_chars = 0
 
 
-def _scan_entry(note: _NoteFile, vault: Path):
+def _scan_entry(note: _NoteFile, vault: Path, *, verify_bytes: bool = False):
     """Per-note scan inputs, cached until the file changes.
 
-    Returns (lowercased_text, title_low, length_norm, static_weight) or None when
-    the file is unreadable. `static_weight` folds together every query-independent
-    multiplier: de-weight prefix, type weight and stale-status fade.
+    Keep the fingerprint and visible text bound to the same file read.
     """
     global _scan_cache_chars
     key = str(note.path)
@@ -699,7 +733,8 @@ def _scan_entry(note: _NoteFile, vault: Path):
     stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
     hit = _SCAN_CACHE.get(key)
-    if hit is not None and hit[0] == stamp:
+    same_stamp = hit is not None and hit[0] == stamp
+    if same_stamp and not verify_bytes:
         _SCAN_CACHE.move_to_end(key)
         return hit[1]
 
@@ -707,18 +742,42 @@ def _scan_entry(note: _NoteFile, vault: Path):
     md = _resolve_in_vault(vault, note.relative)
     if md is None:
         return None
-    text = _read_safe(md, limit=_MAX_FILE_BYTES)
-    if text is None:
+    # The scan limit is in decoded characters. Four bytes per character plus
+    # a BOM and one lookahead byte bounds even a truncated UTF-8 source.
+    cap = 4 * _MAX_FILE_BYTES + 4
+    try:
+        with md.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (opened.st_dev, opened.st_ino, opened.st_mtime_ns, opened.st_size) != (
+                    st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size):
+                return None
+            raw = stream.read(cap)
+        current = md.lstat()
+        if _linked(current) or stamp != (current.st_dev, current.st_ino, current.st_mtime_ns,
+                                        current.st_ctime_ns, current.st_size):
+            return None
+        full = len(raw) < cap
+        fingerprint = hashlib.sha256(raw).hexdigest() if full else None
+        if same_stamp and fingerprint is not None and fingerprint == hit[1].fingerprint:
+            _SCAN_CACHE.move_to_end(key)
+            return hit[1]
+        decoded = codecs.getincrementaldecoder("utf-8-sig")().decode(raw, final=full)
+        text = _SafeText(decoded.replace("\r\n", "\n").replace("\r", "\n"), _MAX_FILE_BYTES)
+        if not full:
+            text.read_truncated = True
+    except (OSError, UnicodeError):
         return None
     low = _fold(text)
     rel = note.relative
+    frontmatter = _search_frontmatter(text)
     weight = 1.0
     if rel in _SEARCH_DEWEIGHT_FILES or rel.startswith(_SEARCH_DEWEIGHT_PREFIXES):
         weight *= _SEARCH_DEWEIGHT_FACTOR
     else:
-        weight *= _type_weight(rel, text)
-    sm = _STATUS_RE.search(text[:400])
-    if sm and _fold(sm.group(1)) in _STALE_STATUSES:
+        weight *= _type_weight(rel, frontmatter)
+    sm = _STATUS_RE.search(frontmatter)
+    status = sm.group(1) if sm else ""
+    if _fold(status) in _STALE_STATUSES:
         weight *= _STATUS_FADE
     # Include frontmatter aliases and the first heading in the title signal.
     title_parts = [md.stem]
@@ -729,17 +788,18 @@ def _scan_entry(note: _NoteFile, vault: Path):
     _h1 = re.search(r"^#\s+(.+)$", text, re.M)
     if _h1:
         title_parts.append(_h1.group(1).strip())
-    entry = (low, _fold("\n".join(title_parts)), 1.0 + math.log1p(len(low) / 1000.0), weight,
-             _note_age_days(text, md), text)
+    entry = _SearchEntry(low, _fold("\n".join(title_parts)), 1.0 + math.log1p(len(low) / 1000.0), weight,
+                         _note_age_days(frontmatter, md), text, fingerprint,
+                         st.st_mtime_ns, frontmatter, status)
 
     if hit is not None:
-        _scan_cache_chars -= len(hit[1][0])
+        _scan_cache_chars -= len(hit[1].low)
     _SCAN_CACHE[key] = (stamp, entry)
     _SCAN_CACHE.move_to_end(key)
     _scan_cache_chars += len(low)
     while _scan_cache_chars > _SCAN_CACHE_MAX_CHARS and len(_SCAN_CACHE) > 1:
         _, old = _SCAN_CACHE.popitem(last=False)
-        _scan_cache_chars -= len(old[1][0])
+        _scan_cache_chars -= len(old[1].low)
     return entry
 
 
@@ -760,7 +820,9 @@ def _load_index_cached(index_path: Path) -> dict:
         if snapshot.get("loading") != key:
             snapshot = _INDEX_CACHE = {"loading": key}
 
+    modified_ns = index_path.stat().st_mtime_ns
     index = json.loads(index_path.read_text(encoding="utf-8"))
+    index["_mtime_ns"] = modified_ns
     for note in (index.get("notes") or {}).values():
         vectors = note.get("vecs") or ([note["vec"]] if note.get("vec") else [])
         note["_unit"] = [unit for unit in (_unit(vector) for vector in vectors) if unit]
@@ -825,8 +887,8 @@ def _warn_if_index_stale(vault: Path, scanned: List[str], notes: Dict[str, Any])
 
 def _semantic_fuse(
     query: str, lexical: List[Dict[str, Any]], vault: Path, limit: int,
-    enabled: Optional[bool] = None, scanned: Optional[List[str]] = None,
-    folder: Optional[Path] = None,
+    enabled: Optional[bool] = None, sources: Optional[Dict[str, _SearchEntry]] = None,
+    folder: Optional[Path] = None, wide_terms: Optional[List[str]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Fuse lexical results with local semantic ranking via RRF. Returns None (so the
     caller uses pure lexical) whenever semantic is unavailable or anything fails.
@@ -841,8 +903,10 @@ def _semantic_fuse(
         notes = index.get("notes") or {}
         if not notes:
             return None
+        if sources is None:
+            sources = {}
         if folder is None:
-            _warn_if_index_stale(vault, scanned or [], notes)
+            _warn_if_index_stale(vault, list(sources), notes)
         # The query MUST be embedded with the model the index was built with -
         # vectors from different models live in different spaces (fix 16/24).
         qvec = _embed_query(query, model=index.get("model") or _EMBED_MODEL)
@@ -855,7 +919,7 @@ def _semantic_fuse(
             return None
         # Best-chunk scoring (fix 13/24): a note is as relevant as its most
         # relevant section, not the average of everything it contains.
-        def _note_score(rel, n):
+        def _note_score(n):
             """A note is as relevant as its most relevant section. Pure max won
             the measured sweep (vs multiplicative type weights on cosine - which
             deleted log notes outright, recall halved - vs additive nudges, vs a
@@ -864,39 +928,68 @@ def _semantic_fuse(
             units = n.get("_unit") or []
             return max((_dot(qunit, v) for v in units), default=0.0)
 
-        scanned_paths = set(scanned or ())
+        fingerprints = index.get("source_sha256")
         relative_folder = folder.relative_to(vault) if folder is not None else None
 
-        def live_source(rel: str) -> bool:
-            if rel in scanned_paths:
-                return True
-            # An index can outlive files or include files beyond the lexical scan cap.
+        def belongs_to_scope(rel: str) -> bool:
             relative = Path(rel)
-            if _excluded_note(relative) or (relative_folder is not None and
-                                            not relative.is_relative_to(relative_folder)):
-                return False
-            path = _resolve_in_vault(vault, rel)
-            return path is not None and (folder is None or path.is_relative_to(folder)) and path.is_file()
+            return (not relative.anchor and relative.as_posix() == rel and ".." not in relative.parts
+                    and not _excluded_note(relative)
+                    and (relative_folder is None or relative.is_relative_to(relative_folder)))
 
-        sem = sorted(
-            ({"path": rel, "title": n.get("title", rel), "score": _note_score(rel, n)}
-             for rel, n in notes.items() if n.get("_unit") and live_source(rel)),
-            key=lambda r: r["score"], reverse=True,
-        )[:_FUSE_DEPTH]
+        def vector_is_current(rel: str, entry: _SearchEntry) -> bool:
+            if isinstance(fingerprints, dict):
+                recorded = fingerprints.get(rel)
+                return isinstance(recorded, str) and entry.fingerprint == recorded.lower()
+            # Old indexes do not establish byte identity. Refuse embeddings at
+            # least when the source was edited after that index was published.
+            return entry.modified_ns <= index["_mtime_ns"]
+
+        def eligible(rel: str) -> bool:
+            entry = sources.get(rel)
+            return vector_is_current(rel, entry) if entry is not None else belongs_to_scope(rel)
+
+        ranked_semantic = sorted(
+            ((rel, _note_score(n)) for rel, n in notes.items() if n.get("_unit") and eligible(rel)),
+            key=lambda pair: pair[1], reverse=True,
+        )
+        sem = []
+        late_reads = 0
+        for rel, _ in ranked_semantic:
+            if rel not in sources:
+                # Preserve semantic access beyond the lexical scan limit for
+                # candidates that actually compete for a returned slot.
+                if late_reads >= 4 * _FUSE_DEPTH:
+                    continue
+                late_reads += 1
+                path = _resolve_in_vault(vault, rel)
+                if path is None or (folder is not None and not path.is_relative_to(folder)):
+                    continue
+                try:
+                    info = path.lstat()
+                except OSError:
+                    continue
+                if _linked(info) or not stat.S_ISREG(info.st_mode):
+                    continue
+                entry = _scan_entry(_NoteFile(path, rel, info), vault)
+                if entry is None or not vector_is_current(rel, entry):
+                    continue
+                sources[rel] = entry
+            sem.append(rel)
+            if len(sem) == _FUSE_DEPTH:
+                break
         lex_rank = {r["path"]: i for i, r in enumerate(lexical[:min(_FUSE_DEPTH, _FUSE_LEX_DEPTH)])}
-        sem_rank = {r["path"]: i for i, r in enumerate(sem)}
-        snippet = {r["path"]: r.get("snippet", "") for r in lexical}
-        match_kind = {r["path"]: r.get("match", "stem") for r in lexical}
-        title = {r["path"]: r["title"] for r in lexical}
-        for r in sem:
-            title.setdefault(r["path"], r["title"])
+        sem_rank = {rel: i for i, rel in enumerate(sem)}
+        if not sem_rank:
+            return None
         fused = []
         for p in set(lex_rank) | set(sem_rank):
             s = (1.0 / (_RRF_K + lex_rank[p]) if p in lex_rank else 0.0) \
                 + (_RRF_SEMANTIC_WEIGHT / (_RRF_K + sem_rank[p]) if p in sem_rank else 0.0)
-            fused.append({"path": p, "title": title.get(p, p), "snippet": snippet.get(p, ""),
-                      "match": match_kind.get(p, "semantic"), "score": s})
+            fused.append({"path": p, "title": PurePosixPath(p).stem, "score": s})
         fused.sort(key=lambda r: (-r["score"], r["path"]))
+        if wide_terms and lex_rank and limit > _RELEVANCE_HEAD:
+            fused = _passage_tail(fused, lex_rank, sem_rank, sources, wide_terms)
         out = fused[:limit]
         for r in out:
             r.pop("score", None)
@@ -905,11 +998,11 @@ def _semantic_fuse(
         return None  # any failure -> pure lexical, never break search
 
 
-def _evidence_order(lexical, hybrid, limit):
-    """Keep the lexical lead and fill later slots from both ranked lists."""
-    ordered = lexical[:1]
-    seen = {os.path.normcase(os.path.normpath(ordered[0]["path"]))}
-    for pair in zip_longest(hybrid, lexical[1:]):
+def _blend_sources(head, hybrid, lexical, limit):
+    """Fill a ranked prefix with distinct results from both search lanes."""
+    ordered = list(head)
+    seen = {os.path.normcase(os.path.normpath(row["path"])) for row in head}
+    for pair in zip_longest(hybrid, lexical):
         for result in pair:
             if result is None:
                 continue
@@ -923,6 +1016,31 @@ def _evidence_order(lexical, hybrid, limit):
     return ordered
 
 
+def _passage_tail(fused, lexical, semantic, sources, terms):
+    """Supplement the leading matches with passages supported by the query."""
+    head = fused[:_RELEVANCE_HEAD]
+    kept = {row["path"] for row in head}
+    remaining = [row for row in fused if row["path"] not in kept]
+    terms = tuple(terms[:32])
+    pattern = _passage_pattern(terms)
+    matches = {row["path"]: _supported_terms(sources[row["path"]], terms, pattern, 900) for row in fused}
+    frequency = Counter(term for values in matches.values() for term in values)
+    coverage = {path: sum(math.log1p(len(matches) / (frequency[term] + 1)) for term in sorted(values))
+                for path, values in matches.items()}
+    scale = max(coverage.values(), default=0) or 1
+    # This only orders additional sources. The original leading relevance
+    # scores stay in place and both rankings can surface independent evidence.
+    def score(row):
+        path = row["path"]
+        votes = sum(8 / (8 + lane[path]) for lane in (lexical, semantic) if path in lane)
+        return (-(votes + coverage[path] / scale), path)
+
+    # Keep strong original matches in the expanded list while making room for
+    # supporting passages the ordinary relevance order would miss.
+    passage_order = sorted(remaining, key=score)
+    return _blend_sources(head, remaining, passage_order, len(fused))
+
+
 def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
            evidence: bool = False, folder: Optional[str] = None) -> List[Dict[str, Any]]:
     """Bounded keyword search over vault markdown, fused with local semantic search
@@ -934,6 +1052,8 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     silently measured the fused blend under a false label (stress-test fix 10/24).
     Evidence mode gives multiple source notes a chance to appear when both rankings
     are available. A single result uses the ordinary relevance ranking.
+    Longer default hybrid lists supplement the strongest matches with lexical
+    and semantic evidence.
 
     A vault-relative folder confines the lexical scan and semantic candidates."""
     vault = resolve_vault()
@@ -975,9 +1095,7 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
                 exact_tr_terms.append(tt)
     scored: List[Dict[str, Any]] = []
     identifier_priority: Dict[str, int] = {}
-    # Every note the scan reached, scoring or not. The staleness check diffs
-    # this against the index for free rather than walking the vault a second time.
-    seen: List[str] = []
+    sources: Dict[str, _SearchEntry] = {}
     truncated = False
     candidates: List[Any] = []
     for i, note in enumerate(_scan_notes(vault, folder=scope)):
@@ -985,9 +1103,9 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
             truncated = True
             break
         entry = _scan_entry(note, vault)
-        if entry is None or not entry[5]:
+        if entry is None or not entry.text:
             continue
-        seen.append(note.relative)
+        sources[note.relative] = entry
         candidates.append((note, entry))
 
     # Inverse document frequency gives rare terms more weight in large vaults.
@@ -1030,7 +1148,7 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
 
     for note, entry in candidates:
         md = note.path
-        low, title_low, length_norm, static_weight, age_days, text = entry
+        low, title_low, length_norm, static_weight, age_days, text = entry[:6]
         matched_identifiers = []
         if identifiers and any(term in low or term in title_low for term in identifiers):
             note_identifiers = set(_IDENTIFIER_RE.findall(title_low + "\n" + low))
@@ -1042,12 +1160,17 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
         # Title matches stay a strong, length-independent signal.
         title_score = 0.0
         body_score = 0.0
+        matches = []
+        body_matches = []
         for t in score_terms:
             tc = count_term(title_low, t)
             if tc:
                 title_score += 5.0 * idf[t] * (1.0 + math.log1p(tc))
             bc = count_term(low, t)
+            if tc or bc:
+                matches.append(t)
             if bc:
+                body_matches.append(t)
                 body_score += idf[t] * (1.0 + math.log1p(bc))
         score = title_score + (body_score / length_norm) if _SEARCH_LENGTH_NORM else float(
             sum(count_term(low, t) + 5 * count_term(title_low, t) for t in terms)
@@ -1096,22 +1219,14 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
             # status; all three are query-independent and cached with the note.
             score *= static_weight
             score *= _freshness_weight(age_days, current_intent)
-            combined = title_low + "\n" + low
             scored.append(
                 {
                     "path": rel,
                     "title": md.stem,
                     "score": score,
-                    "snippet": _snippet(text, matched_identifiers
-                                        or [t for t in score_terms if count_term(low, t)] or terms),
-                    "matched_terms": matched_identifiers + [t for t in score_terms if count_term(combined, t)],
+                    "_snippet_terms": matched_identifiers or body_matches or terms,
+                    "matched_terms": matched_identifiers + matches,
                     "match_source": "title" if exact_title_match else "title_alias_or_body",
-                    # A stem match is a retrieval clue. Confirm the target before editing.
-                    "match": ("exact" if exact_title_match or matched_identifiers else min(
-                        ("keyword" if (k := _match_kind(combined, t)) == "exact" else k
-                         for t in score_terms),
-                        key=lambda k: {"keyword": 0, "prefix": 1, "semantic": 1, "stem": 2, "none": 3}[k],
-                        default="none")),
                 }
             )
     if truncated:
@@ -1121,22 +1236,34 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
             file=sys.stderr,
         )
     scored.sort(key=lambda r: (identifier_priority.get(r["path"], 0), r["score"]), reverse=True)
+    lexical_details = {r["path"]: r for r in scored}
     # An explicit identifier match stays ahead of fuzzy candidates.
+    fused = None
     if not identifier_priority:
-        fused = _semantic_fuse(query, scored, vault, limit, enabled=semantic, scanned=seen, folder=scope)
-        if fused is not None:
-            if evidence and limit > 1 and scored:
-                fused = _evidence_order(scored[:limit], fused, limit)
-                for result in fused:
-                    result.pop("score", None)
-            return _freshness_rerank(fused, vault, current_intent)
-    top = scored[:limit]
-    for r in top:
-        r.pop("score", None)
-    # The pure-lexical fallback gets the same freshness/supersession rerank -
-    # it used to skip it entirely, so keyless installs never got the status
-    # fade the comment above promises for the lexical arm.
-    ranked = _freshness_rerank(top, vault, current_intent)
+        wide_terms = terms if not evidence and limit > _RELEVANCE_HEAD else None
+        fused = _semantic_fuse(query, scored, vault, limit, enabled=semantic, sources=sources, folder=scope,
+                               wide_terms=wide_terms)
+        if fused is not None and scored and limit > 1:
+            if evidence:
+                fused = _blend_sources(scored[:1], fused, scored[1:limit], limit)
+    ranked = []
+    for result, entry in _freshness_rerank(fused if fused is not None else scored[:limit],
+                                          vault, current_intent, sources):
+        rel = result["path"]
+        item = {key: value for key, value in result.items() if key not in {"score", "_snippet_terms"}}
+        details = lexical_details.get(rel)
+        item["snippet"] = _snippet(entry.text, details["_snippet_terms"] if details else terms)
+        if details:
+            item["matched_terms"] = details["matched_terms"]
+            item["match_source"] = details["match_source"]
+            combined = entry.title + "\n" + entry.low
+            item["match"] = ("exact" if details["match_source"] == "title" or rel in identifier_priority else min(
+                ("keyword" if (k := _match_kind(combined, t)) == "exact" else k for t in score_terms),
+                key=lambda k: {"keyword": 0, "prefix": 1, "semantic": 1, "stem": 2, "none": 3}[k],
+                default="none"))
+        else:
+            item["match"] = "semantic"
+        ranked.append(item)
     if identifier_priority:
         ranked.sort(key=lambda r: identifier_priority.get(r["path"], 0), reverse=True)
     return ranked
@@ -1727,7 +1854,11 @@ def _duplicate_scan(vault: Path, title: str, body: str, *,
         entry = _scan_entry(note, vault)
         if entry is None:
             raise OSError("duplicate scan: unreadable note")
-        text = entry[5]
+        # Search can use a bounded preview. A duplicate check still rejects a
+        # source that cannot be decoded in full, as it did before the read cap.
+        text = entry.text if entry.fingerprint is not None else _read_safe(md, limit=_MAX_FILE_BYTES)
+        if text is None:
+            raise OSError("duplicate scan: unreadable note")
         stem_fold = _fold(md.stem)
         note_aliases = {_fold(a) for a in _frontmatter_aliases(text) if a}
         fields, _, _ = _split_frontmatter(text)
@@ -2728,6 +2859,58 @@ def _parse_command(md: Path):
                     key, _, val = line.partition(":")
                     meta[key.strip()] = val.strip().strip('"').strip("'")
     return meta, body
+
+
+@lru_cache(maxsize=128)
+def _passage_pattern(terms: tuple[str, ...]) -> re.Pattern:
+    alternatives = "|".join(re.escape(term) for term in sorted(terms, key=len, reverse=True))
+    return re.compile(r"(?<!\w)(?:" + alternatives + r")(?!\w)", re.I)
+
+
+def _supported_terms(entry: _SearchEntry, terms: tuple[str, ...],
+                     pattern: re.Pattern, width: int) -> set[str]:
+    """Collect whole terms in the strongest local passage in one scan."""
+    body = _snippet_body_start(entry)
+    low = entry.low[body:] if len(entry.low) == len(entry.text) else _fold(entry.text[body:])
+    if not any(term in low for term in terms):
+        return set()
+    if len(low) <= width:
+        return set(pattern.findall(low))
+    pending = deque()
+    counts: Dict[str, int] = {}
+    letters = 0
+    best = (0, 0, 0)
+    support: set[str] = set()
+    for match in pattern.finditer(low):
+        term = match[0]
+        if match.end() - match.start() > width:
+            continue
+        pending.append((match.start(), term))
+        if term not in counts:
+            letters += len(term)
+        counts[term] = counts.get(term, 0) + 1
+        while match.end() - pending[0][0] > width:
+            _, old = pending.popleft()
+            counts[old] -= 1
+            if counts[old] == 0:
+                del counts[old]
+                letters -= len(old)
+        start = pending[0][0]
+        span = match.end() - start
+        score = (len(counts), letters, -span)
+        if score > best:
+            best = score
+            support = set(counts)
+            if len(support) == len(terms):
+                break
+    return support
+
+
+def _snippet_body_start(entry: _SearchEntry) -> int:
+    if entry.frontmatter:
+        separator = entry.text.find("\n", 4 + len(entry.frontmatter))
+        return len(entry.text) if separator < 0 else separator + 1
+    return 0
 
 
 def _snippet(text: str, terms: List[str]) -> str:

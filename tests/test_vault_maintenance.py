@@ -3,6 +3,7 @@
 Run with the installed MCP Python (mcp<2). No gateway or cron writes.
 """
 import contextlib
+from hashlib import sha256
 import importlib.util
 import io
 import json
@@ -90,7 +91,7 @@ class VaultP1(unittest.TestCase):
             self.assertEqual(V.search("routing", semantic=False)[0]["path"], "wiki/New folder/Later.md")
 
     def test_semantic_index_uses_live_eligible_note_paths(self):
-        self.put("wiki/Present.md", "A walk through the quarry.")
+        present = self.put("wiki/Present.md", "A walk through the quarry.")
         self.put(".obsidian/Settings.md", "Excluded fixture contents.")
         with TemporaryDirectory(prefix="cm1b-search-outside-") as outside:
             external = Path(outside) / "Outside.md"
@@ -99,6 +100,7 @@ class VaultP1(unittest.TestCase):
                 "wiki/Removed.md": {"vec": [1.0, 0.0]},
                 ".obsidian/Settings.md": {"vec": [1.0, 0.0]},
                 str(external): {"vec": [1.0, 0.0]},
+                present.as_posix(): {"vec": [1.0, 0.0]},
                 "wiki/Present.md": {"vec": [0.8, 0.6]},
             }}))
             with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]):
@@ -180,6 +182,112 @@ class VaultP1(unittest.TestCase):
         with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]):
             results = V.search("cobalt relay", limit=2, semantic=True, evidence=True)
         self.assertEqual([row["path"] for row in results], [replacement, old])
+
+    def test_stale_embedding_stays_out_until_the_exact_source_is_restored(self):
+        rel = "wiki/Field Plan.md"
+        old = "Authorize purchase of the cedar switch."
+        new = "Postpone purchase of the cedar switch."
+        note = self.put(rel, "")
+        before = ("\ufeff---\r\nstatus: active\r\n---\r\n\r\n" + old + "\r\n").encode("utf-8")
+        note.write_bytes(before)
+        self.put(V._SEMANTIC_INDEX_FILE, json.dumps({
+            "source_sha256": {rel: sha256(before).hexdigest()},
+            "notes": {rel: {"title": "Cached title", "vec": [1.0, 0.0]}},
+        }))
+        query = "approval for equipment"
+        with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]):
+            first, = V.search(query, semantic=True)
+            self.assertEqual(first["title"], note.stem)
+            result = V.replace_text(rel, old, new, expected_rev=V.read_note(rel)["rev"])
+            self.assertEqual(result.get("updated"), rel)
+            self.assertTrue(result.get("undo_operation"))
+            self.assertEqual(V.search(query, semantic=True), [])
+            updated, = V.search("postpone purchase", semantic=True)
+            self.assertIn(new, updated["snippet"])
+            refusal = V.replace_text(rel, new, old, expected_rev="stale")
+            self.assertIn("stale revision", refusal["error"])
+            with mock.patch.dict(sys.modules, {"vault_ops": V}):
+                restored = V._write_history.rollback(self.root, result["undo_operation"], True)
+            self.assertTrue(restored["applied"])
+            self.assertEqual(note.read_bytes(), before)
+            self.assertEqual(V.search(query, semantic=True), [first])
+
+    def test_search_verifies_same_size_in_place_edits_before_returning_hits(self):
+        rel = "wiki/Field Log.md"
+        note = self.put(rel, "Old route is Norway.")
+        before = note.stat()
+        self.put(V._SEMANTIC_INDEX_FILE, json.dumps({
+            "source_sha256": {rel: sha256(note.read_bytes()).hexdigest()},
+            "notes": {rel: {"vec": [1.0, 0.0]}},
+        }))
+        with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]):
+            self.assertTrue(V.search("travel itinerary", semantic=True))
+            note.write_bytes(b"New route is Turkey.")
+            os.utime(note, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(note.stat().st_size, before.st_size)
+            self.assertEqual(note.stat().st_ino, before.st_ino)
+            self.assertEqual(note.stat().st_mtime_ns, before.st_mtime_ns)
+            self.assertEqual(V.search("travel itinerary", semantic=True), [])
+            self.assertEqual(V.search("Norway", semantic=False), [])
+            self.assertIn("Turkey", V.search("Turkey", semantic=False)[0]["snippet"])
+
+    def test_body_examples_and_ambiguous_links_do_not_supersede_notes(self):
+        first = "wiki/alpha/Plan.md"
+        second = "wiki/beta/Plan.md"
+        replacement = "wiki/Next Plan.md"
+        self.put(first, "Routing change.\n\n```yaml\nstatus: superseded\nsupersedes: '[[Next Plan]]'\n```")
+        self.put(second, "Alternative routing change.")
+        self.put(replacement, "---\nsupersedes: '[[Plan]]'\n---\nA new routing change.")
+        rows = {row["path"]: row for row in V.search("routing change", semantic=False)}
+        self.assertNotIn("status", rows[first])
+        self.assertTrue(all("superseded_by" not in row for row in rows.values()))
+        self.put(replacement, "---\nsupersedes: '[[wiki/alpha/Plan]]'\n---\nA new routing change.")
+        rows = {row["path"]: row for row in V.search("routing change", semantic=False)}
+        self.assertEqual(rows[first]["superseded_by"], replacement)
+        self.assertNotIn("superseded_by", rows[second])
+        self.assertNotIn("superseded_by", rows[replacement])
+        self.put(replacement, "---\nstatus: pending-review\nsupersedes: '[[wiki/alpha/Plan]]'\n---\nA suggested routing change.")
+        rows = {row["path"]: row for row in V.search("routing change", semantic=False)}
+        self.assertNotIn("superseded_by", rows[first])
+        self.assertEqual(rows[replacement]["status"], "pending-review")
+
+    def test_long_search_keeps_the_strongest_matches_and_adds_other_evidence(self):
+        semantic_paths = [f"wiki/Hardware {i}.md" for i in range(10)]
+        lexical_paths = [f"wiki/Cobalt relay {i}.md" for i in range(4)]
+        for path in semantic_paths:
+            self.put(path, "A switch used on a remote circuit.")
+        for path in lexical_paths:
+            self.put(path, "Cobalt relay installed by the workshop.")
+        self.put(V._SEMANTIC_INDEX_FILE, json.dumps({
+            "notes": {path: {"vec": [1.0, i / 10]} for i, path in enumerate(semantic_paths)},
+        }))
+        with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]):
+            for mode in (False, True):
+                with self.subTest(evidence=mode):
+                    short = V.search("cobalt relay", limit=5, semantic=True, evidence=mode)
+                    long = V.search("cobalt relay", limit=10, semantic=True, evidence=mode)
+                    self.assertEqual(long[:5], short)
+                    self.assertEqual(len({row["path"] for row in long}), 10)
+                    self.assertTrue(any(row["path"] in lexical_paths for row in long[5:]))
+                    self.assertTrue(any(row["path"] in semantic_paths for row in long[5:]))
+
+    def test_additional_results_keep_relevance_and_reward_terms_in_the_same_passage(self):
+        head = [f"wiki/Primary {i}.md" for i in range(V._RELEVANCE_HEAD)]
+        spread = "wiki/Scattered topics.md"
+        related = "wiki/Workshop appendix.md"
+        direct = "wiki/Routing decision.md"
+        for path in head:
+            self.put(path, "Primary workshop background.")
+        filler = "General workshop notes. " * 60
+        self.put(spread, "Validator.\n\n" + filler + "Transport.\n\n" + filler + "Certificate.")
+        self.put(related, "Workshop details for the certificate appendix.")
+        self.put(direct, "The validator checks the transport certificate.")
+        entries = {note.relative: V._scan_entry(note, self.root) for note in V._scan_notes(self.root)}
+        paths = [*head, spread, related, direct]
+        rank = {path: i for i, path in enumerate(paths)}
+        ranked = V._passage_tail([{"path": path} for path in paths], rank, rank, entries,
+                                 ["validator", "transport", "certificate"])
+        self.assertEqual([row["path"] for row in ranked], [*head, spread, direct, related])
 
     def test_semantic_index_never_reuses_an_old_snapshot_for_a_broken_refresh(self):
         path = self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {"one.md": {"vec": [1.0, 0.0]}}}))

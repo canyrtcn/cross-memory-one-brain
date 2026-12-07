@@ -1,8 +1,22 @@
 # Retrieval benchmark
 
-The v1.6.0 scorecard compares nine retrieval profiles on 1,533 evidence-labeled questions and 272 session notes from ten LoCoMo conversations. The CM1B v1.6.0 rows use build `129bf79`, with v1.5.0 as the reference. Answer quality was unmeasured. [LoCoMo dataset](https://github.com/snap-research/locomo)
-
 ## Metric scorecard
+
+The v1.7.0 release check compared both CM1B versions on the same LoCoMo panel, using 1,533 evidence-labeled questions, 272 session notes and a shared local BGE index. Queries alternated between the two releases over MCP stdio. The default and evidence modes each returned the same first five sources across versions. Default All@10 rose from 81.93% to 88.13%. Evidence All@10 stayed at 88.13%.
+
+[![CM1B v1.7.0 and v1.6.0 paired LoCoMo retrieval and Memora current-source recall.](assets/benchmarks/v1.7.0/scorecard.png)](assets/benchmarks/v1.7.0/scorecard.png)
+
+*Development is ongoing; benchmark results are likely to improve over time.*
+
+### Method and scope
+
+- **LoCoMo.** Hit@1 checks whether the first result is a labeled source. All@5 and All@10 require every labeled source in the first five or ten results. Multi-source All@5 covers the 331 questions with at least two labeled sources. p50 and p95 summarize the query latency in this paired run, with other workloads active on the host. The median response for default search grew from 8,855 to 10,725 UTF-8 bytes. Answer quality was unmeasured. [LoCoMo](https://github.com/snap-research/locomo)
+- **Memora.** Current-source Recall@10 rose from 43.33% to 48.40% over 112 labeled Weekly questions out of 150. The change was +5.07 percentage points with a 95% persona-block bootstrap interval of +3.21 to +6.94. QMD hybrid scored 53.25% on the same labeled questions. The separate Monthly recheck rose from 18.19% to 21.50% over 32 labeled questions across three personas. In Weekly, the top ten included an older source on 76 of 92 relevant questions, up from 73, while cases with older sources and no current source fell from 39 to 38. All 150 prompts to the fixed answer model were byte-identical. The release check generated zero new answers and did not rerun FAMA. [Memora](https://aclanthology.org/2026.findings-acl.1337/)
+- **LongMemEval-S.** Both modes retained complete evidence in the top ten on 18 of 18 labeled questions in a 24-question recheck and six of six in a separate eight-question recheck. This is a retrieval task on two fixed subsets. [LongMemEval](https://github.com/xiaowu0162/LongMemEval)
+
+## v1.6.0 comparison with other systems
+
+The v1.6.0 scorecard compares nine retrieval profiles on 1,533 evidence-labeled questions and 272 session notes from ten LoCoMo conversations. The CM1B v1.6.0 rows use build `129bf79`, with v1.5.0 as the reference. Answer quality was unmeasured. [LoCoMo dataset](https://github.com/snap-research/locomo)
 
 Hit@1 counts questions with a correct evidence source first. All@5 and All@10 count questions for which the top results include every labeled source. Multi-source All@5 uses the same rule on the 331 questions that require at least two sources.
 

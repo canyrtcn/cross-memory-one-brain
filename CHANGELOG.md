@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.0
+
+- Use complementary passages alongside ranked notes in longer searches. Keep the leading relevance results and add supporting passages to the evidence returned to the client.
+- Validate note and semantic index contents before using their status, freshness, or embeddings. Read current file bytes during duplicate-write checks.
+- Update the retrieval scorecard with paired LoCoMo and Memora results, including the measured trade-offs.
+
 ## 1.6.0
 
 - Schedule a verified local backup from the desktop app or setup. View the daily schedule and the last run independently of the MCP client.
