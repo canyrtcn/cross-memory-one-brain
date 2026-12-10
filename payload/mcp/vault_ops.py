@@ -274,6 +274,9 @@ def _unique_tokens(text: str) -> tuple:
     return tuple(dict.fromkeys(re.findall(r"[^\W_]+", text)))
 
 
+_WORD_REMAINDER = re.compile(r"[^\W_]*")
+
+
 def _count_term(haystack: str, term: str, tokenize=_unique_tokens) -> int:
     """Count a folded term only at word starts (Turkish suffixes still match).
 
@@ -295,7 +298,7 @@ def _count_term(haystack: str, term: str, tokenize=_unique_tokens) -> int:
                 n += 1
             else:
                 end = i + term_length
-                rest = re.match(r"[^\W_]*", haystack[end:]).group(0)
+                rest = _WORD_REMAINDER.match(haystack, end).group(0)
                 # Limit short-term matching to one suffix rule to avoid spurious compounds.
                 if _stems_equal(term, term + rest, depth=1):
                     n += 1
@@ -544,6 +547,7 @@ _SEMANTIC_ENABLED = os.environ.get("OBSIDIAN_SEARCH_SEMANTIC", "1") != "0"
 _RRF_K = 60
 _FUSE_DEPTH = 25  # how many from each ranking feed the fusion
 _RELEVANCE_HEAD = 5  # larger result sets leave room for complementary matches
+_RELEVANCE_POOL = 10  # a five-result search uses the same ranking as a wider search
 # Semantic votes count more than lexical ones in the fusion. Measured on the
 # straightened ruler (fix 11/24): flat 1:1 fusion let noisy term-dense log
 # notes demote answers pure semantic had ranked #1 (paraphrase recall@1
@@ -919,6 +923,7 @@ def _semantic_fuse(
     enabled: Optional[bool] = None, sources: Optional[Dict[str, _SearchEntry]] = None,
     folder: Optional[Path] = None, wide_terms: Optional[List[str]] = None,
     precision_view: Optional[List[Dict[str, Any]]] = None, precision_terms: Optional[List[str]] = None,
+    relevance_ranks: Optional[List[Dict[str, int]]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Fuse lexical results with local semantic ranking via RRF. Returns None (so the
     caller uses pure lexical) whenever semantic is unavailable or anything fails.
@@ -1012,6 +1017,14 @@ def _semantic_fuse(
         sem_rank = {rel: i for i, rel in enumerate(sem)}
         if not sem_rank:
             return None
+        # Agreement on both leading sources is strong enough to keep the
+        # existing context intact. Rerank only when the lanes offer a choice.
+        if (relevance_ranks is not None and lex_rank.keys() & sem_rank.keys()
+                and list(lex_rank)[:2] != sem[:2]):
+            relevance_ranks.extend((
+                {row["path"]: i for i, row in enumerate(lexical[:_FUSE_DEPTH + _RELEVANCE_POOL])},
+                sem_rank,
+            ))
         fused = []
         for p in set(lex_rank) | set(sem_rank):
             s = (1.0 / (_RRF_K + lex_rank[p]) if p in lex_rank else 0.0) \
@@ -1141,24 +1154,63 @@ def _complete_search_list(query, vault, verified, sources, current_intent):
     return verified
 
 
+def _passage_coverage(sources, paths, terms, width):
+    pattern = _passage_pattern(terms)
+    matches = {path: _supported_terms(sources[path], terms, pattern, width) for path in paths}
+    frequency = Counter(term for values in matches.values() for term in values)
+    weights = {term: math.log1p(len(matches) / (count + 1)) for term, count in frequency.items()}
+    return {path: (len(values), sum(weights[term] for term in sorted(values)))
+            for path, values in matches.items()}
+
+
+def _rank_supported_results(verified, ranks, sources, terms):
+    """Rank the verified matches using agreement and localized query coverage."""
+    if len(verified) < 2:
+        return verified
+    lexical, semantic = ranks
+    pool = lexical.keys() | semantic.keys()
+    coverage = _passage_coverage(sources, pool, tuple(terms[:24]), 240)
+    scale = max((weight for _, weight in coverage.values()), default=0) or 1
+
+    def relevance(pair):
+        path = pair[0]["path"]
+        lexical_vote = 1 / (12 + lexical[path]) if path in lexical else 0.0
+        semantic_vote = 2 / (12 + semantic[path]) if path in semantic else 0.0
+        return lexical_vote + semantic_vote + coverage.get(path, (0, 0.0))[1] / (12 * scale)
+
+    ranked = sorted(verified, key=relevance, reverse=True)
+    first_page = {row["path"] for row, _ in verified[:_RELEVANCE_HEAD]}
+    eligible = []
+    for row, entry in ranked:
+        path = row["path"]
+        lexical_rank = lexical.get(path, _RELEVANCE_HEAD)
+        semantic_rank = semantic.get(path, _RELEVANCE_HEAD)
+        nearby_terms, _ = coverage.get(path, (0, 0.0))
+        # A new first-page result needs agreement or direct support from a
+        # passage in a leading lexical or semantic match.
+        if (path in first_page or min(lexical_rank, semantic_rank) < _RELEVANCE_HEAD
+                and (nearby_terms >= 2 or max(lexical_rank, semantic_rank) < _RELEVANCE_HEAD)):
+            eligible.append((row, entry))
+    # Make room for one corroborated result while keeping the four leading
+    # matches available as context. The rest of the shortlist stays intact.
+    ordered = (*eligible[:1], *verified[:_RELEVANCE_HEAD - 1], *eligible[:_RELEVANCE_HEAD], *ranked)
+    return list({pair[0]["path"]: pair for pair in ordered}.values())
+
+
 def _passage_tail(fused, lexical, semantic, sources, terms):
     """Supplement the leading matches with passages supported by the query."""
     head = fused[:_RELEVANCE_HEAD]
     kept = {row["path"] for row in head}
     remaining = [row for row in fused if row["path"] not in kept]
     terms = tuple(terms[:32])
-    pattern = _passage_pattern(terms)
-    matches = {row["path"]: _supported_terms(sources[row["path"]], terms, pattern, 900) for row in fused}
-    frequency = Counter(term for values in matches.values() for term in values)
-    coverage = {path: sum(math.log1p(len(matches) / (frequency[term] + 1)) for term in sorted(values))
-                for path, values in matches.items()}
-    scale = max(coverage.values(), default=0) or 1
+    coverage = _passage_coverage(sources, (row["path"] for row in fused), terms, 900)
+    scale = max((weight for _, weight in coverage.values()), default=0) or 1
     # This only orders additional sources. The original leading relevance
     # scores stay in place and both rankings can surface independent evidence.
     def score(row):
         path = row["path"]
         votes = sum(8 / (8 + lane[path]) for lane in (lexical, semantic) if path in lane)
-        return (-(votes + coverage[path] / scale), path)
+        return (-(votes + coverage[path][1] / scale), path)
 
     # Keep strong original matches in the expanded list while making room for
     # supporting passages the ordinary relevance order would miss.
@@ -1319,6 +1371,7 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     serves) follows OBSIDIAN_SEARCH_SEMANTIC. The eval harness passes False to get
     a genuinely pure lexical ranking - before this switch existed, "--mode lexical"
     silently measured the fused blend under a false label (stress-test fix 10/24).
+    Hybrid ranking considers query terms that appear together in a passage.
     Evidence mode gives multiple source notes a chance to appear when both rankings
     are available. A single result uses the ordinary relevance ranking.
     Longer default hybrid lists supplement the strongest matches with lexical
@@ -1397,7 +1450,7 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     for t in terms:
         dfc = sum(1 for _m, e in candidates if count_term(e[1], t) or count_term(e[0], t))
         idf[t] = _idf_of(dfc)
-    _exact_idf_cache: Dict[str, float] = {}
+    _exact_idf_cache = idf.copy()
 
     def _exact_idf(term: str) -> float:
         key = _fold(term)
@@ -1463,7 +1516,7 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
                             exact_body += _exact_idf(et) * (1.0 + math.log1p(bc))
                 if exact_ascii_terms:
                     asc_title = md.stem.translate(_ASCII_LOWER_MAP)
-                    asc_body = text.translate(_ASCII_LOWER_MAP)
+                    asc_body = low if text.isascii() else text.translate(_ASCII_LOWER_MAP)
                     for et in exact_ascii_terms:
                         tc = count_term(asc_title, et)
                         if tc:
@@ -1512,17 +1565,26 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     # An explicit identifier match stays ahead of fuzzy candidates.
     fused = None
     precision = [] if _answer_paths is not None and evidence else None
+    relevance_ranks = [] if (limit >= _RELEVANCE_HEAD and len(terms) > 1 and not current_intent and scored
+                             and scored[0]["match_source"] != "title") else None
     if not identifier_priority:
-        wide_terms = terms if not evidence and limit > _RELEVANCE_HEAD else None
+        fuse_limit = max(limit, _RELEVANCE_POOL) if relevance_ranks is not None else limit
+        wide_terms = terms if not evidence and fuse_limit > _RELEVANCE_HEAD else None
         common = {"enabled": semantic, "sources": sources, "folder": scope, "wide_terms": wide_terms}
+        if relevance_ranks is not None:
+            common["relevance_ranks"] = relevance_ranks
         if precision is not None:
             common.update(precision_view=precision, precision_terms=terms)
-        fused = _semantic_fuse(query, scored, vault, limit, **common)
+        fused = _semantic_fuse(query, scored, vault, fuse_limit, **common)
         if fused is not None and scored and limit > 1:
             if evidence:
-                fused = _blend_sources(scored[:1], fused, scored[1:limit], limit)
+                fused = _blend_sources(scored[:1], fused, scored[1:fuse_limit], fuse_limit)
+    rerank = bool(fused and relevance_ranks and not any(
+        sources[path].status or _SUPERSEDES_RE.search(sources[path].frontmatter)
+        for path in relevance_ranks[0].keys() | relevance_ranks[1].keys()
+    ))
     original = scored[:limit]
-    selected = fused if fused is not None else original
+    selected = (fused if rerank else fused[:limit]) if fused is not None else original
     if fused is None and not identifier_priority and not current_intent and not evidence:
         selected = _lexical_section_tail(vault, scope, scored, sources, terms, limit)
     verified = _freshness_rerank(selected, vault, current_intent, sources)
@@ -1533,20 +1595,25 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     if _answer_paths is not None:
         # Plan the answer from the primary views. An optional tail match is
         # still returned in the normal results for further evidence gathering.
-        paths = _reader_paths(verified, current_intent)
+        paths = _reader_paths(verified[:limit], current_intent)
         if precision:
-            precise = _reader_paths(_freshness_rerank(precision, vault, current_intent, sources), current_intent)
+            precise = _reader_paths(_freshness_rerank(precision[:limit], vault, current_intent, sources), current_intent)
             _answer_paths.extend(_answer_source_paths(precise, paths, min(5, limit)))
         else:
             _answer_paths.extend(paths[:5])
-    if fused is not None and len(verified) == limit:
+    if rerank:
+        # Keep the final slot in the primary pool available to the optional model.
+        width = _RELEVANCE_POOL - 1
+        prefix = _rank_supported_results(verified[:width], relevance_ranks, sources, terms)
+        verified = prefix + verified[width:]
+    if fused is not None and limit >= _SUPPLEMENTAL_MIN_RESULTS and len(verified) == limit:
         verified = _complete_search_list(query, vault, verified, sources, current_intent)
     ranked = []
-    for index, (result, entry) in enumerate(verified):
+    for index, (result, entry) in enumerate(verified[:limit]):
         rel = result["path"]
         item = {key: value for key, value in result.items() if key not in {"score", "_snippet_terms"}}
         details = lexical_details.get(rel)
-        item["snippet"] = _snippet(entry.text, details["_snippet_terms"] if details else terms)
+        item["snippet"] = _snippet(entry.text, details["_snippet_terms"] if details else terms, folded=entry.low)
         if (focus is not None and index < 5 and entry.fingerprint is not None
                 and not entry.text.read_truncated and _fold(entry.status) not in _UNCONFIRMED_STATUSES
                 and not (current_intent and (item.get("superseded_by") or _fold(entry.status) in _STALE_STATUSES))):
@@ -3264,8 +3331,8 @@ def _select_passage(body: str, terms: tuple[str, ...], focus: tuple[re.Pattern, 
     return best_span
 
 
-def _snippet(text: str, terms: List[str]) -> str:
-    low = _fold(text)
+def _snippet(text: str, terms: List[str], *, folded: Optional[str] = None) -> str:
+    low = _fold(text) if folded is None else folded
     pos = min((low.find(t) for t in terms if low.find(t) >= 0), default=-1)
     if pos < 0:
         # Match inflected words when selecting a snippet so it shows the relevant line.

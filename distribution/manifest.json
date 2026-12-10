@@ -1,6 +1,6 @@
 {
   "name": "cross-memory-one-brain",
-  "version": "1.20.0",
+  "version": "1.24.0",
   "files": {
     ".gitattributes": "d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c",
     ".github/CONTRIBUTING.md": "a1256157af81d8bee802fd481e87926926d987e7167392ab6b34d09c14a65492",
@@ -10,7 +10,7 @@
     ".github/workflows/native-clients.yml": "5367eafa7bc03b6900f0ab814c2fa15a7e8685de8c66ef486ac071d0b3ebe714",
     ".gitignore": "613d6fea5834a555686128d36c8e9fd3b6961804690bd1a68866915c48a3cec1",
     "AGENTS.md": "c20f51cc6ef3ef2b0aaf9532be80db619fa73daaca9bb18a19f9b56be4c24658",
-    "CHANGELOG.md": "80db865c3589858e56cbd1c52d7b3d2b68c653c6fe8046b5aa76a2f4930da180",
+    "CHANGELOG.md": "573237723eace1735bccb3561c330b8a017253c751011974fd9d9587f8524e95",
     "CM1B.cmd": "91b7c23077965eea7507321d64aeb3a147e740da04813bad7177d1c8e4c01644",
     "LICENSE": "1708d9cf6f99459bb7cfcbe9ef3499e224dcd1122f48936445fc8f177f030640",
     "README.md": "166de2f04cd461ed8002aa073bba4561ac6257399853af747e5a08732f41898d",
@@ -84,7 +84,7 @@
     "payload/mcp/project_git.py": "436a40b1c48782899fa01c800e3e98d60d9b4ac767210896f21f20bc01fe5058",
     "payload/mcp/project_memory.py": "b69166deb1314c2b5b48bde4b886981912bc7ad725f90e8a7dd242b953a0bd77",
     "payload/mcp/server.py": "550ba541e2f17326a2528a13345d011d45105d19257ea6c2bc71d945abf77a26",
-    "payload/mcp/vault_ops.py": "46db28c0ae60718d9718740c73e7ea092776a14143e28212061911cf9b8208b0",
+    "payload/mcp/vault_ops.py": "f5807d7a7d115461f16e9eabcf0b800882062fa2d28377ada3a812b3a227875f",
     "payload/mcp/write_history.py": "7c31fd68b30d0ec9366eaa9a8253a0f4aecc3c4794a2b79260d6fce55ff6fa1d",
     "payload/scripts/coverage_gate.py": "9aa28ea17786e4559ed1a55a6f690ba927b35638bdfede838fe69a89b4aca641",
     "payload/scripts/osb_platform.py": "ec3ef3b48205e4ffc15fea6d06b4be3411598ec06311ea50ee70497524670c8e",
@@ -95,7 +95,7 @@
     "payload/skills/scripts/osb_env.py": "2f21daf26e7b5d1f04e4b58c8b9d36793215c01be0e2ac54a3a4bbf434bbb850",
     "payload/soul/soul_snippet.md": "0a45947596d95945cb88c83cb7c7c166b90969f30df123a627b12b95b03af4e1",
     "payload/vault_skeleton/README.md": "76e8c8b0389b14a3ccdd18d2226e9066e469347dcbb2af4a10211f5258854e3d",
-    "pyproject.toml": "9651db4ffc5d9ff5204c4f9538c4c7ce2946bad1e3bf23d6c0c147ff53c7ac58",
+    "pyproject.toml": "cb18104db93c80e725cc7b296d9483b5bb23c023383fd98fe96566127b38d41a",
     "setup.py": "a290b1947d3e1602a067ada36b58328379ac894a5b9f3c7f020b0a8536de1aee",
     "tests/__init__.py": "b114afc174a3fe390da0432be164a78b6cf6f63ef3b024f1644a202085bafc14",
     "tests/filesystem.py": "6639a3b875d1f872212257d53742a8d72447f27d67e527472fff4ad53aa8dad0",
@@ -110,7 +110,7 @@
     "tests/test_project_memory.py": "e4543c221901b1aeb40637720fe34ac0701cd6b1e6de76c5ff799c041f39f00d",
     "tests/test_release_safety.py": "bcb0a54453df084f6f0c186e49d9b9fbf017d67aaadea024cdfa29a67e00e1e8",
     "tests/test_release_updates.py": "a962cc2029b5cedf880cccc5566d91318c8680c6a0b158e6255a4d63a04c2949",
-    "tests/test_vault_maintenance.py": "2954d3b99f3850b79a252af11cf81fed3c8d34ccc78bed2a9a947e6a97c0803c",
+    "tests/test_vault_maintenance.py": "83f0e158f253a771d7f006173a1c100983ac98fb9d93fd3903fb8bb3d6ec90ad",
     "tests/test_write_history.py": "19b66af3f81a528bde810bd9ddb06bac6eb2af6b5593e6d74c43f71a219a9465",
     "tools/__init__.py": "5b4b6dbb42c068267623ed889e85780769dc2675e70fac3ad7169c489f49c3db",
     "tools/build_supplemental_index.py": "8f4f7544eb1cd5f8603d6f5ef5d5a846b9645a677584880045d543ebfc34afd5",
@@ -119,7 +119,7 @@
     "tools/release_manifest.py": "62c77d1c61160a8f637979903a2a9a762059e20cc42e7fa0478eda82b01aff56",
     "tools/windows_launcher.cs": "45eaf7fc471004fd8150dc4cda040c7278707f686e2f8591b69898341e12e8e6",
     "try_setup.py": "d304251329cdf562f592eec6bfbf7307f42d081f30952305c074670286bef09e",
-    "uv.lock": "8f32232d4c8a851eda667ff186ebc48aa01842ac218651877337c1967fa1125b",
+    "uv.lock": "cc648f91197d4e19fff278f1d39ab623fd039abf6124f2129b444504fb1c2497",
     "verify.py": "427c73a11274212977c2e94927c9d9205c52a15bf5ceea37c8f7432687171c4b"
   }
 }

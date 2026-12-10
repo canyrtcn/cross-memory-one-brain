@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.24.0
+
+- Rank verified hybrid matches using locally supported passages and agreement between keyword and semantic results. Keep the candidate set, the existing answer-source plan, and lifecycle checks.
+- Reuse equivalent search normalization for ASCII text and avoid copying note suffixes during term counting.
+
 ## 1.20.0
 
 - Refresh the four release scorecards with rerun retrieval and answer results and label the optional local embedding configuration.

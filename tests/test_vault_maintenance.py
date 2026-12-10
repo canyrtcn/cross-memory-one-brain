@@ -487,6 +487,68 @@ class VaultP1(unittest.TestCase):
                                  ["validator", "transport", "certificate"])
         self.assertEqual([row["path"] for row in ranked], [*head, spread, direct, related])
 
+    def test_hybrid_head_rewards_local_support_without_changing_the_candidate_set(self):
+        matching = "wiki/Workbench decision.md"
+        adjacent = [f"wiki/Background {i}.md" for i in range(9)]
+        self.put(matching, "Calibrate the torque wrench against the ceramic gauge.")
+        for path in adjacent:
+            self.put(path, "General workshop equipment and a separate torque check.")
+        self.put(V._SEMANTIC_INDEX_FILE, json.dumps({
+            "notes": {path: {"vec": [1.0, i / 8]} for i, path in enumerate(
+                adjacent[:4] + [matching] + adjacent[4:])},
+        }))
+        query = "calibrate torque ceramic gauge"
+        with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]) as embed:
+            for mode in (False, True):
+                with self.subTest(evidence=mode):
+                    with mock.patch.object(V, "_rank_supported_results", side_effect=lambda pairs, *_: pairs):
+                        original = V.search(query, semantic=True, evidence=mode)
+                    embed.reset_mock()
+                    ranked = V.search(query, semantic=True, evidence=mode)
+                    embed.assert_called_once()
+                    self.assertEqual(ranked[0]["path"], matching)
+                    self.assertEqual({row["path"] for row in ranked}, {row["path"] for row in original})
+                    self.assertEqual(ranked[-1], original[-1])
+                    self.assertEqual(V.search(query, limit=5, semantic=True, evidence=mode), ranked[:5])
+
+    def test_hybrid_head_requires_corroboration_to_replace_an_existing_first_page_match(self):
+        leaders = [f"wiki/Workshop {n}.md" for n in range(5)]
+        distraction = "wiki/Terminology.md"
+        decision = "wiki/Routing decision.md"
+        for path in leaders:
+            self.put(path, "Workshop reference notes.")
+        self.put(distraction, "A validator. The validator rules. Validator documentation.")
+        self.put(decision, "Use the validator to check the transport certificate.")
+        sources = {note.relative: V._scan_entry(note, self.root) for note in V._scan_notes(self.root)}
+        paths = leaders + [distraction, decision]
+        verified = [({"path": path}, sources[path]) for path in paths]
+        lexical = {distraction: 0, decision: 1}
+        semantic = {path: rank for rank, path in enumerate(leaders + [decision])}
+        terms = ["validator", "transport", "certificate"]
+        for ranking, allowed in (({distraction: 0}, False), (lexical, True)):
+            with self.subTest(supported=allowed):
+                result = V._rank_supported_results(verified, (ranking, semantic), sources, terms)
+                output = [row["path"] for row, _ in result]
+                self.assertEqual(set(output), set(paths))
+                self.assertNotIn(distraction, output[:5])
+                self.assertTrue(set(leaders[:4]) <= set(output[:5]))
+                self.assertEqual(decision in output[:5], allowed)
+
+    def test_hybrid_head_keeps_context_when_the_two_leading_sources_agree(self):
+        paths = ["wiki/Calibration.md", "wiki/Procedure.md"] + [f"wiki/Other {n}.md" for n in range(8)]
+        self.put(paths[0], "Calibrate the torque wrench against the ceramic gauge. Calibrate the torque wrench.")
+        self.put(paths[1], "Calibrate the ceramic gauge before the torque test.")
+        for path in paths[2:]:
+            self.put(path, "Check tool storage before the torque test.")
+        self.put(V._SEMANTIC_INDEX_FILE, json.dumps({
+            "notes": {path: {"vec": [1.0, i / 8]} for i, path in enumerate(paths)},
+        }))
+        with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]), mock.patch.object(
+                V, "_rank_supported_results", wraps=V._rank_supported_results) as rerank:
+            paths_returned = [row["path"] for row in V.search("calibrate torque ceramic gauge", semantic=True)]
+        self.assertEqual(paths_returned[:2], paths[:2])
+        rerank.assert_not_called()
+
     def test_semantic_index_never_reuses_an_old_snapshot_for_a_broken_refresh(self):
         path = self.put(V._SEMANTIC_INDEX_FILE, json.dumps({"notes": {"one.md": {"vec": [1.0, 0.0]}}}))
         self.assertIn("one.md", V._load_index_cached(path)["notes"])
