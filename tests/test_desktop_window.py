@@ -81,6 +81,28 @@ class DesktopWindowTests(unittest.TestCase):
         root, picker = self.window, self.app.vault_picker
         root.deiconify()
         self.wait()
+        if root.tk.call("tk", "windowingsystem") == "aqua":
+            # AppKit's popup can track the pointer in a native loop. Exercise
+            # Tk's real choices and selection callback without posting it in CI.
+            tk = root.tk
+            popup = tk.call("ttk::combobox::PopdownWindow", picker._w)
+            index = self.app.vaults.index(self.project)
+            if tk.call("info", "commands", "ttk::combobox::ConfigureMenu"):
+                tk.call("ttk::combobox::ConfigureMenu", picker._w, picker.winfo_width())
+                choices = tk.call("ttk::combobox::PopdownMenu", picker._w)
+                self.assertEqual(tk.call(choices, "entrycget", index, "-label").rstrip(), str(self.project))
+                tk.call(choices, "invoke", index)
+            else:
+                tk.call("ttk::combobox::ConfigureListbox", picker._w)
+                choices = f"{popup}.f.l"
+                self.assertEqual(tk.call(choices, "get", index), str(self.project))
+                tk.call(choices, "selection", "clear", 0, "end")
+                tk.call(choices, "selection", "set", index)
+                tk.call("ttk::combobox::LBSelected", choices)
+            self.wait()
+            self.assertEqual(self.app.vault, self.project)
+            return
+
         y = picker.winfo_height() // 2
         x = next(x for x in range(picker.winfo_width() - 1, -1, -1)
                  if picker.identify(x, y).endswith(".downarrow"))
@@ -385,9 +407,13 @@ class DesktopWindowTests(unittest.TestCase):
         prior_order = panel.list.get_children()
 
         def click(draft):
-            x, y, _, height = panel.list.bbox(draft.id, "#0")
-            panel.list.event_generate("<ButtonPress-1>", x=x + 38, y=y + height // 2)
-            panel.list.event_generate("<ButtonRelease-1>", x=x + 38, y=y + height // 2)
+            panel.list.see(draft.id)
+            root.update_idletasks()
+            left, top, width, height = panel.list.bbox(draft.id, "#0")
+            x, y = left + width // 2, top + height // 2
+            self.assertEqual(panel.list.identify_row(y), draft.id)
+            panel.list.event_generate("<ButtonPress-1>", x=x, y=y)
+            panel.list.event_generate("<ButtonRelease-1>", x=x, y=y)
             root.update()
 
         def open_draft(row, *, cancel):
@@ -405,7 +431,11 @@ class DesktopWindowTests(unittest.TestCase):
             service.return_value.open_archive.side_effect = open_draft
             root.update()
             click(first)
-            self.assertTrue(started.wait(2))
+            deadline = time.monotonic() + 5
+            while not started.is_set():
+                root.update()
+                self.assertLess(time.monotonic(), deadline, (panel.list.selection(), panel.selected_id))
+                time.sleep(0.01)
             self.assertEqual(panel.selected_id, first.id)
             self.assertFalse(app.busy)
             click(second)
@@ -565,16 +595,16 @@ class DesktopWindowTests(unittest.TestCase):
         root = self.window
         root.deiconify()
 
-        def settled(check):
+        def settled(phase, check):
             deadline = time.monotonic() + 8
             while True:
                 root.update()
                 if check():
                     break
-                self.assertLess(time.monotonic(), deadline, (root.state(), root.wm_geometry()))
+                self.assertLess(time.monotonic(), deadline, (phase, root.state(), root.wm_geometry()))
                 time.sleep(0.02)
 
-        settled(root.winfo_ismapped)
+        settled("open", root.winfo_ismapped)
         self.assertFalse(root.overrideredirect())
         self.assertTrue(root.title().endswith("Sandbox preview"))
         self.app.open_view(self.app.review)
@@ -591,7 +621,7 @@ class DesktopWindowTests(unittest.TestCase):
             self.assertGreater(panel.body.winfo_height(), self.app.px(74))
 
         root.geometry(f"{self.app.px(715)}x{self.app.px(632)}")
-        settled(lambda: self.app.compact is True and panel.stacked is False)
+        settled("short window", lambda: self.app.compact is True and panel.stacked is False)
         assert_actions_inside()
         self.assertEqual(int(self.app.navigation[panel].grid_info()["row"]), 0)
         root.geometry(f"{self.app.px(715)}x{self.app.px(748)}")
@@ -599,40 +629,40 @@ class DesktopWindowTests(unittest.TestCase):
         root.update()
         assert_actions_inside()
         root.geometry(f"{self.app.px(715)}x{self.app.px(830)}")
-        settled(lambda: panel.stacked is True)
+        settled("tall window", lambda: panel.stacked is True)
         assert_actions_inside()
         root.geometry(f"{self.app.px(980)}x{self.app.px(690)}")
-        settled(lambda: self.app.compact is False and panel.stacked is False)
+        settled("wide window", lambda: self.app.compact is False and panel.stacked is False)
         assert_actions_inside()
         self.assertEqual(int(self.app.navigation[panel].grid_info()["column"]), 0)
         panel.body.focus_force()
         root.update()
         panel.body.event_generate("<Control-KeyPress-Tab>")
-        settled(lambda: self.app.navigation[self.app.integrations].instate(["selected"]))
+        settled("keyboard opens integrations", lambda: self.app.navigation[self.app.integrations].instate(["selected"]))
         root.event_generate("<Control-KeyPress-Tab>")
-        settled(lambda: self.app.navigation[panel].instate(["selected"]))
+        settled("keyboard opens drafts", lambda: self.app.navigation[panel].instate(["selected"]))
 
         x11 = root.tk.call("tk", "windowingsystem") == "x11"
         if x11:
             root.attributes("-zoomed", True)
-            settled(lambda: bool(root.attributes("-zoomed")))
+            settled("maximize", lambda: bool(root.attributes("-zoomed")))
             root.attributes("-zoomed", False)
-            settled(lambda: not root.attributes("-zoomed"))
+            settled("restore", lambda: not root.attributes("-zoomed"))
         else:
             root.state("zoomed")
-            settled(lambda: root.state() == "zoomed")
+            settled("maximize", lambda: root.state() == "zoomed")
             root.state("normal")
-            settled(lambda: root.state() == "normal")
+            settled("restore", lambda: root.state() == "normal")
         root.iconify()
-        settled(lambda: root.state() == "iconic")
+        settled("minimize", lambda: root.state() == "iconic")
         root.deiconify()
-        settled(root.winfo_ismapped)
+        settled("restore from minimized", root.winfo_ismapped)
         self.app.fullscreen_button.invoke()
-        settled(lambda: bool(root.attributes("-fullscreen")))
+        settled("full screen", lambda: bool(root.attributes("-fullscreen")))
         self.assertEqual(self.app.fullscreen_button.cget("text"), "Exit full screen")
         self.assertTrue(self.app.review.body.winfo_ismapped())
         self.app.exit_fullscreen()
-        settled(lambda: not root.attributes("-fullscreen"))
+        settled("exit full screen", lambda: not root.attributes("-fullscreen"))
         self.assertEqual(self.app.fullscreen_button.cget("text"), "Full screen")
         self.assertEqual(self.callback_errors, [])
 

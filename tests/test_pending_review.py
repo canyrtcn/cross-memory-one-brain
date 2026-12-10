@@ -122,7 +122,8 @@ class ReviewTests(unittest.TestCase):
         shell = review_queue.windows_powershell()
         identity = """
 $ErrorActionPreference = 'Stop'
-$acl = Get-Acl -LiteralPath $env:CM1B_TEST_REVIEW_DIRECTORY
+$acl = [System.IO.Directory]::GetAccessControl(
+  $env:CM1B_TEST_REVIEW_DIRECTORY, [System.Security.AccessControl.AccessControlSections]::Access)
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $allowed = @(@($user,'S-1-5-18') | Sort-Object -Unique)
 $rules = $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])
@@ -131,16 +132,17 @@ if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne $allowed.Count) {
   exit 1
 }
 $actual = @($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
-if (Compare-Object $allowed $actual) { exit 2 }
+if (Compare-Object $allowed $actual) { throw 'Unexpected review directory ACL identities' }
 foreach ($rule in $rules) {
   if ($rule.IsInherited -or $rule.AccessControlType -ne 'Allow' -or
-      $rule.FileSystemRights -ne 'FullControl') { exit 3 }
+      $rule.FileSystemRights -ne 'FullControl') { throw 'Unexpected review directory permissions' }
 }
 """
         result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", identity],
                                 env={**os.environ, "CM1B_TEST_REVIEW_DIRECTORY": str(self.queue.root)},
-                                capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout)
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         original = os.replace
         locked = PermissionError("test sharing violation")
         locked.winerror = 32
