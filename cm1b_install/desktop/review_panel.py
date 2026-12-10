@@ -186,10 +186,14 @@ class ReviewPanel(tk.Frame):
             return
         self.stacked = stacked
         gap = px(18)
+        inbox_height = px(108) if stacked else 0
+        # The draft list scrolls. Its natural row height must not consume the preview on short displays.
+        self.inbox.grid_propagate(not stacked)
+        self.inbox.configure(height=inbox_height)
         uniform = "" if stacked else "review"
         self.panes.columnconfigure(0, weight=1 if stacked else 2, minsize=0 if stacked else px(200), uniform=uniform)
         self.panes.columnconfigure(1, weight=0 if stacked else 3, uniform=uniform)
-        self.panes.rowconfigure(0, weight=0 if stacked else 1, minsize=px(124) if stacked else 0)
+        self.panes.rowconfigure(0, weight=0 if stacked else 1, minsize=inbox_height)
         self.panes.rowconfigure(1, weight=1 if stacked else 0)
         self.inbox.grid(row=0, column=0, sticky="nsew", padx=(0, 0 if stacked else gap))
         self.detail.grid(row=1 if stacked else 0, column=0 if stacked else 1, sticky="nsew",

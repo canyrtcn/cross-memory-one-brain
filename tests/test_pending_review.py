@@ -121,19 +121,26 @@ class ReviewTests(unittest.TestCase):
     def test_windows_review_state_permissions_and_transient_replace(self):
         shell = review_queue.windows_powershell()
         identity = """
+$ErrorActionPreference = 'Stop'
 $acl = Get-Acl -LiteralPath $env:CM1B_TEST_REVIEW_DIRECTORY
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$allowed = @($user,'S-1-5-18')
+$allowed = @(@($user,'S-1-5-18') | Sort-Object -Unique)
 $rules = $acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])
-if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 2) { exit 1 }
+if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne $allowed.Count) {
+  Write-Output "Protected=$($acl.AreAccessRulesProtected); rules=$($rules.Count); expected=$($allowed.Count)"
+  exit 1
+}
+$actual = @($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+if (Compare-Object $allowed $actual) { exit 2 }
 foreach ($rule in $rules) {
-  if ($rule.IdentityReference.Value -notin $allowed -or $rule.IsInherited) { exit 2 }
+  if ($rule.IsInherited -or $rule.AccessControlType -ne 'Allow' -or
+      $rule.FileSystemRights -ne 'FullControl') { exit 3 }
 }
 """
         result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", identity],
                                 env={**os.environ, "CM1B_TEST_REVIEW_DIRECTORY": str(self.queue.root)},
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.assertEqual(result.returncode, 0)
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
         original = os.replace
         locked = PermissionError("test sharing violation")
         locked.winerror = 32

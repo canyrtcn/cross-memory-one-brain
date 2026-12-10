@@ -32,6 +32,16 @@ jobs:
           version: "0.12.17"
           python-version: "${{ matrix.python }}"
           enable-cache: false
+      - name: Use Tk-enabled Python on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MATRIX_PYTHON: "${{ matrix.python }}"
+        run: |
+          uv python install "$MATRIX_PYTHON"
+          python_bin="$(uv python find --managed-python "$MATRIX_PYTHON")"
+          "$python_bin" -B -c 'import tkinter; root = tkinter.Tk(); assert root.tk.call("tk", "windowingsystem") == "aqua"; root.destroy()'
+          printf 'UV_PYTHON=%s\n' "$python_bin" >> "$GITHUB_ENV"
       - name: Build the locked cryptography dependency on Intel macOS
         if: matrix.os == 'macos-15-intel'
         shell: bash
