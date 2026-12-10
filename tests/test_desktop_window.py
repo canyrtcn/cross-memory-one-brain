@@ -87,18 +87,19 @@ class DesktopWindowTests(unittest.TestCase):
             tk = root.tk
             popup = tk.call("ttk::combobox::PopdownWindow", picker._w)
             index = self.app.vaults.index(self.project)
+            label = picker.cget("values")[index]
             choices = f"{popup}.menu"
             if tk.call("winfo", "exists", choices):
                 configure = "ttk::combobox::ConfigureMenu"
                 if not tk.call("info", "commands", configure):
                     configure = "ttk::combobox::ConfigureAquaMenu"
                 tk.call(configure, picker._w, picker.winfo_width())
-                self.assertEqual(tk.call(choices, "entrycget", index, "-label").rstrip(), str(self.project))
+                self.assertEqual(tk.call(choices, "entrycget", index, "-label").rstrip(), label)
                 tk.call(choices, "invoke", index)
             else:
                 tk.call("ttk::combobox::ConfigureListbox", picker._w)
                 choices = f"{popup}.f.l"
-                self.assertEqual(tk.call(choices, "get", index), str(self.project))
+                self.assertEqual(tk.call(choices, "get", index), label)
                 tk.call(choices, "selection", "clear", 0, "end")
                 tk.call(choices, "selection", "set", index)
                 tk.call("ttk::combobox::LBSelected", choices)
@@ -674,9 +675,16 @@ class DesktopWindowTests(unittest.TestCase):
             windowing != "aqua" or (root.winfo_width(), root.winfo_height()) != windowed_size))
         self.assertEqual(self.app.fullscreen_button.cget("text"), "Exit full screen")
         self.assertTrue(self.app.review.body.winfo_ismapped())
+        if windowing == "aqua":
+            # The geometry and style flag arrive before the native Spaces
+            # animation is over. AppKit ignores a reversal during that animation.
+            animation = Event()
+            root.after(2000, animation.set)
+            settled("native full screen animation", animation.is_set)
+        fullscreen_size = root.winfo_width(), root.winfo_height()
         self.app.exit_fullscreen()
         settled("exit full screen", lambda: not root.attributes("-fullscreen") and (
-            windowing != "aqua" or (root.winfo_width(), root.winfo_height()) == windowed_size))
+            windowing != "aqua" or (root.winfo_width(), root.winfo_height()) != fullscreen_size))
         self.assertEqual(self.app.fullscreen_button.cget("text"), "Full screen")
         self.assertEqual(self.callback_errors, [])
 

@@ -102,7 +102,7 @@
     "tests/native_clients.py": "4807b76750028f68c59f1153499a002692f9eb4dbcfd7070efd782ed82200d6f",
     "tests/test_cron_compatibility.py": "9f06896a82ce66ef0fb49f04a423344501e6da6db222479334dbd2d676a318b4",
     "tests/test_desktop_integrations.py": "5ff5fefe120e8e758aa323a5b4de090cc155213621de11ebeb43ba78e3c292a7",
-    "tests/test_desktop_window.py": "774330c0b562e279a6a5b743af18113950514589599c8a312d2b62f1661ec43c",
+    "tests/test_desktop_window.py": "0fd2b07ee922f298025a81482eaca3099f669fac28400d64b5eddbe17f922660",
     "tests/test_live_capture.py": "c4e18366c1aaca10e880da3e5e11a355597d1ce427e2d13b3be2355d2a8bf05c",
     "tests/test_maintenance_schedule.py": "e48a7b28aa8e36d303173f3790876e3fd299a9c89f3ea14373fd10489803d023",
     "tests/test_pending_review.py": "ec8b9d819bc0ccb950a6981544c2fae8c7da1b4b24e681385336d873a92e2f46",
