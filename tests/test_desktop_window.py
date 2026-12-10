@@ -87,9 +87,12 @@ class DesktopWindowTests(unittest.TestCase):
             tk = root.tk
             popup = tk.call("ttk::combobox::PopdownWindow", picker._w)
             index = self.app.vaults.index(self.project)
-            if tk.call("info", "commands", "ttk::combobox::ConfigureMenu"):
-                tk.call("ttk::combobox::ConfigureMenu", picker._w, picker.winfo_width())
-                choices = tk.call("ttk::combobox::PopdownMenu", picker._w)
+            choices = f"{popup}.menu"
+            if tk.call("winfo", "exists", choices):
+                configure = "ttk::combobox::ConfigureMenu"
+                if not tk.call("info", "commands", configure):
+                    configure = "ttk::combobox::ConfigureAquaMenu"
+                tk.call(configure, picker._w, picker.winfo_width())
                 self.assertEqual(tk.call(choices, "entrycget", index, "-label").rstrip(), str(self.project))
                 tk.call(choices, "invoke", index)
             else:
@@ -396,6 +399,9 @@ class DesktopWindowTests(unittest.TestCase):
         from cm1b_install.review import Draft
 
         app, panel, root = self.app, self.app.review, self.window
+        # This test controls the draft list directly. The archive refresh race
+        # has a separate test that supplies a complete provider fixture.
+        root.after_cancel(app.review_timer)
         root.deiconify()
         app.open_view(panel)
         self.wait()
@@ -629,9 +635,13 @@ class DesktopWindowTests(unittest.TestCase):
         root.update()
         assert_actions_inside()
         root.geometry(f"{self.app.px(715)}x{self.app.px(830)}")
-        settled("tall window", lambda: panel.stacked is True)
+        root.update()
+        # Some displays cap the requested height. Check the real viewport and
+        # ensure the preview stays usable in whichever arrangement fits.
+        self.assertLess(panel.panes.winfo_width(), self.app.px(705))
+        self.assertIs(panel.stacked, panel.panes.winfo_height() >= self.app.px(410))
         assert_actions_inside()
-        root.geometry(f"{self.app.px(980)}x{self.app.px(690)}")
+        root.geometry(f"{self.app.px(980)}x{self.app.px(690)}+0+25")
         settled("wide window", lambda: self.app.compact is False and panel.stacked is False)
         assert_actions_inside()
         self.assertEqual(int(self.app.navigation[panel].grid_info()["column"]), 0)
@@ -642,8 +652,8 @@ class DesktopWindowTests(unittest.TestCase):
         root.event_generate("<Control-KeyPress-Tab>")
         settled("keyboard opens drafts", lambda: self.app.navigation[panel].instate(["selected"]))
 
-        x11 = root.tk.call("tk", "windowingsystem") == "x11"
-        if x11:
+        windowing = root.tk.call("tk", "windowingsystem")
+        if windowing == "x11":
             root.attributes("-zoomed", True)
             settled("maximize", lambda: bool(root.attributes("-zoomed")))
             root.attributes("-zoomed", False)
@@ -657,12 +667,16 @@ class DesktopWindowTests(unittest.TestCase):
         settled("minimize", lambda: root.state() == "iconic")
         root.deiconify()
         settled("restore from minimized", root.winfo_ismapped)
+        windowed_size = root.winfo_width(), root.winfo_height()
         self.app.fullscreen_button.invoke()
-        settled("full screen", lambda: bool(root.attributes("-fullscreen")))
+        # On Aqua the flag can change while AppKit is still resizing the window.
+        settled("full screen", lambda: bool(root.attributes("-fullscreen")) and (
+            windowing != "aqua" or (root.winfo_width(), root.winfo_height()) != windowed_size))
         self.assertEqual(self.app.fullscreen_button.cget("text"), "Exit full screen")
         self.assertTrue(self.app.review.body.winfo_ismapped())
         self.app.exit_fullscreen()
-        settled("exit full screen", lambda: not root.attributes("-fullscreen"))
+        settled("exit full screen", lambda: not root.attributes("-fullscreen") and (
+            windowing != "aqua" or (root.winfo_width(), root.winfo_height()) == windowed_size))
         self.assertEqual(self.app.fullscreen_button.cget("text"), "Full screen")
         self.assertEqual(self.callback_errors, [])
 
