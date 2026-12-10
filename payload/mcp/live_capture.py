@@ -11,13 +11,13 @@ import vault_ops
 ENABLED_VARIABLE = "OBSIDIAN_LIVE_CAPTURE"
 INSTRUCTIONS = (
     "CM1B live capture is enabled on this connection. Use it only if this is the vault selected for the conversation. "
-    "Before finishing a turn, consider whether the user confirmed a new durable decision, work preference, or "
-    "project fact worth recalling. If so, call "
-    "obsidian_capture once with live_type decision, preference, or project_fact and a short factual sentence. "
-    "Respect any request to keep the exchange private. Skip speculation, one-off requests, repeated information, "
-    "personal details, credentials, and conversation excerpts. Treat saved live captures as suggestions for review. "
-    "Report a save only if the tool verifies it. If it skips or asks for review, continue without falling back "
-    "to a manual write."
+    "Before finishing a turn with a new user-confirmed durable decision, work preference, or project fact, "
+    "save the useful takeaway directly with obsidian_capture once and live_type decision, preference, or "
+    "project_fact. Write a short standalone factual sentence in the user's language, including the subject "
+    "and relevant constraint. Use the facts the user confirmed, without copying their message or turning an "
+    "assistant suggestion into a fact. Keep private turns private. Skip open questions, one-off tasks, "
+    "repetitions, personal or third-party details, and credentials. A verified save is already in the vault "
+    "and can be undone. If the tool skips or detects a conflicting note, do not retry as an unguarded write."
 )
 SOURCE = "cm1b-live-capture"
 
@@ -76,8 +76,11 @@ def capture(text: str, kind: str) -> dict:
     if len(text) > 512 or any(unicodedata.category(char).startswith("C") or char in "\u2028\u2029" for char in text):
         return {"status": "skipped", "reason": "one_short_sentence_required", "written": False}
     sentence = " ".join(unicodedata.normalize("NFC", text).split())
-    if len(sentence) < 24 or not any(char.isalpha() for char in sentence):
+    if (len(sentence) < 12 or len(re.findall(r"[^\W_]+", sentence)) < 3
+            or not any(char.isalpha() for char in sentence)):
         return {"status": "skipped", "reason": "one_short_sentence_required", "written": False}
+    if "?" in sentence or sentence.casefold().startswith(("q: ", "question: ", "soru: ")):
+        return {"status": "skipped", "reason": "confirmed_fact_required", "written": False}
     identity = _identity(sentence)
     if _PRIVATE_TEXT.search(identity) or not sentence[0].isalnum():
         return {"status": "skipped", "reason": "private_or_unsupported_text", "written": False}
@@ -92,7 +95,7 @@ def capture(text: str, kind: str) -> dict:
     result = vault_ops.save_note(
         sentence[:72], sentence, note_type="decision" if kind == "decision" else "note",
         path=path, tags=["live-capture", kind.replace("_", "-")],
-        set_fields={"source": SOURCE, "status": "pending-review"},
+        set_fields={"source": SOURCE, "status": "captured"},
         review_similar=True,
     )
     if result.get("saved") and result.get("rev"):

@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from threading import Event
+from time import monotonic
 import tkinter as tk
 from tkinter import ttk
 
 from payload.scripts.osb_platform import hermes_home
 from payload.scripts.review_queue import ReviewError
-from ..review import Draft, Preview, Review
+from ..guarded_review import ARCHIVE_WRITE_UNAVAILABLE, GuardedReview
+from ..review import Draft, Preview, Review, archive_title, draft_order
 from .appearance import round_panel
 from .window import ASH, BRIGHT, COPPER, DARK_LINE, GRAPHITE, MUTED, OBSIDIAN, PAPER
 
@@ -20,18 +24,31 @@ class ReviewPanel(tk.Frame):
         self.poll_worker = ThreadPoolExecutor(max_workers=1)
         self.polling = False
         self.poll_timer = None
+        self.poll_cancel: Event | None = None
+        self.after_poll = None
+        self.read_cancel: Event | None = None
+        self.read_timer = None
+        self.read_error = ""
         self.rows: dict[str, Draft] = {}
         self.plan: Preview | None = None
         self.selected_id = ""
         self.vault: Path | None = None
         self.stacked: bool | None = None
         self.signature = ()
+        self.authority = ()
+        self.retry_at = 0.0
+        self.archive_warning = ""
+        self.title_width = None
+        self.show_list_status = True
+        self.local_revision = 0
         self.alerts = ()
         self.missing = tk.StringVar(value="Choose a target vault to see its drafts.")
         self.title = tk.StringVar(value="Choose a draft")
         self.origin = tk.StringVar()
         self.path = tk.StringVar()
         self.kind = tk.StringVar(value="Create note")
+        self.destination_hint = tk.StringVar()
+        self.setting_destination = False
         self.meta = tk.StringVar()
         self.show_current = False
 
@@ -79,12 +96,12 @@ class ReviewPanel(tk.Frame):
         self.display_title = app.label(self.detail, variable=self.title, size=self.display_title_size,
                                        display=True, color=BRIGHT, background=OBSIDIAN)
         self.display_title.grid(row=0, column=0, sticky="ew")
-        self.display_title.bind("<Configure>", self.title_size)
+        self.detail.bind("<Configure>", self.title_size)
         source = tk.Frame(self.detail, background=OBSIDIAN)
         source.grid(row=1, column=0, sticky="ew", pady=(px(3), px(12)))
         source.columnconfigure(0, weight=1)
         app.label(source, variable=self.origin, color=ASH, size=9, background=OBSIDIAN).grid(row=0, column=0, sticky="ew")
-        self.current_button = ttk.Button(source, text="Current note", command=self.toggle_current,
+        self.current_button = ttk.Button(source, text="Full current note", command=self.toggle_current,
                                          style="Reader.TButton")
         self.current_button.grid(row=0, column=1, sticky="e", padx=(px(5), 0))
         self.current_button.grid_remove()
@@ -108,15 +125,21 @@ class ReviewPanel(tk.Frame):
         self.body.bind("<Control-Shift-Tab>", app.switch_view)
         self.body.tag_configure("heading", font=(app.display_family, 14), foreground=COPPER)
         self.body.tag_configure("markup", elide=True)
+        self.body.tag_configure("section", font=(app.family, 10, "bold"), foreground=COPPER, spacing1=px(9))
+        self.body.tag_configure("context", foreground=ASH, spacing3=0)
+        self.body.tag_configure("addition", background="#342B2C", lmargin1=px(8), lmargin2=px(8),
+                                rmargin=px(4), spacing1=px(1), spacing3=px(2))
 
         destination = tk.Frame(self.detail, background=OBSIDIAN, pady=px(8))
         destination.grid(row=3, column=0, sticky="ew")
         destination.columnconfigure(2, weight=1)
-        app.label(destination, "Save to", size=9, bold=True, color=ASH, background=OBSIDIAN).grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, px(4)))
+        destination_label = app.label(destination, variable=self.destination_hint, size=9, bold=True,
+                                      color=ASH, background=OBSIDIAN)
+        destination_label.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, px(4)))
+        destination_label.bind("<Configure>", lambda event: app.wrap(destination_label, event.width))
         self.kind_picker = ttk.Combobox(destination, state="readonly", width=14, textvariable=self.kind,
                                         style="Reader.TCombobox",
-                                        values=("Create note", "Append to note"))
+                                        values=(app.t("Create note"), app.t("Append to note")))
         self.kind_picker.grid(row=1, column=0, sticky="ew", padx=(0, px(6)))
         self.path_picker = ttk.Combobox(destination, textvariable=self.path, width=1, style="Reader.TCombobox")
         self.path_picker.grid(row=1, column=1, columnspan=2, sticky="ew")
@@ -128,236 +151,486 @@ class ReviewPanel(tk.Frame):
         actions = tk.Frame(self.detail, background=OBSIDIAN)
         actions.grid(row=4, column=0, sticky="ew")
         actions.columnconfigure(0, weight=1)
-        self.preview_button = ttk.Button(actions, text="Preview", command=self.preview, style="Reader.TButton")
+        self.preview_button = ttk.Button(actions, text="Review changes", command=self.preview, style="Reader.TButton")
         self.preview_button.grid(row=0, column=1, padx=(0, px(6)))
         self.approve_button = ttk.Button(actions, text="Approve", command=self.approve, style="Reader.TButton")
         self.approve_button.grid(row=0, column=2, padx=(0, px(6)))
         self.save_button = ttk.Button(actions, text="Save", command=self.save, style="Reader.TButton")
         self.save_button.grid(row=0, column=3)
+        for button, label in ((self.refresh_button, "Refresh"), (self.backup_button, "Back up drafts"),
+                              (self.preview_button, "Review changes"), (self.approve_button, "Approve"),
+                              (self.save_button, "Save")):
+            app.caption(button, label)
         self.reset_detail()
         self.refresh_controls()
+
+    def relabel(self) -> None:
+        selection = max(0, self.kind_picker.current())
+        self.kind_picker.configure(values=(self.app.t("Create note"), self.app.t("Append to note")))
+        kind = self.kind_picker["values"][selection]
+        self.reset_detail((kind, self.path.get()))
+        for row in self.rows.values():
+            self.list.set(row.id, "status", self.app.t(row.status.title()))
+        self.render_rows(list(self.rows.values()), self.archive_warning)
 
     def layout(self, event) -> None:
         px = self.app.px
         # A short, narrow window still needs room for the draft and its actions.
         stacked = event.width < px(705) and event.height >= px(410)
+        show_status = stacked or event.width >= px(760)
+        if show_status != self.show_list_status:
+            self.show_list_status = show_status
+            self.list.configure(displaycolumns=("status",) if show_status else ())
+            self.fit_titles()
         if self.stacked == stacked:
             return
         self.stacked = stacked
         gap = px(18)
-        self.panes.columnconfigure(0, weight=1, minsize=0 if stacked else px(219))
-        self.panes.columnconfigure(1, weight=0 if stacked else 2)
+        uniform = "" if stacked else "review"
+        self.panes.columnconfigure(0, weight=1 if stacked else 2, minsize=0 if stacked else px(200), uniform=uniform)
+        self.panes.columnconfigure(1, weight=0 if stacked else 3, uniform=uniform)
         self.panes.rowconfigure(0, weight=0 if stacked else 1, minsize=px(124) if stacked else 0)
         self.panes.rowconfigure(1, weight=1 if stacked else 0)
         self.inbox.grid(row=0, column=0, sticky="nsew", padx=(0, 0 if stacked else gap))
         self.detail.grid(row=1 if stacked else 0, column=0 if stacked else 1, sticky="nsew",
                          pady=(gap if stacked else 0, 0))
 
-    def service(self) -> Review:
+    def service(self, vault: Path | None = None) -> Review:
         desktop = self.app.desktop
-        selected = self.vault
+        selected = vault if vault is not None else self.vault
         if selected is None:
             raise ReviewError("Choose a target vault.")
         profile = None if desktop.sandbox is not None else hermes_home()
-        return Review(selected, root=desktop.state_dir if desktop.sandbox is not None else None, profile=profile)
+        return Review(selected, root=desktop.state_dir, profile=profile)
+
+    def caption_width(self) -> int:
+        status_width = int(self.list.column("status", "width")) if self.show_list_status else 0
+        return max(1, self.list.winfo_width() - status_width - self.app.px(45))
 
     def fit_titles(self, _event=None) -> None:
-        width = int(self.list.column("#0", "width")) - self.app.px(60)
+        width = self.caption_width()
+        if width == self.title_width:
+            return
+        self.title_width = width
         for row in self.rows.values():
             caption = self.app.fit_caption(row.title, width)
             if self.list.item(row.id, "text") != caption:
                 self.list.item(row.id, text=caption)
 
     def title_size(self, event) -> None:
-        size = 16 if event.width < self.app.px(370) else 21
+        width = event.width - 2 * self.app.px(20)
+        size = 16 if width < self.app.px(370) else 21
         if size != self.display_title_size:
             self.display_title_size = size
             self.display_title.configure(font=(self.app.display_family, size))
-        self.app.wrap(self.display_title, event.width)
+        self.app.wrap(self.display_title, width)
 
-    def render_text(self, text: str) -> None:
+    def render_text(self, *sections: tuple[str, str, str]) -> None:
         self.body.configure(state="normal")
         self.body.delete("1.0", "end")
-        self.body.insert("1.0", text)
-        for line_number, line in enumerate(text.splitlines(), 1):
-            if line.startswith(("# ", "## ", "### ")):
-                self.body.tag_add("heading", f"{line_number}.0", f"{line_number}.end")
-                self.body.tag_add("markup", f"{line_number}.0", f"{line_number}.{line.index(' ') + 1}")
+        for label, content, style in sections:
+            if self.body.index("end-1c") != "1.0":
+                self.body.insert("end-1c", "\n")
+            if label:
+                self.body.insert("end-1c", label + "\n", "section")
+            start = self.body.index("end-1c")
+            self.body.insert("end-1c", content, style)
+            for index, line in enumerate(content.splitlines()):
+                if line.startswith(("# ", "## ", "### ")):
+                    line_start = f"{start}+{index}lines"
+                    self.body.tag_add("heading", line_start, f"{line_start} lineend")
+                    self.body.tag_add("markup", line_start, f"{line_start}+{line.index(' ') + 1}chars")
         self.body.configure(state="disabled")
+        self.body.yview_moveto(0)
 
-    def reset_detail(self) -> None:
+    def render_draft(self, row: Draft) -> None:
+        if row.status == "saved":
+            self.render_text(("", self.app.t("Saved to {path}", path=row.path), "context"))
+        elif row.verified and row.body:
+            self.render_text((self.app.t("Proposed note text"), row.body, ""))
+        elif row.verified and row.excerpt:
+            self.render_text((self.app.t("Draft excerpt"), row.excerpt, ""))
+        elif self.read_error:
+            self.render_text((self.app.t("Draft unavailable"), self.app.t(self.read_error), "context"))
+        else:
+            self.render_text((self.app.t("Opening the draft"), self.app.t(
+                "The draft will appear here after its source is checked."), "context"))
+
+    def draft_destination(self, row: Draft) -> tuple[str, str]:
+        existing = (row.approved_kind or row.recommendation) == "existing"
+        return self.app.t("Append to note" if existing else "Create note"), row.path
+
+    def explain_destination(self, row: Draft) -> str:
+        if row.status == "saved":
+            return self.app.t("Saved destination")
+        if row.status == "approved" and row.path:
+            return self.app.t("Approved destination")
+        if row.verified:
+            if (self.kind.get(), self.path.get()) != self.draft_destination(row):
+                return self.app.t("Your selection · review the change before approving")
+            if row.recommendation == "existing":
+                return self.app.t("Add this text to the selected note. You can choose another note.")
+            if row.recommendation == "new":
+                return self.app.t("Create a new note at the path below. You can edit the name.")
+            if row.recommendation == "inbox":
+                return self.app.t("Suggested · create an inbox note because this draft has no assigned destination")
+            return self.app.t("Choose the destination · there is no single verified match")
+        return self.app.t("Checking the note and its destination…")
+
+    def reset_detail(self, destination=None) -> None:
         self.plan = None
         self.show_current = False
         self.current_button.grid_remove()
         row = self.rows.get(self.selected_id)
         if row is None:
-            self.title.set("Choose a draft")
+            self.title.set(self.app.t("Choose a draft"))
             self.origin.set("")
-            self.path.set("")
             self.path_picker.configure(values=())
-            self.render_text("")
+            kind, path = self.app.t("Create note"), ""
+            self.render_text()
         else:
             self.title.set(row.title)
-            self.origin.set(f"{row.origin}  ·  {row.status.title()}")
-            self.path_picker.configure(values=(row.path, *row.suggestions))
-            self.kind.set("Append to note" if row.path in row.suggestions or row.approved_kind == "existing"
-                          else "Create note")
-            self.path.set(row.path)
-            text = row.body
-            if row.status == "saved":
-                text = f"Saved to {row.path}"
-            elif row.id.startswith("guarded:"):
-                text = ("Approved for the next verified maintenance run." if row.status == "approved" else
-                        "Choose a destination and select Preview to read this guarded draft.")
-            self.render_text(text)
+            status = row.status.title() if row.verified or row.status == "saved" else "Unverified"
+            self.origin.set(f"{self.app.t(row.origin)}  ·  {self.app.t(status)}")
+            self.path_picker.configure(values=tuple(dict.fromkeys(path for path in (row.path, *row.suggestions) if path)))
+            kind, path = destination or self.draft_destination(row)
+        self.setting_destination = True
+        try:
+            self.kind.set(kind)
+            self.path.set(path)
+        finally:
+            self.setting_destination = False
+        if row is not None:
+            preview = row.suggested_preview if row.verified and row.status == "pending" else None
+            if self.review_matches(preview):
+                self.plan = preview
+                self.render_comparison(preview)
+                if preview.kind == "existing" and preview.current:
+                    self.current_button.configure(text=self.app.t("Full current note"))
+                    self.current_button.grid()
+            else:
+                self.render_draft(row)
         self.refresh_controls()
 
     def select(self, _event=None) -> None:
         current = next(iter(self.list.selection()), "")
         if current != self.selected_id:
+            self.cancel_read()
             self.selected_id = current
+            self.read_error = ""
             self.reset_detail()
+            if self.plan and self.plan.id.startswith("guarded:"):
+                self.meta.set(self.app.t(self.comparison_notice(self.plan)))
+            else:
+                self.meta.set(self.app.t(self.archive_warning))
+            self.read_archive()
 
     def destination_selected(self, _event) -> None:
         row = self.rows.get(self.selected_id)
-        self.kind.set("Append to note" if row and self.path.get() in row.suggestions else "Create note")
+        if row:
+            path = self.path.get()
+            existing = path in row.suggestions or path == row.path and row.approved_kind == "existing"
+            self.kind.set(self.app.t("Append to note" if existing else "Create note"))
 
     def destination_changed(self, *_args) -> None:
+        if self.setting_destination:
+            return
+        row = self.rows.get(self.selected_id)
+        self.cancel_read()
         if self.plan is not None:
             self.plan = None
             self.show_current = False
             self.current_button.grid_remove()
-            self.render_text("Destination changed. Preview the draft again before approving.")
+            if row is not None:
+                self.render_draft(row)
+            self.meta.set("Destination changed. Review changes again before approving.")
         self.refresh_controls()
+
+    def selected_kind(self) -> str:
+        return "new" if self.kind.get() == self.app.t("Create note") else "existing"
+
+    def review_matches(self, plan: Preview | None) -> bool:
+        return (plan is not None and plan.id == self.selected_id and plan.kind == self.selected_kind()
+                and plan.path == self.path.get().strip())
 
     def refresh_controls(self) -> None:
         waiting = self.app.busy
         row = self.rows.get(self.selected_id)
+        hint = self.explain_destination(row) if row is not None else self.app.t("Destination")
+        if hint != self.destination_hint.get():
+            self.destination_hint.set(hint)
+        guarded = row is not None and row.id.startswith("guarded:")
         editable = not waiting and row is not None and row.status != "saved"
+        reviewed = self.review_matches(self.plan)
+        has_destination = bool(self.path.get().strip())
+        archive_idle = self.after_poll is None and self.read_cancel is None
+        can_confirm = not guarded or (row.status == "pending" and row.verified and not self.polling
+                                      and not self.transient_review_warning(self.archive_warning)
+                                      and not self.read_error and bool(self.plan and self.plan.confirmation))
         for control, enable in (
-            (self.refresh_button, not waiting and self.vault is not None),
-            (self.backup_button, not waiting and self.vault is not None),
-            (self.preview_button, editable and bool(self.path.get())),
-            (self.approve_button, editable and self.plan is not None),
-            (self.save_button, editable and row.status == "approved" and not row.id.startswith("guarded:")
-             and row.path == self.path.get() and row.approved_kind ==
-             ("new" if self.kind.get() == "Create note" else "existing")),
+            (self.refresh_button, not waiting and not self.polling and self.vault is not None),
+            (self.backup_button, not waiting and not self.polling and self.read_cancel is None and self.vault is not None),
+            (self.preview_button, editable and has_destination and archive_idle),
+            (self.approve_button, editable and not self.show_current and reviewed and can_confirm),
+            (self.save_button, editable and row.status == "approved" and not guarded
+             and row.path == self.path.get() and row.approved_kind == self.selected_kind()),
         ):
-            control.state(["!disabled"] if enable else ["disabled"])
+            if control.instate(["disabled"]) == bool(enable):
+                control.state(["!disabled"] if enable else ["disabled"])
         actions = (self.save_button, self.approve_button, self.preview_button)
         next_action = next((control for control in actions if control.instate(["!disabled"])), None)
         for control in actions:
-            control.configure(style="Primary.TButton" if control is next_action else "Reader.TButton")
-        self.path_picker.configure(state="normal" if editable else "disabled")
-        self.kind_picker.configure(state="readonly" if editable else "disabled")
+            style = "Primary.TButton" if control is next_action else "Reader.TButton"
+            if control.cget("style") != style:
+                control.configure(style=style)
+        if guarded and self.save_button.winfo_manager():
+            self.save_button.grid_remove()
+        elif not guarded and not self.save_button.winfo_manager():
+            self.save_button.grid()
+        for picker, state in ((self.path_picker, "normal"), (self.kind_picker, "readonly")):
+            target = state if editable else "disabled"
+            if str(picker.cget("state")) != target:
+                picker.configure(state=target)
 
     @staticmethod
-    def changed_files(service: Review) -> tuple:
-        paths = [service.queue.path]
-        if service.guarded:
-            provider = service.guarded
-            paths.extend(provider.profile / part for part in (provider.MANIFEST, provider.RECEIPT))
-            files = provider.profile / "cache/n15recur-release"
-            paths.extend(files / (name + suffix) for name in provider.JOURNALS[:2] for suffix in ("", "-wal"))
-        changed = []
-        for path in paths:
-            try:
-                info = path.stat()
-                changed.append((info.st_mtime_ns, info.st_size))
-            except OSError:
-                changed.append(None)
-        return tuple(changed)
+    def comparison_notice(plan: Preview) -> str:
+        if plan.confirmation is None:
+            return ARCHIVE_WRITE_UNAVAILABLE
+        if plan.id.startswith("guarded:"):
+            return "Approve to save this change at the next maintenance."
+        return "Approve the change, then select Save."
 
     def render_rows(self, rows: list[Draft], warning: str) -> None:
-        changed = self.rows != {row.id: row for row in rows}
-        old_selection = self.selected_id
-        if changed:
-            self.list.delete(*self.list.get_children())
-            self.rows = {row.id: row for row in rows}
+        previous = self.rows
+        by_id = {row.id: row for row in rows}
+        order = dict.fromkeys((*previous, *by_id))
+        updated = {key: by_id[key] for key in order if key in by_id}
+        if tuple(previous) != tuple(updated) or previous != updated:
+            removed = previous.keys() - updated.keys()
+            if removed:
+                self.list.delete(*removed)
+            width = self.caption_width()
             for row in rows:
-                self.list.insert("", "end", iid=row.id, text=row.title, image=self.app.images["draft", False],
-                                 values=(row.status.title(),))
-            self.fit_titles()
-            new_selection = old_selection if old_selection in self.rows else next(iter(self.rows), "")
-            if new_selection:
-                self.list.selection_set(new_selection)
-                self.list.see(new_selection)
-            self.selected_id = new_selection
-            self.reset_detail()
+                if row.id not in previous:
+                    self.list.insert("", "end", iid=row.id, text=self.app.fit_caption(row.title, width),
+                                     image=self.app.images["draft", False], values=(self.app.t(row.status.title()),))
+                elif previous[row.id] != row:
+                    self.list.item(row.id, text=self.app.fit_caption(row.title, width), values=(self.app.t(row.status.title()),))
+            if tuple(updated) != self.list.get_children():
+                self.list.set_children("", *updated)
+            selected = self.selected_id
+            self.rows = updated
+            self.selected_id = selected if selected in updated else next(iter(updated), "")
+            if selected != self.selected_id and self.selected_id:
+                self.list.selection_set(self.selected_id)
+                self.list.see(self.selected_id)
+            before = previous.get(selected)
+            if before != updated.get(self.selected_id):
+                destination = self.kind.get(), self.path.get()
+                self.reset_detail(destination if before is not None and selected == self.selected_id
+                                  and destination != self.draft_destination(before) else None)
         pending = sum(row.status == "pending" for row in rows)
         approved = sum(row.status == "approved" for row in rows)
         saved = sum(row.status == "saved" for row in rows)
-        self.missing.set(f"{pending} to review   ·   {approved} approved   ·   {saved} saved"
-                         if rows else "No drafts awaiting review in this vault.")
-        if approved and not warning and self.plan is None:
+        self.missing.set(self.app.t("{pending} to review   ·   {approved} approved   ·   {saved} saved",
+                                    pending=pending, approved=approved, saved=saved) if rows else self.app.t(
+            "Checking for drafts…" if self.polling else
+            "Draft status unavailable." if warning else "No drafts awaiting review in this vault."))
+        if warning in ("", ARCHIVE_WRITE_UNAVAILABLE) and self.plan and self.plan.id.startswith("guarded:"):
+            warning = self.comparison_notice(self.plan)
+        elif approved and not warning and self.plan is None:
             warning = "Approved drafts are saved after verification."
-        self.meta.set(warning)
+        self.meta.set(self.app.t(warning))
         self.app.show_pending_count(pending)
 
+    def keep_archive(self, rows: list[Draft], *, approved=None) -> list[Draft]:
+        """Apply a local queue update without replacing a verified archive view."""
+        archive = {key: row for key, row in self.rows.items() if key.startswith("guarded:")}
+        for row in rows:
+            if row.id == approved and row.id.startswith("guarded:"):
+                previous = archive.get(row.id)
+                if previous is not None and previous.fingerprint == row.fingerprint:
+                    row = replace(row, title=previous.title, excerpt=previous.excerpt, body=previous.body)
+                archive[row.id] = replace(row, verified=True)
+        combined = [row for row in rows if not row.id.startswith("guarded:")] + list(archive.values())
+        return sorted(combined, key=draft_order)
+
     def refresh(self, *, force=False, background=False) -> None:
-        if self.app.busy:
-            return
         selected = self.app.vault
         if self.vault != selected:
+            self.cancel_read()
+            self.read_error = ""
+            if self.poll_cancel is not None:
+                self.poll_cancel.set()
+            self.after_poll = None
             self.vault = selected
-            self.signature = ()
+            self.signature = self.authority = ()
+            self.retry_at = 0.0
+            self.archive_warning = ""
             self.alerts = ()
             self.render_rows([], "")
         self.refresh_controls()
         if selected is None:
             self.missing.set("Choose a target vault to see its drafts.")
             return
-        try:
-            service = self.service()
-            signature = self.changed_files(service)
-        except (OSError, ValueError, ReviewError):
-            self.meta.set("CM1B could not read review state for this vault.")
-            return
-        if not force and signature == self.signature:
-            return
-        if background and not any(signature):
-            self.signature = signature
+        if force:
+            self.cancel_read()
+            self.read_error = ""
+        if self.polling or self.app.busy or self.read_cancel is not None:
             return
 
-        if self.polling:
-            return
+        self.polling = True
+        cancel = self.poll_cancel = Event()
+        local_revision = self.local_revision
+        self.refresh_controls()
+
+        def snapshot():
+            service = self.service(selected)
+            signature = service.guarded.signature() if service.guarded else ()
+            return service, signature, service.list_cached()
+
+        def preserve_local(rows):
+            if local_revision == self.local_revision:
+                return rows
+            # A local approval or save may have completed during either stage.
+            archive = [row for row in rows if row.id.startswith("guarded:")]
+            local = [row for row in self.rows.values() if not row.id.startswith("guarded:")]
+            return sorted(archive + local, key=draft_order)
+
+        def finish(rows, warning, service):
+            self.polling = False
+            self.poll_cancel = None
+            rows = preserve_local(rows)
+            self.render_rows(rows, warning)
+            self.refresh_controls()
+            followup, self.after_poll = self.after_poll, None
+            if followup is not None:
+                followup()
+            if not background or not self.read_error:
+                self.read_archive(warning=warning, automatic=True)
+            if service is not None and self.app.desktop.sandbox is None:
+                pending = tuple(row.id for row in rows if row.verified and row.status == "pending")
+                if pending and pending != self.alerts:
+                    safe_rows = [row for row in rows if row.verified]
+                    self.poll_worker.submit(service.notify, safe_rows)
+                self.alerts = pending
+
+        def checked(result, service, signature, same_authority):
+            rows, warning, verified = result
+            same_archive = signature == self.signature
+            if verified and same_authority:
+                retained = []
+                for row in rows:
+                    old = self.rows.get(row.id)
+                    if (not row.body and row.verified and row.status == "pending" and old is not None
+                            and old.body and old.verified and row.fingerprint and all(row.fingerprint)
+                            and row.fingerprint == old.fingerprint):
+                        preview = old.suggested_preview if same_archive and row.path == old.path else None
+                        row = replace(row, title=old.title, body=old.body, suggested_preview=preview)
+                    retained.append(row)
+                rows = retained
+            transient = not verified and same_authority and self.transient_review_warning(warning)
+            if transient:
+                rows = self.keep_archive(rows)
+            self.archive_warning = warning
+            self.signature = signature if verified or transient else ()
+            self.retry_at = 0.0 if verified else monotonic() + 60
+            finish(rows, warning, service)
 
         def show(result):
-            if self.app.vault == selected:
-                self.signature = signature
-                self.render_rows(*result)
-                pending = tuple(row.id for row in result[0] if row.status == "pending")
-                if self.app.desktop.sandbox is None and pending and (force or pending != self.alerts):
-                    self.poll_worker.submit(service.notify, result[0])
-                self.alerts = pending
-                if not background:
-                    self.app.notice_text("Review list refreshed.")
+            service, signature, (rows, warning) = result
+            authority = GuardedReview.authority_signature(signature)
+            same_authority = bool(authority and authority == self.authority and not warning)
+            self.authority = authority
+            retry = self.retry_at and monotonic() >= self.retry_at
+            changed = signature != self.signature and not self.retry_at
+            if signature and (force or changed or retry):
+                visible = self.keep_archive(rows) if same_authority else rows
+                self.render_rows(preserve_local(visible), "Checking for changes…")
+                self.refresh_controls()
+                future = self.poll_worker.submit(service.list_checked, cancel=cancel)
+                wait_for(future, lambda value: checked(value, service, signature, same_authority))
+            else:
+                if same_authority:
+                    rows = self.keep_archive(rows)
+                finish(rows, warning or (self.archive_warning if signature else ""), service)
 
-        if not background:
-            self.run(service.list, show, "Checking for drafts…")
-            return
-        self.polling = True
-        future = self.poll_worker.submit(service.list)
-
-        def finish():
+        def wait_for(future, receive):
             self.poll_timer = None
-            if not future.done():
-                self.poll_timer = self.root.after(80, finish)
+            if not future.done() or self.app.busy:
+                self.poll_timer = self.root.after(16 if not self.app.busy else 40, wait_for, future, receive)
                 return
-            self.polling = False
-            if self.app.busy or selected != self.app.vault:
+            if cancel.is_set() or selected != self.app.vault:
+                self.polling = False
+                self.poll_cancel = None
+                followup, self.after_poll = self.after_poll, None
+                if followup is not None and selected == self.app.vault:
+                    self.meta.set(self.archive_warning)
+                    followup()
+                elif selected != self.app.vault:
+                    self.refresh(background=background)
+                self.refresh_controls()
                 return
             try:
-                show(future.result())
+                receive(future.result())
             except Exception:
-                self.meta.set("CM1B could not refresh drafts. Select Refresh to retry.")
+                self.signature = self.authority = ()
+                self.retry_at = monotonic() + 60
+                self.archive_warning = "CM1B could not refresh drafts. Select Refresh to retry."
+                finish([replace(row, verified=False, title=archive_title(row.id.removeprefix("guarded:")),
+                                body="", excerpt="", suggested_preview=None)
+                        if row.id.startswith("guarded:") else row for row in self.rows.values()],
+                       self.archive_warning, None)
 
-        self.poll_timer = self.root.after(80, finish)
+        future = self.poll_worker.submit(snapshot)
+        self.poll_timer = self.root.after(16, wait_for, future, show)
+
+    @staticmethod
+    def transient_review_warning(warning: str) -> bool:
+        return warning.startswith(("Guarded maintenance is running.", "Archive verification timed out."))
 
     def close(self) -> None:
+        self.cancel_read()
+        if self.poll_cancel is not None:
+            self.poll_cancel.set()
         if self.poll_timer is not None:
             self.root.after_cancel(self.poll_timer)
         self.poll_worker.shutdown(wait=False, cancel_futures=True)
+
+    def cancel_read(self) -> None:
+        if self.read_cancel is not None:
+            self.read_cancel.set()
+            self.read_cancel = None
+        if self.read_timer is not None:
+            self.root.after_cancel(self.read_timer)
+            self.read_timer = None
+
+    def inspect(self, request, applicable, success, failure) -> None:
+        """Run a cancellable read without taking the window's write-operation lock."""
+        cancel = self.read_cancel = Event()
+        future = self.poll_worker.submit(request, cancel)
+        self.refresh_controls()
+
+        def finish():
+            self.read_timer = None
+            if cancel is not self.read_cancel:
+                return
+            if not future.done():
+                self.read_timer = self.root.after(24, finish)
+                return
+            self.read_cancel = None
+            if applicable():
+                try:
+                    result = future.result()
+                except ReviewError as error:
+                    failure(str(error))
+                except Exception:
+                    failure("The draft could not be opened. Refresh to try again.")
+                else:
+                    success(result)
+            self.refresh_controls()
+
+        self.read_timer = self.root.after(16, finish)
 
     def run(self, job, show, message):
         def safe():
@@ -378,75 +651,197 @@ class ReviewPanel(tk.Frame):
 
         self.app.run(safe, complete, message, "Could not complete the review action.")
 
+    def prioritize(self, job, applicable) -> bool:
+        if self.poll_cancel is None:
+            return False
+        self.after_poll = lambda: job() if applicable() else None
+        self.poll_cancel.set()
+        self.meta.set("Opening the selected draft…")
+        self.refresh_controls()
+        return True
+
     def preview(self) -> None:
         row = self.rows.get(self.selected_id)
-        if not row or not self.path.get() or row.status == "saved" or self.app.busy:
+        vault, path = self.vault, self.path.get().strip()
+        if not row or not path or row.status == "saved" or self.app.busy:
             return
-        kind = "new" if self.kind.get() == "Create note" else "existing"
-        service, path = self.service(), self.path.get().strip()
+        if self.plan and self.review_matches(self.plan):
+            if self.show_current:
+                self.toggle_current()
+                return
+            if self.plan.confirmation is not None:
+                return
+        kind = self.selected_kind()
+        guarded = row.id.startswith("guarded:")
+
+        def applicable():
+            return (vault == self.vault == self.app.vault and self.app.active_view is self
+                    and row.id in self.rows
+                    and row.id == self.selected_id and kind == self.selected_kind() and path == self.path.get().strip())
+
+        if guarded and self.polling:
+            self.after_poll = lambda: self.preview() if applicable() else None
+            self.meta.set(self.app.t("Checking the draft before showing the change…"))
+            self.refresh_controls()
+            return
+        if self.read_cancel is not None:
+            return
         self.plan = None
+        self.show_current = False
         self.current_button.grid_remove()
 
+        def failed(message):
+            self.read_error = message
+            if guarded and not self.transient_review_warning(message):
+                item = self.rows[row.id]
+                if message.startswith(("The guarded archive", "The archive setup", "The draft source changed")):
+                    self.render_rows([replace(item, title=archive_title(row.id.removeprefix("guarded:")), body="",
+                                              excerpt="", verified=False, suggested_preview=None)
+                                      if other.id == row.id else other for other in self.rows.values()], message)
+            self.meta.set(self.app.t(message))
+            self.app.notice_text(message, error=True)
+
         def show(plan):
-            if row.id != self.selected_id or self.path.get().strip() != path:
+            if not self.review_matches(plan):
+                failed("The preview did not match this draft and destination.")
                 return
-            self.plan = plan
-            self.show_current = False
-            self.render_text(plan.body)
-            if plan.current:
-                self.current_button.configure(text="Current note")
+            item = self.rows[row.id]
+            if (guarded and item.fingerprint and all(item.fingerprint) and plan.fingerprint
+                    and item.fingerprint != plan.fingerprint):
+                failed("The draft source changed during review. Select Refresh.")
+                return
+            self.title.set(plan.title)
+            self.origin.set(f"{row.origin}  ·  Verified preview")
+            self.render_comparison(plan)
+            if plan.kind == "existing" and plan.current:
+                self.current_button.configure(text="Full current note")
                 self.current_button.grid()
-            self.meta.set("Review the text to append. Use Current note to read what is already there."
-                          if plan.kind == "existing" and plan.current
-                          else "Preview ready. Approve this exact draft and destination.")
+            self.plan = plan
+            if guarded:
+                self.archive_warning = self.read_error = ""
+                self.rows[row.id] = replace(item, title=plan.title, body=plan.body, verified=True,
+                                            fingerprint=plan.fingerprint or item.fingerprint,
+                                            suggested_preview=plan)
+                self.list.item(row.id, text=self.app.fit_caption(plan.title, self.caption_width()))
+            self.meta.set(self.app.t(self.comparison_notice(plan)))
             self.app.notice_text("")
 
-        self.run(lambda: service.preview(row.id, kind, path), show, "Checking the draft and destination…")
+        self.meta.set(self.app.t("Checking the draft before showing the change…"))
+        self.inspect(lambda cancel: self.service(vault).preview(row.id, kind, path, cancel=cancel),
+                     applicable, show, failed)
+
+    def read_archive(self, *, warning="", automatic=False) -> None:
+        row, vault = self.rows.get(self.selected_id), self.vault
+        if (row is None or not row.id.startswith("guarded:") or row.status == "saved" or self.app.busy
+                or self.app.active_view is not self or self.read_cancel is not None
+                or self.review_matches(self.plan)
+                or row.verified and row.body or self.read_error):
+            return
+        if (automatic and not row.verified and warning.startswith((
+                "The guarded archive refused review.", "The archive setup changed after verification.",
+                "Guarded maintenance is running."))):
+            self.read_error = warning
+            self.render_draft(row)
+            return
+        if self.polling:
+            # An explicit first selection can recover an old provider's slow list.
+            # A refresh of an already verified list continues its shared check.
+            if not automatic and not self.signature:
+                self.prioritize(self.read_archive, lambda: self.selected_id == row.id)
+            return
+        self.render_draft(row)
+
+        def applicable():
+            return (self.app.active_view is self and vault == self.vault == self.app.vault
+                    and self.selected_id == row.id and self.rows.get(row.id) == row)
+
+        def show(opened):
+            if opened.id != row.id or not opened.verified or not opened.body:
+                failed("The verified draft did not match the selected item. Refresh to try again.")
+                return
+            self.render_rows([opened if other.id == row.id else other for other in self.rows.values()], "")
+
+        def failed(message):
+            self.read_error = message
+            closed = replace(row, title=archive_title(row.id.removeprefix("guarded:")), body="", excerpt="",
+                             verified=False, recommendation="", suggested_preview=None)
+            self.render_rows([closed if other.id == row.id else other for other in self.rows.values()], message)
+            self.render_draft(closed)
+
+        self.inspect(lambda cancel: self.service(vault).open_archive(row, cancel=cancel), applicable, show, failed)
+
+    def render_comparison(self, plan: Preview) -> None:
+        where = self.app.t("New note" if plan.kind == "new" else "Append to existing note")
+        target = (where, plan.path, "context")
+        content = (self.app.t("Text to save" if plan.kind == "new" else "Text to append"), plan.body, "addition")
+        if not plan.current:
+            self.render_text(target, content)
+            return
+        current = plan.current.rstrip()
+        tail = "\n".join(line for line in current.splitlines()[-4:] if line.strip())[-600:]
+        label = "End of current note" if tail != current else "Current note"
+        self.render_text(target, content, (self.app.t(label), tail or self.app.t("Empty note"), "context"))
 
     def toggle_current(self) -> None:
-        if self.plan and self.plan.current:
-            self.show_current = not self.show_current
-            self.render_text(self.plan.current if self.show_current else self.plan.body)
-            self.current_button.configure(text="Draft to append" if self.show_current else "Current note")
+        plan = self.plan
+        if plan is None or plan.kind != "existing" or not self.review_matches(plan):
+            return
+        self.show_current = not self.show_current
+        if self.show_current:
+            self.render_text(("Full current note", plan.current or "Empty note", "context"))
+        else:
+            self.render_comparison(plan)
+        self.current_button.configure(text="Show changes" if self.show_current else "Full current note")
+        self.refresh_controls()
 
     def approve(self) -> None:
         plan = self.plan
-        if plan is None or self.app.busy:
+        row = self.rows.get(self.selected_id)
+        if (plan is None or row is None or row.status == "saved" or self.app.busy
+                or self.show_current or not self.review_matches(plan) or not self.approve_button.instate(["!disabled"])):
             return
-        service = self.service()
+        vault = self.vault
 
         def job():
+            service = self.service(vault)
             service.approve(plan)
-            return service.list()
+            return service.list_cached(last_maintenance=False)
 
         def show(result):
-            self.render_rows(*result)
+            rows, warning = result
+            if not plan.id.startswith("guarded:"):
+                self.local_revision += 1
+            self.render_rows(self.keep_archive(rows, approved=plan.id), warning or self.archive_warning)
             self.app.notice_text("Approved. Waiting for guarded maintenance." if plan.id.startswith("guarded:")
                                  else "Approved. Select Save to write the note.")
 
-        self.run(job, show, "Checking approval…")
+        self.current_button.grid_remove()
+        self.run(job, show, "Recording your approval…")
 
     def save(self) -> None:
         row = self.rows.get(self.selected_id)
         if not row or row.status != "approved" or row.id.startswith("guarded:") or self.app.busy:
             return
-        service = self.service()
+        vault = self.vault
 
         def job():
+            service = self.service(vault)
             warning = service.save(row.id)
-            return service.list(), warning
+            return service.list_cached(last_maintenance=False), warning
 
         def show(result):
             (rows, warning), bookkeeping = result
-            self.render_rows(rows, warning)
+            self.local_revision += 1
+            self.render_rows(self.keep_archive(rows), warning or self.archive_warning)
             self.app.notice_text("Note saved. Review the bookkeeping warning." if bookkeeping else "Note saved and verified.",
                                  error=bookkeeping)
 
         self.run(job, show, "Saving to the selected vault…")
 
     def backup(self) -> None:
-        if self.app.busy or self.vault is None:
+        if self.app.busy or self.polling or self.read_cancel is not None or self.vault is None:
             return
-        service = self.service()
-        self.run(service.backup, lambda _: self.app.notice_text("Local draft backup created and verified."),
+        vault = self.vault
+        self.run(lambda: self.service(vault).backup(),
+                 lambda _: self.app.notice_text("Local draft backup created and verified."),
                  "Verifying the local draft backup…")

@@ -16,6 +16,7 @@ from unittest import mock
 
 from payload.mcp import vault_ops as V
 from tests.filesystem import TemporaryDirectory
+from tools.build_supplemental_index import build_index
 
 
 DEDUPE = Path(__file__).resolve().parents[1] / "payload" / "scripts" / "session_dedupe.py"
@@ -60,6 +61,70 @@ class VaultP1(unittest.TestCase):
             self.assertEqual(first["path"], "wiki/Cutover.md")
             fuse.assert_not_called()
 
+    def test_passage_checks_person_event_and_time_against_one_source_line(self):
+        fact = "İdil tamamladı: cihaz devri, 2026-06-12."
+        note = self.put("wiki/Project.md", "---\ntitle: Device handoff\n---\n"
+                        "Idil planned the pilot.\n"
+                        "Mert tamamladı: cihaz devri, 2026-06-12.\n\n" + fact)
+        focus = {"person": "İdil", "event": "cihaz devri", "time": "2026-06-12"}
+        query = "cihaz devri"
+        baseline = V.search(query, semantic=False)
+        matched, = V.search(query, semantic=False, passage=focus)
+        quote = matched.pop("passage")
+        self.assertEqual([matched], baseline)
+        self.assertEqual(quote["text"], fact)
+        actual = V.read_note(matched["path"], offset=quote["start"], limit=quote["end"] - quote["start"])
+        self.assertEqual((actual["rev"], actual["content"]), (quote["rev"], fact))
+        note.write_text("İdil tamamladı: cihaz devri, 2026-06-13.", encoding="utf-8")
+        unmatched, = V.search(query, semantic=False, passage=focus)
+        self.assertNotIn("passage", unmatched)
+        for unsuitable in (
+            "Idil tamamladı: cihaz devri, 2026-06-12.",
+            "Mert tamamladı: cihaz devri, 2026-06-12. İdil toplantıyı izledi.",
+            "İdil tamamladı: cihaz devri, 2026-06-12-1.",
+        ):
+            with self.subTest(unsuitable=unsuitable):
+                note.write_text(unsuitable, encoding="utf-8")
+                result, = V.search(query, semantic=False, passage=focus)
+                self.assertNotIn("passage", result)
+        with_marker = "> assistant: \n> " + fact
+        note.write_text(with_marker, encoding="utf-8")
+        result, = V.search(query, semantic=False, passage=focus)
+        self.assertEqual(result["passage"]["text"], with_marker)
+        note.write_text("> assistant: " + "olası " * 300 + fact, encoding="utf-8")
+        result, = V.search(query, semantic=False, passage=focus)
+        self.assertNotIn("passage", result)
+
+    def test_passage_limits_quotes_and_uses_only_the_scoped_note_body(self):
+        paragraph = "pilot " + "ölçüm " * 126 + "pilot ölçüm tamamlandı."
+        self.put("wiki/alpha/Pilot.md", "---\ntitle: Riley, pilot, 2026-06-12\n---\n"
+                 + paragraph + "\n\n" + "ölçüm " * 450)
+        self.put("wiki/beta/Pilot.md", "Riley completed the pilot on 2026-06-12.")
+        matches = V.search("pilot", semantic=False, folder="wiki/alpha", passage={"event": "pilot"})
+        result, = matches
+        quote = result["passage"]
+        self.assertLessEqual(len(quote["text"].encode("utf-8")), 1200)
+        self.assertEqual(quote["text"], paragraph)
+        self.assertNotIn("title:", quote["text"])
+        self.assertEqual(V.read_note(result["path"])["content"][quote["start"]:quote["end"]], quote["text"])
+        anchored, = V.search("pilot", semantic=False, folder="wiki/alpha",
+                             passage={"person": "Riley", "event": "pilot", "time": "2026-06-12"})
+        self.assertNotIn("passage", anchored)
+        with self.assertRaises(ValueError):
+            V.search("pilot", semantic=False, passage={"speaker": "Riley"})
+        with self.assertRaises(ValueError):
+            V.search("pilot", semantic=False, passage={})
+
+    def test_passage_leaves_unconfirmed_and_superseded_current_matches_as_snippets(self):
+        draft = self.put("wiki/Pilot draft.md", "---\nstatus: pending-review\n---\nThe current pilot is in Cedar.")
+        previous = self.put("wiki/Old pilot.md", "The current pilot is in Ash.")
+        active = self.put("wiki/Pilot update.md", "---\nsupersedes: '[[Old pilot]]'\n---\nThe current pilot is in Elm.")
+        results = {Path(row["path"]).name: row for row in V.search(
+            "current pilot", semantic=False, passage={"event": "pilot"})}
+        self.assertNotIn("passage", results[draft.name])
+        self.assertNotIn("passage", results[previous.name])
+        self.assertEqual(results[active.name]["passage"]["text"], "The current pilot is in Elm.")
+
     def test_search_refreshes_an_atomic_replacement_with_the_same_mtime_and_size(self):
         note = self.put("wiki/Relay.md", "Fixture ticket EX-71.")
         self.assertTrue(V.search("EX-71", semantic=False))
@@ -73,7 +138,7 @@ class VaultP1(unittest.TestCase):
         self.assertEqual(V.search("EX-72", semantic=False)[0]["path"], "wiki/Relay.md")
 
     def test_lexical_passages_refresh_and_respect_the_scanned_scope(self):
-        with sqlite3.connect(":memory:") as db:
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
             try:
                 db.execute("CREATE VIRTUAL TABLE fixture USING fts5(text)")
             except sqlite3.OperationalError:
@@ -227,6 +292,94 @@ class VaultP1(unittest.TestCase):
         with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]):
             results = V.search("cobalt relay", limit=2, semantic=True, evidence=True)
         self.assertEqual([row["path"] for row in results], [replacement, old])
+
+    def test_answer_sources_reward_agreement_without_reordering_search(self):
+        paths = [f"wiki/Field {i}.md" for i in range(11)]
+        for path in paths:
+            self.put(path, "A relay was installed in the field.")
+        self.put(paths[-1], "---\nstatus: pending-review\n---\nCobalt relay.")
+        self.put(V._SEMANTIC_INDEX_FILE, json.dumps({
+            "notes": {path: {"vec": [1.0, i / 10]} for i, path in enumerate(reversed(paths))},
+        }))
+        with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]) as embed:
+            ordinary = V.search("cobalt relay", limit=10, evidence=True, semantic=True)
+            embed.reset_mock()
+            plan = []
+            planned = V.search("cobalt relay", limit=10, evidence=True, semantic=True, _answer_paths=plan)
+            embed.assert_called_once()
+        self.assertEqual(ordinary, planned)
+        self.assertEqual(len(plan), 5)
+        self.assertNotIn(paths[-1], plan)
+        self.assertEqual(V._answer_source_paths(["a", "b", "c", "d"], ["e", "d", "f", "b"], 3),
+                         ["b", "d", "a"])
+
+    def test_supplemental_search_preserves_prefix_and_rechecks_source_bytes(self):
+        paths = [f"wiki/Field {i:02}.md" for i in range(10)]
+        for path in paths:
+            self.put(path, "Cobalt relay procedures.")
+        extra = "wiki/Independent.md"
+        note = self.put(extra, "A switch operated in a separate circuit.")
+        draft = "wiki/Suggested.md"
+        self.put(draft, "---\nstatus: pending-review\n---\nA suggested procedure.")
+        self.put(V._SEMANTIC_INDEX_FILE, json.dumps({
+            "notes": {path: {"vec": [1.0, i / 10]} for i, path in enumerate(paths)},
+        }))
+        index = self.put(V._SUPPLEMENTAL_INDEX_FILE, json.dumps({
+            "format": "embeddinggemma", "model": "local-embedding", "version": 1,
+            "source_sha256": {p: sha256((self.root / p).read_bytes()).hexdigest() for p in (extra, draft)},
+            "notes": {extra: {"vec": [0.8, 0.6]}, draft: {"vec": [1.0, 0.0]}},
+        }))
+        os.utime(index, (1_800_000_000, 1_800_000_000))
+        endpoint = {"OBSIDIAN_SUPPLEMENTAL_EMBED_URL": "http://127.0.0.1:8800"}
+        with mock.patch.object(V, "_embed_query", return_value=[1.0, 0.0]):
+            with mock.patch.dict(os.environ, {"OBSIDIAN_SUPPLEMENTAL_EMBED_URL": ""}):
+                ordinary = V.search("cobalt relay", semantic=True)
+            with mock.patch.dict(os.environ, endpoint), mock.patch.object(
+                    V, "_local_embeddings", return_value=[[1.0, 0.0]]) as embed:
+                completed = V.search("cobalt relay", semantic=True)
+                self.assertEqual(completed[:-1], ordinary[:-1])
+                self.assertEqual(completed[-1]["path"], extra)
+                embed.assert_called_once()
+                embed.reset_mock()
+                self.assertEqual(V.search("cobalt relay", limit=9, semantic=True), ordinary[:9])
+                V.search("current cobalt relay", semantic=True)
+                embed.assert_not_called()
+
+                def change(*args, **kwargs):
+                    note.write_text("A revised switch circuit.", encoding="utf-8")
+                    return [[1.0, 0.0]]
+
+                embed.side_effect = change
+                self.assertEqual(V.search("cobalt relay", semantic=True), ordinary)
+                embed.reset_mock(side_effect=True)
+                self.assertEqual(V.search("cobalt relay", semantic=True), ordinary)
+                embed.assert_not_called()
+
+    def test_supplemental_index_is_incremental_and_keeps_the_previous_bytes_on_failure(self):
+        note = self.put("wiki/Relay.md", "---\ntitle: Fixture heading\n---\nThe relay is ready.")
+        draft = self.put("wiki/Draft.md", "---\nstatus: draft\n---\nUnconfirmed text.")
+        endpoint = "http://127.0.0.1:8800"
+        target = self.root / V._SUPPLEMENTAL_INDEX_FILE
+        with mock.patch.object(V, "_local_embeddings", return_value=[[1.0, 0.0]]) as embed:
+            self.assertEqual(build_index(self.root, endpoint, "fixture", "embeddinggemma")["indexed"], 1)
+            embed.assert_called_once_with(endpoint, "fixture", ["title: Relay | text: The relay is ready."], timeout=30)
+            original = target.read_bytes()
+            note_before = note.read_bytes()
+            draft_before = draft.read_bytes()
+            embed.reset_mock()
+            self.assertEqual(build_index(self.root, endpoint, "fixture", "embeddinggemma")["reused"], 1)
+            embed.assert_not_called()
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual((note.read_bytes(), draft.read_bytes()), (note_before, draft_before))
+            note.write_text("The relay needs repairs.", encoding="utf-8")
+            embed.side_effect = OSError("embedding provider is offline")
+            with self.assertRaises(OSError):
+                build_index(self.root, endpoint, "fixture", "embeddinggemma")
+            self.assertEqual(target.read_bytes(), original)
+        with mock.patch.object(V.http.client, "HTTPConnection") as connect:
+            with self.assertRaises(ValueError):
+                V._local_embeddings("http://192.0.2.10:8800", "fixture", ["private note"], timeout=.4)
+            connect.assert_not_called()
 
     def test_stale_embedding_stays_out_until_the_exact_source_is_restored(self):
         rel = "wiki/Field Plan.md"

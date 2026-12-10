@@ -1,6 +1,8 @@
 """Drive the desktop widgets against disposable app settings and Obsidian vaults."""
+from dataclasses import replace
 from pathlib import Path
 import subprocess
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
@@ -38,7 +40,8 @@ class DesktopWindowTests(unittest.TestCase):
 
     def wait(self):
         deadline = time.monotonic() + 45
-        while self.app.busy:
+        while self.app.busy or (self.app.active_view is self.app.review
+                                and (self.app.review.polling or self.app.review.read_cancel is not None)):
             self.window.update()
             self.assertLess(time.monotonic(), deadline, self.app.feedback.get())
             time.sleep(0.01)
@@ -174,13 +177,13 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual(panel.preview_button.cget("style"), "Primary.TButton")
         self.assertFalse(panel.approve_button.instate(["!disabled"]))
         self.assertIn("portable setup", panel.body.get("1.0", "end"))
-        self.invoke(panel.preview_button, "Preview")
+        self.invoke(panel.preview_button, "Review changes")
         original_path = panel.path.get()
         panel.path.set("Alternate.md")
         self.assertTrue(panel.approve_button.instate(["disabled"]))
         self.assertIsNone(panel.plan)
         panel.path.set(original_path)
-        self.invoke(panel.preview_button, "Preview")
+        self.invoke(panel.preview_button, "Review changes")
         self.assertEqual(panel.approve_button.cget("style"), "Primary.TButton")
         self.assertTrue(panel.approve_button.instate(["!disabled"]))
         self.invoke(panel.approve_button, "Approve")
@@ -195,6 +198,368 @@ class DesktopWindowTests(unittest.TestCase):
         self.wait()
         self.assertEqual(panel.list.get_children(), ())
         self.assertNotIn("portable setup", panel.body.get("1.0", "end"))
+
+    def test_append_comparison_shows_exact_addition_and_requires_the_visible_review(self):
+        from cm1b_install.review import Review
+
+        target = self.personal / "Release decisions.md"
+        existing = "# Release decisions\n\n" + "\n".join(f"Existing line {i}." for i in range(10)) + "\n"
+        target.write_bytes(existing.encode())
+        body = "## Selected approach\n\nKeep approval separate from writing.\nKeep the previous note."
+        service = Review(self.personal, root=self.desktop.state_dir)
+        ident = service.queue.add("Release checklist", body, {"kind": "local"})
+        self.window.deiconify()
+        self.app.open_view(self.app.review)
+        self.wait()
+        panel = self.app.review
+        panel.kind.set("Append to note")
+        panel.path.set(target.name)
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+        self.invoke(panel.preview_button, "Review changes")
+        displayed = panel.body.get("1.0", "end")
+        self.assertIn("End of current note", displayed)
+        self.assertIn("Existing line 9.", displayed)
+        self.assertIn("Text to append", displayed)
+        self.assertIn(body, displayed)
+        self.assertEqual(len(panel.body.tag_ranges("addition")), 2)
+        self.assertEqual(target.read_bytes(), existing.encode())
+        self.assertTrue(panel.approve_button.instate(["!disabled"]))
+        self.invoke(panel.current_button, "Full current note")
+        self.assertIn("Existing line 0.", panel.body.get("1.0", "end"))
+        self.assertNotIn("Keep approval", panel.body.get("1.0", "end"))
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+        panel.approve()
+        self.assertEqual(service.queue.read()["drafts"][ident]["status"], "pending")
+        self.invoke(panel.current_button, "Show changes")
+        self.assertTrue(panel.approve_button.instate(["!disabled"]))
+        panel.kind.set("Create note")
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+        self.assertIsNone(panel.plan)
+        self.assertNotIn("Existing line", panel.body.get("1.0", "end"))
+        panel.kind.set("Append to note")
+        self.invoke(panel.preview_button, "Review changes")
+        self.invoke(panel.approve_button, "Approve")
+        self.assertEqual(target.read_bytes(), existing.encode())
+        self.invoke(panel.save_button, "Save")
+        written = target.read_text(encoding="utf-8")
+        self.assertIn("Existing line 9.", written)
+        self.assertEqual(written.count(body), 1)
+
+    def test_guarded_refresh_replaces_unverified_titles_without_exposing_stale_content(self):
+        from dataclasses import replace
+        from cm1b_install.review import Draft, Preview
+
+        panel = self.app.review
+        self.app.open_view(panel)
+        self.wait()
+        row = Draft("guarded:" + "a" * 24, "Archive draft aaaaaaaa", "pending", "Guarded archive",
+                    "wiki/research/Capture.md", verified=False, excerpt="A fixture must stay hidden.")
+        panel.render_rows([row], "Archive verification required.")
+        self.assertIn("Opening the draft", panel.body.get("1.0", "end"))
+        self.assertNotIn("fixture must stay hidden", panel.body.get("1.0", "end"))
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+        self.assertTrue(panel.preview_button.instate(["!disabled"]))
+        verified = replace(row, title="Release compatibility", verified=True, fingerprint=("proof", "source"),
+                           excerpt="Check the verified package on a fresh system.")
+        panel.render_rows([verified], "")
+        self.assertEqual(panel.title.get(), "Release compatibility")
+        self.assertIn("verified package", panel.body.get("1.0", "end"))
+        self.assertTrue(panel.preview_button.instate(["!disabled"]))
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+        ready = Preview(row.id, verified.title, "Exact addition", "new", row.path, None, "confirmed")
+        with patch.object(panel, "service") as service:
+            service.return_value.preview.return_value = ready
+            self.invoke(panel.preview_button, "Review changes")
+        self.assertTrue(panel.approve_button.instate(["!disabled"]))
+        revised = replace(verified, fingerprint=("revised", "source"))
+        panel.render_rows([revised], "")
+        self.assertIsNone(panel.plan)
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+        self.assertNotIn("Exact addition", panel.body.get("1.0", "end"))
+        panel.render_rows([replace(row, excerpt="")], "The archive requires verification.")
+        self.assertNotIn("verified package", panel.body.get("1.0", "end"))
+        self.assertEqual(panel.title.get(), "Archive draft aaaaaaaa")
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+
+    def test_archive_read_and_comparison_can_recover_when_listing_was_rejected(self):
+        from cm1b_install.review import Draft, Preview
+
+        panel = self.app.review
+        self.app.open_view(panel)
+        self.wait()
+        row = Draft("guarded:" + "0" * 24, "Archive draft 00000000", "pending", "Guarded archive",
+                    "", verified=False, excerpt="Unverified text must stay hidden")
+        local = Draft("local", "Local fixture", "pending", "Local draft", "Inbox/Local.md", "Local text.")
+        panel.render_rows([local, row], "Archive verification was unavailable.")
+        self.assertEqual(str(panel.path_picker.cget("state")), "normal")
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+        self.assertNotIn("Unverified text", panel.body.get("1.0", "end"))
+        path = "wiki/research/Release notes.md"
+        body = "## Release notes\n\nTwo checks belong in the upgrade guide."
+        with patch.object(panel, "service") as service:
+            review = service.return_value
+            review.open_archive.return_value = replace(row, title="Release notes", body=body, path=path,
+                                                       verified=True, recommendation="new")
+            panel.list.selection_set(row.id)
+            self.window.update()
+            self.wait()
+            review.open_archive.assert_called_once()
+            self.assertEqual(review.open_archive.call_args.args[0].id, row.id)
+            self.assertIn("Two checks", panel.body.get("1.0", "end"))
+            self.assertEqual(panel.path.get(), path)
+            self.assertIn("Create a new note at the path below.", panel.destination_hint.get())
+            self.assertTrue(panel.approve_button.instate(["disabled"]))
+            panel.path.set("wiki/research/Upgrade guide.md")
+            path = panel.path.get()
+            panel.render_rows([local, row], "Archive listing failed again.")
+            self.assertEqual(panel.path.get(), path)
+            self.assertNotIn("Two checks", panel.body.get("1.0", "end"))
+            ready = Preview(row.id, "Release notes", body, "new", path, None, "confirmation")
+            read_only = replace(ready, confirmation=None)
+            review.preview.side_effect = [read_only, ready]
+            self.invoke(panel.preview_button, "Review changes")
+            self.assertEqual(panel.plan, read_only)
+            self.assertTrue(panel.approve_button.instate(["disabled"]))
+            self.assertIn("Verify its setup to enable approvals.", panel.meta.get())
+            self.assertIn("Two checks", panel.body.get("1.0", "end"))
+            self.invoke(panel.preview_button, "Review changes")
+            self.assertEqual(review.preview.call_args.args, (row.id, "new", path))
+            self.assertEqual(review.preview.call_count, 2)
+            self.assertIn("at the next maintenance", panel.meta.get())
+            self.assertIn("cancel", review.preview.call_args.kwargs)
+            self.assertIn("Two checks", panel.body.get("1.0", "end"))
+            self.assertTrue(panel.approve_button.instate(["!disabled"]))
+            panel.path.set("wiki/research/Another note.md")
+            self.assertIsNone(panel.plan)
+            self.assertTrue(panel.approve_button.instate(["disabled"]))
+            review.approve.assert_not_called()
+
+    def test_late_preview_cannot_approve_another_selected_draft(self):
+        from cm1b_install.review import Draft, Preview
+
+        panel = self.app.review
+        self.app.open_view(panel)
+        self.wait()
+        first = Draft("guarded:" + "1" * 24, "First decision", "pending", "Guarded archive",
+                      "wiki/research/First.md", excerpt="First excerpt")
+        second = Draft("guarded:" + "2" * 24, "Second decision", "pending", "Guarded archive",
+                       "wiki/research/Second.md", excerpt="Second excerpt")
+        panel.render_rows([first, second], "")
+        released = Event()
+        self.addCleanup(released.set)
+        plan = Preview(first.id, first.title, "First exact content", "new", first.path, None, "confirmed")
+        with patch.object(panel, "service") as service:
+            def delayed(*args, cancel):
+                self.assertTrue(cancel.wait(4) or released.wait(4))
+                return plan
+
+            service.return_value.preview.side_effect = delayed
+            service.return_value.open_archive.return_value = replace(second, body="Second verified content")
+            panel.preview()
+            self.assertFalse(self.app.busy)
+            self.assertIsNotNone(panel.read_cancel)
+            panel.list.selection_set(second.id)
+            panel.select()
+            released.set()
+            self.wait()
+            self.assertEqual(panel.selected_id, second.id)
+            self.assertIsNone(panel.plan)
+            self.assertTrue(panel.approve_button.instate(["disabled"]))
+            self.assertIn("Second verified content", panel.body.get("1.0", "end"))
+            self.assertNotIn("First exact content", panel.body.get("1.0", "end"))
+            self.assertNotIn("Verifying the draft", self.app.feedback.get())
+            service.return_value.approve.assert_not_called()
+
+    def test_one_click_opens_latest_draft_without_freezing_navigation_or_reordering_rows(self):
+        from cm1b_install.review import Draft
+
+        app, panel, root = self.app, self.app.review, self.window
+        root.deiconify()
+        app.open_view(panel)
+        self.wait()
+        local = Draft("local", "Local fixture", "pending", "Local draft", "Inbox/Local.md", "Local text.")
+        first = Draft("guarded:" + "a" * 24, "First item", "pending", "Guarded archive", "", verified=False)
+        second = Draft("guarded:" + "b" * 24, "Second item", "pending", "Guarded archive", "", verified=False)
+        panel.render_rows([local, first, second], "")
+        started, cancelled = Event(), Event()
+        prior_order = panel.list.get_children()
+
+        def click(draft):
+            x, y, _, height = panel.list.bbox(draft.id, "#0")
+            panel.list.event_generate("<ButtonPress-1>", x=x + 38, y=y + height // 2)
+            panel.list.event_generate("<ButtonRelease-1>", x=x + 38, y=y + height // 2)
+            root.update()
+
+        def open_draft(row, *, cancel):
+            if row == first:
+                started.set()
+                if cancel.wait(5):
+                    cancelled.set()
+                return replace(first, title="Should never show", body="Private stale reply", verified=True)
+            path = "wiki/research/Release checklist.md"
+            return replace(second, title="A title that would otherwise reorder the list", verified=True,
+                           body="The selected draft opens immediately after verification.", path=path,
+                           suggestions=(path,), recommendation="existing")
+
+        with patch.object(panel, "service") as service:
+            service.return_value.open_archive.side_effect = open_draft
+            root.update()
+            click(first)
+            self.assertTrue(started.wait(2))
+            self.assertEqual(panel.selected_id, first.id)
+            self.assertFalse(app.busy)
+            click(second)
+            self.wait()
+            self.assertTrue(cancelled.is_set())
+            self.assertEqual(panel.selected_id, second.id)
+            self.assertEqual(panel.list.get_children(), prior_order)
+            self.assertIn("selected draft opens", panel.body.get("1.0", "end"))
+            self.assertNotIn("Private stale reply", panel.body.get("1.0", "end"))
+            self.assertIn("Add this text to the selected note.", panel.destination_hint.get())
+            self.assertEqual(panel.kind.get(), "Append to note")
+            self.assertTrue(panel.approve_button.instate(["disabled"]))
+            service.return_value.approve.assert_not_called()
+
+    def test_batch_draft_opens_with_exact_destination_and_no_second_provider_call(self):
+        from cm1b_install.review import Draft, Preview
+
+        panel = self.app.review
+        self.app.open_view(panel)
+        self.wait()
+        key = "guarded:" + "a" * 24
+        path = "wiki/research/Build evidence.md"
+        body = "Retain the signed build evidence with its checksum."
+        preview = Preview(key, "Build evidence", body, "new", path, None, "a" * 64)
+        draft = Draft(key, preview.title, "pending", "Guarded archive", path, body,
+                      recommendation="new", suggested_preview=preview, fingerprint=("proof", "source"))
+        panel.render_rows([draft], "")
+        self.assertEqual(panel.plan, preview)
+        self.assertTrue(panel.approve_button.instate(["!disabled"]))
+        self.assertIn(path, panel.body.get("1.0", "end"))
+        self.assertIn(body, panel.body.get("1.0", "end"))
+        with patch.object(panel, "service") as service:
+            self.invoke(panel.preview_button, "Review changes")
+            service.assert_not_called()
+        panel.path.set("wiki/research/Another destination.md")
+        self.assertIsNone(panel.plan)
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+
+    def test_same_archive_refresh_keeps_body_and_blocks_approval_until_checked(self):
+        from cm1b_install.review import Draft, Preview
+
+        panel = self.app.review
+        self.app.open_view(panel)
+        self.wait()
+        key = "guarded:" + "b" * 24
+        path = "wiki/research/Verification.md"
+        body = "Retain the verification results with each build."
+        preview = Preview(key, "Verification", body, "new", path, None, "b" * 64)
+        row = Draft(key, "Verification", "pending", "Guarded archive", path, body,
+                    recommendation="new", suggested_preview=preview, fingerprint=("proof", "source"))
+        pending = Draft(key, "Pending draft", "pending", "Guarded archive", path, verified=False)
+        panel.authority = panel.signature = ("same",)
+        panel.render_rows([row], "")
+        entered, finish = Event(), Event()
+
+        def listing(**_):
+            entered.set()
+            finish.wait(8)
+            return [row], "", True
+
+        with patch.object(panel, "service") as service:
+            service.return_value.guarded.signature.return_value = panel.signature
+            service.return_value.list_cached.return_value = ([pending], "")
+            service.return_value.list_checked.side_effect = listing
+            panel.refresh(force=True)
+            end = time.monotonic() + 5
+            while not entered.is_set() and time.monotonic() < end:
+                self.window.update()
+                time.sleep(0.01)
+            try:
+                self.assertTrue(entered.is_set())
+                self.assertIn(body, panel.body.get("1.0", "end"))
+                self.assertTrue(panel.approve_button.instate(["disabled"]))
+            finally:
+                finish.set()
+                self.wait()
+            self.assertIn(body, panel.body.get("1.0", "end"))
+            self.assertTrue(panel.approve_button.instate(["!disabled"]))
+
+    def test_receipt_refresh_does_not_blank_a_previously_read_draft(self):
+        from cm1b_install.review import Draft
+
+        panel = self.app.review
+        self.app.open_view(panel)
+        self.wait()
+        key = "guarded:" + "b" * 24
+        title, body = "Release verification", "Keep a verification receipt for each deployment."
+        row = Draft(key, title, "pending", "Guarded archive", "Inbox/Release.md", body,
+                    fingerprint=("proof", "source"), recommendation="new")
+        panel.authority = (1, 2, 3, 4, 5, 6)
+        panel.signature = (*panel.authority, "old receipt")
+        panel.render_rows([row], "")
+        cached = replace(row, title="Cached draft", body="", verified=False)
+        checked = replace(cached, verified=True)
+        running, done = Event(), Event()
+
+        def list_guarded(**_):
+            running.set()
+            done.wait(4)
+            return [checked], "", True
+
+        with patch.object(panel, "service") as service:
+            service.return_value.guarded.signature.return_value = (*panel.authority, "new receipt")
+            service.return_value.list_cached.return_value = ([cached], "")
+            service.return_value.list_checked.side_effect = list_guarded
+            panel.refresh()
+            try:
+                deadline = time.monotonic() + 5
+                while not running.is_set() and time.monotonic() < deadline:
+                    self.window.update()
+                    time.sleep(0.01)
+                self.assertTrue(running.is_set())
+                self.assertIn(body, panel.body.get("1.0", "end"))
+            finally:
+                done.set()
+                self.wait()
+            self.assertIn(body, panel.body.get("1.0", "end"))
+            service.return_value.open_archive.assert_not_called()
+            service.return_value.guarded.signature.return_value = (99, 2, 3, 4, 5, 6, "new receipt")
+            service.return_value.list_checked.side_effect = None
+            service.return_value.list_checked.return_value = (
+                [cached], "The archive setup changed after verification.", False)
+            panel.refresh()
+            self.wait()
+        self.assertNotIn(body, panel.body.get("1.0", "end"))
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+
+    def test_window_close_cancels_the_inflight_comparison(self):
+        from cm1b_install.review import Draft
+
+        panel = self.app.review
+        self.app.open_view(panel)
+        self.wait()
+        row = Draft("guarded:" + "c" * 24, "Proposed release note", "pending", "Guarded archive",
+                    "Inbox/Release.md", "Publish after the integrity check.")
+        panel.render_rows([row], "")
+        started, cancelled = Event(), Event()
+
+        def blocking_preview(*_, cancel):
+            started.set()
+            if cancel.wait(4):
+                cancelled.set()
+            raise RuntimeError("Closed test preview")
+
+        with patch.object(panel, "service") as service:
+            service.return_value.preview.side_effect = blocking_preview
+            panel.preview()
+            self.assertTrue(started.wait(2))
+            self.assertFalse(self.app.busy)
+            with patch.object(self.window, "destroy", wraps=panel.cancel_read) as destroy:
+                self.app.close()
+            destroy.assert_called_once()
+            self.assertTrue(cancelled.wait(2))
+        self.assertIsNone(panel.read_cancel)
 
     def test_native_window_states_and_responsive_review_layout(self):
         root = self.window
@@ -266,3 +631,223 @@ class DesktopWindowTests(unittest.TestCase):
         settled(lambda: not root.attributes("-fullscreen"))
         self.assertEqual(self.app.fullscreen_button.cget("text"), "Full screen")
         self.assertEqual(self.callback_errors, [])
+
+    def test_slow_archive_keeps_local_drafts_available_and_drops_a_cancelled_vault(self):
+        from cm1b_install.review import Draft
+
+        app, panel, window = self.app, self.app.review, self.window
+        local = Draft("local", "Local fixture", "pending", "Local draft", "Inbox/Local.md", "Local text.")
+        cached = Draft("guarded:first", "Cached fixture", "pending", "Guarded archive", "Inbox/Old.md", verified=False)
+        result = Draft("guarded:late", "Late archive reply", "pending", "Guarded archive", "Inbox/Late.md")
+        started, cancelled = Event(), Event()
+        calls = []
+        testcase = self
+
+        class Archive:
+            def signature(self):
+                return ("synthetic",)
+
+        class Service:
+            def __init__(self, vault):
+                self.guarded = Archive() if vault == testcase.personal else None
+
+            def list_cached(self):
+                return ([local, cached] if self.guarded else []), ""
+
+            def list_checked(self, *, cancel):
+                calls.append("guarded")
+                started.set()
+                if cancel.wait(7):
+                    cancelled.set()
+                return [local, result], "", True
+
+            def open_archive(self, draft, *, cancel):
+                calls.append("read")
+                testcase.assertEqual(draft.id, cached.id)
+                testcase.assertTrue(cancelled.is_set())
+                return replace(draft, title="Read fixture", body="Verified content from the selected source.",
+                               verified=True, fingerprint=("body", "source"))
+
+        def until(predicate):
+            deadline = time.monotonic() + 5
+            while not predicate():
+                window.update()
+                self.assertLess(time.monotonic(), deadline, panel.meta.get())
+                time.sleep(.01)
+            window.update()
+
+        window.after_cancel(app.review_timer)
+        app.review_timer = window.after(60000, app.poll_reviews)
+        window.deiconify()
+        until(lambda: not panel.polling)
+        with patch.object(panel, "service", side_effect=Service):
+            app.open_view(panel)
+            until(started.is_set)
+            self.assertFalse(app.busy)
+            self.assertTrue(panel.winfo_ismapped())
+            self.assertFalse(app.integrations.winfo_ismapped())
+            self.assertEqual(app.page_takefocus(str(app.integrations), "1", str(app.apps)), "0")
+            self.assertEqual(set(panel.rows), {local.id, cached.id})
+            panel.list.selection_set(cached.id)
+            window.update()
+            self.assertFalse(app.busy)
+            until(lambda: not panel.polling and not app.busy and panel.read_cancel is None)
+            self.assertIn("Verified content", panel.body.get("1.0", "end"))
+            self.assertTrue(panel.approve_button.instate(["disabled"]))
+            self.assertEqual(calls, ["guarded", "read"])
+            started.clear()
+            cancelled.clear()
+            panel.refresh(force=True)
+            until(started.is_set)
+            panel.list.selection_set(local.id)
+            window.update()
+            self.assertTrue(panel.preview_button.instate(["!disabled"]))
+            app.open_view(app.integrations)
+            window.update()
+            self.assertTrue(app.integrations.winfo_ismapped())
+            self.assertFalse(panel.winfo_ismapped())
+            self.assertEqual(app.page_takefocus(str(panel), "1", str(panel.body)), "0")
+            start = str(app.navigation[app.integrations])
+            current = str(window.tk.call("tk_focusNext", start))
+            visited = {start}
+            while current not in visited:
+                self.assertFalse(current.startswith(str(panel) + "."))
+                visited.add(current)
+                current = str(window.tk.call("tk_focusNext", current))
+            self.assertIn(str(app.apps), visited)
+            app.open_view(panel)
+            panel.refresh(force=True)
+            self.assertEqual(calls, ["guarded", "read", "guarded"])
+            self.select_vault(self.project)
+            until(lambda: cancelled.is_set() and not panel.polling)
+            self.assertEqual(panel.rows, {})
+            self.assertNotIn("Local text", panel.body.get("1.0", "end"))
+        self.assertEqual(self.callback_errors, [])
+
+    def test_updates_page_owns_its_viewport_and_sandbox_never_checks_for_releases(self):
+        app = self.app
+        with patch.object(app.updates.updater, "check") as fetch:
+            self.window.deiconify()
+            app.open_view(app.review)
+            self.wait()
+            app.navigation[app.updates].invoke()
+            self.window.update()
+            self.assertTrue(app.updates.winfo_ismapped())
+            self.assertFalse(app.review.winfo_ismapped())
+            self.assertFalse(app.integrations.winfo_ismapped())
+            self.assertEqual([page for page in app.navigation if page.winfo_ismapped()], [app.updates])
+            self.assertTrue(app.updates.check_button.instate(["disabled"]))
+            app.updates.check(manual=True)
+            fetch.assert_not_called()
+
+    def test_settings_changes_language_and_persists_it_without_remapping_drafts(self):
+        from cm1b_install.desktop.localization import read_language
+
+        app, view = self.app, self.app.settings
+        self.invoke(app.navigation[view], "Settings")
+        expected = view.vault
+        self.assertTrue(view.language_picker.instate(["readonly"]))
+        view.language_picker.current(1)
+        view.language_picker.event_generate("<<ComboboxSelected>>")
+        self.wait()
+        self.assertEqual(app.language, "tr")
+        self.assertEqual(read_language(self.desktop.state_dir), "tr")
+        self.assertEqual(app.navigation[view].cget("text"), "Ayarlar")
+        self.assertEqual(view.language_picker.get(), "Türkçe")
+        self.assertEqual(app.backup_button.cget("text"), "Yedekleme…")
+        self.assertIs(app.active_view, view)
+        self.assertEqual(view.vault, expected)
+        app.show_pending_count(6)
+        self.assertEqual(app.navigation[app.review].cget("text"), "Bekleyen Notlar (6)")
+        app.navigation[app.updates].configure(text="Updates (1)")
+        self.assertEqual(app.navigation[app.updates].cget("text"), "Güncellemeler (1)")
+        view.language_picker.current(0)
+        view.language_picker.event_generate("<<ComboboxSelected>>")
+        self.wait()
+        self.assertEqual(app.navigation[view].cget("text"), "Settings")
+        self.assertEqual(read_language(self.desktop.state_dir), "en")
+
+    def test_backup_shortcut_shows_scope_location_and_separate_schedule_actions(self):
+        from cm1b_install.maintenance import backup_folder
+
+        app, view = self.app, self.app.settings
+        with patch("cm1b_install.desktop.settings_panel.manage") as native:
+            self.invoke(app.backup_button, "Daily backup…")
+            self.assertIs(app.active_view, view)
+            self.assertEqual(view.vault_name.get(), self.personal.name)
+            expected = backup_folder(self.personal, state_root=self.desktop.state_dir / "maintenance")
+            self.assertEqual(view.location.get(), str(expected))
+            self.assertFalse(expected.exists())
+            self.assertIn("first backup", view.location_hint.get())
+            self.assertEqual(view.schedule.get(), "Off")
+            self.assertIn("No backup run", view.last_backup.get())
+            self.assertEqual(view.open_button.cget("text"), "Copy folder path")
+            with patch.object(self.window, "clipboard_clear"), patch.object(self.window, "clipboard_append") as copy:
+                self.invoke(view.open_button, "Copy folder path")
+            copy.assert_called_once_with(str(expected))
+            view.time.set("99:00")
+            self.invoke(view.save_button, "Schedule daily backup")
+            self.assertEqual(view.schedule.get(), "Off")
+            self.assertIn("22:30", app.feedback.get())
+            view.time.set("19:30")
+            self.invoke(view.save_button, "Schedule daily backup")
+            self.assertEqual(view.schedule.get(), "Daily at 19:30")
+            view.time.set("20:45")
+            self.invoke(app.navigation[app.integrations], "Integrations")
+            self.invoke(app.backup_button, "Daily backup…")
+            self.assertEqual(view.time.get(), "20:45")
+            with patch("cm1b_install.desktop.settings_panel.messagebox.askyesno", return_value=False):
+                self.invoke(view.off_button, "Turn off schedule")
+            self.assertEqual(view.schedule.get(), "Daily at 19:30")
+            with patch("cm1b_install.desktop.settings_panel.messagebox.askyesno", return_value=True):
+                self.invoke(view.off_button, "Turn off schedule")
+            self.assertEqual(view.schedule.get(), "Off")
+            self.assertIn("Existing backups are kept", app.feedback.get())
+            self.select_vault(self.project)
+            self.wait()
+            self.assertEqual(view.vault_name.get(), self.project.name)
+            self.assertNotEqual(view.location.get(), str(expected))
+        native.assert_not_called()
+
+    def test_backup_reports_a_missing_scheduler_without_offering_to_change_a_job(self):
+        app, view = self.app, self.app.settings
+        with patch.object(view, "operation", side_effect=RuntimeError("Synthetic scheduler unavailable")):
+            self.invoke(app.backup_button, "Daily backup…")
+            self.assertIn("Schedule unavailable", view.schedule.get())
+            self.assertTrue(view.location.get())
+            self.assertTrue(view.save_button.instate(["disabled"]))
+            self.assertTrue(view.off_button.instate(["disabled"]))
+            self.assertTrue(view.reset_button.instate(["!disabled"]))
+
+    def test_open_backup_folder_does_not_wait_for_the_linux_file_manager_to_close(self):
+        app, view = self.app, self.app.settings
+        self.invoke(app.backup_button, "Daily backup…")
+        view.folder.mkdir(parents=True)
+        self.invoke(view.reset_button, "Refresh backup status")
+        launcher = "/usr/bin/xdg-open"
+        reaping = Event()
+
+        def wait(*, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired(launcher, timeout)
+            reaping.set()
+            return 0
+
+        with patch.object(app, "desktop", replace(app.desktop, platform="linux")), \
+                patch("cm1b_install.desktop.settings_panel.shutil.which", return_value=launcher), \
+                patch("cm1b_install.desktop.settings_panel.subprocess.Popen") as opened:
+            opened.return_value.wait.side_effect = wait
+            self.invoke(view.open_button, "Open folder")
+        self.assertTrue(reaping.wait(timeout=2))
+        self.assertFalse(app.busy)
+        self.assertEqual(app.feedback.get(), "")
+        opened.assert_called_once_with(
+            [launcher, str(view.folder)], start_new_session=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+        view.folder.rmdir()
+        self.invoke(view.open_button, "Open folder")
+        self.assertFalse(view.folder_available)
+        self.assertEqual(view.open_button.cget("text"), "Copy folder path")
+        self.assertIn("backup folder is unavailable", app.feedback.get())

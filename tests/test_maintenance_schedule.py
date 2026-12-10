@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import sys
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -52,6 +53,9 @@ class DailyMaintenance(unittest.TestCase):
         self.assertEqual(preview["proposed_time"], "07:41")
         self.assertFalse(preview["registered"])
         self.assertFalse(self.config.exists())
+        folder = maintenance.backup_folder(self.vault)
+        self.assertEqual(folder.parent, self.config.parent / "archives")
+        self.assertFalse(folder.exists())
         for value in ("7:41", "24:00", "23:60", "11:00\n"):
             with self.assertRaises(ValueError):
                 maintenance.manage(self.vault, "set", value)
@@ -76,6 +80,30 @@ class DailyMaintenance(unittest.TestCase):
             service, timer = maintenance_scheduler._definition(plan, "test")
         self.assertIn(b'ExecStart="/tmp/User\'s files $$ %%/python" "--example"', service)
         self.assertIn(b"OnCalendar=*-*-* 07:06:00", timer)
+
+    def test_desktop_language_is_separate_from_backup_and_native_state_paths(self):
+        from cm1b_install.desktop.clients import Desktop
+        from cm1b_install.desktop.localization import read_language, save_language
+
+        home = self.root / "Example profile"
+        local = self.root / "Local app data"
+        config = self.root / "XDG config"
+        state = self.root / "XDG state"
+        for platform_name, expected in (("win32", local), ("darwin", home / "Library/Application Support"),
+                                        ("linux", state)):
+            with self.subTest(platform=platform_name):
+                with patch.object(sys, "platform", platform_name), patch.object(Path, "home", return_value=home), \
+                        patch.dict(os.environ, {"LOCALAPPDATA": str(local), "XDG_CONFIG_HOME": str(config),
+                                                "XDG_STATE_HOME": str(state)}):
+                    desktop = Desktop.current()
+                self.assertEqual(desktop.state_dir, expected / "CM1B")
+                self.assertEqual(read_language(desktop.state_dir), "en")
+                self.assertFalse(desktop.state_dir.exists())
+                save_language(desktop.state_dir, "tr")
+                self.assertEqual(read_language(desktop.state_dir), "tr")
+                self.assertFalse((desktop.state_dir / "maintenance").exists())
+                (desktop.state_dir / "desktop/preferences.json").write_text('{"language": []}', encoding="utf-8")
+                self.assertEqual(read_language(desktop.state_dir), "en")
 
     def test_reschedule_failure_restores_owner_and_previous_schedule(self):
         maintenance.manage(self.vault, "set", "21:30")
@@ -127,6 +155,7 @@ class DailyMaintenance(unittest.TestCase):
         result = maintenance.manage(self.vault, "status")["last_result"]
         self.assertEqual(result["status"], "verified")
         archive, = (self.config.parent / "archives").glob(f"*/{result['archive']}")
+        self.assertEqual(archive.parent, maintenance.backup_folder(self.vault))
         with ZipFile(archive) as saved:
             self.assertEqual(set(saved.namelist()), {"Release.md", "__vault_manifest.json"})
             self.assertEqual(saved.read("Release.md"), before)

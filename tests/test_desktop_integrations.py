@@ -237,6 +237,21 @@ class DesktopIntegrations(unittest.TestCase):
         self.assertIn(before[old_server], [path.read_bytes() for path in old_server.parent.glob("server.py.*.bak")])
         self.assertEqual(client.config.read_bytes(), before[client.config])
 
+    def test_updater_preserves_a_guarded_profile_before_its_verified_upgrade(self):
+        client = self.clients["hermes"]
+        home = client.config.parent
+        client.config.write_text("model: example\n", encoding="utf-8")
+        changes, backup = plan_files(home, self.vault, sys.executable, upgrade=False, skip_soul=True)
+        apply_install(home, [backup], changes, None, set(), [], None)
+        server = payload_mapping(home)[0][1]
+        server.write_bytes(server.read_bytes() + b"\n# Previous release\n")
+        (home / "scripts/n15recur-release.json").write_text("{}", encoding="utf-8")
+        before = (client.config.read_bytes(), server.read_bytes())
+        self.assertTrue(client_status(self.desktop, client).guarded_upgrade)
+        with self.assertRaisesRegex(ValueError, "verified archive upgrade"):
+            change_integration(self.desktop, client, "upgrade", self.vault)
+        self.assertEqual((client.config.read_bytes(), server.read_bytes()), before)
+
     def test_two_registered_clients_share_an_obsidian_note(self):
         codex, claude = (self.clients[kind] for kind in ("codex", "claude-code"))
         change_integration(self.desktop, codex, "connect", self.other_vault)

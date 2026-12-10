@@ -1,6 +1,6 @@
 [project]
 name = "cross-memory-one-brain"
-version = "1.8.0"
+version = "1.20.0"
 description = "A local MCP server for a shared Obsidian vault"
 requires-python = ">=3.10"
 license = "MIT"

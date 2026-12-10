@@ -6,13 +6,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, font, simpledialog, ttk
+from tkinter import filedialog, font, ttk
 import webbrowser
 
-from ..maintenance import manage as manage_daily_backup
 from .appearance import button_style, combobox_style, glyph, round_panel
 from .clients import Client, Desktop, find_clients
 from .connections import Status, change_integration, client_status, validate_vault
+from .localization import read_language, save_language, translate
 
 # The paper and clay of the README system map, and the obsidian and copper of its hero.
 PAPER = "#F8F4ED"
@@ -48,40 +48,46 @@ class Action:
     vault: Path | None = None
 
 
-def next_step(client: Client, status: Status, target: Path | None, vaults: list[Path]) -> tuple[str, Action | None]:
+def next_step(client: Client, status: Status, target: Path | None, vaults: list[Path], *, language="en") -> tuple[str, Action | None]:
+    def t(message, **values):
+        return translate(language, message, **values)
+
     choose = Action("Choose vault…", "choose")
     state = status.state
     if state == "Check settings":
-        return f"{status.detail} Review the settings file, then refresh apps.", None
+        return f"{t(status.detail)} {t('Review the settings file, then refresh apps.')}".strip(), None
     if state == "Setup needed":
-        return f"{status.detail} Refresh apps after setup.", None
+        return f"{t(status.detail)} {t('Refresh apps after setup.')}".strip(), None
     if not client.installed:
-        return "Install this app on this computer, then refresh apps.", None
+        return t("Install this app on this computer, then refresh apps."), None
     if target is not None and status.backup_vault is not None and target != status.backup_vault:
-        return "This Hermes profile is paired with another vault for backups. Choose its vault or a separate profile.", None
+        return t("This Hermes profile is paired with another vault for backups. Choose its vault or a separate profile."), None
     if state == "Ready to install":
         if target is None:
-            return "Choose a target vault to install this connection.", choose
-        return f"Set up this app to use {target.name or target}.", Action("Install connection", "install", target)
+            return t("Choose a target vault to install this connection."), choose
+        return t("Set up this app to use {vault}.", vault=target.name or target), Action("Install connection", "install", target)
 
     saved = status.vault if status.vault in vaults else None
     if status.upgrade_available and saved is not None and target in (None, saved):
-        return ("Use this CM1B package with the existing vault. Close the client before continuing.",
+        if status.guarded_upgrade:
+            return t("This Hermes connection uses a guarded archive. Complete its verified upgrade first."), None
+        return (t("Use this CM1B package with the existing vault. Close the client before continuing."),
                 Action("Update connection", "upgrade", saved))
     if state == "Needs repair":
         if target is None and saved is None:
-            return "Choose an existing vault folder to repair this connection.", choose
-        where = "the target vault" if target else "its configured vault"
-        return f"Rebuild this connection using {where}.", Action("Repair connection", "connect", target or saved)
+            return t("Choose an existing vault folder to repair this connection."), choose
+        guide = t("Rebuild this connection using the target vault." if target else
+                  "Rebuild this connection using its configured vault.")
+        return guide, Action("Repair connection", "connect", target or saved)
     if target is not None and target != status.vault:
         if state == "Disabled":
-            return f"Enable this connection with {target.name or target}.", Action("Connect to target", "connect", target)
-        return f"Switch this app to {target.name or target}.", Action("Switch vault", "connect", target)
+            return t("Enable this connection with {vault}.", vault=target.name or target), Action("Connect to target", "connect", target)
+        return t("Switch this app to {vault}.", vault=target.name or target), Action("Switch vault", "connect", target)
     if state == "Disabled":
         if saved is None:
-            return "The saved vault folder is unavailable. Choose a target vault to reconnect.", choose
-        return "Enable this connection to use its saved vault again.", Action("Enable", "enable", saved)
-    return "To switch vaults, choose a different target vault above.", None
+            return t("The saved vault folder is unavailable. Choose a target vault to reconnect."), choose
+        return t("Enable this connection to use its saved vault again."), Action("Enable", "enable", saved)
+    return t("To switch vaults, choose a different target vault above."), None
 
 
 def vault_order(vault: Path) -> tuple[str, str]:
@@ -110,9 +116,33 @@ def scan(desktop: Desktop, previous: Path | None) -> tuple[list[tuple[Client, St
     return entries, vaults, target
 
 
+class NavigationButton(ttk.Button):
+    """Translate captions supplied by workspace pages, including status counts."""
+
+    def __init__(self, app, title, **options):
+        self.app, self.caption = app, title
+        super().__init__(app.rail, text=app.t(title), style="Navigation.TButton", **options)
+
+    def configure(self, cnf=None, **kw):
+        if "text" in kw:
+            self.caption = kw["text"]
+            kw["text"] = self.localized_caption()
+        return super().configure(cnf, **kw)
+
+    def localized_caption(self):
+        title, suffix = self.caption.split(" (", 1) if " (" in self.caption else (self.caption, "")
+        return self.app.t(title) + (f" ({suffix}" if suffix else "")
+
+    def relabel(self):
+        super().configure(text=self.localized_caption())
+
+
 class IntegrationWindow:
     def __init__(self, root: tk.Tk, desktop: Desktop):
         self.root, self.desktop = root, desktop
+        self.language = read_language(desktop.state_dir)
+        self._captions = {}
+        self.aqua_menu = None
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.busy = False
         self.vault: Path | None = None
@@ -128,10 +158,7 @@ class IntegrationWindow:
         self.list_font = font.Font(root=root, family=self.family, size=10)
         # Keep the row and icon proportions when Tk is running on a high-DPI display.
         self.scale = float(root.tk.call("tk", "scaling")) * 0.75
-        title = "CM1B — Cross Memory One Brain"
-        if desktop.sandbox is not None:
-            title += " · Sandbox preview"
-        root.title(title)
+        self.window_title()
         width = min(self.px(1180), round(root.winfo_screenwidth() * 0.94))
         height = min(self.px(768), round(root.winfo_screenheight() * 0.90))
         root.geometry(f"{width}x{height}")
@@ -155,9 +182,10 @@ class IntegrationWindow:
         if self.root.tk.call("tk", "windowingsystem") == "aqua":
             window = tk.Menu(self.root)
             view = tk.Menu(window, tearoff=False)
-            view.add_command(label="Full Screen", command=self.toggle_fullscreen, accelerator="Ctrl+Cmd+F")
-            view.add_command(label="Exit Full Screen", command=self.exit_fullscreen, accelerator="Esc")
-            window.add_cascade(label="View", menu=view)
+            view.add_command(label=self.t("Full Screen"), command=self.toggle_fullscreen, accelerator="Ctrl+Cmd+F")
+            view.add_command(label=self.t("Exit Full Screen"), command=self.exit_fullscreen, accelerator="Esc")
+            window.add_cascade(label=self.t("View"), menu=view)
+            self.aqua_menu = window, view
             self.root.configure(menu=window)
             self.root.bind("<Control-Command-f>", self.toggle_fullscreen)
         self.root.bind("<Escape>", self.exit_fullscreen)
@@ -173,7 +201,7 @@ class IntegrationWindow:
     def toggle_fullscreen(self, _event=None) -> str:
         fullscreen = not self.root.attributes("-fullscreen")
         self.root.attributes("-fullscreen", fullscreen)
-        self.fullscreen_button.configure(text="Exit full screen" if fullscreen else "Full screen")
+        self.fullscreen_button.configure(text=self.t("Exit full screen" if fullscreen else "Full screen"))
         return "break"
 
     def exit_fullscreen(self, _event=None) -> str | None:
@@ -189,18 +217,65 @@ class IntegrationWindow:
         if event.widget is self.root:
             self.root.after_cancel(self.review_timer)
             self.review.close()
+            self.updates.close()
 
     def px(self, pixels: int) -> int:
         return round(pixels * self.scale)
 
+    def t(self, message: str, **values) -> str:
+        return translate(self.language, message, **values)
+
+    def window_title(self) -> None:
+        title = "CM1B — Cross Memory One Brain"
+        if self.desktop.sandbox is not None:
+            title += " · " + self.t("Sandbox preview")
+        self.root.title(title)
+
+    def caption(self, widget, text):
+        self._captions[widget] = text
+        widget.configure(text=self.t(text))
+        return widget
+
+    def change_language(self, language: str) -> None:
+        if language == self.language:
+            return
+
+        def changed(_):
+            self.language = language
+            self.window_title()
+            for widget, text in self._captions.items():
+                widget.configure(text=self.t(text))
+            for button in self.navigation.values():
+                button.relabel()
+            self.review.relabel()
+            if self.aqua_menu is not None:
+                menu, view = self.aqua_menu
+                menu.entryconfigure(menu.index("end"), label=self.t("View"))
+                view.entryconfigure(0, label=self.t("Full Screen"))
+                view.entryconfigure(1, label=self.t("Exit Full Screen"))
+            full = self.root.attributes("-fullscreen")
+            self.fullscreen_button.configure(text=self.t("Exit full screen" if full else "Full screen"))
+            for item, (_, status) in self.rows.items():
+                self.apps.set(item, "status", self.t(status.state))
+            self.app_count.set(self.t("{count} detected", count=sum(client.installed for client, _ in self.rows.values())))
+            self.notice_text("Display language changed.")
+
+        self.run(lambda: save_language(self.desktop.state_dir, language), changed,
+                 "Saving your language preference…", "Could not save the language preference.")
+
     def label(self, parent, text="", *, variable=None, size=10, bold=False, display=False, color=INK, background=CARD):
-        return tk.Label(parent, text=text, textvariable=variable, anchor="w", justify="left",
-                        font=(self.display_family if display else self.family, size, "bold" if bold else "normal"),
-                        foreground=color, background=background, padx=0, pady=0)
+        label = tk.Label(parent, textvariable=variable, anchor="w", justify="left",
+                         font=(self.display_family if display else self.family, size, "bold" if bold else "normal"),
+                         foreground=color, background=background, padx=0, pady=0)
+        return self.caption(label, text) if text and variable is None else label
 
     def styles(self) -> None:
         style = ttk.Style(self.root)
         style.theme_use("clam")
+        style.configure("Updates.TCheckbutton", background=PAPER, foreground=INK, font=(self.family, 10))
+        style.configure("Backup.TEntry", padding=self.px(6), fieldbackground=PAPER, foreground=INK,
+                        bordercolor=RULE, lightcolor=RULE, darkcolor=RULE)
+        style.map("Backup.TEntry", bordercolor=[("focus", CLAY)])
         small = (self.px(9), self.px(5))
         regular = (self.px(13), self.px(8))
         disabled = ("disabled", DARK_WELL, DARK_WELL, 0)
@@ -227,6 +302,9 @@ class IntegrationWindow:
             self.style_images.extend(button_style(style, self.root, name, max(4, self.px(10)), padding,
                                                    (self.family, size, "bold"), color, surfaces, changes))
         style.configure("Primary.TButton", background=OBSIDIAN)
+        style.layout("Update.TButton", style.layout("Primary.TButton"))
+        style.configure("Update.TButton", **{**style.configure("Primary.TButton"), "background": CARD})
+        style.map("Update.TButton", **style.map("Primary.TButton"))
         style.configure("Reader.TButton", background=OBSIDIAN)
         style.configure("Quiet.TButton", background=PAPER)
         for name, ground in (("Primary", OBSIDIAN), ("Reader", OBSIDIAN), ("Quiet", PAPER),
@@ -289,6 +367,8 @@ class IntegrationWindow:
     def build(self) -> None:
         pad = self.px(28)
         from .review_panel import ReviewPanel
+        from .settings_panel import SettingsPanel
+        from .updates_panel import UpdatesPanel
 
         self.compact: bool | None = None
         self.short_window: bool | None = None
@@ -309,10 +389,12 @@ class IntegrationWindow:
         integrations.rowconfigure(1, weight=1)
 
         self.integrations_heading = heading = self.page_heading(integrations, "Integrations")
-        self.refresh_button = ttk.Button(heading, text="Refresh apps", command=self.refresh, style="Quiet.TButton")
+        self.refresh_button = self.caption(ttk.Button(heading, command=self.refresh, style="Quiet.TButton"), "Refresh apps")
         self.refresh_button.grid(row=0, column=1, rowspan=2, sticky="e")
-        self.label(heading, "Manage access to this Obsidian vault.", size=11, color=MUTED, background=PAPER).grid(
-            row=1, column=0, sticky="w", pady=(self.px(5), 0))
+        guide = self.label(heading, "Choose your vault above, then select an app to connect or manage.",
+                           size=11, color=MUTED, background=PAPER)
+        guide.grid(row=1, column=0, sticky="ew", pady=(self.px(5), 0))
+        guide.bind("<Configure>", lambda event: self.wrap(guide, event.width))
 
         workspace = tk.Frame(integrations, background=PAPER)
         workspace.grid(row=1, column=0, sticky="nsew")
@@ -324,7 +406,19 @@ class IntegrationWindow:
         self.build_inspector(workspace)
 
         self.review = ReviewPanel(views, self)
+        self.updates = UpdatesPanel(views, self)
+        self.settings = SettingsPanel(views, self)
         self.build_navigation()
+        # The viewport holds the shell geometry while the selected page is mapped.
+        gate = self.root.register(self.page_takefocus)
+        for page in self.navigation:
+            controls = list(page.winfo_children())
+            while controls:
+                control = controls.pop()
+                controls.extend(control.winfo_children())
+                original = str(control.cget("takefocus"))
+                if original != "0":
+                    control.configure(takefocus=(gate, str(page), original))
         self.root.bind("<Configure>", self.resize_workspace, add="+")
         self.resize_workspace()
 
@@ -366,13 +460,13 @@ class IntegrationWindow:
         self.label(self.brand, "CM1B", size=14, bold=True, color=INK, background=RAIL).grid(
             row=0, column=1, sticky="sw", padx=(self.px(10), 0))
         self.brand_subtitle = self.label(self.brand, "Cross Memory One Brain", size=8, color=MUTED, background=RAIL)
+        self.brand_subtitle.configure(wraplength=self.px(113))
         self.brand_subtitle.grid(row=1, column=1, sticky="nw", padx=(self.px(10), 0))
         self.navigation = {}
-        for page, name, image in ((self.review, "Pending Notes", "notes"), (self.integrations, "Integrations", "link")):
-            button = ttk.Button(self.rail, text=name, style="Navigation.TButton", compound="left",
-                                image=self.images[image, False],
-                                command=lambda page=page: self.open_view(page))
-            self.navigation[page] = button
+        for page, title, icon in ((self.review, "Pending Notes", "notes"), (self.integrations, "Integrations", "link"),
+                                  (self.updates, "Updates", None), (self.settings, "Settings", None)):
+            options = {"image": self.images[icon, False], "compound": "left"} if icon else {}
+            self.navigation[page] = NavigationButton(self, title, command=lambda page=page: self.open_view(page), **options)
 
     def resize_workspace(self, event=None) -> None:
         if event is not None and event.widget is not self.root:
@@ -387,7 +481,7 @@ class IntegrationWindow:
             self.rail.configure(pady=self.px(7 if short else 12))
             self.vault_bar.configure(pady=self.px(5 if short else 8))
             self.views.grid_configure(pady=(self.px(9 if short else 12), 0))
-            for heading in (self.integrations_heading, self.review.heading):
+            for heading in (self.integrations_heading, self.review.heading, self.updates.heading, self.settings.heading):
                 heading.grid_configure(pady=(self.px(3 if short else 5), self.px(11 if short else 17)))
         self.main.configure(pady=self.px(9 if short else 12 if compact else 16))
         if compact == self.compact:
@@ -399,11 +493,13 @@ class IntegrationWindow:
         self.root.columnconfigure(1, weight=int(not compact))
         self.root.rowconfigure(0, weight=int(not compact))
         self.root.rowconfigure(1, weight=int(compact))
+        self.rail.configure(width=self.px(205))
+        self.rail.grid_propagate(compact)
         self.rail.grid(row=0, column=0, sticky="nsew")
         self.main.grid(row=int(compact), column=int(not compact), sticky="nsew")
         self.main.configure(padx=self.px(18 if compact else 28))
         self.rail.columnconfigure(0, weight=int(not compact))
-        self.rail.columnconfigure(3, weight=int(compact))
+        self.rail.columnconfigure(len(self.navigation) + 1, weight=int(compact))
         self.brand.grid(row=0, column=0, sticky="w", padx=self.px(3),
                         pady=(0, 0 if compact else self.px(25)))
         if compact:
@@ -413,19 +509,41 @@ class IntegrationWindow:
         for index, button in enumerate(self.navigation.values(), start=1):
             button.grid(row=0 if compact else index, column=index if compact else 0, sticky="ew",
                         padx=(self.px(12) if compact else 0, 0), pady=(0, 0 if compact else self.px(5)))
+
+    def page_takefocus(self, page: str, original: str, widget: str) -> str:
+        if str(self.active_view) != page:
+            return "0"
+        if original in ("", "0", "1"):
+            return original
+        return str(self.root.tk.call(*self.root.tk.splitlist(original), widget))
+
     def open_view(self, selected: tk.Frame) -> None:
-        if self.active_view is selected:
+        previous = self.active_view
+        if previous is selected:
             return
-        if self.active_view is not None:
-            self.active_view.grid_remove()
-        selected.grid(row=0, column=0, sticky="nsew")
+        focus = self.root.focus_get() if previous is not None else None
         self.active_view = selected
+        selected.place(x=0, y=0, relwidth=1, relheight=1)
+        selected.lift()
+        if previous is not None:
+            previous.place_forget()
+        if previous is self.review:
+            self.review.cancel_read()
+        if focus is not None and (focus is previous or str(focus).startswith(str(previous) + ".")):
+            self.navigation[selected].focus_set()
         for view, button in self.navigation.items():
             button.state(["selected" if view is selected else "!selected"])
+        if not self.busy:
+            self.notice_text({self.review: "Select a draft to see its content and suggested destination.",
+                              self.updates: "Check for a new release or open the release notes."}.get(selected, ""))
         if selected is self.review:
-            self.review.refresh(force=self.review.vault != self.vault)
-        elif not self.busy and self.vault is not None:
-            self.notice_text("Reopen an app to load connection changes.")
+            self.review.refresh_controls()
+            if self.review.vault != self.vault:
+                self.review.refresh(force=True)
+            elif not self.review.polling:
+                self.review.read_archive()
+        elif selected is self.settings:
+            self.settings.request_reload()
 
     def show_pending_count(self, count: int) -> None:
         self.navigation[self.review].configure(text=f"Pending Notes ({count})" if count else "Pending Notes")
@@ -443,11 +561,11 @@ class IntegrationWindow:
                                          font=(self.family, 10))
         self.vault_picker.grid(row=0, column=2, sticky="ew")
         self.vault_picker.bind("<<ComboboxSelected>>", self.select_vault)
-        self.browse_button = ttk.Button(panel, text="Choose folder…", command=self.browse, style="Quiet.TButton")
+        self.browse_button = self.caption(ttk.Button(panel, command=self.browse, style="Quiet.TButton"), "Choose folder…")
         self.browse_button.grid(row=0, column=3, padx=(self.px(8), 0), sticky="e")
-        self.backup_button = ttk.Button(panel, text="Daily backup…", command=self.daily_backup, style="Quiet.TButton")
+        self.backup_button = self.caption(ttk.Button(panel, command=self.daily_backup, style="Quiet.TButton"), "Daily backup…")
         self.backup_button.grid(row=0, column=4, padx=(self.px(8), 0), sticky="e")
-        self.fullscreen_button = ttk.Button(panel, text="Full screen", command=self.toggle_fullscreen,
+        self.fullscreen_button = ttk.Button(panel, text=self.t("Full screen"), command=self.toggle_fullscreen,
                                            style="Quiet.TButton", image=self.images["expand", False], compound="left")
         self.fullscreen_button.grid(row=0, column=5, padx=(self.px(8), 0), sticky="e")
         self.vault_path, path_field = self.path_field(panel)
@@ -528,7 +646,7 @@ class IntegrationWindow:
         self.actions.columnconfigure(1, weight=1)
         self.primary = ttk.Button(self.actions, style="Primary.TButton")
         self.primary.grid(row=1, column=0, sticky="w", padx=(0, self.px(8)))
-        self.disable = ttk.Button(self.actions, text="Disable", style="Reader.TButton")
+        self.disable = self.caption(ttk.Button(self.actions, style="Reader.TButton"), "Disable")
         self.disable.grid(row=1, column=1, sticky="w")
 
     def path_field(self, parent, *, dark=False) -> tuple[tk.StringVar, tk.Entry]:
@@ -639,7 +757,7 @@ class IntegrationWindow:
             self.rows[item] = client, status
             name = client.name if name_counts[client.name] == 1 else f"{client.name} · {client.scope.removesuffix(' settings')}"
             self.apps.insert("", "end", item, text=name, image=self.images[client.kind, False],
-                             values=(status.state,))
+                             values=(self.t(status.state),))
             if client.installed and first_installed is None:
                 first_installed = item
             if selected and client.config == selected[1].config and client.kind == selected[1].kind:
@@ -650,25 +768,26 @@ class IntegrationWindow:
             self.apps.focus(active)
             self.apps.see(active)
         count = sum(client.installed for client, _ in entries)
-        self.app_count.set(f"{count} detected")
+        self.app_count.set(self.t("{count} detected", count=count))
 
     def render_controls(self) -> None:
         state = "disabled" if self.busy else "normal"
         self.refresh_button.configure(state=state)
         self.browse_button.configure(state=state)
-        self.backup_button.configure(state=state if self.vault is not None and self.desktop.sandbox is None else "disabled")
         captions = [str(vault) if sum(item.name == vault.name for item in self.vaults) > 1
                     else vault.name or str(vault) for vault in self.vaults]
         self.vault_picker.configure(state="readonly" if captions and not self.busy else "disabled",
                                     values=captions)
         if self.vault is None:
-            self.vault_picker.set("Select a vault…" if captions else "No vault selected")
-            self.vault_path.set("Choose a folder to set the target vault.")
+            self.vault_picker.set(self.t("Select a vault…" if captions else "No vault selected"))
+            self.vault_path.set(self.t("Choose a folder to set the target vault."))
         else:
             self.vault_picker.current(self.vaults.index(self.vault))
             self.vault_path.set(str(self.vault))
         self.render_inspector()
         self.review.refresh_controls()
+        self.updates.controls()
+        self.settings.sync()
 
     def render_inspector(self) -> None:
         self.primary.grid_remove()
@@ -678,23 +797,23 @@ class IntegrationWindow:
         self.linked_vault_group.grid_remove()
         selected = self.selected()
         if selected is None:
-            self.app_name.set("Connections")
+            self.app_name.set(self.t("Connections"))
             self.app_state.set("")
             self.app_scope.set("")
-            self.hint.set("Scanning for apps…" if self.busy else "Refresh apps to check for supported apps.")
+            self.hint.set(self.t("Scanning for apps…" if self.busy else "Refresh apps to check for supported apps."))
             return
 
         item, client, status = selected
         self.app_name.set(client.name)
-        self.app_state.set(status.state)
-        self.app_scope.set(client.scope)
+        self.app_state.set(self.t(status.state))
+        self.app_scope.set(self.t(client.scope))
         connected = status.state == "Connected"
         self.state_label.configure(foreground=BRIGHT if connected else COPPER)
-        guide, action = next_step(client, status, self.vault, self.vaults)
+        guide, action = next_step(client, status, self.vault, self.vaults, language=self.language)
         self.hint.set(guide)
         if status.vault is not None:
             labels = {"Connected": "Connected vault", "Disabled": "Saved vault", "Needs repair": "Configured vault"}
-            self.linked_vault_label.set(f"{labels.get(status.state, 'Vault')}  ·  {status.vault.name or status.vault}")
+            self.linked_vault_label.set(f"{self.t(labels.get(status.state, 'Vault'))}  ·  {status.vault.name or status.vault}")
             self.linked_vault_path.set(str(status.vault))
             self.linked_vault_group.grid()
         self.config_path.set(str(client.config))
@@ -702,7 +821,7 @@ class IntegrationWindow:
         state = "disabled" if self.busy else "normal"
         if action is not None:
             command = self.choose_vault if action.operation == "choose" else lambda: self.apply(item, action)
-            self.primary.configure(text=action.label, state=state, command=command)
+            self.primary.configure(text=self.t(action.label), state=state, command=command)
             self.primary.grid()
             self.actions.grid()
         if status.state in ("Connected", "Needs repair"):
@@ -711,7 +830,7 @@ class IntegrationWindow:
             self.actions.grid()
 
     def notice_text(self, message: str, *, error=False) -> None:
-        self.feedback.set(message)
+        self.feedback.set(self.t(message))
         self.notice.configure(foreground=INK if error else CLAY if self.busy else MUTED)
 
     def open_github_profile(self) -> None:
@@ -742,39 +861,16 @@ class IntegrationWindow:
             try:
                 complete(future.result())
             except Exception as error:
-                self.notice_text(f"{failure} {error}", error=True)
+                self.notice_text(f"{self.t(failure)} {self.t(str(error))}", error=True)
             self.render_controls()
+            if self.active_view is self.review and not self.review.polling:
+                self.review.read_archive()
 
         self.root.after(60, finish)
 
     def daily_backup(self) -> None:
-        vault = self.vault
-        if vault is None or self.desktop.sandbox is not None:
-            return
-
-        def show(result) -> None:
-            selected = result["time"]
-            last = (result["last_result"] or {}).get("status", "no recorded run")
-            active = f"Daily at {selected}" if result["registered"] and selected else "Off"
-            requested = simpledialog.askstring(
-                "Daily local backup", f"{vault.name} · {active}\nLast result: {last}\n\n"
-                "Enter a local time (HH:MM) or off to remove the schedule.",
-                initialvalue=selected or "", parent=self.root,
-            )
-            if requested is None:
-                return
-            time = requested.strip()
-            remove = time.lower() == "off"
-
-            def saved(status) -> None:
-                message = "Daily backup schedule removed." if remove else f"Daily local backup scheduled at {status['time']}."
-                self.notice_text(message)
-
-            self.run(lambda: manage_daily_backup(vault, "remove" if remove else "set", None if remove else time),
-                     saved, "Updating the backup schedule…", "Could not update the backup schedule.")
-
-        self.run(lambda: manage_daily_backup(vault, "status"), show,
-                 "Reading the backup schedule…", "Could not read the backup schedule.")
+        self.open_view(self.settings)
+        self.root.after_idle(self.settings.show_backup)
 
     def refresh(self) -> None:
         previous = self.vault
@@ -782,8 +878,9 @@ class IntegrationWindow:
         def show(snapshot) -> None:
             entries, self.vaults, self.vault = snapshot
             self.set_rows(entries)
-            self.notice_text("Reopen an app to load connection changes." if self.vault is not None
-                             else "Choose a target vault to install or switch a connection.")
+            self.notice_text("Choose a target vault to install or switch a connection." if self.vault is None else "")
+            if self.active_view is self.review:
+                self.review.refresh()
 
         self.run(lambda: scan(self.desktop, previous), show, "Scanning for apps and Obsidian vaults…",
                  "Could not refresh apps.")
@@ -806,12 +903,12 @@ class IntegrationWindow:
         if self.active_view is self.review:
             self.review.refresh(force=True)
         self.vaults = sorted({*self.vaults, vault}, key=vault_order)
-        self.notice_text(f"Target vault set to {vault.name or vault}.")
+        self.notice_text(self.t("Target vault set to {vault}.", vault=vault.name or vault))
 
     def browse(self) -> None:
         if self.busy:
             return
-        directory = filedialog.askdirectory(parent=self.root, title="Choose an Obsidian vault folder",
+        directory = filedialog.askdirectory(parent=self.root, title=self.t("Choose an Obsidian vault folder"),
                                             mustexist=True, initialdir=self.vault or self.desktop.sandbox
                                             or self.desktop.home)
         if directory:
@@ -823,22 +920,21 @@ class IntegrationWindow:
 
         def show(status: Status) -> None:
             self.rows[item] = client, status
-            self.apps.set(item, "status", status.state)
+            self.apps.set(item, "status", self.t(status.state))
             stays_disabled = action.operation == "upgrade" and previous.state == "Disabled"
             expected = "Disabled" if action.operation == "disable" or stays_disabled else "Connected"
             if status.state != expected:
                 raise RuntimeError(status.detail or f"{client.name} reports {status.state}. Refresh apps to review.")
-            self.notice_text(f"{client.name} · {status.state}. Reopen the app or reload its MCP servers.")
+            self.notice_text(self.t("{client} · {state}. Reopen the app or reload its MCP servers.",
+                                    client=client.name, state=self.t(status.state)))
 
-        progress = {"install": "Installing", "connect": "Connecting", "enable": "Enabling", "disable": "Disabling",
-                    "upgrade": "Updating"}
         self.run(lambda: change_integration(self.desktop, client, action.operation, action.vault), show,
-                 f"{progress[action.operation]} the {client.name} connection…",
-                 f"Could not update the {client.name} connection.")
+                 self.t("Changing the {client} connection…", client=client.name),
+                 self.t("Could not update the {client} connection.", client=client.name))
 
     def close(self) -> None:
         if self.busy:
             self.notice_text("Wait for the current action to finish.")
             return
-        self.worker.shutdown(wait=False)
+        self.worker.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()

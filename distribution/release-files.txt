@@ -11,6 +11,7 @@ CM1B.cmd
 LICENSE
 README.md
 cm1b_install/__init__.py
+cm1b_install/archive_reader.py
 cm1b_install/desktop/__init__.py
 cm1b_install/desktop/__main__.py
 cm1b_install/desktop/app.py
@@ -26,7 +27,11 @@ cm1b_install/desktop/assets/providers/codex.png.b64
 cm1b_install/desktop/assets/providers/hermes.png.b64
 cm1b_install/desktop/clients.py
 cm1b_install/desktop/connections.py
+cm1b_install/desktop/localization.py
 cm1b_install/desktop/review_panel.py
+cm1b_install/desktop/settings_panel.py
+cm1b_install/desktop/updates.py
+cm1b_install/desktop/updates_panel.py
 cm1b_install/desktop/window.py
 cm1b_install/guarded_review.py
 cm1b_install/maintenance.py
@@ -96,9 +101,11 @@ tests/test_pending_review.py
 tests/test_portability.py
 tests/test_project_memory.py
 tests/test_release_safety.py
+tests/test_release_updates.py
 tests/test_vault_maintenance.py
 tests/test_write_history.py
 tools/__init__.py
+tools/build_supplemental_index.py
 tools/build_windows.py
 tools/privacy_check.py
 tools/release_manifest.py

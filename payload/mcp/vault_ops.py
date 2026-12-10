@@ -10,8 +10,11 @@ with type/date/tags/ai-first, a `## For future agent` preamble, and a
 
 from __future__ import annotations
 
+import atexit
 import codecs
 import hashlib
+import http.client
+import ipaddress
 import json
 import math
 import os
@@ -23,6 +26,7 @@ import subprocess
 import sys
 import unicodedata
 import urllib.request
+from urllib.parse import urlsplit
 from collections import Counter, OrderedDict, deque
 from functools import lru_cache
 from datetime import datetime
@@ -526,6 +530,9 @@ _SEARCH_LENGTH_NORM = os.environ.get("OBSIDIAN_SEARCH_LENGTHNORM", "1") != "0"
 # (measured best all-rounder). Any failure (no index, Ollama down, bad response)
 # silently falls back to pure lexical, so search never breaks or hangs.
 _SEMANTIC_INDEX_FILE = ".obsidian-semantic-index.json"
+_SUPPLEMENTAL_INDEX_FILE = ".obsidian-supplemental-index.json"
+_SUPPLEMENTAL_INDEX_LIMIT = 32 * 1024 * 1024
+_SUPPLEMENTAL_MIN_RESULTS = 10
 _OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 _EMBED_MODEL = os.environ.get("OBSIDIAN_EMBED_MODEL", "bge-m3")
 # Backend mirrors scripts/eval/semantic_search.py: "ollama" (default, local) or
@@ -689,6 +696,7 @@ def _embed_query(text: str, model: Optional[str] = None) -> Optional[List[float]
 
 # Keep normalized vectors in a snapshot keyed by the file's identity and metadata.
 _INDEX_CACHE: Dict[str, Any] = {}
+_SUPPLEMENTAL_INDEX_CACHE: Dict[str, Any] = {}
 _INDEX_CACHE_LOCK = Lock()
 
 # ── Lexical scan cache ──────────────────────────────────────────────────────
@@ -814,19 +822,34 @@ def _index_key(index_path: Path) -> tuple:
 
 
 def _load_index_cached(index_path: Path) -> dict:
-    global _INDEX_CACHE
+    cache = _SUPPLEMENTAL_INDEX_CACHE if index_path.name == _SUPPLEMENTAL_INDEX_FILE else _INDEX_CACHE
     key = _index_key(index_path)
     with _INDEX_CACHE_LOCK:
-        snapshot = _INDEX_CACHE
+        snapshot = cache.get("snapshot", {})
         if snapshot.get("key") == key:
             return snapshot["index"]
         # Retire the old snapshot on the first sign of a change. A later file
         # write can reuse its timestamp and size, even after a failed refresh.
         if snapshot.get("loading") != key:
-            snapshot = _INDEX_CACHE = {"loading": key}
+            snapshot = cache["snapshot"] = {"loading": key}
 
     modified_ns = index_path.stat().st_mtime_ns
-    index = json.loads(index_path.read_text(encoding="utf-8"))
+    if cache is _SUPPLEMENTAL_INDEX_CACHE:
+        with index_path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            # Windows can report different creation/change times from stat and
+            # fstat. Compare the open identity as for a note, then recheck the
+            # complete path identity before publishing the cache.
+            if (opened.st_dev, opened.st_ino, opened.st_mtime_ns, opened.st_size) != (*key[1:4], key[5]):
+                raise OSError("supplemental index changed before opening")
+            raw = stream.read(_SUPPLEMENTAL_INDEX_LIMIT + 1)
+        if len(raw) > _SUPPLEMENTAL_INDEX_LIMIT:
+            raise ValueError("supplemental index is too large")
+        index = json.loads(raw)
+        if index.get("version") != 1:
+            raise ValueError("unsupported supplemental index version")
+    else:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
     index["_mtime_ns"] = modified_ns
     for note in (index.get("notes") or {}).values():
         vectors = note.get("vecs") or ([note["vec"]] if note.get("vec") else [])
@@ -834,11 +857,12 @@ def _load_index_cached(index_path: Path) -> dict:
     if _index_key(index_path) != key:
         raise OSError("semantic index changed while loading")
     with _INDEX_CACHE_LOCK:
-        if _INDEX_CACHE is snapshot:
-            _INDEX_CACHE = {"key": key, "index": index}
+        if cache.get("snapshot") is snapshot:
+            cache["snapshot"] = {"key": key, "index": index}
             return index
-        if _INDEX_CACHE.get("key") == key:
-            return _INDEX_CACHE["index"]
+        latest = cache.get("snapshot", {})
+        if latest.get("key") == key:
+            return latest["index"]
     raise OSError("a newer semantic index refresh started")
 
 
@@ -873,7 +897,7 @@ def _warn_if_index_stale(vault: Path, scanned: List[str], notes: Dict[str, Any])
     check costs a set difference and cannot slow a query down.
     """
     global _STALE_WARNED_FOR
-    key = str(_INDEX_CACHE.get("key"))
+    key = str(_INDEX_CACHE.get("snapshot", {}).get("key"))
     if _STALE_WARNED_FOR == key or not scanned:
         return
     _STALE_WARNED_FOR = key
@@ -894,6 +918,7 @@ def _semantic_fuse(
     query: str, lexical: List[Dict[str, Any]], vault: Path, limit: int,
     enabled: Optional[bool] = None, sources: Optional[Dict[str, _SearchEntry]] = None,
     folder: Optional[Path] = None, wide_terms: Optional[List[str]] = None,
+    precision_view: Optional[List[Dict[str, Any]]] = None, precision_terms: Optional[List[str]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Fuse lexical results with local semantic ranking via RRF. Returns None (so the
     caller uses pure lexical) whenever semantic is unavailable or anything fails.
@@ -995,6 +1020,13 @@ def _semantic_fuse(
         fused.sort(key=lambda r: (-r["score"], r["path"]))
         if wide_terms and lex_rank and limit > _RELEVANCE_HEAD:
             fused = _passage_tail(fused, lex_rank, sem_rank, sources, wide_terms)
+        if precision_view is not None:
+            # Evidence widens the ordinary view below. Derive the precise
+            # view from the same vector so the reader needs no second query.
+            precise = fused
+            if lex_rank and precision_terms and limit > _RELEVANCE_HEAD:
+                precise = _passage_tail(fused, lex_rank, sem_rank, sources, precision_terms)
+            precision_view.extend(dict(row) for row in precise[:limit])
         out = fused[:limit]
         for r in out:
             r.pop("score", None)
@@ -1019,6 +1051,94 @@ def _blend_sources(head, hybrid, lexical, limit):
             if len(ordered) == limit:
                 return ordered
     return ordered
+
+
+def _loopback_embedding_origin(endpoint: str):
+    address = urlsplit(endpoint)
+    if (address.scheme != "http" or not ipaddress.ip_address(address.hostname or "").is_loopback
+            or address.username or address.password or address.path not in ("", "/")
+            or address.query or address.fragment):
+        raise ValueError("The supplemental embedding endpoint must be a loopback HTTP origin")
+    return address.hostname, address.port
+
+
+def _local_embeddings(endpoint: str, model: str, inputs: List[str], *, timeout: float) -> List[List[float]]:
+    """Call the separately configured embedding model without proxies or redirects."""
+    host, port = _loopback_embedding_origin(endpoint)
+    body = json.dumps({"model": model, "input": inputs}).encode("utf-8")
+    client = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        client.request("POST", "/v1/embeddings", body, {"Content-Type": "application/json"})
+        response = client.getresponse()
+        if response.status != 200:
+            raise OSError("The supplemental embedding endpoint refused the request")
+        result = json.loads(response.read(2_000_000))
+    finally:
+        client.close()
+    ordered = sorted(result["data"], key=lambda row: row["index"])
+    vectors = [row["embedding"] for row in ordered]
+    if ([row["index"] for row in ordered] != list(range(len(inputs))) or not vectors
+            or any(not vector or len(vector) > 4096 or len(vector) != len(vectors[0])
+                   or not all(math.isfinite(value) for value in vector) for vector in vectors)):
+        raise ValueError("Invalid supplemental embeddings")
+    return vectors
+
+
+def _supplemental_input(text: str, style: str, *, title: Optional[str] = None) -> str:
+    if style == "plain":
+        return text
+    if style != "embeddinggemma":
+        raise ValueError("Unsupported supplemental embedding format")
+    if title is None:
+        return f"task: search result | query: {text}"
+    return f"title: {title} | text: {text}"
+
+
+def _complete_search_list(query, vault, verified, sources, current_intent):
+    """Use one verified supplemental result without disturbing the leading order."""
+    endpoint = os.environ.get("OBSIDIAN_SUPPLEMENTAL_EMBED_URL", "")
+    if not endpoint or len(verified) < _SUPPLEMENTAL_MIN_RESULTS or current_intent:
+        return verified
+    index_path = vault / _SUPPLEMENTAL_INDEX_FILE
+    try:
+        info = index_path.lstat()
+        if _linked(info) or not stat.S_ISREG(info.st_mode) or info.st_size > _SUPPLEMENTAL_INDEX_LIMIT:
+            return verified
+        index = _load_index_cached(index_path)
+        notes, fingerprints = index["notes"], index["source_sha256"]
+        reserved = {row["path"] for row, _ in verified[:-1]}
+        candidates = []
+        for path, entry in sources.items():
+            if (path in reserved or not entry.fingerprint or entry.text.read_truncated
+                    or fingerprints.get(path) != entry.fingerprint
+                    or _fold(entry.status) in _STALE_STATUSES | _UNCONFIRMED_STATUSES):
+                continue
+            chunks = notes.get(path, {}).get("_unit", [])
+            if chunks:
+                candidates.append((path, chunks))
+        if not candidates:
+            return verified
+        prompt = _supplemental_input(query[:1200], index["format"])
+        embedded, = _local_embeddings(endpoint, index["model"], [prompt], timeout=0.4)
+        query_unit = _unit(embedded)
+        if not query_unit:
+            return verified
+        best_score, path = min((-max(_dot(query_unit, part) for part in chunks), path)
+                               for path, chunks in candidates)
+        if best_score >= 0 or path == verified[-1][0]["path"]:
+            return verified
+        result = {"path": path, "title": PurePosixPath(path).stem, "match": "semantic"}
+        # Recheck the selected bytes and resolve any supersession declared by
+        # the preceding results before exposing the supplemental match.
+        shadow = [dict(row) for row, _ in verified[:-1]] + [result]
+        validated = _freshness_rerank(shadow, vault, False, sources)
+        extra = next((pair for pair in validated if pair[0]["path"] == path), None)
+        if extra is not None and not extra[0].get("superseded_by"):
+            return verified[:-1] + [extra]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError,
+            http.client.HTTPException):
+        pass
+    return verified
 
 
 def _passage_tail(fused, lexical, semantic, sources, terms):
@@ -1046,10 +1166,32 @@ def _passage_tail(fused, lexical, semantic, sources, terms):
     return _blend_sources(head, remaining, passage_order, len(fused))
 
 
+def _answer_source_paths(precision: List[str], evidence: List[str], limit: int) -> List[str]:
+    """Give precise matches a small lead while rewarding agreement between the views."""
+    ranks = [{path: i for i, path in enumerate(view)} for view in (precision[:10], evidence[:10])]
+    precise, wide = ranks
+    return sorted(precise.keys() | wide.keys(), key=lambda path: (
+        -(1.4 / (15 + precise[path]) if path in precise else 0)
+        - (1 / (15 + wide[path]) if path in wide else 0),
+        precise.get(path, 99), path))[:limit]
+
+
+def _reader_paths(verified, current_intent):
+    return [row["path"] for row, entry in verified if _fold(entry.status) not in _UNCONFIRMED_STATUSES
+            and not (current_intent and (row.get("superseded_by") or _fold(entry.status) in _STALE_STATUSES))]
+
+
 _SECTION_INDEX_LIMIT = 8_000_000
 _SECTION_SCOPE_LIMIT = 3
 _section_lock = Lock()
 _section_indexes = OrderedDict()
+
+
+@atexit.register
+def _close_passage_indexes() -> None:
+    with _section_lock:
+        while _section_indexes:
+            _section_indexes.popitem()[1].db.close()
 
 
 class _PassageIndex(NamedTuple):
@@ -1167,7 +1309,9 @@ def _lexical_section_tail(vault, scope, scored, sources, terms, limit):
 
 
 def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
-           evidence: bool = False, folder: Optional[str] = None) -> List[Dict[str, Any]]:
+           evidence: bool = False, folder: Optional[str] = None,
+           passage: Optional[Dict[str, str]] = None,
+           _answer_paths: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Bounded keyword search over vault markdown, fused with local semantic search
     when an embedding index + Ollama are available (else pure lexical).
 
@@ -1181,7 +1325,9 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     and semantic evidence. Longer default lexical lists can add passages with
     a literal query match after the leading results.
 
-    A vault-relative folder confines the lexical scan and semantic candidates."""
+    A vault-relative folder confines the lexical scan and semantic candidates.
+    An optional passage request adds a verbatim range to eligible leading results."""
+    focus = _passage_focus(passage) if passage is not None else None
     vault = resolve_vault()
     scope = _resolve_search_folder(vault, folder) if folder is not None else None
     if scope is not None and not scope.is_dir():
@@ -1365,10 +1511,13 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     lexical_details = {r["path"]: r for r in scored}
     # An explicit identifier match stays ahead of fuzzy candidates.
     fused = None
+    precision = [] if _answer_paths is not None and evidence else None
     if not identifier_priority:
         wide_terms = terms if not evidence and limit > _RELEVANCE_HEAD else None
-        fused = _semantic_fuse(query, scored, vault, limit, enabled=semantic, sources=sources, folder=scope,
-                               wide_terms=wide_terms)
+        common = {"enabled": semantic, "sources": sources, "folder": scope, "wide_terms": wide_terms}
+        if precision is not None:
+            common.update(precision_view=precision, precision_terms=terms)
+        fused = _semantic_fuse(query, scored, vault, limit, **common)
         if fused is not None and scored and limit > 1:
             if evidence:
                 fused = _blend_sources(scored[:1], fused, scored[1:limit], limit)
@@ -1379,12 +1528,35 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     verified = _freshness_rerank(selected, vault, current_intent, sources)
     if fused is None and selected != original and len(verified) < len(selected):
         verified = _freshness_rerank(original, vault, current_intent, sources)
+    if identifier_priority:
+        verified.sort(key=lambda pair: identifier_priority.get(pair[0]["path"], 0), reverse=True)
+    if _answer_paths is not None:
+        # Plan the answer from the primary views. An optional tail match is
+        # still returned in the normal results for further evidence gathering.
+        paths = _reader_paths(verified, current_intent)
+        if precision:
+            precise = _reader_paths(_freshness_rerank(precision, vault, current_intent, sources), current_intent)
+            _answer_paths.extend(_answer_source_paths(precise, paths, min(5, limit)))
+        else:
+            _answer_paths.extend(paths[:5])
+    if fused is not None and len(verified) == limit:
+        verified = _complete_search_list(query, vault, verified, sources, current_intent)
     ranked = []
-    for result, entry in verified:
+    for index, (result, entry) in enumerate(verified):
         rel = result["path"]
         item = {key: value for key, value in result.items() if key not in {"score", "_snippet_terms"}}
         details = lexical_details.get(rel)
         item["snippet"] = _snippet(entry.text, details["_snippet_terms"] if details else terms)
+        if (focus is not None and index < 5 and entry.fingerprint is not None
+                and not entry.text.read_truncated and _fold(entry.status) not in _UNCONFIRMED_STATUSES
+                and not (current_intent and (item.get("superseded_by") or _fold(entry.status) in _STALE_STATUSES))):
+            start = _snippet_body_start(entry)
+            found = _select_passage(entry.text[start:], (*identifiers, *terms), focus)
+            if found is not None:
+                left, right = found
+                item["passage"] = {"text": entry.text[start + left:start + right],
+                                   "start": start + left, "end": start + right,
+                                   "rev": _text_rev(entry.text)}
         if details:
             item["matched_terms"] = details["matched_terms"]
             item["match_source"] = details["match_source"]
@@ -1396,8 +1568,6 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
         elif "match" not in item:
             item["match"] = "semantic"
         ranked.append(item)
-    if identifier_priority:
-        ranked.sort(key=lambda r: identifier_priority.get(r["path"], 0), reverse=True)
     return ranked
 
 
@@ -3043,6 +3213,55 @@ def _snippet_body_start(entry: _SearchEntry) -> int:
         separator = entry.text.find("\n", 4 + len(entry.frontmatter))
         return len(entry.text) if separator < 0 else separator + 1
     return 0
+
+
+_PASSAGE_BLOCK = re.compile(r"\S.*?(?=\n[ \t]*\n|\Z)", re.S)
+_PASSAGE_SENTENCE = re.compile(r"\S.*?(?:[.!?]+(?=\s|$)|[。！？]+|$)")
+_PASSAGE_FIELDS = frozenset({"person", "event", "time"})
+_PASSAGE_BYTES = 1200
+
+
+def _passage_focus(passage: Dict[str, str]) -> tuple[re.Pattern, ...]:
+    if not isinstance(passage, dict) or not passage or passage.keys() - _PASSAGE_FIELDS:
+        raise ValueError("passage requires at least one of person, event, or time")
+    focus = []
+    for value in passage.values():
+        if not isinstance(value, str) or not 1 <= len(value) <= 80 or value.splitlines() != [value] or not any(
+                c.isalnum() for c in value):
+            raise ValueError("Passage anchors must be literal phrases of 1 to 80 characters")
+        # Check literal neighbors and spacing. Do not strip accents or infer
+        # that two people, ticket numbers, or dates are equivalent.
+        anchor = unicodedata.normalize("NFC", value.strip().casefold())
+        left = "" if _CJK_RE.match(anchor) else r"(?<![\w-])"
+        right = "" if _CJK_RE.search(anchor[-1]) else r"(?![\w-])"
+        focus.append(re.compile(left + re.escape(anchor) + right))
+    return tuple(focus)
+
+
+def _select_passage(body: str, terms: tuple[str, ...], focus: tuple[re.Pattern, ...],
+                    *, byte_limit: int = _PASSAGE_BYTES) -> Optional[tuple[int, int]]:
+    """Find an intact paragraph with the anchors together on a source line."""
+    terms = tuple(dict.fromkeys(terms))[:24]
+    query_pattern = _passage_pattern(terms) if terms else None
+    best_score, best_span = None, None
+    for block in _PASSAGE_BLOCK.finditer(body):
+        left, right = block.span()
+        # Preserve the leading list, quotation or speaker marker. A longer
+        # block needs a normal read so its context is available.
+        if right - left > byte_limit:
+            continue
+        quote = block[0]
+        if len(quote.encode("utf-8")) > byte_limit:
+            continue
+        paragraph = unicodedata.normalize("NFC", quote.casefold())
+        if not any(all(pattern.search(sentence[0]) for pattern in focus)
+                   for line in paragraph.splitlines() for sentence in _PASSAGE_SENTENCE.finditer(line)):
+            continue
+        shared = set(query_pattern.findall(_fold(quote))) if query_pattern else set()
+        score = (sum(len(term) for term in shared), not quote.rstrip().endswith("?"))
+        if best_score is None or score > best_score:
+            best_score, best_span = score, (left, right)
+    return best_span
 
 
 def _snippet(text: str, terms: List[str]) -> str:

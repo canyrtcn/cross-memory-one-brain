@@ -42,6 +42,7 @@ obsidian_backup_config.json
 obsidian_processed_sessions.json*
 obsidian_source_overrides.json
 .obsidian-semantic-index.json
+.obsidian-supplemental-index.json
 *.bak
 *.backup
 *.log

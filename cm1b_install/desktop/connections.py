@@ -21,6 +21,7 @@ import yaml
 from tools.release_manifest import check_manifest
 
 from .. import setup_cli as setup
+from ..guarded_review import GuardedReview
 from .clients import Client, Desktop
 
 SERVER = setup.PAYLOAD / "mcp/server.py"
@@ -37,6 +38,7 @@ class Status:
     detail: str = ""
     backup_vault: Path | None = None
     upgrade_available: bool = False
+    guarded_upgrade: bool = False
 
 
 @dataclass(frozen=True)
@@ -229,6 +231,10 @@ def needs_upgrade(client: Client, connection: Connection) -> bool:
     return connection.script != SERVER
 
 
+def guarded_profile(client: Client) -> bool:
+    return client.kind == "hermes" and (client.config.parent / GuardedReview.MANIFEST).is_file()
+
+
 def client_status(desktop: Desktop, client: Client) -> Status:
     try:
         config = Configuration(client)
@@ -238,10 +244,13 @@ def client_status(desktop: Desktop, client: Client) -> Status:
         if connection:
             has_vault = connection.vault.is_dir()
             update = has_vault and needs_upgrade(client, connection)
+            guarded = update and guarded_profile(client)
             if not connection.enabled:
-                return Status("Disabled", connection.vault, backup_vault=backup, upgrade_available=update)
+                return Status("Disabled", connection.vault, backup_vault=backup,
+                              upgrade_available=update, guarded_upgrade=guarded)
             state = "Connected" if has_vault and launcher_available(desktop, connection) else "Needs repair"
-            return Status(state, connection.vault, backup_vault=backup, upgrade_available=update)
+            return Status(state, connection.vault, backup_vault=backup,
+                          upgrade_available=update, guarded_upgrade=guarded)
         if not client.installed:
             return Status("App not detected")
         if client.kind == "hermes" and config.before is None:
@@ -343,6 +352,8 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
                 raise ValueError("Refresh apps and choose the connection's current vault.")
             if not needs_upgrade(client, connection):
                 return client_status(desktop, client)
+            if guarded_profile(client):
+                raise ValueError("Complete the verified archive upgrade before changing this Hermes connection.")
             if {"PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"} & connection.entry.get("env", {}).keys():
                 raise ValueError("Review the custom Python environment before upgrading this connection.")
             if managed_hermes(client, connection):

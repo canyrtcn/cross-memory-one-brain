@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -19,7 +19,7 @@ from mcp.client.stdio import stdio_client
 from payload.scripts.review_queue import (HEX, Queue, ReviewError, clean_content, digest, notify_desktop,
                                           target_path, timestamp)
 from . import setup_cli as setup
-from .guarded_review import GuardedReview
+from .guarded_review import ArchiveReadUnsupported, GuardedReview, run_provider
 from .verify_installation import call_tool
 
 
@@ -33,6 +33,40 @@ class Draft:
     body: str = field(default="", repr=False)
     suggestions: tuple[str, ...] = ()
     approved_kind: str = ""
+    verified: bool = True
+    excerpt: str = field(default="", repr=False)
+    fingerprint: tuple[str, str] | None = field(default=None, repr=False)
+    recommendation: str = ""
+    suggested_preview: Preview | None = field(default=None, repr=False)
+
+
+def archive_title(key: str) -> str:
+    return "Archive draft " + key[:8]
+
+
+def draft_description(body: str, fallback: str) -> tuple[str, str]:
+    # Derive plain text from the verified publication.
+    headings, lines = [], []
+    for raw in terminal_text(body).splitlines():
+        line = raw.lstrip("> \t").strip()
+        if (not line or line.startswith(("[!", "<!--", "```", "~~~", "---"))
+                or line.endswith("aktarılanlar:")):
+            continue
+        heading = line.startswith("#")
+        line = re.sub(r"^(?:#{1,6}|[-*+]|\d+\.)\s+", "", line)
+        line = re.sub(r"\[\[([^\]\n]+)\]\]", r"\1", line)
+        (headings if heading else lines).append(line)
+    excerpt = " ".join(" ".join(lines or headings).split())
+    first = headings[0] if headings else re.split(r"(?<=[.!?])\s", excerpt, maxsplit=1)[0].rstrip(".…")
+    if len(first) > 76:
+        first = first[:73].rsplit(" ", 1)[0] + "…"
+    if len(excerpt) > 260:
+        excerpt = excerpt[:257].rsplit(" ", 1)[0] + "…"
+    return first or fallback, excerpt
+
+
+def draft_order(row: Draft) -> tuple[int, str, str]:
+    return {"pending": 0, "approved": 1, "saved": 2}[row.status], row.title.casefold(), row.id
 
 
 @dataclass(frozen=True)
@@ -43,8 +77,9 @@ class Preview:
     kind: str
     path: str
     rev: str | None
-    confirmation: str = field(repr=False)
+    confirmation: str | None = field(repr=False)
     current: str = field(default="", repr=False)
+    fingerprint: tuple[str, str] | None = field(default=None, repr=False)
 
 
 class Review:
@@ -53,17 +88,44 @@ class Review:
         self.guarded = GuardedReview(self.queue, profile) if profile is not None else None
 
     def list(self) -> tuple[list[Draft], str]:
-        data = self.queue.read()
-        rows = [self._draft(key, value) for key, value in data["drafts"].items()]
-        warning = ""
-        if self.guarded:
-            guarded, warning = self.guarded.list()
-            for key, value in guarded.items():
-                rows.append(Draft("guarded:" + key, "Archive draft " + key[:8], value["status"], "Guarded archive",
-                                  value.get("path", ""), suggestions=tuple(value.get("suggestions", ()))))
-        rows.sort(key=lambda row: ({"pending": 0, "approved": 1, "saved": 2}[row.status],
-                                   row.title.casefold(), row.id))
+        rows, warning, _ = self.list_checked()
         return rows, warning
+
+    def list_cached(self, *, last_maintenance=True) -> tuple[list[Draft], str]:
+        """Return local drafts and last known archive metadata without starting a worker."""
+        data = self.queue.read()
+        records, warning = {}, ""
+        if self.guarded:
+            try:
+                records = self.guarded.cached(data["guarded"], last_maintenance=last_maintenance)
+            except (ReviewError, OSError):
+                warning = "The guarded archive needs its verified setup. Select Refresh after checking it."
+        return self._list_rows(data, records, verified=False), warning
+
+    def list_checked(self, *, cancel=None) -> tuple[list[Draft], str, bool]:
+        records, warning, verified = self.guarded.list(cancel=cancel) if self.guarded else ({}, "", True)
+        return self._list_rows(self.queue.read(), records, verified=verified), warning, verified
+
+    def _list_rows(self, data: dict, guarded: dict, *, verified: bool) -> list[Draft]:
+        rows = [self._draft(key, value) for key, value in data["drafts"].items()]
+        for key, value in guarded.items():
+            draft_id = "guarded:" + key
+            title, excerpt = draft_description(value.get("draft_excerpt", "") if verified else "", archive_title(key))
+            body = value.get("draft", "") if verified else ""
+            if body:
+                title = value.get("display_title") or archive_title(key)
+            proposal = value.get("suggested_preview") if body else None
+            fingerprint = value.get("body_sha256", ""), value.get("source_sha256", "")
+            preview = (Preview(draft_id, title, body, proposal["kind"], proposal["path"],
+                               proposal["expected_rev"], proposal["confirm"],
+                               fingerprint=fingerprint) if proposal else None)
+            rows.append(Draft(draft_id, title, value["status"], "Guarded archive", value.get("path", ""), body,
+                              suggestions=tuple(value.get("suggestions", ())), approved_kind=value.get("approved_kind", ""),
+                              verified=verified, excerpt=excerpt,
+                              fingerprint=fingerprint,
+                              recommendation=value.get("recommendation", "") if verified else "",
+                              suggested_preview=preview))
+        return sorted(rows, key=draft_order)
 
     @staticmethod
     def _draft(key, item) -> Draft:
@@ -72,7 +134,7 @@ class Review:
         plan = item.get("approval") or {}
         origin = "Hermes maintenance" if item["source"].get("kind") == "hermes" else "Local draft"
         return Draft(key, item["title"], item["status"], origin, plan.get("path", default), item["body"],
-                     approved_kind=plan.get("kind", ""))
+                     approved_kind=plan.get("kind", ""), recommendation="" if plan else "inbox")
 
     def _get(self, key: str, data=None) -> dict:
         data = self.queue.read() if data is None else data
@@ -80,7 +142,7 @@ class Review:
             raise ReviewError("This draft is no longer available. Refresh the list.")
         return data["drafts"][key]
 
-    def _verify_source(self, source: dict) -> None:
+    def _verify_source(self, source: dict, *, cancel=None) -> None:
         if source == {"kind": "local"}:
             return
         if source.get("kind") != "hermes":
@@ -89,23 +151,27 @@ class Review:
             command = [sys.executable, "-EB", "-Xutf8", str(setup.PAYLOAD / "scripts/session_dedupe.py"),
                        "--hermes-home", source["profile"], "review-source",
                        "--operation-id", source["operation"], "--vault-key", self.queue.key]
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, encoding="utf-8", timeout=15, check=True,
-                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-            if source["sha256"] == json.loads(result.stdout)["sha256"]:
+            if cancel is not None:
+                code, output, _ = run_provider(command, setup.PKG, {"PYTHONPATH", "PYTHONHOME"}, 15, cancel)
+            else:
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, encoding="utf-8", timeout=15, check=True,
+                                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                code, output = result.returncode, result.stdout
+            if not code and source["sha256"] == json.loads(output)["sha256"]:
                 return
         except (OSError, UnicodeError, ValueError, KeyError, subprocess.SubprocessError):
             pass
         raise ReviewError("The source changed or is unavailable. Leave this draft pending for review.")
 
     @asynccontextmanager
-    async def _writer(self):
+    async def _writer(self, *, readonly=False):
         # Run the packaged writer using a vault argument and only the relevant environment.
         keep = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "HOME", "USERPROFILE",
                 "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL", "XDG_STATE_HOME", "TMP", "TEMP", "TMPDIR"}
         env = {key: val for key, val in os.environ.items() if key.upper() in keep}
         env.update(OBSIDIAN_SEARCH_SEMANTIC="0", OBSIDIAN_POST_WRITE_CMD="", OBSIDIAN_POST_WRITE_ARGV="",
-                   OBSIDIAN_ENV_FILE=str(self.queue.root / ".unused.env"), OBSIDIAN_READ_ONLY="0",
+                   OBSIDIAN_ENV_FILE=str(self.queue.root / ".unused.env"), OBSIDIAN_READ_ONLY="1" if readonly else "0",
                    OBSIDIAN_STRICT_DUPLICATE_GUARD="1", PYTHONIOENCODING="utf-8")
         params = StdioServerParameters(command=sys.executable, args=[
             "-B", "-Xutf8", str(setup.PAYLOAD / "mcp/server.py"), "--vault", str(self.queue.vault)], env=env)
@@ -127,7 +193,7 @@ class Review:
             found = result.get("rev")
             content = result.get("content")
             total = result.get("total_chars")
-            if (result.get("error") or not isinstance(found, str) or not found
+            if (result.get("error") or result.get("path") != path or not isinstance(found, str) or not found
                     or not isinstance(content, str) or type(total) is not int or total > 1_000_000
                     or result.get("offset") != offset or (offset and (found != rev or expected != total))):
                 raise ReviewError("The target could not be read completely. No write was approved.")
@@ -140,11 +206,71 @@ class Review:
                 raise ReviewError("The target could not be read completely. No write was approved.")
             offset = end
 
-    def preview(self, key: str, kind: str, path: str) -> Preview:
+    def _read_target(self, path: str, *, cancel=None) -> tuple[str | None, str]:
+        async def inspect():
+            async with self._writer(readonly=True) as client:
+                return await self._read(client, path)
+
+        if cancel is None:
+            return run_writer(inspect)
+
+        async def cancellable():
+            async with anyio.create_task_group() as group:
+                async def watch():
+                    while not cancel.is_set():
+                        await anyio.sleep(0.05)
+                    group.cancel_scope.cancel()
+
+                group.start_soon(watch)
+                try:
+                    return await inspect()
+                finally:
+                    group.cancel_scope.cancel()
+            raise ReviewError("The preview was cancelled.")
+
+        return run_writer(cancellable)
+
+    def read_archive(self, key: str, *, cancel=None) -> tuple[str, str, tuple[str, str]]:
+        if self.guarded is None or not key.startswith("guarded:"):
+            raise ReviewError("Choose a guarded archive draft.")
+        operation = key.removeprefix("guarded:")
+        options = {"cancel": cancel} if cancel is not None else {}
+        body, fingerprint = self.guarded.read(operation, **options)
+        title, _ = draft_description(body, archive_title(operation))
+        return title, body, fingerprint
+
+    def open_archive(self, row: Draft, *, cancel=None) -> Draft:
+        """Read selected content without recording a write plan or approval."""
+        try:
+            title, body, fingerprint = self.read_archive(row.id, cancel=cancel)
+        except ArchiveReadUnsupported:
+            operation = row.id.removeprefix("guarded:")
+            kind = (row.approved_kind or row.recommendation) if row.verified else ""
+            body, fingerprint, path, kind = self.guarded.read_legacy(operation, kind, row.path, cancel=cancel)
+            title, _ = draft_description(body, archive_title(operation))
+            if row.status == "pending" and len(row.suggestions) < 2:
+                choices = row.suggestions
+                if kind == "existing" and path not in choices:
+                    choices = (path, *choices)
+                row = replace(row, path=path, suggestions=choices, recommendation=kind)
+        if row.verified and row.fingerprint and all(row.fingerprint) and row.fingerprint != fingerprint:
+            raise ReviewError("The draft source changed during review. Select Refresh.")
+        return replace(row, title=title, body=body, fingerprint=fingerprint, verified=True)
+
+    def preview(self, key: str, kind: str, path: str, *, cancel=None) -> Preview:
+        options = {"cancel": cancel} if cancel is not None else {}
         if key.startswith("guarded:") and self.guarded:
-            result = self.guarded.preview(key.removeprefix("guarded:"), kind, path)
-            return Preview(key, "Archive draft", result["draft"], kind, result["path"],
-                           result.get("expected_rev"), result["confirm"])
+            operation = key.removeprefix("guarded:")
+            result = self.guarded.preview(operation, kind, path, **options)
+            revision, current = result.get("expected_rev"), ""
+            if kind == "existing":
+                read_rev, current = self._read_target(result["path"], **options)
+                if read_rev != revision:
+                    raise ReviewError("The note changed while its comparison opened. Preview it again.")
+            body = result["draft"]
+            title, _ = draft_description(body, archive_title(operation))
+            fingerprint = result["body_sha256"], result["source_sha256"]
+            return Preview(key, title, body, kind, result["path"], revision, result.get("confirm"), current, fingerprint)
         item = self._get(key)
         if item["status"] == "saved":
             raise ReviewError("This draft was already saved.")
@@ -152,13 +278,9 @@ class Review:
             raise ReviewError("Select a new note or an existing note.")
         path = target_path(path)
         title, body = clean_content(item["title"], item["body"])
-        self._verify_source(item["source"])
+        self._verify_source(item["source"], **options)
 
-        async def inspect():
-            async with self._writer() as client:
-                return await self._read(client, path)
-
-        rev, current = run_writer(inspect)
+        rev, current = self._read_target(path, **options)
         if (rev is None) != (kind == "new"):
             raise ReviewError("This note already exists. Choose Append to note." if rev else
                               "This note does not exist. Choose Create note or select an existing note.")
@@ -166,13 +288,16 @@ class Review:
         return Preview(key, title, body, kind, path, rev, token, current)
 
     def approve(self, preview: Preview) -> None:
+        if preview.confirmation is None:
+            raise ReviewError("The archive is open for review. Verify its setup to enable approvals.")
         if preview.id.startswith("guarded:") and self.guarded:
             self.guarded.approve(preview.id.removeprefix("guarded:"), preview.kind, preview.path,
                                  preview.confirmation)
             return
         # Recheck source, destination and revision before persisting the approval.
         fresh = self.preview(preview.id, preview.kind, preview.path)
-        if fresh.confirmation != preview.confirmation or fresh.body != preview.body:
+        if (fresh.confirmation != preview.confirmation or fresh.body != preview.body
+                or fresh.current != preview.current):
             raise ReviewError("The draft or target changed. Open a fresh preview before approving.")
         with self.queue.edit() as data:
             item = self._get(preview.id, data)
@@ -293,6 +418,8 @@ def terminal(review: Review) -> int:
                     if warning:
                         print("The note was verified. Review the separate bookkeeping warning.")
                 continue
+            if row.excerpt:
+                print("\n" + terminal_text(row.excerpt))
             print("Suggested target:", row.path)
             for suggestion in row.suggestions:
                 print("Existing note:", suggestion)
@@ -301,9 +428,14 @@ def terminal(review: Review) -> int:
             if kind not in ("n", "e"):
                 continue
             plan = review.preview(row.id, "new" if kind == "n" else "existing", path)
-            print(f"\n{terminal_text(plan.path)}\n\n{terminal_text(plan.body)}")
-            if plan.current and input("Show the current note? [y/N] ").strip().lower() == "y":
-                print(terminal_text(plan.current))
+            print(f"\n{terminal_text(plan.path)}")
+            if plan.kind == "existing":
+                print("\nEnd of current note\n" + terminal_text("\n".join(plan.current.rstrip().splitlines()[-4:])[-600:]))
+                print("\nText to append\n" + terminal_text(plan.body))
+                if input("Show the full current note? [y/N] ").strip().lower() == "y":
+                    print(terminal_text(plan.current))
+            else:
+                print("\nNew note\n" + terminal_text(plan.body))
             if input("Approve this exact draft and target? Type approve: ").strip() == "approve":
                 review.approve(plan)
                 print("Approved. Guarded maintenance will save it on a subsequent run." if row.id.startswith("guarded:")
@@ -343,7 +475,10 @@ def cli(argv=None) -> int:
             if action == "notify":
                 result = review.notify(rows)
             else:
-                result = {"drafts": [{key: value for key, value in vars(row).items() if key != "body"}
+                result = {"drafts": [{**{key: value for key, value in vars(row).items()
+                                          if key not in ("body", "excerpt", "fingerprint", "suggested_preview")},
+                                      "title": archive_title(row.id.removeprefix("guarded:"))
+                                      if row.id.startswith("guarded:") else row.title}
                                      for row in rows], "warning": warning}
         print(json.dumps(result, ensure_ascii=False))
         return 0

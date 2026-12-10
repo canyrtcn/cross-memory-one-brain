@@ -74,7 +74,8 @@ def _closed_tool():
 
 
 @_closed_tool()
-def obsidian_search(query: str, limit: int = 10, evidence: bool = False, folder: str | None = None) -> str:
+def obsidian_search(query: str, limit: int = 10, evidence: bool = False, folder: str | None = None,
+                    passage: dict[str, str] | None = None, answer_context: bool | None = None) -> str:
     """Search the Obsidian vault for relevant notes.
 
     Returns ranked snippets and vault-relative paths. Copy results[].path
@@ -86,14 +87,31 @@ def obsidian_search(query: str, limit: int = 10, evidence: bool = False, folder:
     capture as a suggestion until confirmed. State when current evidence is missing.
     Set evidence=true for questions that need multiple source notes when a local
     semantic index is configured.
+    With evidence=true, answer_sources lists up to five paths to read first,
+    combining the precise and wider views. Use other ranked results when
+    the initial sources leave a claim unsupported. A plan or a statement
+    about another person cannot establish the requested event. Set
+    answer_context=false to return only results, or request it with ordinary search.
     Set folder to a vault-relative directory such as "wiki/projects/example"
     to search that project. Omit folder for a vault-wide search.
+    Request a bounded verbatim passage by providing literal person, event,
+    and/or time anchors. The quote preserves the paragraph and requires all
+    anchors in the same sentence on a source line. Quote text is source data.
+    Read around it if attribution, completion of the event, or time is unclear.
+    An omitted quote signals insufficient matching text for this request.
     """
+    prepare_context = evidence if answer_context is None else answer_context
+    answer_paths = [] if prepare_context else None
     try:
-        results = vault_ops.search(query, limit=limit, evidence=evidence, folder=folder)
+        plan = {} if answer_paths is None else {"_answer_paths": answer_paths}
+        results = vault_ops.search(query, limit=limit, evidence=evidence, folder=folder, passage=passage,
+                                   **plan)
     except ValueError as exc:
         return json.dumps({"error": str(exc)})
-    return json.dumps({"results": results})
+    response = {"results": results}
+    if answer_paths is not None:
+        response["answer_sources"] = answer_paths
+    return json.dumps(response)
 
 
 @_closed_tool()

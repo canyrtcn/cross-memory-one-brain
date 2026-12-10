@@ -18,7 +18,7 @@ Use PNG artwork without embedded metadata or trailing data in the export. Inspec
 
 4. For an initial repository, start from the clean export. Verify that the staged file set and bytes match the export. Scan the worktree, staged changes and any history intended for publication and check the author identity before the first commit.
 5. When publishing an approved release, tag the verified commit as `vX.Y.Z`. Include the supported environments, upgrade details and verification evidence in the release notes.
-6. For the optional Windows download, ZIP the clean export as `CM1B-Windows.zip`. Extract it to a new folder and run `CM1B.cmd --sandbox`. Attach the verified ZIP and record its SHA-256 in the release notes.
+6. Build `CM1B-Source.zip` with `python -B -m tools.release_manifest --source-zip ../CM1B-Source.zip`. On Windows, build `CM1B-Windows-x64.zip` using the [Windows package instructions](../docs/windows-exe.md). Extract to a new folder and run `CM1B.exe --sandbox`. Attach both verified ZIPs to the release so the desktop updater can select the platform package. Record their SHA-256 values and confirm that the uploaded assets expose the matching GitHub digests.
 
 ## Release notes template
 

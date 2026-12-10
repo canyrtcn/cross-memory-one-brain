@@ -3,6 +3,7 @@
 
 - Vault path comes from the `obsidian` MCP server env (`OBSIDIAN_VAULT_PATH`); never hardcode it in prompts.
 - Search first when the user refers to earlier decisions, projects, people or preferences; cite the source note by name.
+- For questions that need several notes, use `obsidian_search` with `evidence: true`. Read `answer_sources` first, then follow other ranked results for missing context. Verify the person, event and time before making a claim. Report missing evidence when the notes cannot establish the answer.
 - Dates on mutable states and events are written at the END of a line as `(YYYY-MM-DD)`, with no trailing period. Permanent facts (birth, blood type, completed degree, hardware identity) get no date. The trailing date is the last confirmation; keep a historical start in the text. Never backdate a confirmation.
 - `obsidian_read_note` returns `rev`; pass it as `expected_rev` on the next write to the same note (stale revision = re-read, retry once).
 - Closed events are never deleted: keep the story, append the new state.

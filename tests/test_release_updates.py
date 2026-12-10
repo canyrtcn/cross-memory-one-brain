@@ -1,0 +1,248 @@
+"""Verify release selection, integrity, and side-by-side updates in disposable installs."""
+from hashlib import sha256
+from io import BytesIO
+import json
+from pathlib import Path, PureWindowsPath
+import stat
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from urllib.request import Request
+from zipfile import ZipFile, ZipInfo
+
+from cm1b_install.desktop import updates
+from tests.filesystem import TemporaryDirectory
+from tools.release_manifest import expected_manifest, source_zip
+
+
+VERSION = "9.10.0"
+
+
+def release_info(name: str = updates.SOURCE, data=b"fixture", version=VERSION):
+    asset = updates.Asset(name, len(data), sha256(data).hexdigest())
+    return {"tag_name": f"v{version}", "draft": False, "prerelease": False, "assets": [{
+        "name": name, "state": "uploaded", "size": asset.size, "digest": f"sha256:{asset.digest}",
+        "browser_download_url": asset.url(version),
+    }]}
+
+
+def source(root: Path, version: str) -> None:
+    distribution = root / "distribution"
+    distribution.mkdir(parents=True)
+    (root / "pyproject.toml").write_text(f'[project]\nname = "cross-memory-one-brain"\nversion = "{version}"\n',
+                                         encoding="utf-8")
+    (root / "uv.lock").write_text(f'[[package]]\nname = "cross-memory-one-brain"\nversion = "{version}"\n'
+                                  'source = { virtual = "." }\n', encoding="utf-8")
+    (distribution / "release-files.txt").write_text("distribution/release-files.txt\npyproject.toml\nuv.lock\n",
+                                                   encoding="utf-8")
+    (distribution / "manifest.json").write_text(json.dumps(expected_manifest(root)), encoding="utf-8")
+
+
+class ReleaseUpdates(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.running = self.root / "old"
+        source(self.running, "1.8.0")
+
+    def test_selects_stable_verified_assets_by_platform(self):
+        contents = release_info()
+        contents["assets"] += release_info(updates.WINDOWS)["assets"]
+        for platform_name, machine, filename in (
+                ("win32", "AMD64", updates.WINDOWS), ("win32", "ARM64", updates.SOURCE),
+                ("linux", "x86_64", updates.SOURCE), ("darwin", "arm64", updates.SOURCE),
+                ("darwin", "x86_64", updates.SOURCE)):
+            with self.subTest(platform=platform_name, machine=machine):
+                result = updates.select_release(contents, "9.9.0", platform_name, machine)
+                self.assertEqual(result.asset.name, filename)
+        for current in ("1.7.0", "1.8.0"):
+            offered = updates.select_release(release_info(version="1.20.0"), current, "linux", "x86_64")
+            self.assertEqual(offered.version, "1.20.0")
+        self.assertIsNone(updates.select_release(release_info(version="1.20.0"), "1.20.0", "linux", "x86_64"))
+        for changed in ({"tag_name": "v9.10.0-rc1"}, {"tag_name": "v9.09.0"},
+                        {"prerelease": True}, {"draft": True}, {"tag_name": "v9.9.0"}):
+            self.assertIsNone(updates.select_release({**contents, **changed}, "9.9.0", "linux", "x64"))
+        for changed in ({"digest": None}, {"size": 0}, {"size": updates.MAX_DOWNLOAD + 1},
+                        {"browser_download_url": "https://github.com/unrelated/repo/assets/package.zip"}):
+            invalid = {**contents, "assets": [{**contents["assets"][0], **changed}]}
+            self.assertIsNone(updates.select_release(invalid, "9.9.0", "linux", "x64").asset)
+
+    def test_automatic_check_is_opt_in_and_rate_limit_survives_restart(self):
+        updater = updates.Updater(self.root / "state", "linux", running=self.running)
+        with patch.object(updates, "latest", return_value=release_info()) as fetch:
+            self.assertEqual(updater.check(), (None, 0))
+            fetch.assert_not_called()
+            updater.configure(True)
+            offered, checked = updater.check()
+            self.assertEqual(offered.version, VERSION)
+            again = updates.Updater(self.root / "state", "linux", running=self.running)
+            self.assertEqual(again.check(), (offered, checked))
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(again.check(manual=True)[0], offered)
+            self.assertEqual(fetch.call_count, 2)
+            again.configure(False)
+            again.check()
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_unreachable_github_does_not_report_a_successful_check(self):
+        updater = updates.Updater(self.root / "state", "linux", running=self.running)
+        updater.configure(True)
+        with patch.object(updates, "latest", side_effect=OSError("private detail")) as fetch:
+            with self.assertRaisesRegex(updates.UpdateError, "Could not reach GitHub"):
+                updater.check()
+            self.assertEqual(updater.check(), (None, 0))
+            fetch.assert_called_once()
+
+    def test_source_setup_requires_the_locked_runtime_on_macos_and_linux(self):
+        release = updates.select_release(release_info(), "1.8.0", "linux", "x86_64")
+        target = self.root / "prepared-source"
+        python = target / ".venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.touch()
+        base = self.root / "base-python"
+        base.touch()
+        openssl = self.root / "openssl"
+        (openssl / "include/openssl").mkdir(parents=True)
+        (openssl / "include/openssl/ssl.h").touch()
+        for system, machine in (("linux", "x86_64"), ("darwin", "arm64"), ("darwin", "x86_64")):
+            with self.subTest(system=system, machine=machine), patch.object(updates.shutil, "which", side_effect=str), \
+                    patch.object(updates, "runtime_environment", return_value={}), \
+                    patch.object(updates.sys, "_base_executable", str(base)), \
+                    patch.object(updates.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=str(openssl))), \
+                    patch.object(updates, "run_setup") as run:
+                updates.prepare_runtime(target, release, system, machine)
+                sync, tk = [call.args for call in run.call_args_list]
+                command, folder, env, _ = sync
+                self.assertEqual(folder, target)
+                self.assertEqual(command[:4], ["uv", "--no-config", "sync", "--locked"])
+                self.assertIn(str(base.resolve()), command)
+                intel = system == "darwin" and machine == "x86_64"
+                self.assertEqual("--no-binary-package" in command, intel)
+                self.assertEqual(env.get("OPENSSL_DIR"), str(openssl) if intel else None)
+                self.assertEqual(tk[0][0], str(python))
+                self.assertIn("tkinter.Tk()", tk[0][-1])
+
+    def test_redirects_and_download_hash(self):
+        release = updates.select_release(release_info(), "1.8.0", "linux", "x86_64")
+        asset_url = release.asset.url(VERSION)
+        redirect = updates.AssetRedirect()
+        success = "https://release-assets.githubusercontent.com/fixture"
+        self.assertEqual(redirect.redirect_request(Request(asset_url), None, 302, "", {}, success).full_url, success)
+        cdn = "release-assets.githubusercontent.com"
+        for url in ("https://malicious.invalid/pkg", "http://release-assets.githubusercontent.com/pkg",
+                    "https://release-assets.githubusercontent.com.malicious.invalid/pkg",
+                    f"https://reader@{cdn}/pkg"):
+            with self.subTest(url=url), self.assertRaisesRegex(updates.UpdateError, "outside GitHub"):
+                redirect.redirect_request(Request(asset_url), None, 302, "", {}, url)
+
+        class Response(BytesIO):
+            def geturl(self):
+                return success
+
+        with patch.object(updates, "build_opener") as opener:
+            opener.return_value.open.return_value = Response(b"fixture")
+            updates.download(release, self.root / "good.zip")
+            opener.return_value.open.return_value = Response(b"spoofed")
+            with self.assertRaisesRegex(updates.UpdateError, "SHA-256"):
+                updates.download(release, self.root / "bad.zip")
+            opener.return_value.open.return_value = Response(b"fixture-footer")
+            with self.assertRaisesRegex(updates.UpdateError, "published size"):
+                updates.download(release, self.root / "oversized.zip")
+
+    def test_rejects_unsafe_conflicting_and_linked_zip_entries(self):
+        release = updates.select_release(release_info(), "1.8.0", "linux", "x86_64")
+        prefix = f"CM1B-{VERSION}-Source"
+        linked = ZipInfo(f"{prefix}/link")
+        linked.create_system = 3
+        linked.external_attr = (stat.S_IFLNK | 0o777) << 16
+        cases = (
+            (f"{prefix}/../outside",),
+            (f"{prefix}/{PureWindowsPath('C:', '/', 'windows').as_posix()}",),
+            (f"{prefix}/\\\\host\\share",),
+            (f"{prefix}/aux.txt",),
+            (f"{prefix}/notes.",),
+            (f"{prefix}/a/x", f"{prefix}/A/y"),
+            (f"{prefix}/file", f"{prefix}/file/nested"),
+            (linked,),
+        )
+        for number, contents in enumerate(cases):
+            with self.subTest(number=number):
+                archive = self.root / f"unsafe-{number}.zip"
+                with ZipFile(archive, "w") as file:
+                    for name in contents:
+                        file.writestr(name, b"x")
+                output = self.root / f"unpack-{number}"
+                with self.assertRaises(updates.UpdateError):
+                    updates.unpack(archive, output, release)
+                self.assertFalse(output.exists())
+        archive = self.root / "over-limit.zip"
+        with ZipFile(archive, "w") as file:
+            file.writestr(f"{prefix}/oversized", b"x" * 32)
+        with patch.object(updates, "MAX_UNPACKED", 16), self.assertRaises(updates.UpdateError):
+            updates.unpack(archive, self.root / "too-big", release)
+
+    def test_prepared_source_is_reusable_and_tampering_or_failed_setup_never_changes_old_install(self):
+        uploader = self.root / "published"
+        source(uploader, VERSION)
+        archive = self.root / updates.SOURCE
+        source_zip(uploader, archive)
+        contents = archive.read_bytes()
+        info = release_info(data=contents)
+        updater = updates.Updater(self.root / "state", "linux", running=self.running)
+        offered = updater.release(info)
+        before = (self.running / "pyproject.toml").read_bytes()
+
+        def make_env(folder, release, platform_name, _machine):
+            python, _ = updates.launch_paths(folder, release, platform_name)
+            python.parent.mkdir(parents=True)
+            python.write_bytes(b"fixture executable")
+            (folder / ".venv/pyvenv.cfg").write_bytes(b"fixture config")
+            dependency = folder / ".venv/lib/python3.10/site-packages/fixture.py"
+            dependency.parent.mkdir(parents=True)
+            dependency.write_bytes(b"fixture dependency")
+
+        with patch.object(updates, "latest", return_value=info), patch.object(updates, "download") as download, \
+                patch.object(updates, "prepare_runtime") as bootstrap:
+            download.side_effect = lambda _release, path: path.write_bytes(contents)
+            bootstrap.side_effect = updates.UpdateError("Synthetic failed setup.")
+            with self.assertRaisesRegex(updates.UpdateError, "Synthetic failed setup"):
+                updater.prepare(offered)
+            releases = updater.state / "releases"
+            self.assertEqual(list(releases.glob("v*")), [])
+            self.assertEqual((self.running / "pyproject.toml").read_bytes(), before)
+
+            bootstrap.side_effect = make_env
+            ready = updater.prepare(offered)
+            self.assertEqual(updater.prepare(offered), ready)
+            self.assertEqual(download.call_count, 2)
+            self.assertFalse(list(releases.glob(".cm1b-*")))
+            self.assertEqual(updates.verify_tree(ready.folder, offered), ready.source_hash)
+            with patch.object(updates.subprocess, "Popen") as launch:
+                updater.open(ready)
+                launch.assert_called_once()
+                launch.reset_mock()
+                dependency = ready.folder / ".venv/lib/python3.10/site-packages/fixture.py"
+                dependency.write_bytes(b"changed")
+                with self.assertRaises(updates.UpdateError):
+                    updater.open(ready)
+                launch.assert_not_called()
+                dependency.write_bytes(b"fixture dependency")
+                for unexpected in (dependency.parent / "__pycache__/fixture.pyc",
+                                   ready.folder / ".venv/lib/sitecustomize.py"):
+                    unexpected.parent.mkdir(exist_ok=True)
+                    unexpected.write_bytes(b"modified runtime fixture")
+                    with self.assertRaises(updates.UpdateError):
+                        updater.open(ready)
+                    launch.assert_not_called()
+                    unexpected.unlink()
+                updater.open(ready)
+                launch.assert_called_once()
+                launch.reset_mock()
+                (ready.folder / "pyproject.toml").write_bytes(b"tampered")
+                with self.assertRaises(updates.UpdateError):
+                    updater.open(ready)
+                launch.assert_not_called()
+            retry = updater.prepare(offered)
+            self.assertNotEqual(ready.folder, retry.folder)
+            self.assertEqual((self.running / "pyproject.toml").read_bytes(), before)

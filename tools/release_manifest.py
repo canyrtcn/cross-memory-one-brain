@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tempfile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -91,12 +92,36 @@ def export(root: Path, destination: Path) -> None:
         staging.rename(destination)
 
 
+def source_zip(root: Path, destination: Path) -> str:
+    manifest = check_manifest(root)
+    _, manifest_name = metadata_paths(root)
+    if destination.exists() or destination.is_relative_to(root):
+        raise ValueError("Choose a new ZIP path outside the package")
+    prefix = f"CM1B-{manifest['version']}-Source"
+    with tempfile.TemporaryDirectory(prefix="release-zip-", dir=destination.parent) as temp:
+        archive = Path(temp) / "source.zip"
+        with ZipFile(archive, "x", compression=ZIP_DEFLATED, compresslevel=6) as bundle:
+            for name in (*manifest["files"], manifest_name):
+                bundle.write(_release_file(root, name), f"{prefix}/{name}")
+        with ZipFile(archive) as bundle:
+            if bundle.testzip() is not None:
+                raise ValueError("Source ZIP checksum validation failed")
+            for name, digest in manifest["files"].items():
+                if hashlib.sha256(bundle.read(f"{prefix}/{name}")).hexdigest() != digest:
+                    raise ValueError("Source changed while building the ZIP")
+            if json.loads(bundle.read(f"{prefix}/{manifest_name}")) != manifest:
+                raise ValueError("Manifest changed while building the ZIP")
+        archive.rename(destination)
+    return hashlib.sha256(destination.read_bytes()).hexdigest()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--write", action="store_true")
     mode.add_argument("--export", type=Path)
+    mode.add_argument("--source-zip", type=Path)
     args = parser.parse_args()
     _, manifest_name = metadata_paths(ROOT)
     try:
@@ -106,6 +131,9 @@ def main() -> int:
                 stream.write(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
         elif args.export:
             export(ROOT, args.export.expanduser().resolve())
+        elif args.source_zip:
+            destination = args.source_zip.expanduser().resolve()
+            print(f"{source_zip(ROOT, destination)}  {destination.name}")
         manifest = check_manifest(ROOT)
         size = sum((ROOT / name).stat().st_size for name in (*manifest["files"], manifest_name))
         print(f"{manifest['version']} | {len(manifest['files'])} SHA-256 | {len(manifest['files']) + 1} files | {size} bytes")

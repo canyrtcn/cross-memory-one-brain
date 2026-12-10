@@ -1,6 +1,7 @@
 """Exercise recovery and review decisions through real files and the local MCP server."""
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from hashlib import sha256
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -12,9 +13,10 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from cm1b_install.guarded_review import GuardedReview
-from cm1b_install.review import Review, terminal
+from cm1b_install.review import Review, cli, terminal
 from cm1b_install.setup_cli import PAYLOAD
 from payload.scripts import review_queue
+from payload.scripts.osb_platform import file_lock
 from tests.filesystem import TemporaryDirectory
 
 
@@ -211,6 +213,146 @@ class GuardedReviewTests(unittest.TestCase):
         self.row = {"operation": self.key, "disposition": "REVIEW_NEEDS_TARGET",
                     "body_sha256": self.body, "source_sha256": self.source, "suggested_new_target": self.path}
 
+    def provider_script(self, text, *, name=GuardedReview.ENTRY):
+        script = self.profile / name
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text(text, encoding="utf-8")
+        return script
+
+    def test_read_one_verified_archive_draft_without_a_destination_or_queue_write(self):
+        body = "## Release procedure\n\nPreserve the previous installer."
+        verified = {**self.row, "draft": body, "body_sha256": sha256(body.encode()).hexdigest(),
+                    "disposition": "REVIEW_READABLE"}
+        with patch.object(self.provider, "invoke", return_value=(self.release, [verified])) as invoke:
+            title, content, hashes = self.review.read_archive("guarded:" + self.key)
+            self.assertEqual((title, content), ("Release procedure", body))
+            self.assertEqual(hashes, (verified["body_sha256"], self.source))
+            invoke.assert_called_once_with("read", self.key)
+        for invalid in ({**verified, "operation": "0" * 24}, {**verified, "body_sha256": "0" * 64},
+                        {**verified, "source_sha256": None}, {**verified, "disposition": "PRIVATE_SOURCE"}):
+            with self.subTest(invalid=set(invalid)), patch.object(self.provider, "invoke",
+                                                                 return_value=(self.release, [invalid])):
+                with self.assertRaises(review_queue.ReviewError):
+                    self.review.read_archive("guarded:" + self.key)
+        self.assertFalse(self.review.queue.path.exists())
+
+    def test_older_provider_opens_a_verified_draft_via_its_read_only_target_preview(self):
+        from cm1b_install.review import Draft
+
+        body = "## Release checklist\n\nVerify the previous installer."
+        result = {**self.row, "path": self.path, "draft": body, "expected_rev": "b" * 12,
+                  "body_sha256": sha256(body.encode()).hexdigest(), "disposition": "REVIEW_READY"}
+        matched = {key: result[key] for key in ("operation", "path", "body_sha256", "source_sha256")}
+        matched["disposition"] = "EXISTING_TARGET_CONFIRMED"
+        self.provider_script(f"""
+import argparse
+import json
+parser = argparse.ArgumentParser()
+parser.add_argument("--review", action="store_true")
+cmds = parser.add_subparsers(dest="action", required=True)
+preview = cmds.add_parser("preview")
+preview.add_argument("operation")
+target = preview.add_mutually_exclusive_group(required=True)
+target.add_argument("--suggested", action="store_true")
+target.add_argument("--existing")
+request = parser.parse_args()
+assert request.operation == {self.key!r}
+assert request.suggested or request.existing == {self.path!r}
+print(json.dumps({{"purpose": "maintenance", "results": [{matched!r} if request.suggested else {result!r}]}}))
+raise SystemExit(1 if request.suggested else 0)
+""")
+        draft = Draft("guarded:" + self.key, "Archive draft", "pending", "Guarded archive", "", verified=False)
+        with patch.object(self.provider, "binding", return_value=(self.release, Path(sys.executable))):
+            viewed = self.review.open_archive(draft)
+        self.assertEqual((viewed.title, viewed.body, viewed.path, viewed.recommendation),
+                         ("Release checklist", body, self.path, "existing"))
+        self.assertEqual(viewed.fingerprint, (result["body_sha256"], self.source))
+        self.assertFalse(self.review.queue.path.exists())
+        self.assertEqual(list(self.review.queue.vault.iterdir()), [])
+
+    def test_read_refusal_does_not_try_an_alternate_route_or_display_unverified_content(self):
+        from cm1b_install.review import Draft
+
+        row = Draft("guarded:" + self.key, "Archive draft", "pending", "Guarded archive", "", verified=False)
+        denial = review_queue.ReviewError("The guarded archive refused review.")
+        with patch.object(self.provider, "invoke", side_effect=denial) as invoke:
+            with self.assertRaisesRegex(review_queue.ReviewError, "refused review"):
+                self.review.open_archive(row)
+        invoke.assert_called_once_with("read", self.key)
+        self.assertFalse(self.review.queue.path.exists())
+
+    def test_multiple_verified_targets_are_not_presented_as_one_recommendation(self):
+        row = {**self.row, "suggestions": [{"path": self.path}, {"path": "wiki/research/Other.md"}]}
+        with patch.object(self.provider, "binding", return_value=(self.release, Path(sys.executable))):
+            with patch.object(self.provider, "invoke", return_value=(self.release, [row])):
+                [draft], _, available = self.review.list_checked()
+        self.assertTrue(available)
+        self.assertEqual(draft.path, "")
+        self.assertEqual(draft.recommendation, "")
+        self.assertEqual(len(draft.suggestions), 2)
+
+    def test_fast_receipt_contains_only_metadata_and_only_for_the_approved_release(self):
+        receipt = self.profile / GuardedReview.RECEIPT
+        row = {"operation": self.key, "advanced": False, "disposition": "TOPIC_REQUIRED",
+               "hold_reason": "VERIFIED_DRAFT_TARGET_REQUIRED", "body_sha256": self.body, "draft": "Private fixture"}
+        data = {"purpose": "maintenance", "status": "completed", "approval_sha256": self.release,
+                "finished_at": "2026-01-01T00:00:00+00:00",
+                "results": [row, {**row, "operation": "e" * 24, "hold_reason": "DRAFT_REQUIRES_PARTITION"}]}
+        receipt.write_text(json.dumps(data), encoding="utf-8")
+        with patch.object(self.provider, "binding", return_value=(self.release, Path(sys.executable))):
+            with patch.object(self.provider, "invoke") as invoke:
+                rows, warning = self.review.list_cached()
+                self.assertEqual(warning, "")
+                [draft] = rows
+                self.assertEqual((draft.id, draft.body, draft.path, draft.verified),
+                                 ("guarded:" + self.key, "", "", False))
+                invoke.assert_not_called()
+            data["approval_sha256"] = "e" * 64
+            receipt.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(self.review.list_cached()[0], [])
+
+    def test_provider_waits_for_maintenance_and_reports_guard_refusals_without_private_diagnostics(self):
+        binding = self.release, Path(sys.executable)
+        lease = self.profile / GuardedReview.LIFECYCLE
+        with patch.object(self.provider, "binding", return_value=binding):
+            with file_lock(lease), patch("cm1b_install.guarded_review.run_provider") as run:
+                with self.assertRaisesRegex(review_queue.ReviewError, "maintenance is running"):
+                    self.provider.invoke("list")
+                run.assert_not_called()
+            diagnostic = {"disposition": "REVIEW_FAILED", "reason": "APPROVED_MCP_CHANGED",
+                          "diagnostic": "Fixture detail must remain private"}
+            self.provider_script(f"import sys\nprint({json.dumps(diagnostic)!r},file=sys.stderr)\nsys.exit(1)\n")
+            with self.assertRaisesRegex(review_queue.ReviewError, "setup changed after verification") as error:
+                self.provider.invoke("list")
+            self.assertNotIn(diagnostic["diagnostic"], str(error.exception))
+            output = {"purpose": "maintenance", "results": [self.row]}
+            self.provider_script(f"print({json.dumps(output)!r})\n")
+            self.assertEqual(self.provider.invoke("list"), (self.release, [self.row]))
+
+    def test_review_timeout_closes_the_worker_and_releases_its_real_lock(self):
+        phase = self.profile / "worker-started"
+        path = self.profile / GuardedReview.LIFECYCLE
+        worker = self.provider_script(
+            "import os, sys, time\nfrom pathlib import Path\n"
+            "with Path(sys.argv[1]).open('a+b') as lock:\n"
+            "    if os.name == 'nt':\n"
+            "        import msvcrt\n        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)\n"
+            "    else:\n"
+            "        import fcntl\n        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "    Path(sys.argv[2]).touch()\n"
+            "    time.sleep(45)\n", name="scripts/fixture-worker.py")
+        self.provider_script(
+            "import subprocess, sys\n"
+            f"subprocess.run([sys.executable, '-B', {str(worker)!r}, {str(path)!r}, {str(phase)!r}], check=True)\n")
+        with patch.object(self.provider, "binding", return_value=(self.release, Path(sys.executable))):
+            with patch.object(self.provider, "TIMEOUT", 2):
+                with self.assertRaisesRegex(review_queue.ReviewError, "verification timed out"):
+                    self.provider.invoke("list")
+            self.assertTrue(phase.is_file())
+            self.assertFalse(self.provider.archive_busy())
+            self.provider_script("print('{\"purpose\":\"maintenance\",\"results\":[]}')\n")
+            self.assertEqual(self.provider.invoke("list"), (self.release, []))
+
     def test_legacy_status_requires_matching_later_receipt(self):
         entry = {**self.row, "disposition": "REVIEW_APPROVED", "path": self.path}
         with patch.object(self.provider, "binding", return_value=(self.release, Path(sys.executable))):
@@ -234,6 +376,97 @@ class GuardedReviewTests(unittest.TestCase):
                 pending_receipt["results"][0]["effect"]["archive_operation"] = self.key
                 filename.write_text(json.dumps(pending_receipt), encoding="utf-8")
                 self.assertEqual(self.review.list()[0][0].status, "saved")
+
+    def test_verified_excerpt_is_readable_and_kept_out_of_metadata_and_cli(self):
+        intro = "Record the decision to keep existing identifiers."
+        row = {**self.row, "draft_excerpt": "Kullanıcı mesajlarından aktarılanlar:\n\n"
+                "## Identifier migration\n\n" + intro,
+               "suggestions": [{"path": "wiki/research/Existing.md"}]}
+        binding = (self.release, Path(sys.executable))
+        with patch.object(self.provider, "binding", return_value=binding):
+            with patch.object(self.provider, "invoke", return_value=(self.release, [row])):
+                [item], warning, verified = self.review.list_checked()
+                self.assertTrue(verified)
+                self.assertEqual((item.title, item.excerpt, item.path, warning),
+                                 ("Identifier migration", intro, "wiki/research/Existing.md", ""))
+                output = StringIO()
+                with patch("cm1b_install.review.Review", return_value=self.review), redirect_stdout(output):
+                    self.assertEqual(cli(["--vault", str(self.review.queue.vault), "list"]), 0)
+                self.assertNotIn("Identifier migration", output.getvalue())
+                self.assertNotIn(intro, output.getvalue())
+                self.assertNotIn("Identifier migration", self.review.queue.path.read_text(encoding="utf-8"))
+                self.assertNotIn(intro, self.review.queue.path.read_text(encoding="utf-8"))
+            [cached], _ = self.review.list_cached()
+            self.assertFalse(cached.verified)
+            self.assertEqual((cached.title, cached.excerpt), ("Archive draft " + self.key[:8], ""))
+            with patch.object(self.provider, "invoke", side_effect=review_queue.ReviewError("Fixture check failed.")):
+                [stale], warning, verified = self.review.list_checked()
+                self.assertFalse(verified)
+                self.assertEqual(stale, cached)
+                self.assertEqual(warning, "Fixture check failed.")
+            for excerpt in ("member" + "@" + "example.invalid", "z" * 901):
+                with patch.object(self.provider, "invoke", return_value=(self.release, [{**row, "draft_excerpt": excerpt}])):
+                    [verified], _ = self.review.list()
+                    self.assertTrue(verified.verified)
+                    self.assertEqual(verified.excerpt, "")
+
+    def test_batch_returns_exact_preview_without_persisting_content_or_token(self):
+        body = "The build keeps an evidence log for every revision."
+        token = "1" * 64
+        row = {**self.row, "draft": body, "body_sha256": sha256(body.encode()).hexdigest(),
+               "display_title": "Evidence log",
+               "suggested_preview": {"kind": "new", "path": self.path, "expected_rev": None, "confirm": token}}
+        with (patch.object(self.provider, "binding", return_value=(self.release, Path(sys.executable))),
+              patch.object(self.provider, "invoke", return_value=(self.release, [row]))):
+            [draft], warning, verified = self.review.list_checked()
+            self.assertTrue(verified, warning)
+            self.assertEqual((draft.title, draft.suggested_preview.body, draft.suggested_preview.path),
+                             ("Evidence log", body, self.path))
+            output = StringIO()
+            with patch("cm1b_install.review.Review", return_value=self.review), redirect_stdout(output):
+                self.assertEqual(cli(["--vault", str(self.review.queue.vault), "list"]), 0)
+            serialized = self.review.queue.path.read_text(encoding="utf-8") + output.getvalue()
+            self.assertNotIn(body, serialized)
+            self.assertNotIn(token, serialized)
+            row["suggested_preview"]["path"] = "wiki/research/Unapproved.md"
+            [fallback], _, verified = self.review.list_checked()
+            self.assertFalse(verified)
+            self.assertFalse(fallback.body or fallback.suggested_preview)
+
+    def test_catalog_failure_keeps_verified_content_without_guessing_a_target(self):
+        row = {**self.row, "draft_excerpt": "Check the release file before approval.",
+               "suggested_new_target": None, "suggestions_unavailable": True}
+        with patch.object(self.provider, "binding", return_value=(self.release, Path(sys.executable))):
+            with patch.object(self.provider, "invoke", return_value=(self.release, [row])):
+                [draft], warning, verified = self.review.list_checked()
+        self.assertTrue(verified)
+        self.assertEqual(draft.excerpt, "Check the release file before approval.")
+        self.assertEqual(draft.path, "")
+        self.assertIn("destination suggestions are unavailable", warning)
+
+    def test_guarded_preview_binds_full_text_and_current_target_revision(self):
+        target = self.review.queue.vault / self.path
+        target.parent.mkdir(parents=True)
+        current = "# Existing note\n\n" + "Current content stays in place.\n" * 850
+        target.write_bytes(current.encode())
+        content = "## Implementation decision\n\nKeep the previous behavior and add a verification step."
+        receipt = {**self.row, "disposition": "REVIEW_READY", "path": self.path, "draft": content,
+                   "expected_rev": sha256(current.encode()).hexdigest()[:12],
+                   "body_sha256": sha256(content.encode()).hexdigest(), "confirm": "f" * 64}
+        ident = "guarded:" + self.key
+        with patch.object(self.provider, "invoke", return_value=(self.release, [receipt])) as invoke:
+            plan = self.review.preview(ident, "existing", self.path)
+            self.assertEqual((plan.title, plan.current, plan.body, plan.rev),
+                             ("Implementation decision", current, content, receipt["expected_rev"]))
+            invoke.assert_called_once_with("preview", self.key, "--existing", self.path)
+            self.assertEqual(target.read_bytes(), current.encode())
+            target.write_bytes(b"Changed after the verifier took its snapshot.\n")
+            with self.assertRaisesRegex(review_queue.ReviewError, "note changed"):
+                self.review.preview(ident, "existing", self.path)
+        with patch.object(self.provider, "invoke", return_value=(self.release, [{**receipt, "draft": "Different"}])):
+            with self.assertRaisesRegex(review_queue.ReviewError, "complete, verified preview"):
+                self.review.preview(ident, "existing", self.path)
+        self.assertFalse(self.review.queue.path.exists())
 
     def test_guarded_snapshot_contains_verified_database_bytes(self):
         for name in self.provider.JOURNALS[:2]:

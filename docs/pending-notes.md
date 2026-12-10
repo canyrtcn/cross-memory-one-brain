@@ -2,12 +2,17 @@
 
 Open CM1B and choose a **Vault**. **Integrations** manages client connections. **Pending Notes** shows drafts for the same vault, including drafts that still need a decision and those approved or saved. In a narrow window, the sidebar moves to the top. Use Control–Tab to switch views from the keyboard.
 
-1. Open a draft. Use **Create note** for a new subject or **Append to note** for information that belongs with an existing topic. Choose an existing suggestion or enter the exact vault-relative Markdown path.
-2. Select **Preview**. For an append, use **Current note** to read the existing text and **Draft to append** to return to the proposed addition.
-3. Select **Approve** to record the exact draft and destination. For an ordinary draft, select **Save** to write the note. For a guarded archive draft, the verified maintenance worker applies the approval on a later run.
-4. **Saved** reports a verified result. If the source or target changed, read a new preview before proceeding. If CM1B reports a similar note, check whether appending to it is appropriate.
+1. Select a draft to see the text that would be saved and the note it would go into. If a supported archive already verified both together, **Approve** is available from this view.
+2. If you choose another destination, select **Review changes** to verify it. A new note shows the full text to save. An append shows the text that will be added and any available current-note context.
+3. **Approve** records the exact changes. For a local draft, select **Save** to write it now. For a guarded archive draft, the verified maintenance worker applies the approval on a later run. **Saved** appears after CM1B verifies the write.
 
-The new managed Hermes maintenance prompt can stage reviewed drafts when a note deserves a place in the vault and its destination is ambiguous. Previously registered jobs retain their approved prompts until the operator updates them. A supported guarded archive profile can also expose previously verified drafts through the same screen. All previews are local. The list never sends note text, paths, or identities in a notification.
+The opt-in managed Hermes job can save a grounded, durable fact to an existing note or create a note in `Inbox/automatic-notes/`. It stages a draft when an otherwise eligible fact still needs a destination decision or a fresh target revision. Previously registered jobs retain their approved prompts until the operator updates them. See [in-turn live capture](live-capture.md) for recording confirmed facts during the conversation.
+
+Pending Notes loads the last recorded archive entries while checking the guarded provider in the background. A provider that supports batch previews returns verified text and any verified default change at once. Selecting these rows or viewing the same change again uses that in-memory result. An older provider may still need a separate check when opening a draft or reviewing a change. The public package supports the local draft queue out of the box. Guarded archive drafts require a separately installed, compatible provider for the selected Hermes profile. If the source, setup, or target needs fresh verification, CM1B checks it before accepting an approval.
+
+A separate archive reader can display a verified comparison even when the archive writer needs attention. In that case, **Approve** stays disabled and the comparison explains why. CM1B asks the verified writer to authorize the exact displayed content and destination before enabling approval. If the writer cannot verify its setup or the change has moved on, the comparison remains read-only.
+
+Archive excerpts and comparisons stay in the app session. The terminal JSON list contains status metadata. If maintenance holds the archive lock or verification times out, the screen keeps the available records and shows when to retry. If an approval times out, use **Refresh** to check its outcome before approving again.
 
 CM1B attempts one count-only notification when it observes new waiting drafts. The app checks while it is open. The managed Hermes prompt also attempts notification at the end of a run. The OS may suppress a notification when there is no graphical session or notifications are disabled. Pending items remain visible in the app and terminal.
 

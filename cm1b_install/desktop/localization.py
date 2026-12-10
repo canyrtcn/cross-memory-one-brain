@@ -1,0 +1,248 @@
+"""Desktop language and its per-user preference."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from payload.scripts.review_queue import ReviewError, private_directory, read_private, replace_private
+
+
+LANGUAGES = {"en": "English", "tr": "Türkçe"}
+
+TURKISH = {
+    "Settings": "Ayarlar",
+    "Application": "Uygulama",
+    "System": "Sistem",
+    "Language": "Dil",
+    "Choose the language used in CM1B.": "CM1B arayüz dilini seçin.",
+    "Manage the app and daily backups.": "Uygulama dilini ve günlük kasa yedeklemesini yönetin.",
+    "Could not save the language preference.": "Dil tercihi kaydedilemedi.",
+    "Saving your language preference…": "Dil tercihi kaydediliyor…",
+    "Display language changed.": "Arayüz dili değiştirildi.",
+    "Pending Notes": "Bekleyen Notlar",
+    "Integrations": "Bağlantılar",
+    "Updates": "Güncellemeler",
+    "Sandbox preview": "Deneme modu",
+    "View": "Görünüm",
+    "Full Screen": "Tam ekran",
+    "Exit Full Screen": "Tam ekrandan çık",
+    "Full screen": "Tam ekran",
+    "Exit full screen": "Tam ekrandan çık",
+    "Vault": "Kasa",
+    "Choose folder…": "Klasör seç…",
+    "Daily backup…": "Yedekleme…",
+    "Applications": "Uygulamalar",
+    "{count} detected": "{count} bulundu",
+    "Refresh apps": "Uygulamaları yenile",
+    "Choose your vault above, then select an app to connect or manage.": "Yukarıdan kasanızı seçin. Ardından bağlamak veya yönetmek istediğiniz uygulamayı seçin.",
+    "Settings file": "Ayar dosyası",
+    "All projects": "Tüm projeler",
+    "Desktop app": "Masaüstü uygulaması",
+    "User settings": "Kullanıcı ayarları",
+    "Local profile": "Yerel profil",
+    "Global settings": "Genel ayarlar",
+    "Legacy IDE settings": "Eski IDE ayarları",
+    "Disable": "Devre dışı bırak",
+    "Select a vault…": "Kasa seçin…",
+    "No vault selected": "Kasa seçilmedi",
+    "Choose a folder to set the target vault.": "Hedef kasayı seçmek için klasör seçin.",
+    "Connections": "Bağlantılar",
+    "Scanning for apps…": "Uygulamalar aranıyor…",
+    "Refresh apps to check for supported apps.": "Desteklenen uygulamaları görmek için listeyi yenileyin.",
+    "Connected": "Bağlı",
+    "Disabled": "Devre dışı",
+    "Needs repair": "Onarım gerekli",
+    "Ready to install": "Bağlanabilir",
+    "Setup needed": "Kurulum gerekli",
+    "App not detected": "Uygulama yok",
+    "Check settings": "Ayar hatası",
+    "Connected vault": "Bağlı kasa",
+    "Saved vault": "Kayıtlı kasa",
+    "Configured vault": "Ayarlanmış kasa",
+    "Choose vault…": "Kasa seç…",
+    "Install connection": "Kasaya bağla",
+    "Update connection": "Bağlantıyı güncelle",
+    "Repair connection": "Bağlantıyı onar",
+    "Connect to target": "Seçili kasaya bağla",
+    "Switch vault": "Kasayı değiştir",
+    "Enable": "Etkinleştir",
+    "Review the settings file, then refresh apps.": "Ayar dosyasını kontrol edip uygulama listesini yenileyin.",
+    "Initialize your Hermes profile first.": "Önce Hermes profilinizi oluşturun.",
+    "Refresh apps after setup.": "Kurulumdan sonra uygulama listesini yenileyin.",
+    "Install this app on this computer, then refresh apps.": "Bu uygulamayı bilgisayarınıza kurup listeyi yenileyin.",
+    "This Hermes profile is paired with another vault for backups. Choose its vault or a separate profile.":
+        "Bu Hermes profili başka bir kasayı yedekliyor. O kasayı veya farklı bir profili seçin.",
+    "Choose a target vault to install this connection.": "Bağlantıyı kurmak için önce hedef kasayı seçin.",
+    "Set up this app to use {vault}.": "Bu uygulamayı {vault} kasasına bağlayın.",
+    "This Hermes connection uses a guarded archive. Complete its verified upgrade first.":
+        "Bu Hermes bağlantısı korumalı arşiv kullanıyor. Önce arşivin doğrulanmış yükseltmesini tamamlayın.",
+    "Use this CM1B package with the existing vault. Close the client before continuing.":
+        "Mevcut kasanızı bu CM1B paketiyle kullanın. Devam etmeden önce istemciyi kapatın.",
+    "Choose an existing vault folder to repair this connection.":
+        "Bağlantıyı onarmak için mevcut bir kasa klasörü seçin.",
+    "Rebuild this connection using the target vault.": "Hedef kasayı kullanarak bağlantıyı onarın.",
+    "Rebuild this connection using its configured vault.": "Kayıtlı kasayı kullanarak bağlantıyı onarın.",
+    "Enable this connection with {vault}.": "Bağlantıyı {vault} kasasıyla etkinleştirin.",
+    "Switch this app to {vault}.": "Bu uygulamayı {vault} kasasına geçirin.",
+    "The saved vault folder is unavailable. Choose a target vault to reconnect.":
+        "Kayıtlı kasa klasörü erişilemiyor. Yeniden bağlamak için bir hedef kasa seçin.",
+    "Enable this connection to use its saved vault again.": "Kayıtlı kasayı yeniden kullanmak için bağlantıyı etkinleştirin.",
+    "To switch vaults, choose a different target vault above.": "Kasayı değiştirmek için yukarıdan başka bir kasa seçin.",
+    "Select a draft to see its content and suggested destination.":
+        "İçeriği ve önerilen hedefi görmek için bir taslak seçin.",
+    "Refresh": "Yenile",
+    "Back up drafts": "Taslakları yedekle",
+    "Drafts": "Taslaklar",
+    "Pending": "Bekliyor",
+    "Approved": "Onaylandı",
+    "Saved": "Kaydedildi",
+    "Unverified": "Kontrol ediliyor",
+    "Guarded archive": "Hermes arşivi",
+    "Create note": "Yeni not",
+    "Append to note": "Mevcut nota ekle",
+    "Review changes": "Değişikliği göster",
+    "Approve": "Onayla",
+    "Choose a draft": "Taslak seç",
+    "Saved to {path}": "Kaydedildi · {path}",
+    "Proposed note text": "Kaydedilecek metin",
+    "Text to save": "Kaydedilecek metin",
+    "Text to append": "Eklenecek metin",
+    "New note": "Yeni notun konumu",
+    "Append to existing note": "Metnin ekleneceği not",
+    "End of current note": "Mevcut notun sonu",
+    "Current note": "Mevcut not",
+    "Full current note": "Mevcut notun tamamı",
+    "Show changes": "Değişikliği göster",
+    "Empty note": "Not boş",
+    "Checking for changes…": "Değişiklikler kontrol ediliyor…",
+    "Checking the draft before showing the change…": "Değişiklik hazırlanıyor. Bu sırada diğer taslaklara bakabilirsin.",
+    "Checking the note and its destination…": "Not ve kayıt yeri kontrol ediliyor…",
+    "Checking for drafts…": "Taslaklar kontrol ediliyor…",
+    "Draft status unavailable.": "Taslaklar şu an doğrulanamadı.",
+    "No drafts awaiting review in this vault.": "Bu kasada onay bekleyen taslak yok.",
+    "{pending} to review   ·   {approved} approved   ·   {saved} saved":
+        "{pending} bekliyor   ·   {approved} onaylandı   ·   {saved} kaydedildi",
+    "Create a new note at the path below. You can edit the name.":
+        "Aşağıdaki konumda yeni bir not açılır. Adını değiştirebilirsin.",
+    "Add this text to the selected note. You can choose another note.":
+        "Metin seçili nota eklenir. İstersen başka bir not seç.",
+    "Approve to save this change at the next maintenance.": "Onaylarsan bir sonraki bakımda kasaya yazılır.",
+    "The archive is open for review. Verify its setup to enable approvals.":
+        "Taslağı inceleyebilirsin. Kayıt onayını açmak için arşiv bağlantısını doğrula.",
+    "Approve the change, then select Save.": "Değişikliği onayla, ardından Kaydet'e bas.",
+    "Recording your approval…": "Onayın kaydediliyor…",
+    "Draft content": "Taslak içeriği",
+    "Draft excerpt": "Taslak özeti",
+    "Draft unavailable": "Taslak açılamadı",
+    "Opening the draft": "Taslak açılıyor",
+    "The draft will appear here after its source is checked.": "Kaynak doğrulanınca taslak burada görünecek.",
+    "The guarded archive refused review. Verify the Hermes profile and its approved setup, then refresh.":
+        "Korumalı arşiv incelemeyi durdurdu. Hermes profilini ve onaylı kurulumu doğrulayıp listeyi yenileyin.",
+    "The archive setup changed after verification. Verify its integration before retrying.":
+        "Arşiv ayarları doğrulamadan sonra değişti. Tekrar denemeden önce Hermes bağlantısını doğrulayın.",
+    "The draft could not be opened. Refresh to try again.":
+        "Taslak açılamadı. Tekrar denemek için listeyi yenileyin.",
+    "Destination": "Hedef",
+    "Saved destination": "Kaydedilen hedef",
+    "Approved destination": "Onaylanan hedef",
+    "Your selection · review the change before approving": "Seçiminiz · onaylamadan önce değişikliği inceleyin",
+    "Suggested · append to the note identified by the source":
+        "Öneri · kaynakta belirlenen mevcut nota ekle",
+    "Suggested · create a note at the archive’s proposed destination":
+        "Öneri · arşivin önerdiği konumda yeni not oluştur",
+    "Suggested · create an inbox note because this draft has no assigned destination":
+        "Eşleşen not yok. Yeni notu aşağıdaki konuma kaydedebilirsin.",
+    "Choose the destination · there is no single verified match":
+        "Tek bir güvenli eşleşme bulunamadı. Yeni not açabilir veya mevcut bir not seçebilirsin.",
+    "Destination · shown after verification": "Hedef · doğrulama sonrası gösterilir",
+    "Check for a new release or open the release notes.": "Yeni sürümü denetleyin veya sürüm notlarını açın.",
+    "Choose a target vault to install or switch a connection.": "Bağlantı kurmak veya değiştirmek için hedef kasayı seçin.",
+    "Choose an Obsidian vault folder": "Obsidian kasa klasörünü seçin",
+    "Scanning for apps and Obsidian vaults…": "Uygulamalar ve Obsidian kasaları aranıyor…",
+    "Could not refresh apps.": "Uygulama listesi yenilenemedi.",
+    "Target vault set to {vault}.": "Hedef kasa {vault} olarak seçildi.",
+    "Checking the selected vault…": "Seçili kasa kontrol ediliyor…",
+    "Could not choose that vault.": "Bu kasa seçilemedi.",
+    "Could not open GitHub in your browser.": "GitHub tarayıcıda açılamadı.",
+    "Wait for the current action to finish.": "Mevcut işlemin bitmesini bekleyin.",
+    "Changing the {client} connection…": "{client} bağlantısı düzenleniyor…",
+    "Could not update the {client} connection.": "{client} bağlantısı güncellenemedi.",
+    "{client} · {state}. Reopen the app or reload its MCP servers.":
+        "{client} · {state}. Uygulamayı yeniden açın veya MCP sunucularını yeniden yükleyin.",
+    "Daily vault backup": "Günlük kasa yedeği",
+    "CM1B saves and verifies a ZIP of this vault daily. Your notes stay in place.":
+        "CM1B her gün bu kasanın ZIP kopyasını oluşturur ve doğrular. Notlarınız kasada kalır.",
+    "The schedule uses local time and can run with CM1B closed.":
+        "Cihazın yerel saati kullanılır. CM1B kapalıyken de çalışabilir.",
+    "Backup vault": "Yedeklenecek kasa",
+    "Backup location": "Yedek klasörü",
+    "Open folder": "Klasörü aç",
+    "Copy folder path": "Yolu kopyala",
+    "Backup path copied.": "Yedek klasörü yolu kopyalandı.",
+    "Could not copy the backup path.": "Yedek klasörü yolu kopyalanamadı.",
+    "This folder is created on the first backup.": "Klasör ilk yedek alındığında oluşur.",
+    "Choose a vault above to see where the ZIP files will go.": "ZIP dosyalarının konumunu görmek için yukarıdan bir kasa seçin.",
+    "Schedule": "Zamanlama",
+    "Daily at {time}": "Her gün {time}",
+    "Off": "Kapalı",
+    "Paused by the system": "Sistem tarafından duraklatıldı",
+    "Schedule needs repair": "Zamanlama onarım gerektiriyor",
+    "Save the time to register the job again.": "Görevi yeniden kaydetmek için saati kaydedin.",
+    "Select a vault above to set its backup time.": "Yedek saatini ayarlamak için yukarıdan bir kasa seçin.",
+    "Time (HH:MM)": "Yerel saat (SS:DD)",
+    "Schedule daily backup": "Günlük yedeklemeyi planla",
+    "Save backup time": "Yedek saatini kaydet",
+    "Turn off schedule": "Zamanlamayı kapat",
+    "Turn off daily backups?": "Günlük yedekleme kapatılsın mı?",
+    "Daily backups for {vault} will stop. Existing ZIP files will stay in the backup folder.":
+        "{vault} kasasının günlük yedeklemesi durur. Mevcut ZIP dosyaları yedek klasöründe kalır.",
+    "Use a time such as 22:30.": "Saati 22:30 gibi girin.",
+    "Last backup": "Son yedek",
+    "No backup run recorded yet.": "Henüz kayıtlı bir yedekleme yok.",
+    "Verified ZIP saved": "Doğrulanmış ZIP kaydedildi",
+    "Backup could not be verified. Existing verified backups were kept.":
+        "Yedek doğrulanamadı. Mevcut doğrulanmış yedekler korundu.",
+    "Backup failed. Check the vault and backup folder, then check again.":
+        "Yedekleme başarısız. Kasa ve yedek klasörünü kontrol edip tekrar deneyin.",
+    "The last backup result cannot be read.": "Son yedekleme sonucu okunamadı.",
+    "Draft backup needs attention.": "Taslak yedeklemesi kontrol gerektiriyor.",
+    "Reading backup settings…": "Yedekleme ayarları okunuyor…",
+    "Could not read the backup settings.": "Yedekleme ayarları okunamadı.",
+    "Saving the backup schedule…": "Yedekleme zamanlaması kaydediliyor…",
+    "Could not change the backup schedule.": "Yedekleme zamanlaması değiştirilemedi.",
+    "Backup schedule set for {time}.": "Günlük yedekleme saati {time} olarak ayarlandı.",
+    "Schedule off. Existing backups are kept.": "Zamanlama kapatıldı. Mevcut yedekler korundu.",
+    "Could not open the backup folder.": "Yedek klasörü açılamadı.",
+    "The backup folder is unavailable.": "Yedek klasörüne erişilemiyor.",
+    "Schedule unavailable": "Zamanlamaya erişilemiyor",
+    "Check Task Scheduler and refresh the backup status.": "Görev Zamanlayıcı’yı kontrol edip yedekleme durumunu yenileyin.",
+    "Sign in to the macOS desktop and refresh the backup status.":
+        "macOS masaüstü oturumunuzu açıp yedekleme durumunu yenileyin.",
+    "Start a systemd user session and refresh the backup status.":
+        "systemd kullanıcı oturumunu başlatıp yedekleme durumunu yenileyin.",
+    "Refresh backup status": "Yedekleme durumunu yenile",
+    "Sandbox changes stay in this preview.": "Deneme değişiklikleri bu önizlemede kalır.",
+}
+
+
+def translate(language: str, message: str, **values) -> str:
+    text = TURKISH.get(message, message) if language == "tr" else message
+    return text.format(**values) if values else text
+
+
+def read_language(state: Path) -> str:
+    try:
+        data = json.loads(read_private(state / "desktop/preferences.json") or b"{}")
+        code = data.get("language")
+        if isinstance(code, str) and code in LANGUAGES:
+            return code
+    except (OSError, ValueError, AttributeError, RecursionError, ReviewError):
+        pass
+    return "en"
+
+
+def save_language(state: Path, language: str) -> None:
+    if language not in LANGUAGES:
+        raise ValueError("Unknown desktop language")
+    root = private_directory(state / "desktop")
+    replace_private(root / "preferences.json", (json.dumps({"language": language}) + "\n").encode("utf-8"))

@@ -75,7 +75,7 @@ class LiveCapture(unittest.TestCase):
         self.assertTrue(stored["rev"] and stored["undo_operation"])
         self.assertTrue(stored["saved"].startswith("Inbox/live-captures/"))
         before = self.snapshot()
-        self.assertIn(b"status: pending-review", before[stored["saved"]])
+        self.assertIn(b"status: captured", before[stored["saved"]])
         duplicate = self.capture(FACT.lower().replace(" ", "  "), "project_fact")
         self.assertEqual(duplicate["status"], "already_recorded")
         self.assertEqual(self.snapshot(), before)
@@ -85,6 +85,19 @@ class LiveCapture(unittest.TestCase):
         updated = self.snapshot()
         self.assertEqual(self.capture()["status"], "needs_review")
         self.assertEqual(self.snapshot(), updated)
+
+    def test_only_confirmed_takeaways_capture_without_a_queue(self):
+        for text, kind in (("Builds use locked dependencies.", "project_fact"),
+                           ("Use short tactical reports.", "preference"),
+                           ("Adopt signed release artifacts.", "decision")):
+            with self.subTest(kind=kind):
+                result = self.capture(text, kind)
+                self.assertTrue(result["saved"] and result["undo_operation"])
+        stable = self.snapshot()
+        for question in ("Should signed release artifacts remain optional?", "Soru: Kullanilan arac hangisi"):
+            self.assertEqual(self.capture(question)["reason"], "confirmed_fact_required")
+        self.assertEqual(self.capture("4102 6824 160")["reason"], "one_short_sentence_required")
+        self.assertEqual(self.snapshot(), stable)
 
     def test_existing_manual_note_blocks_a_live_copy(self):
         result = json.loads(server.obsidian_save_note(title=FACT[:72], content=FACT))
@@ -145,7 +158,8 @@ class LiveCapture(unittest.TestCase):
 
     def test_read_only_stdio_omits_write_tools_and_rejects_direct_calls(self):
         note = self.vault / "Existing.md"
-        note.write_text("# Existing\n\nA synthetic note stays readable.", encoding="utf-8")
+        statement = "Riley completed the synthetic review on 2026-06-12."
+        note.write_text("# Existing\n\n" + statement, encoding="utf-8")
         before = self.snapshot()
 
         async def scenario():
@@ -159,7 +173,15 @@ class LiveCapture(unittest.TestCase):
                                              "obsidian_backlinks", "obsidian_vault_health", "obsidian_list_skills",
                                              "obsidian_get_skill"})
                     reply = await call_tool(client, "obsidian_read_note", {"path": note.name})
-                    self.assertIn("synthetic note", reply["content"])
+                    self.assertIn(statement, reply["content"])
+                    hits = await call_tool(client, "obsidian_search", {
+                        "query": "synthetic review",
+                        "passage": {"person": "Riley", "event": "synthetic review", "time": "2026-06-12"},
+                    })
+                    quote = hits["results"][0]["passage"]
+                    self.assertEqual(quote["text"], statement)
+                    self.assertEqual(quote["rev"], reply["rev"])
+                    self.assertEqual(reply["content"][quote["start"]:quote["end"]], statement)
                     for name, arguments in (("obsidian_save_note", {"title": "No write", "content": FACT}),
                                             ("obsidian_capture", {"text": FACT, "live_type": "decision"}),
                                             ("obsidian_undo_operation", {"operation_id": "0" * 32, "apply": True})):

@@ -67,6 +67,8 @@ The window manages local MCP settings for Codex, Claude Desktop, Claude Code, He
 
 Open **Pending Notes** in the same window to review a maintenance draft, choose its destination, and track whether it has been saved. The [review guide](docs/pending-notes.md) covers the terminal menu, notifications, window controls, and backup recovery.
 
+Open **Settings** for language and backup options. Use **Updates** to check for a stable release and prepare it alongside the installed version. [Upgrade and rollback guide](docs/upgrading.md)
+
 To try the app with disposable vaults, draft notes, and settings, run `CM1B.exe --sandbox` from the Windows x64 package, `CM1B.cmd --sandbox` from the source ZIP, or this command from a source checkout.
 
 ```text
@@ -207,7 +209,11 @@ Add a local stdio server in your client's MCP settings. Use the generated `comma
 
 Ask one client to save a test note to `Inbox/cm1b-test.md` using its MCP tools. In another connected client, search for the note by title and read it back. Both clients must point to the same vault. You can also open the file directly in Obsidian.
 
-For a question whose answer spans several notes, call `obsidian_search` with `"evidence": true` and a limit above one. With a working semantic index and embedding endpoint, this option combines keyword and semantic results for broader coverage. Use the default ranking for a single note or a direct lookup. Text search remains available when the semantic provider is unavailable.
+For a question whose answer spans several notes, call `obsidian_search` with `"evidence": true`. Read the `answer_sources` paths first, then use other ranked results to fill gaps. Check the person, event and time in the source before making a claim. Use the default ranking for a single note or a direct lookup. Text search remains available when the semantic provider is unavailable.
+
+With an existing semantic search setup, a second local embedding model can complete larger result lists. Build the supplemental index with `uv run --locked python -B -m tools.build_supplemental_index --vault "VAULT_PATH" --endpoint http://127.0.0.1:PORT --model MODEL_NAME`. Use `--format plain` for a model that expects unprefixed text. The endpoint receives eligible note text during that explicit build and search queries at runtime. Configure `OBSIDIAN_SUPPLEMENTAL_EMBED_URL` with the same loopback origin in the MCP server environment. The index is bounded to 32 MiB, skips draft and superseded statuses, and reuses unchanged entries on a rebuild. The supplemental model can replace the last match when at least ten results are available. Search keeps the primary results if the optional index or endpoint is unavailable.
+
+For a specific claim, request a focused excerpt with `"passage": {"person": "Riley", "event": "pilot review", "time": "2026-06-12"}`. Include at least one literal anchor from the question or a source. The tool looks for them in one sentence on a source line and returns the intact paragraph when it fits. A returned `passage` gives verbatim text and a character range `[start, end)` in the revision `rev`, using the same offsets as `obsidian_read_note`. Read the surrounding note if the quote is missing or leaves attribution, event status, or timing unclear.
 
 For opt-in takeaways saved during a conversation, see [Live capture](docs/live-capture.md).
 

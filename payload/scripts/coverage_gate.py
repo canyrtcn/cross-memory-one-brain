@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 CATEGORIES = {'person','entity','event','date','quantity','decision','place','health'}
@@ -71,7 +72,7 @@ def main():
     ledger = json.loads(Path(a.ledger).read_text(encoding='utf-8-sig'))
     export = json.loads(Path(a.readback).read_text(encoding='utf-8-sig'))
     uri = Path(a.db).resolve().as_uri()+'?mode=ro'
-    with sqlite3.connect(uri, uri=True) as c:
+    with closing(sqlite3.connect(uri, uri=True)) as c:
         c.execute('PRAGMA query_only=ON')
         result = check(ledger, export, c)
     result['ledger_sha256'] = hashlib.sha256(Path(a.ledger).read_bytes()).hexdigest()

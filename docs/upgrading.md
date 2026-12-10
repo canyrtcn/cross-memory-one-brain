@@ -19,9 +19,11 @@ Compatible cron jobs retain their names, IDs, schedules, delivery settings and e
 
 ## Update with the desktop app
 
-Back up the vault and client settings. Close the client and, for Hermes, its gateway. Keep the new release in a stable location and open its desktop app. Select the app and its current vault, then choose **Update connection**. The desktop app preserves the existing vault, other client settings, and a connection's disabled state. For a managed Hermes connection, it reuses the installer to back up and verify updated files. Reopen the client and confirm that its enabled CM1B tools load.
+1. Open **Updates** and choose **Check now**. Enable **Automatically check for updates** to check GitHub for a stable release at startup and up to once a day while the app is open. The check sends a request to the public release API. Downloads and launches each require a click.
+2. Choose **Download update** to check the downloaded bytes against the SHA-256 published by GitHub and prepare the release in its own local folder. The app selects the Windows x64 package or a source package for your platform. The source path uses uv and the installed Tk-enabled Python. Intel Mac users need the [source build prerequisites](platform-support.md#intel-macos-source-installation). Choose **Open updated app** when preparation succeeds. Keep the previous release for rollback.
+3. Back up the vault and client settings. Close the client and, for Hermes, its gateway. In the updated app, choose **Integrations**, select the client and its current vault, then choose **Update connection**. The desktop app preserves the existing vault, other client settings, and a connection's disabled state. For a managed Hermes connection, it reuses the installer to back up and verify updated files. A Hermes profile with a guarded archive uses its own verified upgrade first. Reopen each client and confirm that its enabled CM1B tools load.
 
-Use the command-line upgrade steps when you also need to review cron or direct-tool settings. Keep the previous package and the timestamped backups until your clients work with the new version.
+Use **Daily backup…** to confirm the existing time in the updated app if you use its built-in backup schedule. This registers the new launcher at the same time. Use the command-line upgrade steps when you need to review Hermes cron or direct-tool settings. Keep the previous package and the timestamped backups until your clients and backup schedule work with the new version.
 
 ## Legacy archives and state
 

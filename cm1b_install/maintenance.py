@@ -43,14 +43,19 @@ def parse_time(value: str) -> str:
     return value
 
 
-def _scope(vault: Path) -> tuple[Path, str, Path]:
+def _scope(vault: Path, state_root: Path | None = None) -> tuple[Path, str, Path]:
     vault = vault.expanduser().resolve()
     job_id = "cm1b-vault-" + vault_backup.vault_id(vault)[:24]
-    root = _state_root() / job_id
+    root = (state_root if state_root is not None else _state_root()) / job_id
     if root.resolve() != root or root.is_relative_to(vault):
         raise ValueError("Schedule storage must be outside the vault and cannot be redirected")
     return vault, job_id, root
 
+
+def backup_folder(vault: Path, *, state_root: Path | None = None) -> Path:
+    """Return the verified archive location without creating a directory or a task."""
+    vault, _, root = _scope(vault, state_root)
+    return vault_backup.backup_destination(vault, root / "archives")
 
 def _read_plan(path: Path, vault: Path) -> dict | None:
     raw = owned_bytes(path)

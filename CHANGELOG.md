@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.8.0
+## 1.20.0
+
+- Add English and Turkish desktop settings and opt-in checks for stable GitHub releases. Verify the download and open the updated app from a separate folder so the existing installation remains available.
+- Load pending-note status promptly. Verify draft text in the background, show the destination and exact change, and bind each approval to that verified preview.
+- Save eligible, user-confirmed decisions, work preferences, and project facts directly when live capture is enabled. In Hermes maintenance, save confirmed facts with a safe destination and queue cases that need a destination or revision decision.
+- Add focused source excerpts and an optional local supplemental index to search. Keep the existing leading results and protect current-source queries.
 
 - Open the Windows x64 desktop package with `CM1B.exe` using the included Python runtime and locked dependencies.
 - Review pending notes and manage client integrations in the same desktop app. Review, approve, and save drafts as separate steps, with a terminal review menu and verified draft backups.
