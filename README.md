@@ -266,9 +266,9 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 ## Benchmark snapshot
 
-The paired v1.7.0 comparison tracks evidence retrieval on LoCoMo and current-source recall on Memora. It compares both CM1B search modes with v1.6.0. The full benchmark page also has the earlier comparison with six other systems.
+The v1.20.0 scorecards compare both CM1B search modes with six pinned competitor profiles across LoCoMo, LongMemEval-S, and Memora Weekly and Monthly. See the sample sizes, model settings and outcomes on the [benchmark page](docs/benchmarks.md#v1200-benchmark-scorecards).
 
-[![CM1B v1.7.0 and v1.6.0 paired LoCoMo and Memora retrieval scorecard.](docs/assets/benchmarks/v1.7.0/scorecard.png)](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md#metric-scorecard)
+[![CM1B v1.20.0 LoCoMo evidence retrieval comparison.](docs/assets/benchmarks/v1.20.0/locomo.png)](docs/benchmarks.md#v1200-benchmark-scorecards)
 
 *Development is ongoing; benchmark results are likely to improve over time.*
 

@@ -2,6 +2,7 @@
 
 ## 1.20.0
 
+- Refresh the four release scorecards with rerun retrieval and answer results and label the optional local embedding configuration.
 - Add English and Turkish desktop settings and opt-in checks for stable GitHub releases. Verify the download and open the updated app from a separate folder so the existing installation remains available.
 - Load pending-note status promptly. Verify draft text in the background, show the destination and exact change, and bind each approval to that verified preview.
 - Save eligible, user-confirmed decisions, work preferences, and project facts directly when live capture is enabled. In Hermes maintenance, save confirmed facts with a safe destination and queue cases that need a destination or revision decision.

@@ -1,4 +1,40 @@
-# Retrieval benchmark
+# Benchmarks
+
+## v1.20.0 benchmark scorecards
+
+These four panels report measurements of a fixed release and pinned competitor profiles. All compared profiles share the question and source sets for each panel. The competitor versions appear on the figures. Each chart identifies the CM1B model configuration and the applicable question count.
+
+### LoCoMo
+
+Evidence retrieval on 1,533 labeled questions drawn from ten conversations. All@10 requires all labeled sources in the first ten results. The chart uses BGE with the optional local EmbeddingGemma model. Without that model, both CM1B modes reached 88.13%. All 3,066 BGE-only rankings matched the stored reference. This adaptation measures retrieval. [LoCoMo project](https://snap-research.github.io/locomo/)
+
+[![CM1B v1.20.0 LoCoMo comparison.](assets/benchmarks/v1.20.0/locomo.png)](assets/benchmarks/v1.20.0/locomo.png)
+
+*Development is ongoing; benchmark results are likely to improve over time.*
+
+### LongMemEval-S
+
+Answer outcomes on a shared subset of 24 of 500 questions. A fixed Qwen2.5-Coder 1.5B reader generated responses for all profiles. The same constrained Gemma 4 judge scored every profile. The figure reports 18 answerable cases and six cases requiring abstention separately. Repeat answers can vary with the local model even when the source rankings and prompt bytes match. [LongMemEval repository](https://github.com/xiaowu0162/LongMemEval)
+
+[![CM1B v1.20.0 LongMemEval-S comparison.](assets/benchmarks/v1.20.0/longmemeval-s.png)](assets/benchmarks/v1.20.0/longmemeval-s.png)
+
+*Development is ongoing; benchmark results are likely to improve over time.*
+
+### Memora Weekly
+
+150 shared questions with 112 current-source-labeled cases for recall. The CM1B rows use optional EmbeddingGemma, which can change the tenth result. BGE alone reached 48.40% in Default and 49.01% in Evidence. Only older sources appeared in 38/92 cases in both CM1B modes. At least one older source appeared in 79/92 Default and 77/92 Evidence cases, up from 76/92 and 73/92 with BGE alone. [Memora dataset](https://github.com/geniesinc/Memora)
+
+[![CM1B v1.20.0 Memora Weekly comparison.](assets/benchmarks/v1.20.0/memora-weekly.png)](assets/benchmarks/v1.20.0/memora-weekly.png)
+
+*Development is ongoing; benchmark results are likely to improve over time.*
+
+### Memora Monthly
+
+60 shared questions across four personas. Recall uses the 42 questions with current-source labels. The separate 45-question supplemental run reached 25.17% in Default and 25.27% in Evidence. The figure labels that separate score. [Memora dataset](https://github.com/geniesinc/Memora)
+
+[![CM1B v1.20.0 Memora Monthly comparison.](assets/benchmarks/v1.20.0/memora-monthly.png)](assets/benchmarks/v1.20.0/memora-monthly.png)
+
+*Development is ongoing; benchmark results are likely to improve over time.*
 
 ## Metric scorecard
 
@@ -13,7 +49,7 @@ With vector search explicitly disabled, the default v1.7.0 search returned the s
 ### Method and scope
 
 - **LoCoMo.** Hit@1 checks whether the first result is a labeled source. All@5 and All@10 require every labeled source in the first five or ten results. Multi-source All@5 covers the 331 questions with at least two labeled sources. p50 and p95 summarize the query latency in this paired run, with other workloads active on the host. The median response for default search grew from 8,855 to 10,725 UTF-8 bytes. Answer quality was unmeasured. [LoCoMo](https://github.com/snap-research/locomo)
-- **Memora.** Current-source Recall@10 rose from 43.33% to 48.40% over 112 labeled Weekly questions out of 150. The change was +5.07 percentage points with a 95% persona-block bootstrap interval of +3.21 to +6.94. QMD hybrid scored 53.25% on the same labeled questions. The separate Monthly recheck rose from 18.19% to 21.50% over 32 labeled questions across three personas. In Weekly, the top ten included an older source on 76 of 92 relevant questions, up from 73, while cases with older sources and no current source fell from 39 to 38. All 150 prompts to the fixed answer model were byte-identical. The release check generated zero new answers and did not rerun FAMA. [Memora](https://aclanthology.org/2026.findings-acl.1337/)
+- **Memora.** Current-source Recall@10 rose from 43.33% to 48.40% over 112 labeled Weekly questions out of 150. The change was +5.07 percentage points with a 95% persona-block bootstrap interval of +3.21 to +6.94. QMD hybrid scored 53.25% on the same labeled questions. The separate Monthly recheck rose from 18.19% to 21.50% over 32 labeled questions across three personas. In Weekly, the top ten included an older source on 76 of 92 relevant questions, up from 73, while cases with older sources and no current source fell from 39 to 38. All 150 prompts to the fixed answer model were byte-identical. The release check generated zero new answers. [Memora](https://aclanthology.org/2026.findings-acl.1337/)
 - **LongMemEval-S.** Both modes retained complete evidence in the top ten on 18 of 18 labeled questions in a 24-question recheck and six of six in a separate eight-question recheck. This is a retrieval task on two fixed subsets. [LongMemEval](https://github.com/xiaowu0162/LongMemEval)
 
 ## v1.6.0 comparison with other systems
