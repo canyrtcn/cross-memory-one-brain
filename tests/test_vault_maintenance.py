@@ -487,6 +487,27 @@ class VaultP1(unittest.TestCase):
                                  ["validator", "transport", "certificate"])
         self.assertEqual([row["path"] for row in ranked], [*head, spread, direct, related])
 
+    def test_passage_scan_preserves_word_boundaries_and_unicode_matching(self):
+        path = "wiki/Calibration.md"
+        texts = (
+            "Transport transport_certificate. atransport prevalidator. validator transport. End.",
+            "Café: transport, validator. Transport². Çekim hazırlıkları.",
+            "Transport and ſealing. Valves are isolated. The valve is tested.",
+            "Transport. " + ("storage " * 80) + "Certificate and validator.",
+            "知識 管理。知識。台北連接。User: close valve.",
+        )
+        for text in texts:
+            self.put(path, text)
+            entry = next(V._scan_entry(item, self.root) for item in V._scan_notes(self.root)
+                         if item.relative == path)
+            for terms in (("transport", "validator", "certificate"), ("sealing", "valve"), ("知識", "管理", "valve")):
+                pattern = V._passage_pattern(terms)
+                for size in (22, 240):
+                    with self.subTest(text=text[:30], terms=terms, size=size):
+                        with mock.patch.object(V, "_literal_passage_pattern", return_value=None):
+                            expected = V._supported_terms(entry, terms, pattern, size)
+                        self.assertEqual(V._supported_terms(entry, terms, pattern, size), expected)
+
     def test_hybrid_head_rewards_local_support_without_changing_the_candidate_set(self):
         matching = "wiki/Workbench decision.md"
         adjacent = [f"wiki/Background {i}.md" for i in range(9)]

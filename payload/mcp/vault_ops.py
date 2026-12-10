@@ -3236,6 +3236,18 @@ def _passage_pattern(terms: tuple[str, ...]) -> re.Pattern:
     return re.compile(r"(?<!\w)(?:" + alternatives + r")(?!\w)", re.I)
 
 
+_LITERAL_CASE_EQUIVALENTS = re.compile("[İıſK]")
+_WORD_CHARACTER = re.compile(r"\w")
+
+
+@lru_cache(maxsize=128)
+def _literal_passage_pattern(terms: tuple[str, ...]) -> Optional[re.Pattern]:
+    if not terms or not all(term.isascii() and term.isalnum() and term == term.lower() for term in terms):
+        return None
+    alternatives = "|".join(sorted(terms, key=len, reverse=True))
+    return re.compile(r"(?:%s)(?!\w)" % alternatives)
+
+
 def _supported_terms(entry: _SearchEntry, terms: tuple[str, ...],
                      pattern: re.Pattern, width: int) -> set[str]:
     """Collect whole terms in the strongest local passage in one scan."""
@@ -3243,14 +3255,22 @@ def _supported_terms(entry: _SearchEntry, terms: tuple[str, ...],
     low = entry.low[body:] if len(entry.low) == len(entry.text) else _fold(entry.text[body:])
     if not any(term in low for term in terms):
         return set()
+    # Let the regex engine skip ahead to a literal, then check the left
+    # word boundary. Keep the original matcher for Unicode case equivalents.
+    literal = _literal_passage_pattern(terms)
+    if literal is not None and (low.isascii() or not _LITERAL_CASE_EQUIVALENTS.search(low)):
+        matches = (match for match in literal.finditer(low) if not match.start()
+                   or not _WORD_CHARACTER.search(low, match.start() - 1, match.start()))
+    else:
+        matches = pattern.finditer(low)
     if len(low) <= width:
-        return set(pattern.findall(low))
+        return {match[0] for match in matches}
     pending = deque()
     counts: Dict[str, int] = {}
     letters = 0
     best = (0, 0, 0)
     support: set[str] = set()
-    for match in pattern.finditer(low):
+    for match in matches:
         term = match[0]
         if match.end() - match.start() > width:
             continue
