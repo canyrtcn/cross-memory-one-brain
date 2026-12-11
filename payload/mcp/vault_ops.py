@@ -615,7 +615,7 @@ if not (_ENV_DIR / "osb_env.py").is_file():
     _ENV_DIR = _PLATFORM_DIR = _HERE.parents[1] / "scripts"
 sys.path[:0] = list(dict.fromkeys(map(str, (_ENV_DIR, _PLATFORM_DIR))))
 import osb_env  # noqa: E402
-from osb_platform import vault_lock_path, vault_write_lock  # noqa: E402
+from osb_platform import cm1b_state_root, vault_lock_path, vault_write_lock  # noqa: E402
 
 
 def resolve_vault() -> Path:
@@ -1068,11 +1068,19 @@ def _blend_sources(head, hybrid, lexical, limit):
 
 def _loopback_embedding_origin(endpoint: str):
     address = urlsplit(endpoint)
-    if (address.scheme != "http" or not ipaddress.ip_address(address.hostname or "").is_loopback
+    host = "127.0.0.1" if address.hostname == "localhost" else address.hostname
+    if (address.scheme != "http" or not ipaddress.ip_address(host or "").is_loopback
             or address.username or address.password or address.path not in ("", "/")
             or address.query or address.fragment):
         raise ValueError("The supplemental embedding endpoint must be a loopback HTTP origin")
-    return address.hostname, address.port
+    return host, address.port
+
+
+def managed_embedding_index(vault: Path, state: Optional[Path] = None) -> Path:
+    "Locate this vault's opt-in index outside the vault and the client settings."
+    key = hashlib.sha256(os.path.normcase(str(vault)).encode("utf-8")).hexdigest()
+    root = cm1b_state_root() if state is None else state
+    return root / "embeddings" / key / _SUPPLEMENTAL_INDEX_FILE
 
 
 def _local_embeddings(endpoint: str, model: str, inputs: List[str], *, timeout: float) -> List[List[float]]:
@@ -1109,15 +1117,23 @@ def _supplemental_input(text: str, style: str, *, title: Optional[str] = None) -
 
 def _complete_search_list(query, vault, verified, sources, current_intent):
     """Use one verified supplemental result without disturbing the leading order."""
-    endpoint = os.environ.get("OBSIDIAN_SUPPLEMENTAL_EMBED_URL", "")
-    if not endpoint or len(verified) < _SUPPLEMENTAL_MIN_RESULTS or current_intent:
+    if len(verified) < _SUPPLEMENTAL_MIN_RESULTS or current_intent:
         return verified
-    index_path = vault / _SUPPLEMENTAL_INDEX_FILE
+    endpoint = os.environ.get("OBSIDIAN_SUPPLEMENTAL_EMBED_URL", "")
+    managed = not endpoint
+    index_path = managed_embedding_index(vault) if managed else vault / _SUPPLEMENTAL_INDEX_FILE
     try:
         info = index_path.lstat()
-        if _linked(info) or not stat.S_ISREG(info.st_mode) or info.st_size > _SUPPLEMENTAL_INDEX_LIMIT:
+        if (_linked(info) or not stat.S_ISREG(info.st_mode) or info.st_size > _SUPPLEMENTAL_INDEX_LIMIT
+                or (managed and index_path.resolve(strict=True) != index_path)):
             return verified
         index = _load_index_cached(index_path)
+        if managed:
+            endpoint = index["endpoint"]
+            if type(index.get("dimensions")) is not int or not 1 <= index["dimensions"] <= 4096:
+                return verified
+        elif index.get("endpoint", endpoint) != endpoint:
+            return verified
         notes, fingerprints = index["notes"], index["source_sha256"]
         reserved = {row["path"] for row, _ in verified[:-1]}
         candidates = []
@@ -1134,7 +1150,7 @@ def _complete_search_list(query, vault, verified, sources, current_intent):
         prompt = _supplemental_input(query[:1200], index["format"])
         embedded, = _local_embeddings(endpoint, index["model"], [prompt], timeout=0.4)
         query_unit = _unit(embedded)
-        if not query_unit:
+        if not query_unit or (managed and len(query_unit) != index["dimensions"]):
             return verified
         best_score, path = min((-max(_dot(query_unit, part) for part in chunks), path)
                                for path, chunks in candidates)

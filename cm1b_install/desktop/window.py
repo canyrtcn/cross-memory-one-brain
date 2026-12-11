@@ -9,10 +9,12 @@ import tkinter as tk
 from tkinter import filedialog, font, ttk
 import webbrowser
 
+from payload.scripts.review_queue import ReviewError
+
 from .appearance import button_style, combobox_style, glyph, round_panel
 from .clients import Client, Desktop, find_clients
 from .connections import Status, change_integration, client_status, validate_vault
-from .localization import read_language, save_language, translate
+from .localization import read_language, read_startup_view, save_language, save_startup_view, translate
 
 # The paper and clay of the README system map, and the obsidian and copper of its hero.
 PAPER = "#F8F4ED"
@@ -141,10 +143,12 @@ class IntegrationWindow:
     def __init__(self, root: tk.Tk, desktop: Desktop):
         self.root, self.desktop = root, desktop
         self.language = read_language(desktop.state_dir)
+        self.startup_view = read_startup_view(desktop.state_dir)
         self._captions = {}
         self.aqua_menu = None
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.busy = False
+        self.close_after_index = False
         self.vault: Path | None = None
         self.vaults: list[Path] = []
         self.rows: dict[str, tuple[Client, Status]] = {}
@@ -443,7 +447,7 @@ class IntegrationWindow:
                                         compound="left", cursor="hand2", style="Profile.TButton",
                                         command=self.open_github_profile)
         self.github_button.grid(row=0, column=2, sticky="e", padx=(self.px(12), 0))
-        self.open_view(self.integrations)
+        self.open_view(self.pages[self.startup_view])
 
     def page_heading(self, parent, title: str) -> tk.Frame:
         heading = tk.Frame(parent, background=PAPER)
@@ -462,6 +466,8 @@ class IntegrationWindow:
         self.brand_subtitle = self.label(self.brand, "Cross Memory One Brain", size=8, color=MUTED, background=RAIL)
         self.brand_subtitle.configure(wraplength=self.px(113))
         self.brand_subtitle.grid(row=1, column=1, sticky="nw", padx=(self.px(10), 0))
+        self.pages = {"integrations": self.integrations, "pending-notes": self.review,
+                      "updates": self.updates, "settings": self.settings}
         self.navigation = {}
         for page, title, icon in ((self.review, "Pending Notes", "notes"), (self.integrations, "Integrations", "link"),
                                   (self.updates, "Updates", None), (self.settings, "Settings", None)):
@@ -538,10 +544,10 @@ class IntegrationWindow:
                               self.updates: "Check for a new release or open the release notes."}.get(selected, ""))
         if selected is self.review:
             self.review.refresh_controls()
-            if self.review.vault != self.vault:
-                self.review.refresh(force=True)
-            elif not self.review.polling:
-                self.review.read_archive()
+            # The hidden view may have cached the same vault before a new draft
+            # arrived. Refresh the list on entry; the archive signature still
+            # allows reuse of the last successful provider check.
+            self.review.refresh(force=self.review.vault != self.vault)
         elif selected is self.settings:
             self.settings.request_reload()
 
@@ -862,6 +868,9 @@ class IntegrationWindow:
                 complete(future.result())
             except Exception as error:
                 self.notice_text(f"{self.t(failure)} {self.t(str(error))}", error=True)
+            if self.close_after_index:
+                self.close()
+                return
             self.render_controls()
             if self.active_view is self.review and not self.review.polling:
                 self.review.read_archive()
@@ -934,7 +943,15 @@ class IntegrationWindow:
 
     def close(self) -> None:
         if self.busy:
-            self.notice_text("Wait for the current action to finish.")
+            self.close_after_index = self.settings.embedding.cancel()
+            if not self.close_after_index:
+                self.notice_text("Wait for the current action to finish.")
             return
+        current = next(name for name, page in self.pages.items() if page is self.active_view)
+        if current != self.startup_view:
+            try:
+                save_startup_view(self.desktop.state_dir, current)
+            except (OSError, ReviewError):
+                pass
         self.worker.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()

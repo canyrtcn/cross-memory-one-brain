@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from ..maintenance import backup_folder, manage, parse_time
+from .embedding_panel import EmbeddingPanel
 from .localization import LANGUAGES
 from .window import CARD, INK, MUTED, PAPER, RULE
 
@@ -38,7 +39,7 @@ class SettingsPanel(tk.Frame):
 
         px = app.px
         self.heading = app.page_heading(self, "Settings")
-        app.label(self.heading, "Manage the app and daily backups.", size=11, color=MUTED, background=PAPER).grid(
+        app.label(self.heading, "Manage the app, vault backups, and local search.", size=11, color=MUTED, background=PAPER).grid(
             row=1, column=0, sticky="w", pady=(px(5), 0))
 
         self.canvas = tk.Canvas(self, highlightthickness=0, background=PAPER, borderwidth=0)
@@ -112,13 +113,17 @@ class SettingsPanel(tk.Frame):
         self.save_button.grid(row=1, column=1, sticky="w", padx=px(8))
         self.off_button = ttk.Button(actions, command=lambda: self.change_schedule("remove"), style="Quiet.TButton")
         app.caption(self.off_button, "Turn off schedule").grid(row=1, column=2, sticky="w")
+        app.label(content, "Search", size=12, bold=True, background=PAPER).grid(
+            row=4, column=0, sticky="w", pady=(px(12), 0))
+        self.embedding = EmbeddingPanel(self.section(content, 5), app)
         if self.app.desktop.sandbox is not None:
             app.label(content, "Sandbox changes stay in this preview.", size=9, color=MUTED, background=PAPER).grid(
-                row=4, column=0, sticky="w", pady=px(8))
+                row=6, column=0, sticky="w", pady=px(8))
 
         # Keep keyboard-focused controls reachable in a short window.
         for control in (self.language_picker, self.reset_button, location, self.open_button, self.time_entry,
-                        self.save_button, self.off_button):
+                        self.save_button, self.off_button, *self.embedding.fields, self.embedding.test_button,
+                        self.embedding.enable_button, self.embedding.off_button, self.embedding.stop_button):
             control.bind("<FocusIn>", self.show_control)
         widgets = [content]
         while widgets:
@@ -188,6 +193,7 @@ class SettingsPanel(tk.Frame):
         if self.needs_read and self.vault is not None and not self.app.busy:
             self.needs_read = False
             self.read_schedule()
+        self.embedding.sync(self.vault)
         self.render()
 
     def read_schedule(self):

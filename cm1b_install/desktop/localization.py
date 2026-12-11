@@ -1,4 +1,4 @@
-"""Desktop language and its per-user preference."""
+"""Desktop translations and local workspace preferences."""
 from __future__ import annotations
 
 import json
@@ -10,6 +10,33 @@ from payload.scripts.review_queue import ReviewError, private_directory, read_pr
 LANGUAGES = {"en": "English", "tr": "Türkçe"}
 
 TURKISH = {
+    "Manage the app, vault backups, and local search.": "Uygulamayı, kasa yedeklerini ve yerel aramayı yönetin.",
+    "Search": "Arama",
+    "Additional local embedding model": "Ek yerel arama modeli",
+    "Use a model from Ollama or a compatible local server. Enabling it indexes eligible notes for this vault.": "Ollama veya uyumlu bir yerel sunucudaki modeli kullanın. Etkinleştirme seçili kasanın uygun notlarını indeksler.",
+    "Local endpoint": "Yerel adres",
+    "Model name": "Model adı",
+    "Input format": "Girdi biçimi",
+    "Test model": "Modeli test et",
+    "Build index and enable": "İndeksle ve etkinleştir",
+    "Turn off model": "Modeli kapat",
+    "Cancel indexing": "İndekslemeyi iptal et",
+    "Reading the local embedding settings…": "Yerel model ayarları okunuyor…",
+    "Could not read the local embedding settings.": "Yerel model ayarları okunamadı.",
+    "Select a vault to set up a model.": "Model eklemek için bir kasa seçin.",
+    "Active model: {model} · {count} notes indexed": "Etkin model {model} · {count} not indekslendi",
+    "Additional model is off.": "Ek model kapalı.",
+    "Check the local address and model name, then start the model server.": "Yerel adresi ve model adını kontrol edip model sunucusunu başlatın.",
+    "Model ready · {count} dimensions": "Model hazır · {count} boyut",
+    "Testing with example text…": "Örnek metinle test ediliyor…",
+    "Model test failed.": "Model testi başarısız.",
+    "Indexing cancelled.": "İndeksleme iptal edildi.",
+    "The local embedding model is enabled.": "Yerel arama modeli etkin.",
+    "Building the local embedding index…": "Yerel arama indeksi hazırlanıyor…",
+    "Could not enable the local model.": "Yerel model etkinleştirilemedi.",
+    "Turning off the model…": "Model kapatılıyor…",
+    "Could not turn off the local model.": "Yerel model kapatılamadı.",
+    "Cancelling indexing…": "İndeksleme iptal ediliyor…",
     "Settings": "Ayarlar",
     "Application": "Uygulama",
     "System": "Sistem",
@@ -246,3 +273,24 @@ def save_language(state: Path, language: str) -> None:
         raise ValueError("Unknown desktop language")
     root = private_directory(state / "desktop")
     replace_private(root / "preferences.json", (json.dumps({"language": language}) + "\n").encode("utf-8"))
+
+
+STARTUP_VIEWS = frozenset({"integrations", "pending-notes", "updates", "settings"})
+
+
+def read_startup_view(state: Path) -> str:
+    try:
+        data = read_private(state / "desktop/last-view.json")
+        view = json.loads(data or b"null")
+        if isinstance(view, str) and view in STARTUP_VIEWS:
+            return view
+    except (OSError, ValueError, RecursionError, ReviewError):
+        pass
+    return "integrations"
+
+
+def save_startup_view(state: Path, view: str) -> None:
+    if view not in STARTUP_VIEWS:
+        raise ValueError("Unknown desktop view")
+    root = private_directory(state / "desktop")
+    replace_private(root / "last-view.json", (json.dumps(view) + "\n").encode("utf-8"))

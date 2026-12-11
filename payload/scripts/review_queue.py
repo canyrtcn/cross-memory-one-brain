@@ -16,9 +16,9 @@ import tempfile
 import time
 
 if __package__:
-    from .osb_platform import file_lock
+    from .osb_platform import cm1b_state_root as state_root, file_lock
 else:
-    from osb_platform import file_lock
+    from osb_platform import cm1b_state_root as state_root, file_lock
 
 
 class ReviewError(RuntimeError):
@@ -47,16 +47,6 @@ def encode(value) -> bytes:
 
 def digest(value) -> str:
     return sha256(encode(value)).hexdigest()
-
-
-def state_root() -> Path:
-    home = Path.home()
-    if sys.platform == "win32":
-        return Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local") / "CM1B"
-    if sys.platform == "darwin":
-        return home / "Library/Application Support/CM1B"
-    override = Path(os.environ.get("XDG_STATE_HOME", ""))
-    return (override if override.is_absolute() else home / ".local/state") / "CM1B"
 
 
 def filesafe(path: Path) -> Path:

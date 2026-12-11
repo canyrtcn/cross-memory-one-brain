@@ -27,6 +27,7 @@ cm1b_install/desktop/assets/providers/codex.png.b64
 cm1b_install/desktop/assets/providers/hermes.png.b64
 cm1b_install/desktop/clients.py
 cm1b_install/desktop/connections.py
+cm1b_install/desktop/embedding_panel.py
 cm1b_install/desktop/localization.py
 cm1b_install/desktop/review_panel.py
 cm1b_install/desktop/settings_panel.py
@@ -49,12 +50,15 @@ docs/assets/benchmarks/v1.20.0/locomo.png
 docs/assets/benchmarks/v1.20.0/longmemeval-s.png
 docs/assets/benchmarks/v1.20.0/memora-monthly.png
 docs/assets/benchmarks/v1.20.0/memora-weekly.png
+docs/assets/benchmarks/v1.24.0/locomo.png
+docs/assets/benchmarks/v1.24.0/longmemeval-s.png
 docs/assets/benchmarks/v1.6.0/scorecard.png
 docs/assets/benchmarks/v1.7.0/scorecard.png
 docs/assets/cm1b-brand-hero.svg
 docs/assets/cm1b-system-map.svg
 docs/assets/obsidian-graph-example.svg
 docs/live-capture.md
+docs/local-embeddings.md
 docs/maintenance.md
 docs/pending-notes.md
 docs/platform-support.md
@@ -100,6 +104,7 @@ tests/test_cron_compatibility.py
 tests/test_desktop_integrations.py
 tests/test_desktop_window.py
 tests/test_live_capture.py
+tests/test_local_embeddings.py
 tests/test_maintenance_schedule.py
 tests/test_pending_review.py
 tests/test_portability.py

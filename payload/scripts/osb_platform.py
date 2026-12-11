@@ -8,12 +8,23 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 from threading import Lock
 import time
 
 
 _WINDOWS_NAMESPACE_LOCK = Lock()
 _WINDOWS_NAMESPACE = None
+
+
+def cm1b_state_root() -> Path:
+    home = Path.home()
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local") / "CM1B"
+    if sys.platform == "darwin":
+        return home / "Library/Application Support/CM1B"
+    override = Path(os.environ.get("XDG_STATE_HOME", ""))
+    return (override if override.is_absolute() else home / ".local/state") / "CM1B"
 
 
 def hermes_home() -> Path:

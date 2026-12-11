@@ -211,6 +211,8 @@ Ask one client to save a test note to `Inbox/cm1b-test.md` using its MCP tools. 
 
 For a question whose answer spans several notes, call `obsidian_search` with `"evidence": true`. Read the `answer_sources` paths first, then use other ranked results to fill gaps. Check the person, event and time in the source before making a claim. Use the default ranking for a single note or a direct lookup. Text search remains available when the semantic provider is unavailable.
 
+With semantic search set up, open **Settings → Search** to add a local embedding model for the selected vault. Enter an Ollama or compatible local endpoint and model name. Use **Test model** to check it with example text, then **Build index and enable** to index the vault. You can turn it off from the same screen. See [local embedding models](docs/local-embeddings.md) for compatibility and the command-line workflow.
+
 With an existing semantic search setup, a second local embedding model can complete larger result lists. Build the supplemental index with `uv run --locked python -B -m tools.build_supplemental_index --vault "VAULT_PATH" --endpoint http://127.0.0.1:PORT --model MODEL_NAME`. Use `--format plain` for a model that expects unprefixed text. The endpoint receives eligible note text during that explicit build and search queries at runtime. Configure `OBSIDIAN_SUPPLEMENTAL_EMBED_URL` with the same loopback origin in the MCP server environment. The index is bounded to 32 MiB, skips draft and superseded statuses, and reuses unchanged entries on a rebuild. The supplemental model can replace the last match when at least ten results are available. Search keeps the primary results if the optional index or endpoint is unavailable.
 
 For a specific claim, request a focused excerpt with `"passage": {"person": "Riley", "event": "pilot review", "time": "2026-06-12"}`. Include at least one literal anchor from the question or a source. The tool looks for them in one sentence on a source line and returns the intact paragraph when it fits. A returned `passage` gives verbatim text and a character range `[start, end)` in the revision `rev`, using the same offsets as `obsidian_read_note`. Read the surrounding note if the quote is missing or leaves attribution, event status, or timing unclear.
@@ -266,9 +268,11 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 ## Benchmark snapshot
 
-The v1.20.0 scorecards compare both CM1B search modes with six pinned competitor profiles across LoCoMo, LongMemEval-S, and Memora Weekly and Monthly. See the sample sizes, model settings and outcomes on the [benchmark page](docs/benchmarks.md#v1200-benchmark-scorecards).
+The v1.24.0 scorecards rank both CM1B search modes alongside six pinned competitor profiles. See the LoCoMo retrieval and LongMemEval-S answer results, along with earlier Memora measurements, on the [benchmark page](docs/benchmarks.md#v1240-benchmark-scorecards).
 
-[![CM1B v1.20.0 LoCoMo evidence retrieval comparison.](docs/assets/benchmarks/v1.20.0/locomo.png)](docs/benchmarks.md#v1200-benchmark-scorecards)
+[![CM1B v1.24.0 LoCoMo evidence retrieval ranking.](docs/assets/benchmarks/v1.24.0/locomo.png)](docs/benchmarks.md#locomo)
+
+[LongMemEval-S answer ranking](docs/benchmarks.md#longmemeval-s)
 
 *Development is ongoing; benchmark results are likely to improve over time.*
 

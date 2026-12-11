@@ -23,7 +23,7 @@ class DesktopWindowTests(unittest.TestCase):
         except tk.TclError as error:
             self.skipTest(f"No Tk display: {error}")
         self.window.withdraw()
-        self.addCleanup(self.window.destroy)
+        self.addCleanup(lambda: self.window.destroy())
         self.callback_errors = []
         self.window.report_callback_exception = lambda _, error, __: self.callback_errors.append(error)
         temporary = TemporaryDirectory(prefix="cm1b-ui-test-")
@@ -76,6 +76,48 @@ class DesktopWindowTests(unittest.TestCase):
         with patch("cm1b_install.desktop.window.webbrowser.open_new_tab", return_value=False):
             self.invoke(self.app.github_button, "GitHub")
         self.assertIn("Could not open GitHub", self.app.feedback.get())
+
+
+    def test_integrations_is_first_and_a_normal_close_remembers_the_active_page(self):
+        from cm1b_install.desktop.window import IntegrationWindow
+        from cm1b_install.desktop.localization import read_startup_view, save_language
+        import tkinter as tk
+
+        self.assertIs(self.app.active_view, self.app.integrations)
+        self.invoke(self.app.navigation[self.app.review], "Pending Notes")
+        save_language(self.desktop.state_dir, "tr")
+        self.app.close()
+        self.assertEqual(read_startup_view(self.desktop.state_dir), "pending-notes")
+        reopened = tk.Tk()
+        reopened.withdraw()
+        self.window = reopened
+        app = IntegrationWindow(reopened, self.desktop)
+        self.app = app
+        self.addCleanup(app.worker.shutdown)
+        self.wait()
+        self.assertIs(app.active_view, app.review)
+        self.assertEqual(app.language, "tr")
+
+    def test_local_model_settings_apply_to_the_selected_vault(self):
+        self.select_vault(self.personal)
+        self.invoke(self.app.navigation[self.app.settings], "Settings")
+        panel = self.app.settings.embedding
+        panel.endpoint.set("http://127.0.0.1:11434")
+        panel.model.set("local-test")
+        panel.format.set("plain")
+        with patch("cm1b_install.desktop.embedding_panel.probe_model", return_value=128) as probe:
+            self.invoke(panel.test_button, "Test model")
+        probe.assert_called_once_with("http://127.0.0.1:11434", "local-test", "plain")
+        with patch("cm1b_install.desktop.embedding_panel.configure_model",
+                   return_value={"indexed": 3}) as configure:
+            self.invoke(panel.enable_button, "Build index and enable")
+        self.assertEqual(configure.call_args.args[:2], (self.personal, self.desktop.state_dir))
+        self.assertIn("local-test", panel.status.get())
+        with patch("cm1b_install.desktop.embedding_panel.disable_model") as disable:
+            self.invoke(panel.off_button, "Turn off model")
+        disable.assert_called_once_with(self.personal, self.desktop.state_dir)
+        self.assertEqual(panel.status.get(), "Additional model is off.")
+
 
     def test_styled_vault_picker_opens_the_native_choices(self):
         root, picker = self.window, self.app.vault_picker
@@ -224,6 +266,22 @@ class DesktopWindowTests(unittest.TestCase):
         self.wait()
         self.assertEqual(panel.list.get_children(), ())
         self.assertNotIn("portable setup", panel.body.get("1.0", "end"))
+
+
+    def test_opening_pending_notes_refreshes_a_previously_empty_vault(self):
+        from cm1b_install.review import Review
+        app, panel = self.app, self.app.review
+        panel.refresh(force=True, background=True)
+        self.app.open_view(panel)
+        self.wait()
+        app.open_view(app.integrations)
+        self.assertEqual(panel.rows, {})
+        service = Review(self.personal, root=self.desktop.state_dir)
+        added = service.queue.add("A newly captured decision", "Deploy after the dependency check.", {"kind": "local"})
+        app.open_view(panel)
+        self.wait()
+        self.assertIn(added, panel.rows)
+        self.assertIn("Deploy after the dependency check.", panel.body.get("1.0", "end"))
 
     def test_append_comparison_shows_exact_addition_and_requires_the_visible_review(self):
         from cm1b_install.review import Review

@@ -2,6 +2,10 @@
 
 ## 1.24.0
 
+- Add a vault-scoped local embedding model from Settings. Test the server, build the index in the background, and turn the model off from the same screen.
+- Open Integrations on the first launch and restore the last screen after a normal close.
+- Update the ranked LoCoMo and LongMemEval-S scorecards with the tested model and question scope.
+
 - Rank verified hybrid matches using locally supported passages and agreement between keyword and semantic results. Keep the candidate set, the existing answer-source plan, and lifecycle checks.
 - Reuse equivalent search normalization for ASCII text and avoid copying note suffixes during term counting.
 
