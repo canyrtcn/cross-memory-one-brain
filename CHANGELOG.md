@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.24.1
+
+- Show the LoCoMo and LongMemEval-S rankings in the README and keep the benchmark page focused on those two results.
+- Isolate archive review test fixtures from the periodic desktop refresh so the same preview and approval checks run reliably.
+
 ## 1.24.0
 
 - Add a vault-scoped local embedding model from Settings. Test the server, build the index in the background, and turn the model off from the same screen.

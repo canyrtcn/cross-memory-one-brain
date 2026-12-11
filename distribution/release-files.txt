@@ -46,14 +46,8 @@ docs/assets/badges/license.svg
 docs/assets/badges/mcp.svg
 docs/assets/badges/platforms.svg
 docs/assets/badges/python.svg
-docs/assets/benchmarks/v1.20.0/locomo.png
-docs/assets/benchmarks/v1.20.0/longmemeval-s.png
-docs/assets/benchmarks/v1.20.0/memora-monthly.png
-docs/assets/benchmarks/v1.20.0/memora-weekly.png
 docs/assets/benchmarks/v1.24.0/locomo.png
 docs/assets/benchmarks/v1.24.0/longmemeval-s.png
-docs/assets/benchmarks/v1.6.0/scorecard.png
-docs/assets/benchmarks/v1.7.0/scorecard.png
 docs/assets/cm1b-brand-hero.svg
 docs/assets/cm1b-system-map.svg
 docs/assets/obsidian-graph-example.svg

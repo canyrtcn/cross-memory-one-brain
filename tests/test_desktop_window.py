@@ -67,6 +67,15 @@ class DesktopWindowTests(unittest.TestCase):
         button.invoke()
         self.wait()
 
+    def open_review_fixture(self):
+        # These tests supply archive rows themselves and drive refreshes explicitly.
+        # The real sandbox poll sees an empty archive and can replace those rows.
+        self.window.after_cancel(self.app.review_timer)
+        panel = self.app.review
+        self.app.open_view(panel)
+        self.wait()
+        return panel
+
     def test_github_profile_opens_in_browser(self):
         self.assertTrue(self.app.github_button.cget("image"))
         with patch("cm1b_install.desktop.window.webbrowser.open_new_tab", return_value=True) as browser:
@@ -333,9 +342,7 @@ class DesktopWindowTests(unittest.TestCase):
         from dataclasses import replace
         from cm1b_install.review import Draft, Preview
 
-        panel = self.app.review
-        self.app.open_view(panel)
-        self.wait()
+        panel = self.open_review_fixture()
         row = Draft("guarded:" + "a" * 24, "Archive draft aaaaaaaa", "pending", "Guarded archive",
                     "wiki/research/Capture.md", verified=False, excerpt="A fixture must stay hidden.")
         panel.render_rows([row], "Archive verification required.")
@@ -368,9 +375,7 @@ class DesktopWindowTests(unittest.TestCase):
     def test_archive_read_and_comparison_can_recover_when_listing_was_rejected(self):
         from cm1b_install.review import Draft, Preview
 
-        panel = self.app.review
-        self.app.open_view(panel)
-        self.wait()
+        panel = self.open_review_fixture()
         row = Draft("guarded:" + "0" * 24, "Archive draft 00000000", "pending", "Guarded archive",
                     "", verified=False, excerpt="Unverified text must stay hidden")
         local = Draft("local", "Local fixture", "pending", "Local draft", "Inbox/Local.md", "Local text.")
@@ -421,9 +426,7 @@ class DesktopWindowTests(unittest.TestCase):
     def test_late_preview_cannot_approve_another_selected_draft(self):
         from cm1b_install.review import Draft, Preview
 
-        panel = self.app.review
-        self.app.open_view(panel)
-        self.wait()
+        panel = self.open_review_fixture()
         first = Draft("guarded:" + "1" * 24, "First decision", "pending", "Guarded archive",
                       "wiki/research/First.md", excerpt="First excerpt")
         second = Draft("guarded:" + "2" * 24, "Second decision", "pending", "Guarded archive",
@@ -518,9 +521,7 @@ class DesktopWindowTests(unittest.TestCase):
     def test_batch_draft_opens_with_exact_destination_and_no_second_provider_call(self):
         from cm1b_install.review import Draft, Preview
 
-        panel = self.app.review
-        self.app.open_view(panel)
-        self.wait()
+        panel = self.open_review_fixture()
         key = "guarded:" + "a" * 24
         path = "wiki/research/Build evidence.md"
         body = "Retain the signed build evidence with its checksum."
@@ -542,9 +543,7 @@ class DesktopWindowTests(unittest.TestCase):
     def test_same_archive_refresh_keeps_body_and_blocks_approval_until_checked(self):
         from cm1b_install.review import Draft, Preview
 
-        panel = self.app.review
-        self.app.open_view(panel)
-        self.wait()
+        panel = self.open_review_fixture()
         key = "guarded:" + "b" * 24
         path = "wiki/research/Verification.md"
         body = "Retain the verification results with each build."
@@ -583,9 +582,7 @@ class DesktopWindowTests(unittest.TestCase):
     def test_receipt_refresh_does_not_blank_a_previously_read_draft(self):
         from cm1b_install.review import Draft
 
-        panel = self.app.review
-        self.app.open_view(panel)
-        self.wait()
+        panel = self.open_review_fixture()
         key = "guarded:" + "b" * 24
         title, body = "Release verification", "Keep a verification receipt for each deployment."
         row = Draft(key, title, "pending", "Guarded archive", "Inbox/Release.md", body,
@@ -631,9 +628,7 @@ class DesktopWindowTests(unittest.TestCase):
     def test_window_close_cancels_the_inflight_comparison(self):
         from cm1b_install.review import Draft
 
-        panel = self.app.review
-        self.app.open_view(panel)
-        self.wait()
+        panel = self.open_review_fixture()
         row = Draft("guarded:" + "c" * 24, "Proposed release note", "pending", "Guarded archive",
                     "Inbox/Release.md", "Publish after the integrity check.")
         panel.render_rows([row], "")

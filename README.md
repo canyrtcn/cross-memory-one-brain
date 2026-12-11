@@ -268,15 +268,19 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 ## Benchmark snapshot
 
-The v1.24.0 scorecards rank both CM1B search modes alongside six pinned competitor profiles. See the LoCoMo retrieval and LongMemEval-S answer results, along with earlier Memora measurements, on the [benchmark page](docs/benchmarks.md#v1240-benchmark-scorecards).
+The v1.24.0 scorecards compare both CM1B search modes with six pinned competitor profiles.
+
+### LoCoMo
 
 [![CM1B v1.24.0 LoCoMo evidence retrieval ranking.](docs/assets/benchmarks/v1.24.0/locomo.png)](docs/benchmarks.md#locomo)
 
-[LongMemEval-S answer ranking](docs/benchmarks.md#longmemeval-s)
+### LongMemEval-S
+
+[![CM1B v1.24.0 LongMemEval-S answer ranking on 24 questions.](docs/assets/benchmarks/v1.24.0/longmemeval-s.png)](docs/benchmarks.md#longmemeval-s)
 
 *Development is ongoing; benchmark results are likely to improve over time.*
 
-[See the benchmark method, metric definitions, and earlier figures](https://github.com/canyrtcn/cross-memory-one-brain/blob/main/docs/benchmarks.md).
+[See how both benchmarks were measured](docs/benchmarks.md).
 
 ## Further reading
 
