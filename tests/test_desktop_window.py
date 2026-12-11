@@ -292,6 +292,40 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertIn(added, panel.rows)
         self.assertIn("Deploy after the dependency check.", panel.body.get("1.0", "end"))
 
+    def test_opening_pending_notes_refreshes_an_inflight_empty_snapshot(self):
+        from cm1b_install.review import Review
+
+        panel = self.app.review
+        self.window.after_cancel(self.app.review_timer)
+        deadline = time.monotonic() + 10
+        while panel.polling:
+            self.window.update()
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        captured = Event()
+        resume = Event()
+        read = Review.list_cached
+
+        def pause_first_snapshot(service, **options):
+            result = read(service, **options)
+            if not captured.is_set():
+                captured.set()
+                self.assertTrue(resume.wait(10))
+            return result
+
+        service = Review(self.personal, root=self.desktop.state_dir)
+        with patch.object(Review, "list_cached", pause_first_snapshot):
+            panel.refresh(background=True)
+            try:
+                self.assertTrue(captured.wait(10))
+                ident = service.queue.add("New decision", "Keep the original identifiers.", {"kind": "local"})
+                self.app.open_view(panel)
+            finally:
+                resume.set()
+            self.wait()
+        self.assertIn(ident, panel.rows)
+        self.assertIn("Keep the original identifiers.", panel.body.get("1.0", "end"))
+
     def test_append_comparison_shows_exact_addition_and_requires_the_visible_review(self):
         from cm1b_install.review import Review
 

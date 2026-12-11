@@ -480,6 +480,12 @@ class ReviewPanel(tk.Frame):
         if force:
             self.cancel_read()
             self.read_error = ""
+        if self.polling and not background and self.after_poll is None:
+            # An earlier background snapshot may predate this visit to the screen.
+            def refresh_on_entry():
+                if self.app.active_view is self:
+                    self.refresh(force=force)
+            self.after_poll = refresh_on_entry
         if self.polling or self.app.busy or self.read_cancel is not None:
             return
 

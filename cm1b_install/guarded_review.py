@@ -220,11 +220,10 @@ class GuardedReview:
                 raise ReviewError("Archive verification was cancelled.")
             receipt = self.receipt(proof)
             details = {}
+            reviewable = [row for row in rows if row.get("disposition") in ("REVIEW_NEEDS_TARGET", "REVIEW_QUEUED")]
             with self.queue.edit() as data:
                 known = data["guarded"]
-                for row in rows:
-                    if row.get("disposition") not in ("REVIEW_NEEDS_TARGET", "REVIEW_QUEUED"):
-                        continue
+                for row in reviewable:
                     key, body, source = row.get("operation"), row.get("body_sha256"), row.get("source_sha256")
                     if (not isinstance(key, str) or not LEGACY_ID.fullmatch(key)
                             or not isinstance(body, str) or not HEX.fullmatch(body)
@@ -287,19 +286,18 @@ class GuardedReview:
                             and effect.get("archive_operation") == key and effect.get("rev") == after[:12]
                             and finished > datetime.fromisoformat(record["approved_at"])):
                         record.update(status="saved", saved_at=finished.isoformat())
-                active = {row.get("operation") for row in rows if isinstance(row, dict)
-                          and row.get("disposition") in ("REVIEW_NEEDS_TARGET", "REVIEW_QUEUED")}
+                active = {row["operation"] for row in reviewable}
                 for key in list(known):
                     if known[key]["status"] == "pending" and key not in active:
                         del known[key]
-                unclear = any(key not in active and item["status"] == "approved"
+                unclear = any(key not in active and item["status"] == "approved" and item.get("release") == proof
                               for key, item in known.items())
                 warning = ("An approval is recorded without a verified save in the latest maintenance result."
                            if unclear else
-                           "The archive is open for review. Verify its setup to enable approvals."
-                           if any(row.get("read_only") is True for row in rows) else
+                           ARCHIVE_WRITE_UNAVAILABLE
+                           if any(row.get("read_only") is True for row in reviewable) else
                            "Some destination suggestions are unavailable. Review a destination before approving."
-                           if any(row.get("suggestions_unavailable") is True for row in rows) else "")
+                           if any(row.get("suggestions_unavailable") is True for row in reviewable) else "")
                 # Only authorization metadata goes to the queue. Content and previews stay in memory.
                 return ({key: {**item, **details[key]}
                          if key in details and item["status"] != "saved" else item

@@ -386,6 +386,21 @@ raise SystemExit(1 if request.suggested else 0)
                 filename.write_text(json.dumps(pending_receipt), encoding="utf-8")
                 self.assertEqual(self.review.list()[0][0].status, "saved")
 
+    def test_verified_empty_archive_ignores_warnings_from_held_records(self):
+        held = [
+            {"disposition": "PRIVATE_SOURCE", "read_only": True},
+            {"disposition": "SOURCE_TRANSCRIPT_RETRACTED", "read_only": True, "suggestions_unavailable": True},
+        ]
+        with self.review.queue.edit() as data:
+            data["guarded"][self.key] = {"status": "approved", "release": "e" * 64}
+        with (patch.object(self.provider, "binding", return_value=(self.release, Path(sys.executable))),
+              patch.object(self.provider, "invoke", return_value=(self.release, held)) as invoke):
+            self.assertEqual(self.review.list_checked(), ([], "", True))
+            invoke.return_value = (self.release, held + [{**self.row, "read_only": True}])
+            [row], warning, verified = self.review.list_checked()
+            self.assertTrue(verified and row.verified)
+            self.assertEqual(warning, "The archive is open for review. Verify its setup to enable approvals.")
+
     def test_verified_excerpt_is_readable_and_kept_out_of_metadata_and_cli(self):
         intro = "Record the decision to keep existing identifiers."
         row = {**self.row, "draft_excerpt": "Kullanıcı mesajlarından aktarılanlar:\n\n"

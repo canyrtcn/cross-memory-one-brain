@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.24.2
+
+- Show the empty Pending Notes status when archive verification succeeds and only held records are present.
+- Refresh Pending Notes after an in-flight background snapshot when opening the screen.
+
 ## 1.24.1
 
 - Show the LoCoMo and LongMemEval-S rankings in the README and keep the benchmark page focused on those two results.
