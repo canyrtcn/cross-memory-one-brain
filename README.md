@@ -268,19 +268,15 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 ## Benchmark snapshot
 
-The v1.24.0 scorecards compare both CM1B search modes with six pinned competitor profiles.
+The v1.24.0 LoCoMo scorecard compares both CM1B search modes with six pinned competitor profiles.
 
 ### LoCoMo
 
 [![CM1B v1.24.0 LoCoMo evidence retrieval ranking.](docs/assets/benchmarks/v1.24.0/locomo.png)](docs/benchmarks.md#locomo)
 
-### LongMemEval-S
-
-[![CM1B v1.24.0 LongMemEval-S answer ranking on 24 questions.](docs/assets/benchmarks/v1.24.0/longmemeval-s.png)](docs/benchmarks.md#longmemeval-s)
-
 *Development is ongoing; benchmark results are likely to improve over time.*
 
-[See how both benchmarks were measured](docs/benchmarks.md).
+[See how LoCoMo was measured](docs/benchmarks.md#locomo).
 
 ## Further reading
 
