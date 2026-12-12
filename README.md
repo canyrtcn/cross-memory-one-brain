@@ -121,7 +121,7 @@ uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --print-mcp-
 
 ## Platform support
 
-[![Supported platforms and MCP clients for CM1B v1.5.0. Windows, Linux, and macOS are shown alongside Claude Code, Codex, Hermes, and Antigravity.](https://raw.githubusercontent.com/canyrtcn/cross-memory-one-brain/main/docs/assets/platform-support.png)](docs/platform-support.md)
+[![Supported platforms and MCP clients for CM1B v1.25.1. Windows, Linux, and macOS are shown alongside Claude Code, Codex, Hermes, and Antigravity.](docs/assets/platform-support.png)](docs/platform-support.md)
 
 | Operating system | Terminal for setup | Default Hermes profile | File locking |
 | --- | --- | --- | --- |

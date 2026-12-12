@@ -51,6 +51,8 @@ docs/assets/benchmarks/v1.25.1/longmemeval-s.png
 docs/assets/cm1b-brand-hero.svg
 docs/assets/cm1b-system-map.svg
 docs/assets/obsidian-graph-example.svg
+docs/assets/platform-support.png
+docs/benchmarks.md
 docs/live-capture.md
 docs/local-embeddings.md
 docs/maintenance.md
