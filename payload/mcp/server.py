@@ -50,11 +50,24 @@ import vault_ops  # noqa: E402
 import live_capture  # noqa: E402
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
+# Resolve CLI scope before building the MCP instructions for this connection.
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Local MCP server for an Obsidian vault")
+    parser.add_argument("--vault", type=Path, help="Share this Obsidian vault")
+    args = parser.parse_args()
+    if args.vault is not None:
+        vault = args.vault.expanduser().resolve()
+        if not vault.is_dir():
+            parser.error(f"vault directory does not exist: {vault}")
+        os.environ["OBSIDIAN_VAULT_PATH"] = str(vault)
+
 READ_ONLY = os.environ.get("OBSIDIAN_READ_ONLY") == "1"
 READ_ONLY_TOOLS = frozenset({"obsidian_search", "obsidian_read_note", "obsidian_validate_note", "obsidian_backlinks",
                              "obsidian_vault_health", "obsidian_list_skills", "obsidian_get_skill"})
-mcp = FastMCP("obsidian-second-brain",
-              instructions=live_capture.INSTRUCTIONS if not READ_ONLY and live_capture.enabled() else None)
+instructions = live_capture.READ_INSTRUCTIONS
+if live_capture.enabled():
+    instructions += "\n\n" + live_capture.INSTRUCTIONS
+mcp = FastMCP("obsidian-second-brain", instructions=None if READ_ONLY else instructions)
 
 
 
@@ -179,7 +192,7 @@ def obsidian_save_note(
 @_closed_tool()
 def obsidian_capture(
     text: str, tags: list[str] | None = None,
-    live_type: Literal["decision", "preference", "project_fact"] | None = None,
+    live_type: Literal["decision", "preference", "project_fact", "personal_context"] | None = None,
 ) -> str:
     """Quick-capture an idea or thought as a lightweight note (type: idea) in the vault.
 
@@ -188,7 +201,8 @@ def obsidian_capture(
     line, and the outcome of the configured post-write hook.
 
     Supply live_type only for opt-in in-turn capture of one user-confirmed
-    durable decision, work preference, or project fact. Skip sensitive material
+    durable decision, work preference, project fact, or nonsensitive fact about
+    the user's own tools or device setup. Skip sensitive material
     and conversation excerpts. This mode assigns the tags and destination.
     Only status "saved" with a revision confirms a new write.
     """
@@ -293,8 +307,8 @@ def obsidian_validate_note(path: str) -> str:
 def obsidian_backlinks(target: str) -> str:
     """List every note that links to `target` via [[wikilink]].
 
-    `target` is a note title/stem or vault-relative path. Use to understand how
-    a note is referenced before editing or to navigate the knowledge graph.
+    `target` is a note title or vault-relative path. For a shared title, pass
+    the full vault-relative path to see confirmed links to one note.
     """
     return json.dumps(vault_ops.backlinks(target))
 
@@ -360,12 +374,4 @@ def obsidian_undo_operation(operation_id: str, apply: bool = False) -> str:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Local MCP server for an Obsidian vault")
-    parser.add_argument("--vault", type=Path, help="Share this Obsidian vault")
-    args = parser.parse_args()
-    if args.vault is not None:
-        vault = args.vault.expanduser().resolve()
-        if not vault.is_dir():
-            parser.error(f"vault directory does not exist: {vault}")
-        os.environ["OBSIDIAN_VAULT_PATH"] = str(vault)
     mcp.run(transport="stdio")

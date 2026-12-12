@@ -18,6 +18,7 @@ import ipaddress
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -668,6 +669,8 @@ def _dot(a: List[float], b: List[float]) -> float:
     # bug fix, since the length check just above already guarantees a and b
     # match. It's called in a tight loop over every chunk in the vault, so
     # keep it a documented invariant rather than a silent truncation risk.
+    if hasattr(math, "sumprod"):
+        return math.sumprod(a, b)
     return sum(x * y for x, y in zip(a, b, strict=True))
 
 
@@ -1170,9 +1173,11 @@ def _complete_search_list(query, vault, verified, sources, current_intent):
     return verified
 
 
-def _passage_coverage(sources, paths, terms, width):
+def _passage_coverage(sources, paths, terms, width, *, support=None):
     pattern = _passage_pattern(terms)
     matches = {path: _supported_terms(sources[path], terms, pattern, width) for path in paths}
+    if support is not None:
+        support.update(matches)
     frequency = Counter(term for values in matches.values() for term in values)
     weights = {term: math.log1p(len(matches) / (count + 1)) for term, count in frequency.items()}
     return {path: (len(values), sum(weights[term] for term in sorted(values)))
@@ -1185,7 +1190,8 @@ def _rank_supported_results(verified, ranks, sources, terms):
         return verified
     lexical, semantic = ranks
     pool = lexical.keys() | semantic.keys()
-    coverage = _passage_coverage(sources, pool, tuple(terms[:24]), 240)
+    support = {}
+    coverage = _passage_coverage(sources, pool, tuple(terms[:24]), 240, support=support)
     scale = max((weight for _, weight in coverage.values()), default=0) or 1
 
     def relevance(pair):
@@ -1210,7 +1216,37 @@ def _rank_supported_results(verified, ranks, sources, terms):
     # Make room for one corroborated result while keeping the four leading
     # matches available as context. The rest of the shortlist stays intact.
     ordered = (*eligible[:1], *verified[:_RELEVANCE_HEAD - 1], *eligible[:_RELEVANCE_HEAD], *ranked)
-    return list({pair[0]["path"]: pair for pair in ordered}.values())
+    primary = list({pair[0]["path"]: pair for pair in ordered}.values())
+    return _corroborated_page(primary, lexical, semantic, coverage, support)
+
+
+def _corroborated_page(primary, lexical, semantic, coverage, support):
+    """Promote only independently backed passages, preserving source diversity."""
+    if len(primary) <= _RELEVANCE_HEAD:
+        return primary
+    paths = [row["path"] for row, _ in primary]
+
+    def strength(path):
+        confidence = sum(1 / (2 + lane[path]) for lane in (lexical, semantic) if path in lane)
+        return coverage.get(path, (0, 0.0))[1] * confidence, path
+
+    # Keep both leading results and protect each channel's first match.
+    # Permit one swap only when the new passage covers every displaced
+    # term and adds context, independently corroborated in both channels.
+    for extra in sorted(paths[_RELEVANCE_HEAD:], key=strength, reverse=True):
+        terms = support.get(extra, set())
+        if (len(terms) < 3 or extra not in lexical or extra not in semantic
+                or min(lexical[extra], semantic[extra]) >= _RELEVANCE_HEAD):
+            continue
+        for prior in sorted(paths[2:_RELEVANCE_HEAD], key=strength):
+            if lexical.get(prior) == 0 or semantic.get(prior) == 0:
+                continue
+            if support.get(prior, set()) < terms and strength(extra)[0] > strength(prior)[0]:
+                page = primary.copy()
+                i, j = paths.index(prior), paths.index(extra)
+                page[i], page[j] = page[j], page[i]
+                return page
+    return primary
 
 
 def _passage_tail(fused, lexical, semantic, sources, terms):
@@ -1923,7 +1959,8 @@ def _run_post_write(vault: Path, rel: str, action: str) -> Optional[Dict[str, An
     return {"ran": True, "ok": p.returncode == 0, "detail": (err[-1] if err else "ok")[:300]}
 
 
-def _bookkeep(vault: Path, action: str, rel: str, description: str, *, summary: Optional[str] = None) -> Dict[str, Any]:
+def _bookkeep(vault: Path, action: str, rel: str, description: str, *, summary: Optional[str] = None,
+              live_capture: bool = False) -> Dict[str, Any]:
     """A committed note stays successful even if validation/index/log/hook fails."""
     out: Dict[str, Any] = {"written": True}
     failures: Dict[str, str] = {}
@@ -1936,9 +1973,12 @@ def _bookkeep(vault: Path, action: str, rel: str, description: str, *, summary: 
         attempt("validation", lambda: validate_note(rel))
         if isinstance(out.get("validation"), dict) and out["validation"].get("error"):
             failures["validation"] = "validation returned an error"
-        if summary is not None:
-            attempt("index", lambda: _add_index_entry(vault, rel, summary))
-        attempt("log", lambda: _append_log_line(vault, action, description))
+        # An in-turn memory has its own content address and undo record.
+        # A background publisher can own the shared catalog and log.
+        if not (live_capture and re.fullmatch(r"Inbox/live-captures/[0-9a-f]{64}\.md", rel)):
+            if summary is not None:
+                attempt("index", lambda: _add_index_entry(vault, rel, summary))
+            attempt("log", lambda: _append_log_line(vault, action, description))
     attempt("post_write", lambda: _run_post_write(vault, rel, action))
     if out.get("post_write") is None:
         out.pop("post_write", None)
@@ -2317,6 +2357,7 @@ def save_note(
     aliases: Optional[List[str]] = None,
     allow_duplicate: bool = False,
     review_similar: bool = False,
+    _live_capture: bool = False,
 ) -> Dict[str, Any]:
     """Write an AI-first note to Inbox or an explicit vault-relative path.
 
@@ -2418,6 +2459,7 @@ def save_note(
             return _unverified_write(rel)
         result: Dict[str, Any] = {"saved": rel, "rev": _text_rev(body)}
         result.update(_bookkeep(vault, action, rel, f"{title[:80]} -> [[{rel[:-3]}]]{tag_note}" + (" | allow_duplicate=true" if allow_duplicate else ""),
+                                live_capture=_live_capture,
                                 summary=f"`type: {note_type}`, {action}d {datetime.now().strftime('%Y-%m-%d %H:%M')} through the MCP server. {first}"))
     if summary is not None and _PREAMBLE_RE.search(content):
         result["preamble_warning"] = (
@@ -2626,45 +2668,30 @@ _MOVE_LINK_RE = re.compile(r"\[\[([^\[\]\n]+)\]\]")
 _MOVE_CODE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.S)
 
 
-def _move_nfc(s: str) -> str:
-    return unicodedata.normalize("NFC", s).casefold()
-
-
 def _rewrite_links_for_move(vault: Path, old_rel: str, new_rel: str, *, progress=None):
     """Rewrite wikilinks that point at a note just moved (H10).
 
     Returns (changed, failed). Rules:
     - Code fences and inline code are never touched.
     - Protected dirs (raw/, templates/, _trash/ ...) and .excalidraw.md are skipped.
-    - A bare [[stem]] link is rewritten only when the stem is unambiguous and
-      actually changes; path-qualified links always follow the new path.
+    - Only links with a unique target are rewritten. Qualified links follow the
+      new path, and relative links in a moved note keep their original target.
     - Anchors (#Heading), aliases (|text) and table escapes (\\|alias) survive.
     - The moved note itself is scanned too (self-links); only the old path is skipped.
     """
-    old_noext = old_rel[:-3] if old_rel.lower().endswith(".md") else old_rel
-    new_noext = new_rel[:-3] if new_rel.lower().endswith(".md") else new_rel
-    old_stem = old_noext.rsplit("/", 1)[-1]
+    new_noext = new_rel[:-3]
     new_stem = new_noext.rsplit("/", 1)[-1]
-    old_keys = {_move_nfc(old_rel), _move_nfc(old_noext)}
-    old_stem_key = _move_nfc(old_stem)
-    same_stem = old_stem_key == _move_nfc(new_stem)
-
-    # A bare link can still point to another note with the old stem.
-    ambiguous = False
-    for p in vault.rglob("*.md"):
-        try:
-            prel = p.relative_to(vault).as_posix()
-        except ValueError:
-            continue
-        if prel == new_rel:
-            continue
-        if _move_nfc(p.stem) == old_stem_key:
-            ambiguous = True
-            break
+    entries = sorted(vault.rglob("*.md"))
+    paths, names = {}, {}
+    for path in entries:
+        relative = path.relative_to(vault).as_posix()
+        _index_link_note(old_rel if relative == new_rel else relative, paths, names)
+    new_stem_collision = bool(names.get(_link_key(new_rel).rsplit("/", 1)[-1], set()) - {old_rel})
+    changed_folder = posixpath.dirname(old_rel) != posixpath.dirname(new_rel)
 
     # Keep completed work visible even if the remaining traversal raises.
     changed, failed = (progress["links_updated"], progress["failed_links"]) if progress is not None else ([], [])
-    for candidate in sorted(vault.rglob("*.md")):
+    for candidate in entries:
         try:
             rel = candidate.relative_to(vault).as_posix()
         except ValueError:
@@ -2688,9 +2715,9 @@ def _rewrite_links_for_move(vault: Path, old_rel: str, new_rel: str, *, progress
             continue
 
         hits = [0]
-        is_self = rel == new_rel   # Links in the moved note.
+        original_rel = old_rel if rel == new_rel else rel
 
-        def _sub(m, _hits=hits, _self=is_self):
+        def _sub(m):
             inner = m.group(1)
             target, alias_sep, alias = inner.partition("|")
             escaped = target.endswith("\\")
@@ -2700,17 +2727,23 @@ def _rewrite_links_for_move(vault: Path, old_rel: str, new_rel: str, *, progress
             if "#" in target:
                 target, _, anchor_part = target.partition("#")
                 anchor = "#" + anchor_part
-            bare_key = _move_nfc(target.strip())
-            if bare_key in old_keys:
-                replacement = new_noext
-            elif bare_key == old_stem_key:
-                # Preserve ambiguous bare links outside the moved note. Update its self-links.
-                if same_stem or (ambiguous and not _self):
-                    return m.group(0)
-                replacement = new_stem
+            candidates = _link_targets(target, paths, names, original_rel)
+            if len(candidates) != 1:
+                return m.group(0)
+            linked, = candidates
+            key = _link_key(target)
+            if linked == old_rel:
+                if "/" not in key and not new_stem_collision:
+                    if key == _link_key(new_rel).rsplit("/", 1)[-1]:
+                        return m.group(0)
+                    replacement = new_stem
+                else:
+                    replacement = _qualified_move_link(new_noext, rel)
+            elif rel == new_rel and changed_folder and key.startswith(("./", "../")):
+                replacement = _qualified_move_link(linked[:-3], rel)
             else:
                 return m.group(0)
-            _hits[0] += 1
+            hits[0] += 1
             return ("[[" + replacement + anchor + ("\\" if escaped else "")
                     + (alias_sep + alias if alias_sep else "") + "]]")
 
@@ -2734,6 +2767,13 @@ def _rewrite_links_for_move(vault: Path, old_rel: str, new_rel: str, *, progress
                 raise
             changed.append({"path": rel, "links": hits[0]})
     return changed, failed
+
+
+def _qualified_move_link(target, source):
+    if "/" in target:
+        return target
+    relative = posixpath.relpath(target, posixpath.dirname(source) or ".")
+    return relative if relative.startswith("../") else "./" + relative
 
 
 @_write_history.tracked
@@ -2977,43 +3017,53 @@ def validate_note(rel: str) -> Dict[str, Any]:
         if not first_line.lstrip(">").strip() or first_line.startswith("##"):
             issues.append("future-agent preamble is empty")
     issues.extend(_duplicate_h2_issues(note_body))
-    index = _stem_index(vault)
-    seen = set()
-    for link in _wikilinks(text):
-        norm = _norm_link(link)
-        if norm not in index and norm not in seen:
-            seen.add(norm)
-            issues.append(f"unresolved wikilink: [[{link}]]")
+    ambiguous_links = []
+    links = _wikilinks(text)
+    if links:
+        paths, names, _ = _link_inventory(vault)
+        for link in dict.fromkeys(links):
+            candidates = _link_targets(link, paths, names, rel)
+            if not candidates:
+                issues.append(f"unresolved wikilink: [[{link}]]")
+            elif len(candidates) > 1:
+                ambiguous_links.append(link)
     _temporal = _temporal_scan(note_body)
     issues = list(dict.fromkeys(_structural_issues(rel, text) + issues))
     _result = {"path": rel, "ok": not issues, "issues": issues}
     if _temporal["undated_volatile"]:
         _result["temporal"] = _temporal
+    if ambiguous_links:
+        _result["ambiguous_links"] = ambiguous_links
     return _result
 
 
 def backlinks(target: str) -> Dict[str, Any]:
     """Find every note that links to `target` via [[wikilink]].
 
-    `target` may be a note title/stem or a vault-relative path; both resolve to
-    the note's stem for matching (aliases `[[Note|alias]]` and folder-qualified
-    links `[[folder/Note]]` are handled).
+    A qualified path identifies one note even when several have the same title.
+    Unresolved links to a possible new note remain discoverable by their target.
     """
     vault = resolve_vault()
     key = (target or "").strip()
     if not key:
         return {"error": "target is required"}
-    stem = _norm_link(Path(key).name if "/" in key or key.endswith(".md") else key)
-    refs: List[str] = []
-    for i, md in enumerate(_iter_notes(vault)):
-        if i >= _MAX_FILES_SCANNED:
-            break
-        text = _read_safe(md, limit=_MAX_FILE_BYTES) or ""
-        if any(_norm_link(link) == stem for link in _wikilinks(text)):
-            rel = str(md.relative_to(vault))
-            if md.stem.lower() != stem:  # don't list the note itself
+    label = _link_key(key).rsplit("/", 1)[-1]
+    paths, names, rows = _link_inventory(vault, with_links=True)
+    matches = _link_targets(key, paths, names)
+    if len(matches) > 1:
+        return {"target": label, "ambiguous": True, "count": 0, "backlinks": []}
+    path = next(iter(matches), None)
+    refs = []
+    for rel, links, _ in rows:
+        if rel == path:
+            continue
+        for link in links:
+            candidates = _link_targets(link, paths, names, rel)
+            if (path is not None and candidates == {path} or
+                    path is None and not candidates and _link_key(link) == _link_key(key)):
                 refs.append(rel)
-    return {"target": stem, "count": len(refs), "backlinks": sorted(refs)}
+                break
+    return {"target": label, "count": len(refs), "backlinks": sorted(refs)}
 
 
 def vault_health() -> Dict[str, Any]:
@@ -3025,47 +3075,35 @@ def vault_health() -> Dict[str, Any]:
     file cap as search so it stays fast.
     """
     vault = resolve_vault()
-    index = _stem_index(vault)
-    note_paths: Dict[str, str] = {}
-    missing_fm: List[str] = []
-    wanted: List[Dict[str, str]] = []
-    linked_to: set = set()
-    has_outbound: set = set()
-    count = 0
-    for i, md in enumerate(_iter_notes(vault)):
-        if i >= _MAX_FILES_SCANNED:
-            break
-        count += 1
-        rel = str(md.relative_to(vault))
-        note_paths[md.stem.lower()] = rel
-        text = _read_safe(md, limit=_MAX_FILE_BYTES) or ""
-        # Documented Vault-surface exception: root operating files are navigation
-        # /manual surfaces, not knowledge notes, so "no frontmatter" is not a
-        # finding for them (index.md, log.md, _CLAUDE.md).
-        is_root_surface = md.parent == vault and md.name in _VALIDATION_EXEMPT_ROOT_FILES
-        if not text.lstrip().startswith("---") and not is_root_surface:
-            if len(missing_fm) < 10:
-                missing_fm.append(rel)
-        links = _wikilinks(text)
-        if links:
-            has_outbound.add(md.stem.lower())
+    paths, names, rows = _link_inventory(vault, with_links=True)
+    linked_to = set()
+    wanted = {"count": 0, "sample": []}
+    ambiguous = {"count": 0, "sample": []}
+    for rel, links, _ in rows:
         for link in links:
-            norm = _norm_link(link)
-            linked_to.add(norm)
-            if norm not in index and len(wanted) < 10:
-                wanted.append({"in": rel, "link": link})
+            candidates = _link_targets(link, paths, names, rel)
+            if len(candidates) == 1:
+                linked_to.update(candidates)
+            else:
+                report = ambiguous if candidates else wanted
+                report["count"] += 1
+                if len(report["sample"]) < 10:
+                    report["sample"].append({"in": rel, "link": link})
     # Home.md and _CLAUDE.md are entry points nothing links to, exempt from the
     # orphan check in scripts/vault_health.py too (#344).
     orphans = [
-        p for s, p in note_paths.items()
-        if s not in linked_to and s not in has_outbound and p not in ("Home.md", "_CLAUDE.md")
+        rel for rel, links, _ in rows
+        if rel not in linked_to and not links and rel not in ("Home.md", "_CLAUDE.md")
     ]
+    missing_fm = [rel for rel, _, has_frontmatter in rows
+                  if not has_frontmatter and rel not in _VALIDATION_EXEMPT_ROOT_FILES]
     return {
-        "notes_scanned": count,
-        "capped": count >= _MAX_FILES_SCANNED,
+        "notes_scanned": len(rows),
+        "capped": len(rows) >= _MAX_FILES_SCANNED,
         "orphans": {"count": len(orphans), "sample": sorted(orphans)[:10]},
-        "wanted_notes": {"count": len(wanted), "sample": wanted},
-        "missing_frontmatter": {"count": len(missing_fm), "sample": missing_fm},
+        "wanted_notes": wanted,
+        "ambiguous_links": ambiguous,
+        "missing_frontmatter": {"count": len(missing_fm), "sample": missing_fm[:10]},
     }
 
 
@@ -3618,9 +3656,24 @@ def _nfc(s: str) -> str:
     return unicodedata.normalize("NFC", s)
 
 
-def _norm_link(link: str) -> str:
-    """Normalize a wikilink target to a comparable note stem (basename, lowercased)."""
-    return _nfc(link.split("/")[-1].strip()).lower()
+def _link_key(link: str) -> str:
+    return _nfc(link.strip().replace("\\", "/")).casefold().removesuffix(".md")
+
+
+def _link_targets(link, paths, names, source=None):
+    key = _link_key(link)
+    if key.startswith(("./", "../")):
+        if source is None:
+            return set()
+        directory = _nfc(posixpath.dirname(source.replace("\\", "/"))).casefold()
+        return paths.get(posixpath.normpath(posixpath.join(directory, key)), set())
+    if "/" not in key:
+        return names.get(key, set())
+    exact = paths.get(key.removeprefix("/"))
+    if exact is not None or key.startswith("/"):
+        return exact or set()
+    return {rel for rel in names.get(key.rsplit("/", 1)[-1], ())
+            if _link_key(rel).endswith("/" + key)}
 
 
 def _alias_text(value: str) -> str:
@@ -3667,18 +3720,26 @@ def _frontmatter_aliases(text: str) -> List[str]:
     return [alias for alias in aliases if alias]
 
 
-def _stem_index(vault: Path) -> Dict[str, str]:
-    """Map every note stem and frontmatter alias to its path (bounded)."""
-    idx: Dict[str, str] = {}
+def _index_link_note(rel, paths, names, aliases=()):
+    key = _link_key(rel)
+    paths.setdefault(key, set()).add(rel)
+    names.setdefault(key.rsplit("/", 1)[-1], set()).add(rel)
+    for alias in aliases:
+        names.setdefault(_link_key(alias), set()).add(rel)
+
+
+def _link_inventory(vault: Path, *, with_links=False):
+    """Index bounded note paths, title collisions, and aliases with one content read per note."""
+    paths, names, rows = {}, {}, []
     for i, md in enumerate(_iter_notes(vault)):
         if i >= _MAX_FILES_SCANNED:
             break
         rel = str(md.relative_to(vault))
-        idx[_nfc(md.stem).lower()] = rel
-        head = _read_safe(md, limit=8_000) or ""
-        for alias in _frontmatter_aliases(head):
-            idx[_norm_link(alias)] = rel
-    return idx
+        text = _read_safe(md, limit=_MAX_FILE_BYTES if with_links else 8_000) or ""
+        _index_link_note(rel, paths, names, _frontmatter_aliases(text[:8_000]))
+        if with_links:
+            rows.append((rel, _wikilinks(text), text.lstrip().startswith("---")))
+    return paths, names, rows
 
 
 def _split_frontmatter(text: str):

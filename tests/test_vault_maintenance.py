@@ -22,6 +22,42 @@ from tools.build_supplemental_index import build_index
 DEDUPE = Path(__file__).resolve().parents[1] / "payload" / "scripts" / "session_dedupe.py"
 
 
+class Corroboration(unittest.TestCase):
+    def test_math_precision_and_mismatched_vectors(self):
+        self.assertEqual(V._dot([1.0], [1.0, 2.0]), 0.0)
+        self.assertAlmostEqual(V._dot([0.3, 0.4], [0.3, 0.4]), 0.25)
+
+    def test_move_only_substantively_supported_passages(self):
+        pairs = [({"path": p}, None) for p in "abcdefg"]
+        lexical = dict(zip("abcfedg", range(7)))
+        semantic = dict(zip("gafbecd", range(7)))
+        support = {p: {"one", "two"} for p in lexical}
+        support["f"] = {"one", "two", "three"}
+        coverage = {p: (len(v), len(v)) for p, v in support.items()}
+
+        def run():
+            return "".join(row["path"] for row, _ in V._corroborated_page(
+                pairs, lexical, semantic, coverage, support))
+        moved = run()
+        self.assertEqual(moved[:2], "ab")
+        self.assertIn("f", moved[:5])
+        self.assertEqual(set(moved), set("abcdefg"))
+        missing = semantic.pop("f")
+        self.assertEqual(run(), "abcdefg")
+        semantic["f"] = missing
+        support["f"] = {"one", "three", "four"}
+        self.assertEqual(run(), "abcdefg")
+
+    def test_preserve_channel_leader_and_witness_set(self):
+        pairs = [({"path": p}, None) for p in "abcdef"]
+        support = {p: {p} for p in "abcdef"}
+        support["f"] = {"c", "f", "g"}
+        ranked = V._corroborated_page(pairs, dict(zip("cfabde", range(6))),
+                                       dict(zip("abfdec", range(6))),
+                                       {p: (len(v), len(v)) for p, v in support.items()}, support)
+        self.assertEqual(pairs, ranked)
+
+
 class VaultP1(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory(prefix="obsidian-p1-")
@@ -870,6 +906,41 @@ class VaultP1(unittest.TestCase):
             _, failed = V._rewrite_links_for_move(self.root, "wiki/old.md", "wiki/new.md")
         self.assertIn("wiki/ref.md", failed)
         self.assertEqual(ref.read_text(encoding="utf-8"), "concurrent edit")
+
+    def test_wikilinks_distinguish_qualified_relative_alias_and_ambiguous_targets(self):
+        template = "---\ntype: project\ndate: 2026-06-18\ntags: [project]\nai-first: true\n"
+        self.put("wiki/Projects/River.md", template + 'aliases: ["River Control"]\n---\n')
+        self.put("wiki/Decisions/River.md", template + "---\n")
+        self.put("wiki/Projects/Relative.md", "[[./River.md#Summary]]\n")
+        self.put("wiki/Guide.md", "[[Projects/River#Summary|Calibration]]\n[[River Control]]\n`[[Decisions/River]]`\n")
+        self.put("wiki/Undecided.md", "[[River]]\n")
+        self.put("wiki/Draft.md", template + "---\n## For future agent\nCalibration context.\n"
+                 "[[Decisions/River]]\n[[Different/River]]\n[[River]]\n")
+        self.assertEqual({Path(name).as_posix() for name in V.backlinks("wiki/Projects/River.md")["backlinks"]},
+                         {"wiki/Guide.md", "wiki/Projects/Relative.md"})
+        self.assertEqual(V.backlinks("wiki/Decisions/River")["count"], 1)
+        self.assertTrue(V.backlinks("River")["ambiguous"])
+        report = V.validate_note("wiki/Draft.md")
+        self.assertEqual(report["ambiguous_links"], ["River"])
+        self.assertEqual([line for line in report["issues"] if "wikilink" in line],
+                         ["unresolved wikilink: [[Different/River]]"])
+        self.assertEqual(V.vault_health()["ambiguous_links"]["count"], 2)
+        self.assertEqual(V.vault_health()["wanted_notes"]["count"], 1)
+
+    def test_move_preserves_relative_targets_and_does_not_retarget_ambiguous_links(self):
+        old_note = "[[./Calibration#Date|reference]]\n[[../../Root#Title]]\n"
+        self.put("wiki/Projects/River.md", old_note)
+        self.put("wiki/Projects/Calibration.md", "Retain this target.")
+        self.put("Root.md", "Root target.")
+        self.put("wiki/Decisions/River.md", "Another River.")
+        self.put("wiki/Guide.md", "[[Projects/River#Summary|Calibration]]\n[[Decisions/River]]\n[[River]]\n`[[Projects/River]]`\n")
+        moved = V.move_note("wiki/Projects/River.md", "wiki/Archive/Control.md", expected_rev=V._text_rev(old_note))
+        self.assertNotIn("error", moved)
+        self.assertTrue(moved["source_removed"])
+        self.assertEqual((self.root / "wiki/Archive/Control.md").read_text(encoding="utf-8"),
+                         "[[wiki/Projects/Calibration#Date|reference]]\n[[../../Root#Title]]\n")
+        self.assertEqual((self.root / "wiki/Guide.md").read_text(encoding="utf-8"),
+                         "[[wiki/Archive/Control#Summary|Calibration]]\n[[Decisions/River]]\n[[River]]\n`[[Projects/River]]`\n")
 
     def test_114_log_write_requires_readback(self):
         (self.root / "Logs").mkdir()

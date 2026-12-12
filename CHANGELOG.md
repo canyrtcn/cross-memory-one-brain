@@ -1,9 +1,15 @@
 # Changelog
 
-## 1.24.2
+## 1.25.1
 
-- Show the empty Pending Notes status when archive verification succeeds and only held records are present.
-- Refresh Pending Notes after an in-flight background snapshot when opening the screen.
+- Use accelerated vector comparison when the Python runtime supports it.
+- Improve passage selection during hybrid search while keeping the two leading results and the original source pool.
+- Keep opt-in conversation captures separate from the shared maintenance catalog and activity log. Preserve validation, duplicate detection and undo.
+- Scope the local capture preference to the current user, server and vault. Explicit connection settings take priority.
+- Respect opt-outs and uncertain statements in live capture. Keep separate confirmed topics distinct.
+- Refresh Pending Notes when an earlier background check finishes after the screen opens.
+- Show when Pending Notes has no drafts available after a successful archive check.
+- Refresh the LoCoMo and LongMemEval-S scorecards and document how each sample was evaluated.
 
 ## 1.24.1
 

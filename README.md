@@ -268,15 +268,20 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 ## Benchmark snapshot
 
-The v1.24.0 LoCoMo scorecard compares both CM1B search modes with six pinned competitor profiles.
-
 ### LoCoMo
 
-[![CM1B v1.24.0 LoCoMo evidence retrieval ranking.](docs/assets/benchmarks/v1.24.0/locomo.png)](docs/benchmarks.md#locomo)
+On 1,533 labeled questions, **CM1B v1.25.1** retrieved all required sources in the first five results for **1,248 questions in Evidence mode** and **1,234 in Default mode**. Both modes used the same local BGE model.
 
-*Development is ongoing; benchmark results are likely to improve over time.*
+| Profile | Hit@1 | All@5 | All@10 | Multi-source All@5 |
+| --- | ---: | ---: | ---: | ---: |
+| CM1B Evidence | 68.82% | 81.41% | 88.13% | 37.46% |
+| CM1B Default | 68.69% | 80.50% | 88.13% | 35.65% |
 
-[See how LoCoMo was measured](docs/benchmarks.md#locomo).
+[![LoCoMo retrieval results for CM1B v1.25.1 and six comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.25.1/locomo.png)](docs/assets/benchmarks/v1.25.1/locomo.png)
+
+*Development is ongoing. Results may change as the software and evaluation methods improve.*
+
+[See the full ranking, metric definitions and evaluation setup](docs/benchmarks.md#locomo).
 
 ## Further reading
 

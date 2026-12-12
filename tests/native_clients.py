@@ -23,6 +23,7 @@ from cm1b_install.desktop.clients import Desktop, find_clients
 from cm1b_install.desktop.connections import Configuration
 from cm1b_install.setup_cli import PKG
 from cm1b_install.verify_installation import call_tool
+from payload.scripts.osb_platform import file_lock
 from tests.filesystem import TemporaryDirectory
 
 
@@ -280,12 +281,14 @@ def register_from_desktop(clients: dict, desktop: Desktop) -> None:
 
 async def handoff(entries: dict, project: Path, vault: Path) -> dict[str, set[str]]:
     inventories = {}
-    with anyio.fail_after(55):
+    with anyio.fail_after(105):
         for index, (kind, entry) in enumerate(entries.items()):
             params = StdioServerParameters(command=entry["command"], args=entry["args"], cwd=project,
-                                           env={**os.environ, **entry.get("env", {})})
+                                           env={**os.environ, **entry.get("env", {}),
+                                                "OBSIDIAN_LIVE_CAPTURE": "1"})
             async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
-                await client.initialize()
+                greeting = await client.initialize()
+                assert "live capture is enabled" in (greeting.instructions or "")
                 response = await client.list_tools()
                 assert response.nextCursor is None, f"{kind} tool list unexpectedly needs pagination"
                 inventories[kind] = {tool.name for tool in response.tools}
@@ -297,6 +300,20 @@ async def handoff(entries: dict, project: Path, vault: Path) -> dict[str, set[st
                 path = f"Inbox/example-{index}.md"
                 note = {"title": f"Fixture {index}", "path": path, "content": f"Independent sample {index}."}
                 assert (await call_tool(client, "obsidian_save_note", note))["saved"] == path
+                # Exercise the optional protocol using the exact registered command.
+                # This is a client harness and does not assume an agent chose a tool.
+                fact = {"text": "The Alpine workshop now uses linen for all presentation covers.",
+                        "live_type": "decision"}
+                capture = await call_tool(client, "obsidian_capture", fact)
+                assert capture["status"] == "saved" and capture.get("rev"), (kind, capture)
+                reread = await call_tool(client, "obsidian_read_note", {"path": capture["saved"]})
+                assert fact["text"] in reread["content"]
+                repeated = await call_tool(client, "obsidian_capture", fact)
+                assert repeated["status"] == "already_recorded", (kind, repeated)
+                undo = await call_tool(client, "obsidian_undo_operation", {
+                    "operation_id": capture["undo_operation"], "apply": True,
+                })
+                assert undo["applied"] and not (vault / capture["saved"]).exists()
     assert len(list((vault / "Inbox").glob("example-*.md"))) == len(entries)
     return inventories
 
@@ -357,13 +374,22 @@ def main() -> None:
     commands = executables()
     with TemporaryDirectory(prefix="cm1b-native-") as directory:
         workspace = Path(directory).resolve()
-        for route in ("manual", "agent", "desktop"):
-            print(f"Checking {route}", flush=True)
-            root = workspace / route
-            root.mkdir()
-            results, tools = run_route(route, root, commands)
-            print(json.dumps({"platform": sys.platform, "route": route, "clients": results,
-                              "tools": tools, "cross_client_writes_and_reads": True}), flush=True)
+        try:
+            for route in ("manual", "agent", "desktop"):
+                print(f"Checking {route}", flush=True)
+                root = workspace / route
+                root.mkdir()
+                results, tools = run_route(route, root, commands)
+                print(json.dumps({"platform": sys.platform, "route": route, "clients": results,
+                                  "tools": tools, "cross_client_writes_and_reads": True,
+                                  "opt_in_capture_read_deduplicate_undo": True}), flush=True)
+        finally:
+            # Hermes may finish its initial plug-in setup in a detached process.
+            # Wait on the installer lock in each disposable profile before cleanup.
+            for lock in workspace.glob("*/hermes/cache/default-plugins.lock"):
+                if lock.is_file() and lock.resolve().is_relative_to(workspace):
+                    with file_lock(lock, timeout=120):
+                        pass
 
 
 if __name__ == "__main__":

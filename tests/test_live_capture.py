@@ -53,6 +53,52 @@ class LiveCapture(unittest.TestCase):
         old = json.loads(server.obsidian_capture(FACT, ["manual"]))
         self.assertTrue(old["saved"])
 
+    def test_scoped_preference_and_explicit_disable(self):
+        del os.environ["OBSIDIAN_LIVE_CAPTURE"]
+        os.environ["XDG_CONFIG_HOME"] = str(self.root)
+        pref = server.live_capture.preference_file()
+        pref.parent.mkdir(parents=True)
+        pref.write_bytes(b"confirmed-only-v1\n")
+        self.assertTrue(server.live_capture.enabled())
+        with patch.dict(os.environ, {"OBSIDIAN_LIVE_CAPTURE": "0"}):
+            self.assertFalse(server.live_capture.enabled())
+        other = self.root / "other"
+        other.mkdir()
+        with patch.dict(os.environ, {"OBSIDIAN_VAULT_PATH": str(other)}):
+            self.assertFalse(server.live_capture.enabled())
+        with patch.object(server.live_capture, "__file__", str(other / "live_capture.py")):
+            self.assertFalse(server.live_capture.enabled())
+        pref.write_bytes(b"confirmed-only-v1\nextra")
+        self.assertFalse(server.live_capture.enabled())
+
+    def test_cli_vault_selects_preference_before_initialize(self):
+        os.environ["XDG_CONFIG_HOME"] = str(self.root)
+        pref = server.live_capture.preference_file()
+        pref.parent.mkdir(parents=True)
+        pref.write_bytes(b"confirmed-only-v1\n")
+        env = {**self.env, "XDG_CONFIG_HOME": str(self.root), "OBSIDIAN_VAULT_PATH": str(self.root)}
+        env.pop("OBSIDIAN_LIVE_CAPTURE")
+        async def scenario():
+            params = StdioServerParameters(command=sys.executable,
+                args=["-B", str(Path(server.__file__).resolve()), "--vault", str(self.vault)], env=env, cwd=self.root)
+            with anyio.fail_after(45):
+                async with stdio_client(params) as channel, ClientSession(*channel) as client:
+                    init = await client.initialize()
+                    self.assertIn("live capture is enabled", init.instructions)
+        anyio.run(scenario)
+
+    def test_shared_surfaces_unchanged_on_in_turn_save(self):
+        for name in ("log.md", "index.md"):
+            (self.vault / name).write_bytes(b"# Protected\n")
+        before = self.snapshot()
+        entry = self.capture()
+        self.assertTrue(entry["undo_operation"] and entry["rev"])
+        self.assertIn("validation", entry)
+        self.assertEqual(self.snapshot(), {**before, entry["saved"]: (self.vault / entry["saved"]).read_bytes()})
+        manual = json.loads(server.obsidian_capture("Daily operations need a second reviewer.", ["manual"]))
+        self.assertTrue(manual["saved"])
+        self.assertNotEqual(self.snapshot()["log.md"], before["log.md"])
+
     def test_untrusted_or_private_text_has_no_effect(self):
         snippets = (
             "A provider credential was received. API" + "_KEY=" + "fixture-" + "x" * 29,
@@ -68,6 +114,14 @@ class LiveCapture(unittest.TestCase):
                 self.assertEqual(result["status"], "skipped")
                 self.assertNotIn(snippet, json.dumps(result))
         self.assertFalse(self.snapshot())
+
+    def test_private_turn_and_hypotheticals_do_not_create_a_review(self):
+        for fact in ("Please don’t store this personal device setting.", "Bunu kaydetme, ekran modeli M8.",
+                     "Bu tercih aramızda kalsın.", "I might switch to a different phone.",
+                     "If I used Konsole, I would set the font to Mono."):
+            self.assertEqual(self.capture(fact, "personal_context")["status"], "skipped")
+        self.assertEqual(self.snapshot(), {})
+        self.assertEqual(self.capture("Atlas encrypts every local backup.", "project_fact")["status"], "saved")
 
     def test_exact_duplicate_and_edited_slot(self):
         stored = self.capture()
@@ -89,6 +143,7 @@ class LiveCapture(unittest.TestCase):
     def test_only_confirmed_takeaways_capture_without_a_queue(self):
         for text, kind in (("Builds use locked dependencies.", "project_fact"),
                            ("Use short tactical reports.", "preference"),
+                           ("The user's test phone runs Android 16.1.2.", "personal_context"),
                            ("Adopt signed release artifacts.", "decision")):
             with self.subTest(kind=kind):
                 result = self.capture(text, kind)
@@ -129,6 +184,7 @@ class LiveCapture(unittest.TestCase):
                         client = await connections.enter_async_context(ClientSession(reader, writer))
                         init = await client.initialize()
                         self.assertIn("live capture is enabled", init.instructions)
+                        self.assertIn("With a known vault-relative path, read it directly", init.instructions)
                         self.assertEqual(len((await client.list_tools()).tools), 13)
                         clients.append(client)
                     results = {}
