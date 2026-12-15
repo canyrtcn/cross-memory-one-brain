@@ -15,7 +15,7 @@ CM1B is a shared **second brain** for project decisions and the plans, routines,
 
 **Fast, accurate recall is central to CM1B.** Local search caches unchanged notes between queries and prioritizes strong matches in note titles and aliases. Each result points to the source note so agents can verify what they retrieve.
 
-[Windows download](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Troubleshooting](#troubleshooting)
+[Windows download](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Verify the handoff](#verify-the-handoff) · [Troubleshooting](#troubleshooting)
 
 ## Install with an agent
 
