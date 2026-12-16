@@ -233,7 +233,7 @@ Use the optional Git project memory command to bind a checkout, record a verifie
 
 ## Daily maintenance
 
-Schedule a verified local vault backup from the desktop app, from setup, or with an agent. The [daily maintenance guide](docs/maintenance.md) covers the host scheduler, the last-run receipt, and Hermes conversation archive scheduling.
+Schedule a verified local vault backup from the desktop app, from setup, or with an agent. The [daily maintenance guide](docs/maintenance.md) covers the host scheduler, the last-run receipt, and Hermes conversation archive scheduling. For a one-off backup and archive verification, see [Data and backups](#data-and-backups).
 
 ## Disable or uninstall
 
