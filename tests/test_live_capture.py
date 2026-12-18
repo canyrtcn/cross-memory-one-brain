@@ -1,6 +1,6 @@
 """Cover opt-in MCP capture, duplicate checking, and unchanged note rollback."""
 
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -170,6 +170,63 @@ class LiveCapture(unittest.TestCase):
         wanted = self.capture()
         self.assertEqual(wanted["status"], "needs_review")
         self.assertEqual(wanted["duplicate_candidates"][0]["path"], result["saved"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_existing_capture_is_read_after_its_writer_releases_the_lock(self):
+        target = self.vault / self.capture()["saved"]
+        before = self.snapshot()
+        ops = server.vault_ops
+        original_lock, original_open = ops._vault_lock, Path.open
+        locked = False
+        attempts = []
+
+        @contextmanager
+        def observed_lock(vault):
+            nonlocal locked
+            with original_lock(vault):
+                locked = True
+                try:
+                    yield
+                finally:
+                    locked = False
+
+        def transient(path, *args, **kwargs):
+            if path == target:
+                attempts.append(locked)
+                if len(attempts) == 1:
+                    error = PermissionError("sharing violation")
+                    error.winerror = 32
+                    raise error
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(ops, "_vault_lock", observed_lock), patch.object(Path, "open", transient):
+            result = self.capture()
+        self.assertEqual(result["status"], "already_recorded")
+        self.assertEqual(attempts, [True, True])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_duplicate_read_cannot_turn_denial_or_failed_verification_into_success(self):
+        target = self.vault / self.capture()["saved"]
+        before = self.snapshot()
+        original_open = Path.open
+        for code, expected in ((5, 1), (33, 4)):
+            attempts = []
+
+            def denied(path, *args, **kwargs):
+                if path == target:
+                    attempts.append(path)
+                    error = PermissionError("unavailable")
+                    error.winerror = code
+                    raise error
+                return original_open(path, *args, **kwargs)
+
+            with patch.object(Path, "open", denied):
+                self.assertEqual(self.capture()["status"], "needs_review")
+            self.assertEqual(len(attempts), expected)
+        with patch.object(server.vault_ops, "save_note", return_value={"written": True, "verified": False}):
+            result = self.capture()
+        self.assertEqual(result["status"], "needs_review")
+        self.assertFalse(result["verified"])
         self.assertEqual(self.snapshot(), before)
 
     def test_native_stdio_handoff_and_undo(self):

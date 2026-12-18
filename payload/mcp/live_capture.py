@@ -4,6 +4,8 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import re
+import stat
+import time
 import unicodedata
 
 import vault_ops
@@ -98,20 +100,25 @@ def _identity(text: str) -> str:
 
 def _result_for_existing(target, path, sentence):
     needs_review = {"status": "needs_review", "path": path, "written": False}
-    try:
-        info = target.stat()
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return needs_review
-    if not target.is_file() or info.st_size > 8192:
-        return needs_review
-    try:
-        with target.open("rb") as note:
-            raw = note.read(8193)
-        previous = raw.decode("utf-8-sig").replace("\r\n", "\n")
-    except (OSError, UnicodeError):
-        return needs_review
+    # A Windows filter or sync client can briefly deny sharing even after
+    # publication. Retry only the bounded read, never a write or an ACL denial.
+    for delay in (0.01, 0.03, 0.06, 0):
+        try:
+            info = target.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+                return needs_review
+            with target.open("rb") as note:
+                raw = note.read(8193)
+            previous = raw.decode("utf-8-sig").replace("\r\n", "\n")
+            break
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if not delay or getattr(exc, "winerror", None) not in (32, 33):
+                return needs_review
+            time.sleep(delay)
+        except UnicodeError:
+            return needs_review
     if previous and len(raw) <= 8192:
         fields, body, valid = vault_ops._split_frontmatter(previous)
         if (valid and f"source: {SOURCE}" in fields
@@ -140,12 +147,9 @@ def capture(text: str, kind: str) -> dict:
         return {"status": "skipped", "reason": "private_or_unsupported_text", "written": False}
     digest = sha256(identity.encode("utf-8")).hexdigest()
     path = f"Inbox/live-captures/{digest}.md"
-    target = vault_ops._resolve_in_vault(vault_ops.resolve_vault(), path)
-    if target is None:
-        return {"status": "needs_review", "reason": "invalid_capture_folder", "written": False}
-    existing = _result_for_existing(target, path, sentence)
-    if existing is not None:
-        return existing
+    # save_note already refuses existing paths and publishes create-only.
+    # Do not inspect a competing writer's note before it has left the lock.
+    vault = vault_ops.resolve_vault()
     result = vault_ops.save_note(
         sentence[:72], sentence, note_type="decision" if kind == "decision" else "note",
         path=path, tags=["live-capture", kind.replace("_", "-")],
@@ -155,7 +159,14 @@ def capture(text: str, kind: str) -> dict:
     if result.get("saved") and result.get("rev"):
         return {"status": "saved", **result}
     if not result.get("written"):
-        existing = _result_for_existing(target, path, sentence)
-        if existing is not None:
-            return existing
+        try:
+            with vault_ops._vault_lock(vault):
+                target = vault_ops._resolve_in_vault(vault, path)
+                if target is None:
+                    return {"status": "needs_review", "reason": "invalid_capture_folder", "written": False}
+                existing = _result_for_existing(target, path, sentence)
+                if existing is not None:
+                    return existing
+        except OSError:
+            return {"status": "needs_review", "reason": "capture_unavailable", "written": False}
     return {"status": "needs_review", **result}

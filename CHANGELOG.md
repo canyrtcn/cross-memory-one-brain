@@ -2,6 +2,7 @@
 
 ## 1.26.0
 
+- Verify repeated live captures after concurrent writers finish and handle brief Windows sharing conflicts without replaying writes.
 - Browse eligible existing notes even without archive suggestions. Review an editable destination before approving a draft.
 - Connect OpenCode v2 and DeepSeek Harness from Integrations with opt-in live capture.
 - Preview or create project-specific agent guidance without overwriting existing instructions.

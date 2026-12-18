@@ -1221,8 +1221,14 @@ class Backup114(unittest.TestCase):
         with zipfile.ZipFile(archive) as z:
             self.assertEqual(z.read("_system/obsidian_processed_sessions.json.work.json"), self.work.read_bytes())
         self.work.write_text("{broken", encoding="utf-8")
-        _, code = self.b.backup()
+        # These warnings are expected only for the deliberately damaged queue.
+        with contextlib.redirect_stdout(io.StringIO()) as warnings:
+            incomplete, code = self.b.backup()
         self.assertEqual(code, 4)
+        self.assertIn("could not read maintenance state or queue", warnings.getvalue())
+        self.assertIn("backup INCOMPLETE", warnings.getvalue())
+        self.assertIn("rotation skipped", warnings.getvalue())
+        self.assertTrue(incomplete.name.endswith(".incomplete.quarantine"))
         self.assertTrue(archive.exists())
 
     def test_114_backup_filters_secret_names_without_reading_them(self):
