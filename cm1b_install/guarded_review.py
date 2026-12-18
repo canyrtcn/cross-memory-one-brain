@@ -21,7 +21,7 @@ from payload.scripts.review_queue import (HEX, LEGACY_ID, MAX_STATE, SENSITIVE, 
                                           private_directory, read_private, replace_private, target_path, timestamp)
 
 
-from .archive_reader import READ_ACTIONS, check_reader_response, installed_reader
+from .archive_reader import READ_ACTIONS, check_comparison_response, check_reader_response, installed_reader
 
 
 REVISION = re.compile(r"[a-f0-9]{12}")
@@ -132,7 +132,10 @@ class GuardedReview:
             return reader_data
         read = rows[0]
         try:
-            writer_data = self._invoke_bound(active, None, "preview", args, cancel)
+            # Paired archives can check this exact comparison in isolation.
+            # Approval always enters the original guarded writer separately.
+            companion = installed_reader(comparison=True) if len(args) == 3 else None
+            writer_data = self._invoke_bound(active, companion, "preview", args, cancel)
         except ReviewError:
             if (cancel is not None and cancel.is_set()) or self.binding() != active:
                 raise
@@ -150,6 +153,10 @@ class GuardedReview:
 
     def _invoke_bound(self, active, reader, action, args, cancel):
         fingerprint, runtime = active
+        comparison = reader is not None and reader.name == "compare.py"
+        if comparison and (action != "preview" or len(args) != 3 or args[1] not in ("--new", "--existing")
+                           or installed_reader(comparison=True) != reader):
+            raise ReviewError("The archive comparison could not be verified. Refresh the draft.")
         excluded = {"HERMES_HOME", "HERMES_STATE_DB", "OBSIDIAN_SESSION_STATE", "PYTHONPATH",
                     "PYTHONHOME", "VIRTUAL_ENV"}
         if reader is not None:
@@ -185,8 +192,11 @@ class GuardedReview:
         if self.binding() != active:
             raise ReviewError("The guarded archive setup changed during review. Select Refresh.")
         if reader is not None:
-            check_reader_response(data, fingerprint)
-            if installed_reader() != reader:
+            if comparison:
+                check_comparison_response(data, fingerprint, args)
+            else:
+                check_reader_response(data, fingerprint)
+            if (installed_reader(comparison=True) if comparison else installed_reader()) != reader:
                 raise ReviewError("The guarded archive setup changed during review. Select Refresh.")
         if code and any(row.get("disposition") in ("REVIEW_READY", "REVIEW_APPROVED", "REVIEW_READABLE")
                         for row in data["results"]):

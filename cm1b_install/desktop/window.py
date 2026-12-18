@@ -9,7 +9,7 @@ import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 import webbrowser
 
-from payload.scripts.review_queue import ReviewError
+from payload.scripts.review_queue import Queue, ReviewError
 
 from .appearance import button_style, combobox_style, glyph, round_panel
 from .clients import Client, Desktop, find_clients
@@ -654,6 +654,10 @@ class IntegrationWindow:
         self.primary.grid(row=1, column=0, sticky="w", padx=(0, self.px(8)))
         self.disable = self.caption(ttk.Button(self.actions, style="Reader.TButton"), "Disable")
         self.disable.grid(row=1, column=1, sticky="w")
+        self.capture_button = ttk.Menubutton(self.actions)
+        self.capture_menu = tk.Menu(self.capture_button, tearoff=False)
+        self.capture_button.configure(menu=self.capture_menu)
+        self.capture_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(self.px(5), 0))
 
     def path_field(self, parent, *, dark=False) -> tuple[tk.StringVar, tk.Entry]:
         value = tk.StringVar()
@@ -798,6 +802,7 @@ class IntegrationWindow:
     def render_inspector(self) -> None:
         self.primary.grid_remove()
         self.disable.grid_remove()
+        self.capture_button.grid_remove()
         self.actions.grid_remove()
         self.config.grid_remove()
         self.linked_vault_group.grid_remove()
@@ -829,6 +834,20 @@ class IntegrationWindow:
             command = self.choose_vault if action.operation == "choose" else lambda: self.apply(item, action)
             self.primary.configure(text=self.t(action.label), state=state, command=command)
             self.primary.grid()
+            self.actions.grid()
+        if connected and status.vault is not None:
+            modes = (("Automatic", "1", True), ("Decisions and projects only", "economical", "economical"),
+                     ("Manual", "0", False))
+            mode = next((name for name, code, _ in modes if status.capture == code), "Profile default")
+            self.capture_button.configure(text=self.t("Chat capture") + " · " + self.t(mode), state=state)
+            self.capture_menu.delete(0, "end")
+            for label, _, value in modes:
+                self.capture_menu.add_command(label=self.t(label), command=lambda selected=value: self.apply(
+                    item, Action("Chat capture", "capture", status.vault), capture_mode=selected))
+            self.capture_menu.add_separator()
+            self.capture_menu.add_command(label=self.t("Last vault capture"),
+                                          command=lambda: self.show_capture(status.vault))
+            self.capture_button.grid()
             self.actions.grid()
         if status.state in ("Connected", "Needs repair"):
             self.disable.configure(state=state, command=lambda: self.apply(item, Action("Disable", "disable")))
@@ -924,7 +943,26 @@ class IntegrationWindow:
             self.run(lambda: validate_vault(self.desktop, Path(directory)), self.set_vault,
                      "Checking the selected vault…", "Could not choose that vault.")
 
-    def apply(self, item: str, action: Action) -> None:
+    def show_capture(self, vault: Path) -> None:
+        def show(info):
+            labels = {"saved": "Saved", "updated": "Updated", "already_recorded": "Already recorded",
+                      "needs_review": "Review needed", "skipped": "Skipped"}
+            reasons = {"similar_note": "Similar note", "check_correction": "Check the previous value",
+                       "stale_correction": "Check the previous value",
+                       "review_unavailable": "Review queue unavailable", "economical_mode": "Outside selected mode",
+                       "confirmed_fact_required": "Unconfirmed fact", "one_short_sentence_required": "Check the text",
+                       "read_previous_capture": "Read the previous note first", "verify_write": "Check the note"}
+            if info.get("outcome") not in labels:
+                self.notice_text(self.t("No recent capture for this vault."))
+                return
+            reason = self.t(reasons[info["reason"]]) if info["reason"] in reasons else ""
+            self.notice_text(" · ".join(filter(None, (self.t("Last vault capture"), self.t(labels[info["outcome"]]),
+                                                       reason, info["at"][:16].replace("T", " ") + " UTC"))))
+
+        self.run(lambda: Queue(vault).last_capture(), show, self.t("Last vault capture"),
+                 self.t("Review queue unavailable"))
+
+    def apply(self, item: str, action: Action, *, capture_mode=None) -> None:
         client, previous = self.rows[item]
 
         def show(status: Status) -> None:
@@ -938,7 +976,9 @@ class IntegrationWindow:
                                     client=client.name, state=self.t(status.state)))
 
         options = {}
-        if action.operation == "install" and client.kind in ("opencode", "deepseek"):
+        if action.operation == "capture":
+            options["live_capture"] = capture_mode
+        if action.operation in ("install", "connect"):
             capture = messagebox.askyesnocancel(
                 client.name,
                 self.t("Allow this agent to save confirmed takeaways during chats? "

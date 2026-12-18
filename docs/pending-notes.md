@@ -1,5 +1,7 @@
 # Pending Notes
 
+Chat capture can send a similar fact here instead of silently dropping it. A suggested existing note is a candidate. Review its content before approving an append. No scheduled maintenance is needed to see local drafts.
+
 Open CM1B and choose a **Vault**. **Integrations** manages client connections. **Pending Notes** shows drafts for the same vault, including drafts that still need a decision and those approved or saved. In a narrow window, the sidebar moves to the top. Use Control–Tab to switch views from the keyboard.
 
 1. Select a draft to see the text that would be saved and the note it would go into. If a supported archive already verified both together, **Approve** is available from this view.

@@ -40,6 +40,7 @@ class Status:
     backup_vault: Path | None = None
     upgrade_available: bool = False
     guarded_upgrade: bool = False
+    capture: str = "profile"
 
 
 @dataclass(frozen=True)
@@ -275,8 +276,9 @@ def client_status(desktop: Desktop, client: Client) -> Status:
             if not connection.enabled:
                 return Status("Disabled", connection.vault, backup_vault=backup,
                               upgrade_available=update, guarded_upgrade=guarded)
+            mode = connection.entry.get("env", {}).get("OBSIDIAN_LIVE_CAPTURE", "profile")
             state = "Connected" if has_vault and launcher_available(desktop, connection) else "Needs repair"
-            return Status(state, connection.vault, backup_vault=backup,
+            return Status(state, connection.vault, backup_vault=backup, capture=mode,
                           upgrade_available=update, guarded_upgrade=guarded)
         if not client.installed:
             return Status("App not detected")
@@ -339,8 +341,8 @@ def upgrade_hermes(desktop: Desktop, client: Client, vault: Path, folders: list[
 
 
 def change_integration(desktop: Desktop, client: Client, action: str, vault: Path | None = None,
-                       *, live_capture: bool | None = None) -> Status:
-    if action not in ("install", "connect", "enable", "disable", "upgrade"):
+                       *, live_capture: bool | str | None = None) -> Status:
+    if action not in ("install", "connect", "enable", "disable", "upgrade", "capture"):
         raise ValueError("Choose an integration action.")
     state = parked_path(desktop, client)
     if desktop.sandbox is not None and any(
@@ -374,6 +376,21 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
         parked = setup.read_existing(state) if flag is None else None
         name, connection = locate_connection(client, config, parked)
         changes = []
+        if live_capture is not None and type(live_capture) is not bool and live_capture != "economical":
+            raise ValueError("Unknown capture mode.")
+        mode = "economical" if live_capture == "economical" else ("1" if live_capture else "0")
+        if action == "capture":
+            if (live_capture is None or connection is None or not connection.enabled or connection.vault != vault):
+                raise ValueError("Refresh apps and choose the enabled connection for this vault.")
+            entry = dict(connection.entry)
+            env = entry.get("env", {})
+            if not isinstance(env, dict) or (mode != "0" and env.get("OBSIDIAN_READ_ONLY") == "1"):
+                raise ValueError("Check the server environment before enabling chat capture.")
+            entry["env"] = {**env, "OBSIDIAN_LIVE_CAPTURE": mode}
+            after = config.edit(name, entry)
+            if after != config.before:
+                setup.apply_install(None, [], [setup.FileChange(client.config, config.before, after)], None, set(), [], None)
+            return client_status(desktop, client)
         verifier = None
         if action == "upgrade":
             if connection is None or connection.vault != vault:
@@ -420,8 +437,11 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             verifier = [str(python), "-B", str(setup.PKG / "verify.py"), "--vault", str(vault), "--vault-only",
                         "--mcp-server", str(script)]
 
-        if action == "install" and live_capture is not None and client.kind in ("opencode", "deepseek"):
-            entry["env"] = {**entry.get("env", {}), "OBSIDIAN_LIVE_CAPTURE": "1" if live_capture else "0"}
+        # Consent belongs to the chosen vault. Never carry it to a new vault.
+        if action == "connect" and connection and connection.vault != vault and live_capture is None:
+            live_capture, mode = False, "0"
+        if action in ("install", "connect") and live_capture is not None:
+            entry["env"] = {**entry.get("env", {}), "OBSIDIAN_LIVE_CAPTURE": mode}
         is_parked_upgrade = action == "upgrade" and not connection.enabled and flag is None
         after = config.before if is_parked_upgrade else config.edit(name, entry)
         if after != config.before:

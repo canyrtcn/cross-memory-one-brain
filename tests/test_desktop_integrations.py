@@ -89,6 +89,28 @@ class DesktopIntegrations(unittest.TestCase):
                 if kind == "hermes":
                     self.assertIn(b"# Profile setting\r\n", client.config.read_bytes())
 
+    def test_capture_modes_are_per_connection_and_reset_on_vault_change(self):
+        for kind in ("codex", "claude-code", "hermes", "antigravity", "opencode", "deepseek"):
+            client = self.clients[kind]
+            with self.subTest(kind=kind), patch(
+                    "setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                # Start these two preconfigured sandbox clients from a fresh profile.
+                if kind in ("codex", "hermes"):
+                    client.config.write_text("model: example\n" if kind == "hermes" else "# New profile\n",
+                                             encoding="utf-8")
+
+                def change(action, value=None):
+                    return change_integration(self.desktop, client, action, self.vault, live_capture=value)
+                self.assertEqual(change("install", True).capture, "1")
+                self.assertEqual(change("capture", False).capture, "0")
+                self.assertEqual(change("capture", "economical").capture, "economical")
+                first = client.config.read_bytes()
+                with self.assertRaises(ValueError):
+                    change_integration(self.desktop, client, "capture", self.other_vault, live_capture=True)
+                self.assertEqual(first, client.config.read_bytes())
+                switched = change_integration(self.desktop, client, "connect", self.other_vault)
+                self.assertEqual(switched.capture, "0")
+
     def test_native_profile_shapes_and_explicit_capture(self):
         import yaml
         for kind in ("opencode", "deepseek"):

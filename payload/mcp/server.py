@@ -66,7 +66,7 @@ READ_ONLY_TOOLS = frozenset({"obsidian_search", "obsidian_read_note", "obsidian_
                              "obsidian_vault_health", "obsidian_list_skills", "obsidian_get_skill"})
 instructions = live_capture.READ_INSTRUCTIONS
 if live_capture.enabled():
-    instructions += "\n\n" + live_capture.INSTRUCTIONS
+    instructions += "\n\n" + live_capture.instructions()
 mcp = FastMCP("obsidian-second-brain", instructions=None if READ_ONLY else instructions)
 
 
@@ -193,6 +193,7 @@ def obsidian_save_note(
 def obsidian_capture(
     text: str, tags: list[str] | None = None,
     live_type: Literal["decision", "preference", "project_fact", "personal_context"] | None = None,
+    replaces: str | None = None, expected_rev: str | None = None,
 ) -> str:
     """Quick-capture an idea or thought as a lightweight note (type: idea) in the vault.
 
@@ -204,12 +205,16 @@ def obsidian_capture(
     durable decision, work preference, project fact, or nonsensitive fact about
     the user's own tools or device setup. Skip sensitive material
     and conversation excerpts. This mode assigns the tags and destination.
-    Only status "saved" with a revision confirms a new write.
+    For a user-confirmed correction to a single measured value, supply the
+    prior live note path in replaces and its freshly read expected_rev.
+    Only saved or updated with a revision confirms a new write.
     """
     if live_type is not None:
         if tags is not None:
             return json.dumps({"status": "skipped", "reason": "live_capture_assigns_tags", "written": False})
-        return json.dumps(live_capture.capture(text, live_type))
+        return json.dumps(live_capture.capture(text, live_type, replaces=replaces, expected_rev=expected_rev))
+    if replaces is not None or expected_rev is not None:
+        return json.dumps({"status": "skipped", "reason": "live_type_required", "written": False})
     return json.dumps(vault_ops.capture_idea(text, tags=tags))
 
 

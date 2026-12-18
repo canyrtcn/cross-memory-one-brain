@@ -2604,7 +2604,8 @@ def update_note(
 
 
 @_write_history.tracked
-def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Optional[str] = None) -> Dict[str, Any]:
+def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Optional[str] = None,
+                 _live_capture: bool = False) -> Dict[str, Any]:
     """Replace one exact, unique block in an existing note atomically.
 
     This is the MCP equivalent of a guarded patch. Requiring an exact unique
@@ -2643,6 +2644,14 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Option
                 return {"error": f"stale revision: {rel} changed since it was read — re-read and retry",
                         "rev": cur_rev}
         replaced = text.replace(old_text, new_text, 1)
+        if _live_capture:
+            if not exp or text != old_text or not re.fullmatch(r"Inbox/live-captures/[0-9a-f]{64}\.md", rel):
+                return {"blocked": True, "written": False}
+            fields, _, _ = _split_frontmatter(replaced)
+            title = json.loads(fields[0].partition(":")[2])
+            gate = _duplicate_gate(vault, title, replaced, rel, None, False)
+            if gate.get("blocked") or gate.get("candidates"):
+                return {"blocked": True, "written": False}
         refusal = _refuse_if_invalid(rel, replaced, previous_text=text)
         if refusal:
             return refusal
@@ -2650,7 +2659,7 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Option
         if not verified:
             return _unverified_write(rel)
         result: Dict[str, Any] = {"updated": rel, "replacements": 1, "rev": _text_rev(replaced)}
-        result.update(_bookkeep(vault, "edit", rel, f"[[{rel[:-3]}]] text replaced"))
+        result.update(_bookkeep(vault, "edit", rel, f"[[{rel[:-3]}]] text replaced", live_capture=_live_capture))
         _after = _read_safe(target) or ""
     _temporal = _temporal_scan(new_text)
     _closed = [l.strip()[:120] for l in old_text.splitlines()

@@ -1,6 +1,8 @@
 """Save a short agent-selected memory in an explicitly enabled vault."""
 
+from datetime import date
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
@@ -9,6 +11,7 @@ import time
 import unicodedata
 
 import vault_ops
+import review_queue
 
 
 ENABLED_VARIABLE = "OBSIDIAN_LIVE_CAPTURE"
@@ -30,7 +33,10 @@ INSTRUCTIONS = (
     "assistant suggestion into a fact. If the turn also asks a question, keep only its confirmed facts. Always "
     "skip private turns, hypotheses, one-off tasks, repetitions, sensitive personal information, third-party "
     "details, personal identifiers, and credentials. A verified save is already in the vault "
-    "and can be undone. If the tool skips or detects a conflicting note, do not retry as an unguarded write."
+    "and can be undone. For an explicit correction to a measurement, read the previous live capture and "
+    "supply its path as replaces and its current expected_rev. Keep the subject and wording stable. "
+    "Do not infer corrections from similar wording. If the tool queues a review, tell the user once. "
+    "If the tool skips or detects a conflicting note, do not retry as an unguarded write."
 )
 SOURCE = "cm1b-live-capture"
 
@@ -81,9 +87,17 @@ def preference_file() -> Path:
     return path
 
 
+def instructions() -> str:
+    if os.environ.get(ENABLED_VARIABLE) == "economical":
+        return ("Use obsidian_capture only for new confirmed durable decisions and project facts in this "
+                "selected vault (live_type decision or project_fact). Skip private turns, sensitive or third-party "
+                "data, quotes and guesses. Never bypass a skipped or blocked capture.")
+    return INSTRUCTIONS
+
+
 def enabled() -> bool:
     if ENABLED_VARIABLE in os.environ:
-        return os.environ[ENABLED_VARIABLE] == "1"
+        return os.environ[ENABLED_VARIABLE] in ("1", "economical")
     try:
         path = preference_file()
         if path.is_file() and not path.is_symlink():
@@ -127,7 +141,11 @@ def _result_for_existing(target, path, sentence):
     return needs_review
 
 
-def capture(text: str, kind: str) -> dict:
+def _capture(text, kind, replaces, expected_rev):
+    if kind not in {"decision", "preference", "project_fact", "personal_context"}:
+        return {"status": "skipped", "reason": "unknown_kind", "written": False}
+    if os.environ.get(ENABLED_VARIABLE) == "economical" and kind not in ("decision", "project_fact"):
+        return {"status": "skipped", "reason": "economical_mode", "written": False}
     if not enabled():
         return {"status": "skipped", "reason": "live_capture_disabled", "written": False}
     if len(text) > 512 or any(unicodedata.category(char).startswith("C") or char in "\u2028\u2029" for char in text):
@@ -150,6 +168,8 @@ def capture(text: str, kind: str) -> dict:
     # save_note already refuses existing paths and publishes create-only.
     # Do not inspect a competing writer's note before it has left the lock.
     vault = vault_ops.resolve_vault()
+    if replaces is not None or expected_rev is not None:
+        return _correct(vault, sentence, kind, replaces, expected_rev)
     result = vault_ops.save_note(
         sentence[:72], sentence, note_type="decision" if kind == "decision" else "note",
         path=path, tags=["live-capture", kind.replace("_", "-")],
@@ -170,3 +190,118 @@ def capture(text: str, kind: str) -> dict:
         except OSError:
             return {"status": "needs_review", "reason": "capture_unavailable", "written": False}
     return {"status": "needs_review", **result}
+
+
+_CAPTURE = re.compile(r"Inbox/live-captures/([0-9a-f]{64})\.md")
+_MEASUREMENT = re.compile(r"(?<![\w.,-])\d+(?:[.,]\d+)?(?=[ ]*(?:[KMGT]i?B|[KMGT]?Hz|ms|cm|kg|mm|GB/s|W|mAh|%)?(?:\s|[.,;:]?$))", re.I)
+
+
+def _correct(vault, sentence, kind, path, rev):
+    """Only revise an explicitly identified, untouched single measurement."""
+    match = _CAPTURE.fullmatch(path or "")
+    if not match or not re.fullmatch(r"[a-f0-9]{12}", rev or ""):
+        return {"status": "skipped", "reason": "read_previous_capture", "written": False}
+    review = {"status": "needs_review", "path": path, "reason": "check_correction", "written": False}
+    target = vault_ops._resolve_in_vault(vault, path)
+    if target is None:
+        return review
+    old = vault_ops._read_safe(target, limit=8192)
+    if not old or getattr(old, "read_truncated", False):
+        return review
+    if vault_ops._text_rev(old) != rev:
+        return {**review, "reason": "stale_correction"}
+    fields, body, valid = vault_ops._split_frontmatter(old)
+    previous = body.rstrip("\n").split("\n")[-1]
+    if not valid or not previous or not previous[0].isalnum() or len(fields) not in (9, 11):
+        return review
+    old_digest = sha256(_identity(previous).encode()).hexdigest()
+    expected = ["title: " + json.dumps(previous[:72].strip(), ensure_ascii=False),
+                "type: " + ("decision" if kind == "decision" else "note"), fields[2],
+                "tags:", "  - live-capture", "  - " + kind.replace("_", "-"),
+                "ai-first: true", "source: " + SOURCE, "status: captured"]
+    if len(fields) == 11:
+        expected.extend(["capture-digest: " + old_digest, fields[10]])
+        if not re.fullmatch(r"updated: \d{4}-\d{2}-\d{2}", fields[10]):
+            return review
+    elif match[1] != old_digest:
+        return review
+    if (fields != expected or not re.fullmatch(r"date: \d{4}-\d{2}-\d{2}", fields[2])
+            or old != "---\n" + "\n".join(fields) + "\n---\n\n" + vault_ops._prepare_note_content(previous)
+            or vault_ops._CLOSED_EVENT_RE.search(previous)):
+        return review
+    if _identity(sentence) == _identity(previous):
+        return {"status": "already_recorded", "path": path, "written": False}
+    # Never infer identity from a similar title or change a number in a device name.
+    a, b = list(_MEASUREMENT.finditer(previous)), list(_MEASUREMENT.finditer(sentence))
+    if len(a) != len(b) or _MEASUREMENT.split(previous) != _MEASUREMENT.split(sentence):
+        return review
+    changed = [x for x, y in zip(a, b) if x.group() != y.group()]
+    if len(changed) != 1:
+        return review
+    field = changed[0]
+    if not (re.match(r" *(?:[KMGT]i?B|[KMGT]?Hz|ms|cm|kg|mm|W|mAh)\b| *%", previous[field.end():], re.I)
+            or previous[:field.start()].rstrip().endswith("%")):
+        return review
+    fields[0] = "title: " + json.dumps(sentence[:72].strip(), ensure_ascii=False)
+    fields[9:] = ["capture-digest: " + sha256(_identity(sentence).encode()).hexdigest(),
+                  "updated: " + date.today().isoformat()]
+    new = "---\n" + "\n".join(fields) + "\n---\n\n" + vault_ops._prepare_note_content(sentence)
+    outcome = vault_ops.replace_text(path, old, new, expected_rev=rev, _live_capture=True)
+    if outcome.get("updated") == path and outcome.get("rev"):
+        return {"status": "updated", **outcome}
+    if outcome.get("written") or outcome.get("verified") is False:
+        return {"status": "needs_review", **outcome, "reason": "verify_write"}
+    return review
+
+
+def _propose(queue, result, sentence):
+    paths = []
+    candidates = result.get("duplicate_candidates") or []
+    if result.get("path"):
+        candidates = [{"path": result["path"]}]
+    for item in candidates:
+        try:
+            path = review_queue.target_path(item["path"])
+            target = vault_ops._resolve_in_vault(queue.vault, path)
+            if target and target.is_file() and not review_queue.SENSITIVE.search(path):
+                paths.append(path)
+        except (OSError, review_queue.ReviewError):
+            continue
+    if not paths:
+        result.update(queued=False)
+        return
+    if (len(paths) == 1 and _CAPTURE.fullmatch(paths[0])
+            and (not result.get("path") or result.get("reason") == "stale_correction")):
+        # The stable path of a corrected note still uses its first content hash.
+        with vault_ops._vault_lock(queue.vault):
+            target = vault_ops._resolve_in_vault(queue.vault, paths[0])
+            previous = _result_for_existing(target, paths[0], sentence) if target else None
+            if previous and previous["status"] == "already_recorded":
+                result.clear()
+                result.update(previous)
+                return
+    source = {"kind": "live", "targets": sorted(set(paths))}
+    key = queue.add(sentence[:72], sentence, source)
+    state = queue.read()["drafts"][key]["status"]
+    result.update(queued=state == "pending", draft_id=key, review_status=state,
+                  reason=result.get("reason", "similar_note"))
+
+
+def capture(text: str, kind: str, *, replaces=None, expected_rev=None) -> dict:
+    result = _capture(text, kind, replaces, expected_rev)
+    if result.get("reason") in {"live_capture_disabled", "private_turn", "private_or_unsupported_text",
+                                 "unknown_kind"}:
+        return result
+    try:
+        queue = review_queue.Queue(vault_ops.resolve_vault())
+        if (result["status"] == "needs_review" and not result.get("written")
+                and result.get("verified") is not False and not result.get("scan_error")):
+            sentence = " ".join(unicodedata.normalize("NFC", text).split())
+            _propose(queue, result, sentence)
+        queue.record_capture(result["status"], result.get("reason", ""))
+    except (OSError, RuntimeError, ValueError):
+        if result["status"] == "needs_review" and "queued" not in result:
+            result.update(queued=False, reason="review_unavailable")
+        else:
+            result["activity_unavailable"] = True
+    return result

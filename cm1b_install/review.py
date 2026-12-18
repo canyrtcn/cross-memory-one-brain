@@ -133,6 +133,12 @@ class Review:
         default = f"Inbox/review/{key[:8]} - {name}.md"
         plan = item.get("approval") or {}
         origin = "Hermes maintenance" if item["source"].get("kind") == "hermes" else "Local draft"
+        if item["source"].get("kind") == "live":
+            matches = tuple(target_path(path) for path in item["source"]["targets"])
+            suggested = matches[0] if len(matches) == 1 else ""
+            return Draft(key, item["title"], item["status"], "Live capture", plan.get("path", suggested),
+                         item["body"], suggestions=matches, approved_kind=plan.get("kind", ""),
+                         recommendation="existing" if suggested and not plan else "")
         return Draft(key, item["title"], item["status"], origin, plan.get("path", default), item["body"],
                      approved_kind=plan.get("kind", ""), recommendation="" if plan else "inbox")
 
@@ -143,6 +149,10 @@ class Review:
         return data["drafts"][key]
 
     def _verify_source(self, source: dict, *, cancel=None) -> None:
+        if source.get("kind") == "live" and isinstance(source.get("targets"), list) and source["targets"]:
+            for path in source["targets"]:
+                target_path(path)
+            return
         if source == {"kind": "local"}:
             return
         if source.get("kind") != "hermes":

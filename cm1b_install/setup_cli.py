@@ -67,6 +67,7 @@ def payload_mapping(home: Path) -> list[tuple[Path, Path]]:
           ("server.py", "vault_ops.py", "write_history.py", "live_capture.py")),
         (PAYLOAD / "skills/scripts/osb_env.py", skill / "scripts/osb_env.py"),
         (PAYLOAD / "scripts/osb_platform.py", skill / "scripts/osb_platform.py"),
+        (PAYLOAD / "scripts/review_queue.py", skill / "scripts/review_queue.py"),
         *((PAYLOAD / "scripts" / name, home / "scripts" / name)
           for name in ("coverage_gate.py", "osb_platform.py", "review_queue.py", "session_dedupe.py",
                        "vault_backup.py", "vault_drive_backup.py")),

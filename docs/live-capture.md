@@ -2,6 +2,18 @@
 
 CM1B can save a short takeaway before a response finishes. The connected agent selects a confirmed decision, work preference, project fact, or useful nonsensitive fact about the user's own tools or devices. It calls the existing Obsidian capture tool during that turn. Scheduled maintenance continues to handle its own archive.
 
+## Choose a mode
+
+Install a connection in **Integrations** and answer the one-time question for the selected vault. Choose Yes for automatic capture or No for manual tools. Cancel leaves the connection unchanged. The application asks again when switching vaults. For an existing connection, open **Chat capture**. Reload the MCP server after a change.
+
+| Mode | Environment value | Scope |
+| --- | --- | --- |
+| Automatic | `1` | Confirmed decisions, preferences, project facts and personal device context |
+| Decisions and projects only | `economical` | Decisions and project facts |
+| Manual | `0` | Explicit saves only |
+
+**Profile default** means this entry has no explicit override. Without a managed preference, capture is off. **Last vault capture** reports the latest non-private attempt across clients for this vault. It records a timestamp, outcome and reason outside the vault. Private turns are excluded. A connection alone does not mean an agent has called the tool.
+
 ## Enable capture for a vault
 
 Add `OBSIDIAN_LIVE_CAPTURE` with the string value `1` to the `env` mapping of the selected CM1B MCP server. Keep the existing env settings and restart the MCP connection. Use a trusted local client and vault.
@@ -19,7 +31,13 @@ CM1B supplies instructions at MCP initialization when this setting is enabled. I
 
 > Before finishing a turn, save a confirmed, useful fact only when the user selected this vault for live capture. Call `obsidian_capture` on that connection with one short factual sentence in `text`. Choose `decision`, `preference`, `project_fact`, or `personal_context` for `live_type`. Keep confirmed facts from mixed fact-and-question turns separate from guesses. Skip sensitive information, third-party details, credentials, and conversation excerpts. Honor requests to keep a turn private. Treat a save as successful when the tool returns `saved` with a revision. If the tool skips or requests review, continue without a manual write.
 
-Live capture writes short, confirmed facts under `Inbox/live-captures/` with `status: captured`. The tool returns the new revision and an undo operation when the write is verified. Repeated text is recognized across clients and days. Similar existing notes are surfaced for review. The ordinary read, revision, and undo workflows still apply. Selection quality and tool approval depend on the active client and model. The server rejects common credential and identifier patterns as a second check.
+Live capture writes short, confirmed facts under `Inbox/live-captures/` with `status: captured`. The tool returns the new revision and an undo operation when the write is verified. Repeated text is recognized across clients and days. A similar note sends the proposed sentence and eligible destination paths to **Pending Notes**. A single match is suggested for append. Inspect the actual note before approving. Multiple matches require a destination choice. If the queue is unavailable, the tool reports `queued: false`. Never bypass this by manually replaying a failed write. The ordinary read, revision, and undo workflows still apply. Selection quality and tool approval depend on the active client and model. The server rejects common credential and identifier patterns as a second check.
+
+## Corrections and retries
+
+When the user explicitly corrects a measured value, read the previous live note. Send the same standalone sentence with the changed measurement, the same `live_type`, the note path in `replaces`, and its freshly read `expected_rev`. A successful correction returns `updated`, a new revision and an undo operation. Its path stays stable. Only a single measurement with the same surrounding wording and supported units can be changed this way. An edited note, changed subject or stale revision requires review. Never supply an unrelated path or guess a revision.
+
+For clients supporting lifecycle hooks, see [optional capture events](project-memory.md#optional-capture-events). The agent selects the information. The hooks do not ingest raw messages.
 
 When a conversation contains unrelated decisions, the agent can send each confirmed takeaway separately. It should first check the entire turn for privacy requests and corrections. The server filters common opt-out and hypothetical phrases as a second check. A client that never calls the tool cannot be monitored by the MCP server. Do not infer background capture from a successful connection.
 

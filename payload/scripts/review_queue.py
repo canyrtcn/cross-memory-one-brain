@@ -236,6 +236,12 @@ class Queue:
             if (not HEX.fullmatch(key) or not isinstance(item, dict) or item.get("status") not in STATES
                     or key != digest([item.get("title"), item.get("body"), item.get("source")])):
                 raise ReviewError("A saved draft failed its integrity check.")
+            source = item.get("source")
+            if isinstance(source, dict) and source.get("kind") == "live":
+                targets = source.get("targets")
+                if (not isinstance(targets, list) or not 1 <= len(targets) <= 5
+                        or any(not isinstance(path, str) or target_path(path) != path for path in targets)):
+                    raise ReviewError("The live draft destinations could not be verified.")
         for key, item in data["guarded"].items():
             if not LEGACY_ID.fullmatch(key) or not isinstance(item, dict) or item.get("status") not in STATES:
                 raise ReviewError("A guarded review record failed its integrity check.")
@@ -278,6 +284,22 @@ class Queue:
                 data["drafts"][key] = {"title": title, "body": body, "source": source, "status": "pending",
                                        "created_at": timestamp()}
         return key
+
+    def record_capture(self, outcome: str, reason: str = "") -> None:
+        """Local diagnostics, independent of approvals. Never keep a message or target here."""
+        private_directory(self.root)
+        record = {"at": timestamp(), "outcome": outcome, "reason": reason}
+        replace_private(self.root / "capture-status.json", encode(record))
+
+    def last_capture(self) -> dict:
+        try:
+            raw = read_private(self.root / "capture-status.json")
+            value = json.loads(raw) if raw else None
+            if isinstance(value, dict) and all(isinstance(value.get(k), str) for k in ("outcome", "at", "reason")):
+                return value
+        except (OSError, ValueError, RecursionError, ReviewError):
+            pass
+        return {}
 
     def snapshot(self) -> dict:
         private_directory(self.root)

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.27.0
+
+- Choose automatic, decisions and projects only, or manual capture per desktop connection. A vault switch requires its own choice.
+- Keep ambiguous matches in Pending Notes with suggested destinations. Inspect the last non-private capture outcome without storing chat text in the status record.
+- Apply a confirmed measurement correction only to the identified, unchanged live capture with a matching revision and undo history.
+- Add opt-in project reminders and local draft checkpoints for Claude Code and Codex.
+- Support a verified comparison provider for guarded archives without changing the approval writer.
+
 ## 1.26.0
 
 - Verify repeated live captures after concurrent writers finish and handle brief Windows sharing conflicts without replaying writes.

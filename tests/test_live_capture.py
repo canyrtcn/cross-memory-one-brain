@@ -229,6 +229,80 @@ class LiveCapture(unittest.TestCase):
         self.assertFalse(result["verified"])
         self.assertEqual(self.snapshot(), before)
 
+    def test_revision_bound_measurement_update_preserves_manual_edits_and_undo(self):
+        text = "The workstation has 16 GB of installed memory."
+        new = text.replace("16", "32")
+        record = self.capture(text, "personal_context")
+        path = record["saved"]
+        before = self.snapshot()
+
+        def change(value, rev):
+            return json.loads(server.obsidian_capture(value, live_type="personal_context",
+                                                       replaces=path, expected_rev=rev))
+
+        success = change(new, record["rev"])
+        self.assertEqual(success["status"], "updated", success)
+        self.assertEqual(success["updated"], path)
+        self.assertNotIn(b"16 GB", self.snapshot()[path])
+        self.assertEqual(self.capture(new, "personal_context")["status"], "already_recorded")
+        current = self.snapshot()
+        stale = change(text.replace("16", "64"), record["rev"])
+        self.assertTrue(stale["queued"])
+        self.assertEqual(self.snapshot(), current)
+        self.assertTrue(json.loads(server.obsidian_undo_operation(
+            operation_id=success["undo_operation"], apply=True))["applied"])
+        self.assertEqual(self.snapshot(), before)
+        target = self.vault / path
+        target.write_bytes(before[path] + b"More details added manually.\n")
+        current = self.snapshot()
+        refused = change(new, server.vault_ops._note_rev(target))
+        self.assertTrue(refused["queued"])
+        self.assertEqual(self.snapshot(), current)
+
+    def test_conflicts_reach_pending_notes_once_and_can_be_approved(self):
+        from cm1b_install.review import Review
+        service = Review(self.vault)
+        note = json.loads(server.obsidian_save_note(title=FACT[:72], content=FACT + " Initially only weekly."))
+        before = self.snapshot()
+        response = self.capture()
+        self.assertTrue(response["queued"])
+        self.assertEqual(response["draft_id"], self.capture()["draft_id"])
+        self.assertEqual(self.snapshot(), before)
+        rows, warning = service.list()
+        self.assertFalse(warning)
+        row, = rows
+        self.assertEqual((row.status, row.body, row.path, row.recommendation),
+                         ("pending", FACT, note["saved"], "existing"))
+        self.assertEqual(service.queue.last_capture()["outcome"], "needs_review")
+        self.assertNotIn(FACT, json.dumps(service.queue.last_capture()))
+        self.assertEqual(service.backup()["drafts"], 1)
+        plan = service.preview(row.id, "existing", row.path)
+        service.approve(plan)
+        self.assertEqual(self.snapshot(), before)
+        service.save(row.id)
+        self.assertEqual(service.list()[0][0].status, "saved")
+        self.assertEqual(self.snapshot()[row.path].count(FACT.encode()), before[row.path].count(FACT.encode()) + 1)
+
+    def test_economical_and_private_turns_cannot_fall_back_to_a_draft(self):
+        from cm1b_install.review import Review
+        service = Review(self.vault)
+        os.environ["OBSIDIAN_LIVE_CAPTURE"] = "economical"
+        self.assertEqual(self.capture(kind="preference")["reason"], "economical_mode")
+        self.assertEqual(self.capture("Do not store any details of this conversation.")["reason"], "private_turn")
+        self.assertEqual(self.capture("My address is example" + chr(64) + "example.invalid.")["status"], "skipped")
+        self.assertFalse(service.list()[0])
+        self.assertFalse(self.snapshot())
+        self.assertEqual(self.capture(kind="decision")["status"], "saved")
+
+    def test_correction_cannot_be_redirected_or_replace_a_different_subject(self):
+        created = self.capture("The workstation has 16 GB of memory.", "personal_context")
+        before = self.snapshot()
+        for path, status in (("../Outside.md", "skipped"), (created["saved"], "needs_review")):
+            result = json.loads(server.obsidian_capture("The laptop has 32 GB of memory.",
+                                live_type="personal_context", replaces=path, expected_rev=created["rev"]))
+            self.assertEqual(result["status"], status)
+            self.assertEqual(self.snapshot(), before)
+
     def test_native_stdio_handoff_and_undo(self):
         async def scenario():
             params = StdioServerParameters(command=sys.executable, args=["-B", str(Path(server.__file__).resolve())],

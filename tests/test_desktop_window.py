@@ -23,6 +23,9 @@ class DesktopWindowTests(unittest.TestCase):
         except tk.TclError as error:
             self.skipTest(f"No Tk display: {error}")
         self.window.withdraw()
+        consent = patch("cm1b_install.desktop.window.messagebox.askyesnocancel", return_value=False)
+        self.consent = consent.start()
+        self.addCleanup(consent.stop)
         self.addCleanup(lambda: self.window.destroy())
         self.callback_errors = []
         self.window.report_callback_exception = lambda _, error, __: self.callback_errors.append(error)
@@ -168,6 +171,22 @@ class DesktopWindowTests(unittest.TestCase):
             self.assertTrue(root.tk.getboolean(root.tk.call("winfo", "ismapped", popup)))
         finally:
             root.tk.call("ttk::combobox::Unpost", picker._w)
+
+    def test_capture_consent_and_later_mode_changes(self):
+        client = self.select_app("claude-code")
+        before = client.config.read_bytes() if client.config.exists() else None
+        self.consent.return_value = None
+        self.app.primary.invoke()
+        self.assertEqual(client.config.read_bytes() if client.config.exists() else None, before)
+        self.consent.return_value = True
+        self.invoke(self.app.primary, "Install connection")
+        self.assertEqual(self.app.selected()[2].capture, "1")
+        self.app.capture_menu.invoke(1)
+        self.wait()
+        self.assertEqual(self.app.selected()[2].capture, "economical")
+        self.app.capture_menu.invoke(2)
+        self.wait()
+        self.assertEqual(self.app.selected()[2].capture, "0")
 
     def test_install_switch_disable_and_enable_from_inspector(self):
         client = self.select_app("claude-code")

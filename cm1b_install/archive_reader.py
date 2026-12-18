@@ -7,10 +7,11 @@ from payload.scripts.review_queue import ReviewError, filesafe, read_private
 
 PROTOCOL = "cm1b.archive-reader.v1"
 READ_ACTIONS = frozenset({"list", "read", "preview"})
+COMPARISON = "cm1b.archive-comparison.v1"
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def installed_reader(root: Path = ROOT) -> Path | None:
+def installed_reader(root: Path = ROOT, *, comparison: bool = False) -> Path | None:
     directory = root / "distribution/archive-reader"
     marker = directory / "component.json"
     own_key = marker.relative_to(root).as_posix()
@@ -37,6 +38,12 @@ def installed_reader(root: Path = ROOT) -> Path | None:
             capture = read_private(path)
             if not capture or sha256(capture).hexdigest() != release_files[path.relative_to(root).as_posix()]:
                 raise ValueError("Unverified reader resource")
+        if comparison:
+            if "comparison" not in component:
+                return None
+            if component["comparison"] != COMPARISON or "compare.py" not in names:
+                raise ValueError("Invalid comparison provider")
+            return directory / "compare.py"
         return directory / "reader.py"
     except (OSError, ValueError, TypeError, KeyError, AttributeError, ReviewError):
         raise ReviewError("The packaged archive reader could not be verified. Reopen a verified package.") from None
@@ -50,3 +57,14 @@ def check_reader_response(data: dict, approval: str) -> None:
         if (row.get("read_only") is not True or row.get("advanced") is not False
                 or "confirm" in row or "suggested_preview" in row or row.get("disposition") == "REVIEW_APPROVED"):
             raise ReviewError("The packaged archive reader returned an unverified response.")
+
+
+def check_comparison_response(data: dict, approval: str, args: tuple) -> None:
+    """A comparison can bind one preview, never acknowledge a mutation."""
+    rows = data["results"]
+    if (data.get("protocol") != COMPARISON or data.get("approval_sha256") != approval
+            or data.get("scope") != "preview" or len(args) != 3 or args[1] not in ("--new", "--existing")
+            or data.get("kind") != args[1][2:] or len(rows) != 1
+            or rows[0].get("operation") != args[0] or rows[0].get("path") != args[2]
+            or rows[0].get("disposition") != "REVIEW_READY" or rows[0].get("advanced") is not False):
+        raise ReviewError("The archive comparison could not be verified. Refresh the draft.")

@@ -242,6 +242,19 @@ class ProjectMemoryTests(unittest.TestCase):
             self.assertEqual((result.returncode, result.stderr), (0, ""))
             return result.stdout
 
+        events = self.command("hook-config", "--client", "claude", "--capture-events")["hooks"]
+        self.assertNotIn("Stop", events)
+        self.assertNotIn("UserPromptSubmit", claude["hooks"])
+        handler_events = events["UserPromptSubmit"][0]["hooks"][0]
+        checkpoint = [handler_events["command"], *handler_events["args"]]
+        submit = {**event, "hook_event_name": "UserPromptSubmit", "prompt": "private raw sentinel"}
+        result = invoke(checkpoint, submit)
+        self.assertIn("obsidian_capture", result)
+        self.assertNotIn("sentinel", result)
+        self.assertEqual(invoke(checkpoint, {**submit, "cwd": str(unrelated)}), "")
+        self.assertIn("summary", invoke(checkpoint, {**submit, "hook_event_name": "PreCompact"}))
+        self.assertEqual(invoke(checkpoint, {**submit, "hook_event_name": "SessionEnd"}), "")
+        self.assertEqual(note.read_bytes(), image)
         answer = invoke(argv, event)
         value = json.loads(answer)["hookSpecificOutput"]
         self.assertEqual(value["hookEventName"], "SessionStart")

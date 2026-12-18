@@ -334,9 +334,19 @@ def guide(repo: Repository, binding: Binding, client: str, apply: bool) -> dict:
     return dict(result, status="created")
 
 
-def hook_config(client: str, repo: Repository, binding: Binding) -> dict:
+CAPTURE_REMINDER = (
+    "Only when CM1B live capture is enabled for this project's vault, save a new confirmed durable "
+    "fact before finishing via obsidian_capture with live_type. Respect the selected mode. "
+    "Skip private turns, sensitive or third-party details, questions, guesses and quotes. "
+    "Keep only the final value. Never bypass a refusal or repeat an existing note."
+)
+
+
+def hook_config(client: str, repo: Repository, binding: Binding, capture_events=False) -> dict:
     argv = [sys.executable, "-IB", str(Path(__file__).resolve()), "hook",
             "--binding", binding.receipt, "--git", repo.executable]
+    if capture_events:
+        argv.extend(["--capture-events", client])
     if client == "claude":
         handler = {"type": "command", "command": argv[0], "args": argv[1:], "timeout": 12}
     else:
@@ -347,19 +357,39 @@ def hook_config(client: str, repo: Repository, binding: Binding) -> dict:
             command = "& " + " ".join("'" + re.sub(r"['‘’]", r"\g<0>\g<0>", item) + "'" for item in argv)
         handler = {"type": "command", "command": command, "timeout": 12}
     matcher = "^(" + "|".join(SESSION_SOURCES) + ")$"
-    return {"hooks": {"SessionStart": [{"matcher": matcher, "hooks": [handler]}]}}
+    hooks = {"SessionStart": [{"matcher": matcher, "hooks": [handler]}]}
+    if capture_events:
+        for name in ("UserPromptSubmit", "PreCompact", "SessionEnd"):
+            hooks[name] = [{"hooks": [handler]}]
+    return {"hooks": hooks}
 
 
-def hook(raw: bytes, expected: str, git: Path) -> dict | None:
+def hook(raw: bytes, expected: str, git: Path, capture_events=None) -> dict | str | None:
     event = json.loads(raw)
-    if (not isinstance(event, dict) or event.get("hook_event_name") != "SessionStart"
-            or event.get("source") not in SESSION_SOURCES or not isinstance(event.get("cwd"), str)):
+    if not isinstance(event, dict) or not isinstance(event.get("cwd"), str):
+        return None
+    name = event.get("hook_event_name")
+    if name == "SessionStart":
+        if event.get("source") not in SESSION_SOURCES:
+            return None
+    elif not capture_events or name not in ("UserPromptSubmit", "SessionEnd", "PreCompact"):
         return None
     cwd = Path(event["cwd"])
     if not cwd.is_absolute():
         return None
     binding = load_binding(Repository.detect(cwd, executable=git), expected=expected)
     if binding is None:
+        return None
+    if name == "UserPromptSubmit":
+        return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": CAPTURE_REMINDER}}
+    if name in ("PreCompact", "SessionEnd"):
+        # No transcript reads or model requests. Checkpoint only existing local drafts.
+        from review_queue import Queue
+        queue = Queue(binding.vault)
+        if queue.path.is_file() and queue.read()["drafts"]:
+            queue.snapshot()
+        if name == "PreCompact" and capture_events == "claude":
+            return "Retain confirmed project decisions and outstanding actions in the summary. Exclude private details."
         return None
     context = brief(binding)
     if not context["checkpoints"]:
@@ -404,17 +434,19 @@ def main() -> int:
     sub.choices["hook-config"].add_argument("--client", choices=("codex", "claude"), required=True)
     handler = sub.add_parser("hook")
     handler.add_argument("--binding", required=True)
+    sub.choices["hook-config"].add_argument("--capture-events", action="store_true")
+    handler.add_argument("--capture-events", choices=("codex", "claude"))
     handler.add_argument("--git", type=Path, required=True)
     args = parser.parse_args()
 
     if args.command == "hook":
         try:
             raw = sys.stdin.buffer.read(65_537)
-            result = hook(raw, args.binding, args.git) if len(raw) <= 65_536 and FINGERPRINT.fullmatch(args.binding) else None
-        except (OSError, ValueError, RuntimeError):
+            result = hook(raw, args.binding, args.git, args.capture_events) if len(raw) <= 65_536 and FINGERPRINT.fullmatch(args.binding) else None
+        except (OSError, ValueError, RuntimeError, TypeError, RecursionError, ImportError):
             result = None
         if result is not None:
-            print(json.dumps(result))
+            print(result if isinstance(result, str) else json.dumps(result))
         return 0
 
     try:
@@ -433,7 +465,7 @@ def main() -> int:
         elif args.command == "brief":
             result = brief(binding)
         elif args.command == "hook-config":
-            result = hook_config(args.client, repo, binding)
+            result = hook_config(args.client, repo, binding, args.capture_events)
         else:
             checks = tuple(sorted(set(args.github_check)))
             if len(checks) > 4:

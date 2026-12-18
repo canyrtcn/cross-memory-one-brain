@@ -217,9 +217,9 @@ With an existing semantic search setup, a second local embedding model can compl
 
 For a specific claim, request a focused excerpt with `"passage": {"person": "Riley", "event": "pilot review", "time": "2026-06-12"}`. Include at least one literal anchor from the question or a source. The tool looks for them in one sentence on a source line and returns the intact paragraph when it fits. A returned `passage` gives verbatim text and a character range `[start, end)` in the revision `rev`, using the same offsets as `obsidian_read_note`. Read the surrounding note if the quote is missing or leaves attribution, event status, or timing unclear.
 
-In **v1.26.0**, open Integrations and select **OpenCode** (v2) or **DeepSeek Harness** (desktop profile). Install the connection, choose whether to allow confirmed takeaways, then restart that client. [Setup and rollback](docs/platform-support.md#opencode-and-deepseek-harness)
+In **v1.27.0**, open Integrations and select **OpenCode** (v2) or **DeepSeek Harness** (desktop profile). Install the connection, choose whether to allow confirmed takeaways, then restart that client. [Setup and rollback](docs/platform-support.md#opencode-and-deepseek-harness)
 
-For opt-in takeaways saved during a conversation, see [Live capture](docs/live-capture.md).
+In **Integrations**, select a connected client and open **Chat capture**. Choose **Automatic** to let the agent save confirmed takeaways, **Decisions and projects only** for a narrower scope, or **Manual** to pause it. Restart the client. Ambiguous matches appear in **Pending Notes**. [Live capture and corrections](docs/live-capture.md).
 
 ### Project memory in a shared vault
 

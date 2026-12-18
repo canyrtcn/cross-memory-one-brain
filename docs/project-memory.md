@@ -47,3 +47,11 @@ uv run --locked python -B payload/mcp/project_memory.py guide --repo "REPO_PATH"
 The guide uses AGENTS.md for Codex, OpenCode, DeepSeek Harness and Hermes. Select claude for CLAUDE.md. For other clients, copy the preview into a trusted workspace rule if supported. Existing files are never overwritten. A merge_manually result returns the proposed text for review. Remove only the added guidance to opt out. The project ID is visible in that file, so review it before sharing the checkout.
 
 This links the agent to the bound checkpoint and a folder-scoped search. It does not sync source files, import arbitrary Markdown, or turn on live capture by itself. A session hook supplies startup context where supported. Tools still require client permission.
+
+## Optional capture events
+
+For a bound checkout and an explicitly enabled connection, add `--capture-events` to the `hook-config` command above. Merge only the generated entries for the selected client into its trusted local configuration. Check for existing hooks before adding an entry. Remove the added entries to disable them. No client files are edited by the generator.
+
+- UserPromptSubmit supplies a short reminder to respect capture settings and private turns.
+- PreCompact and SessionEnd back up existing nonempty local draft queues for the bound vault. Claude also receives summary guidance before compaction. No Stop hook blocks a reply.
+- The hook ignores transcript paths and never writes conversation text into the vault. A client must deliver the event and the agent must call the tool. Other clients can use MCP capture without these hooks.

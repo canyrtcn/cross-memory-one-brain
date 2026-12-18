@@ -246,6 +246,10 @@ class GuardedReviewTests(unittest.TestCase):
         self.assertFalse(self.review.queue.path.exists())
 
     def test_older_provider_opens_a_verified_draft_via_its_read_only_target_preview(self):
+        # This fixture exercises the standalone provider, even in a paired desktop bundle.
+        provider_only = patch("cm1b_install.guarded_review.installed_reader", return_value=None)
+        provider_only.start()
+        self.addCleanup(provider_only.stop)
         from cm1b_install.review import Draft
 
         body = "## Release checklist\n\nVerify the previous installer."
@@ -321,6 +325,10 @@ raise SystemExit(1 if request.suggested else 0)
             self.assertEqual(self.review.list_cached()[0], [])
 
     def test_provider_waits_for_maintenance_and_reports_guard_refusals_without_private_diagnostics(self):
+        # This fixture exercises the standalone provider, even in a paired desktop bundle.
+        provider_only = patch("cm1b_install.guarded_review.installed_reader", return_value=None)
+        provider_only.start()
+        self.addCleanup(provider_only.stop)
         binding = self.release, Path(sys.executable)
         lease = self.profile / GuardedReview.LIFECYCLE
         with patch.object(self.provider, "binding", return_value=binding):
@@ -339,6 +347,10 @@ raise SystemExit(1 if request.suggested else 0)
             self.assertEqual(self.provider.invoke("list"), (self.release, [self.row]))
 
     def test_review_timeout_closes_the_worker_and_releases_its_real_lock(self):
+        # This fixture exercises the standalone provider, even in a paired desktop bundle.
+        provider_only = patch("cm1b_install.guarded_review.installed_reader", return_value=None)
+        provider_only.start()
+        self.addCleanup(provider_only.stop)
         phase = self.profile / "worker-started"
         path = self.profile / GuardedReview.LIFECYCLE
         worker = self.provider_script(
@@ -467,6 +479,90 @@ raise SystemExit(1 if request.suggested else 0)
         self.assertEqual(draft.excerpt, "Check the release file before approval.")
         self.assertEqual(draft.path, "")
         self.assertIn("destination suggestions are unavailable", warning)
+
+    def test_preview_companion_is_pinned_and_optional(self):
+        from cm1b_install.archive_reader import COMPARISON, PROTOCOL, installed_reader
+
+        root = self.root / "install"
+        folder = root / "distribution/archive-reader"
+        folder.mkdir(parents=True)
+        marker = folder / "component.json"
+        files = ["reader.py", "wire.py", "provider-pins.json"]
+        for name in files + ["compare.py"]:
+            (folder / name).write_bytes(b"fixture")
+
+        def package(metadata):
+            marker.write_text(json.dumps(metadata), encoding="utf-8")
+            hashes = {file.relative_to(root).as_posix(): sha256(file.read_bytes()).hexdigest()
+                      for file in folder.iterdir()}
+            (folder.parent / "manifest.json").write_text(json.dumps({"files": hashes}), encoding="utf-8")
+
+        info = {"protocol": PROTOCOL, "files": files}
+        package(info)
+        self.assertIsNone(installed_reader(root, comparison=True))
+        info["comparison"] = COMPARISON
+        package(info)
+        with self.assertRaises(review_queue.ReviewError):
+            installed_reader(root, comparison=True)
+        files.append("compare.py")
+        package(info)
+        self.assertEqual(installed_reader(root, comparison=True), folder / "compare.py")
+        (folder / "compare.py").write_bytes(b"changed")
+        with self.assertRaises(review_queue.ReviewError):
+            installed_reader(root, comparison=True)
+
+    def test_comparison_only_accepts_exact_verified_read_and_never_approves(self):
+        from cm1b_install.archive_reader import COMPARISON, PROTOCOL
+        from cm1b_install import guarded_review
+
+        statement = "Use the recorded decision for the next build."
+        row = dict(self.row, path=self.path, expected_rev=None, disposition="REVIEW_READY",
+                   draft=statement, body_sha256=sha256(statement.encode()).hexdigest(), advanced=False)
+        read = dict(protocol=PROTOCOL, approval_sha256=self.release, scope="read-only", purpose="maintenance",
+                    results=[dict(row, read_only=True)], writer_candidate=True)
+        plan = dict(row, confirm="f" * 64)
+        compare = dict(protocol=COMPARISON, approval_sha256=self.release, scope="preview", kind="new",
+                       purpose="maintenance", results=[plan])
+        def installed(*, comparison=False):
+            return self.root / ("compare.py" if comparison else "reader.py")
+
+        def output(data):
+            return (0, json.dumps(data).encode(), b"")
+
+        binding = self.release, Path(sys.executable)
+        with patch.object(self.provider, "binding", return_value=binding), \
+                patch.object(guarded_review, "installed_reader", installed), \
+                patch.object(guarded_review, "run_provider") as run:
+            def preview():
+                return self.provider.preview(self.key, "new", self.path)
+
+            run.side_effect = [output(read), output(compare)]
+            self.assertEqual(preview()["confirm"], plan["confirm"])
+            self.assertEqual([Path(call.args[0][3]).name for call in run.call_args_list],
+                             ["reader.py", "compare.py"])
+            self.assertFalse(self.review.queue.path.exists())
+            for field, wrong in (("source_sha256", "1"*64), ("draft", "other"), ("body_sha256", "2"*64),
+                                 ("expected_rev", "0"*12), ("operation", "9"*24), ("path", "elsewhere.md"),
+                                 ("advanced", True), ("disposition", "REVIEW_APPROVED"), ("confirm", "bad")):
+                with self.subTest(field=field):
+                    run.side_effect = [output(read), output(dict(compare, results=[dict(plan, **{field: wrong})]))]
+                    self.assertNotIn("confirm", preview())
+            for field, wrong in (("protocol", "old"), ("approval_sha256", "0"*64), ("scope", "approve"),
+                                 ("kind", "existing"), ("results", [plan, plan])):
+                run.side_effect = [output(read), output(dict(compare, **{field: wrong}))]
+                self.assertNotIn("confirm", preview())
+            run.side_effect = [output(dict(read, writer_candidate=False))]
+            self.assertNotIn("confirm", preview())
+            run.side_effect = [output(read), subprocess.TimeoutExpired("preview", 1)]
+            self.assertNotIn("confirm", preview())
+            with self.assertRaises(review_queue.ReviewError):
+                self.provider._invoke_bound(binding, installed(comparison=True), "approve",
+                                            (self.key, "--new", self.path), None)
+            run.side_effect = [output(dict(purpose="maintenance",
+                                           results=[dict(row, disposition="REVIEW_APPROVED")]))]
+            self.provider.approve(self.key, "new", self.path, plan["confirm"])
+            self.assertEqual(Path(run.call_args.args[0][3]), self.profile / self.provider.ENTRY)
+            self.assertIn("--confirm", run.call_args.args[0])
 
     def test_guarded_preview_binds_full_text_and_current_target_revision(self):
         target = self.review.queue.vault / self.path
