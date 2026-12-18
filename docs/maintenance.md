@@ -29,7 +29,30 @@ The host applies its own daylight saving and missed-start rules. The job uses th
 
 ## Hermes conversation archive
 
-Hermes has an additional opt-in agent job that reviews its own conversation archive and can update the vault. It appends verified, durable information to an unambiguous note. If one clearly grounded item belongs to a new topic, it can create a named note below `Inbox/automatic-notes/` after checking for duplicates. Eligible items that still need a decision appear in [Pending Notes](pending-notes.md). It needs a compatible Hermes CLI, a running scheduler, and an active model configuration. For a new Hermes schedule, combine `--with-cron` with `--hermes-maintenance-time 22:30`. An upgrade preserves an existing job and its schedule. Review or edit an existing job by ID using the Hermes CLI.
+Hermes has an additional opt-in agent job that reviews its own conversation archive and can update the vault. It appends verified, durable information to an unambiguous note. If one clearly grounded item belongs to a new topic, it can create a named note below `Inbox/automatic-notes/` after checking for duplicates. Eligible items that still need a decision appear in [Pending Notes](pending-notes.md). It needs a compatible Hermes CLI, a running scheduler, and an active model configuration. The job uses the model selected in Hermes when it runs.
+
+### Choose the archive model
+
+For a new Hermes schedule, combine `--with-cron` with `--hermes-maintenance-time 22:30`. Use the optional inference settings in CM1B 1.27.1 to pin the archive job to a configured provider and model. Replace the placeholders with identifiers available in the selected Hermes profile:
+
+```sh
+uv run --locked python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --with-cron --hermes-maintenance-time 22:30 --hermes-maintenance-provider "PROVIDER" --hermes-maintenance-model "MODEL_ID" --hermes-maintenance-effort high --dry-run
+uv run --locked python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --with-cron --hermes-maintenance-time 22:30 --hermes-maintenance-provider "PROVIDER" --hermes-maintenance-model "MODEL_ID" --hermes-maintenance-effort high --apply
+```
+
+The preview lists the selected settings. The installer checks that the Hermes CLI supports every requested option and verifies their saved values after registration. The conversation archive job receives these options. The vault backup runs without a language model. Use a provider already configured in Hermes; these options do not require API keys. Omit any inference option to use Hermes's configuration. An unpinned job follows its Hermes cron default, then the main agent model. Supported reasoning levels depend on the chosen provider.
+
+**Existing installations.** Setup and upgrades keep the existing job's schedule and inference settings. In the Hermes dashboard, edit **Obsidian daily maintenance** and select its model and reasoning effort. You can also use the native CLI in the same Hermes profile. If you installed with a non-default profile path, set `HERMES_HOME` in that shell to the path used at installation (PowerShell: `$env:HERMES_HOME = "PROFILE_PATH"`; Bash: `export HERMES_HOME="PROFILE_PATH"`).
+
+Then run:
+
+```sh
+hermes cron list
+hermes cron edit JOB_ID --provider "PROVIDER" --model "MODEL_ID" --reasoning-effort high
+hermes cron list
+```
+
+Use the archive job's ID from the list. The Hermes dashboard shows the saved model, provider and reasoning effort. A CM1B setup preview with `--with-cron` also displays these settings for an existing job. To follow Hermes defaults again on a compatible CLI, use `hermes cron edit JOB_ID --unpin --reasoning-effort=`. Refer to the [Hermes scheduled tasks guide](https://hermesagent.com/docs/user-guide/features/cron) for provider, model and reasoning option availability. After any model change, check the next run in Hermes. The same Hermes archive job can be used when the vault is connected through the CM1B desktop application.
 
 Codex, Claude Code and Antigravity can use the local daily backup schedule and opt-in [in-turn live capture](live-capture.md). Their historical conversation archives have their own storage and lifecycle. The portable backup schedule leaves them untouched.
 

@@ -51,6 +51,8 @@ If the user asks for direct tool loading, add `--hermes-direct-tools` to both co
 
 ## Daily backup
 
+For a new Hermes conversation archive job, use `--with-cron` and `--hermes-maintenance-time HH:MM` on both preview and apply. If the user selects a model, configured provider or reasoning effort, also pass `--hermes-maintenance-model`, `--hermes-maintenance-provider` or `--hermes-maintenance-effort` as appropriate. Omitted settings follow Hermes. For an existing job, inspect `hermes cron list` in the same profile and use the native scheduled-task editor or `hermes cron edit JOB_ID --model MODEL --provider PROVIDER --reasoning-effort high` to apply the requested changes. Preserve other jobs, the archive prompt and backup schedule. Verify the selected job's saved inference settings. Use provider identifiers already configured in Hermes.
+
 Add `--daily-backup HH:MM` to both the preview and apply commands when the user requests a local backup schedule. Use the requested local time. Check the resulting registration with `uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" status`. Check the first run receipt before claiming a backup has occurred. Follow the [daily maintenance guide](docs/maintenance.md) for supported host schedulers and Hermes conversation archives.
 
 ## Confirm the connection

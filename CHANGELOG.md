@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.27.1
+
+- Select a model, provider and reasoning effort for a new Hermes conversation archive job. Verify the saved settings and preserve existing scheduled jobs.
+- Explain how to select or change the maintenance model from Hermes and how local backups differ from AI maintenance.
+
 ## 1.27.0
 
 - Choose automatic, decisions and projects only, or manual capture per desktop connection. A vault switch requires its own choice.

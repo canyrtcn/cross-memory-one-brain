@@ -47,6 +47,10 @@ LEGACY_PROMPT_DIGESTS = {
     "15697ae249e5f7d713659428735ba43c482275c78c85b81d5476ac40d6a85a09": "v11",
     "16eb0e0e38f66e253a682c5ddf9fae8d29e4a135569664e67d9d4cb8e382a29d": "v12",
 }
+# Hermes stores per-job inference settings independently of the chat model.
+CRON_INFERENCE_FIELDS = {"--model": "model", "--provider": "provider",
+                         "--reasoning-effort": "reasoning_effort"}
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 SESSION_SCRIPT = "scripts/session_dedupe.py"
 COMMAND_PREFIX = "Session command (JSON): "
 # PowerShell treats straight and typographic apostrophes as string delimiters.
@@ -514,10 +518,28 @@ def matching_cron_jobs(jobs: list[dict], name: str) -> list[dict]:
     return [job for job in jobs if job.get("name") in (name, LEGACY_CRON_NAMES[name])]
 
 
+def parse_inference_choice(value: str) -> str:
+    if not value or value != value.strip() or not value.isprintable() or value.startswith("-"):
+        raise argparse.ArgumentTypeError("Use a non-empty provider or model identifier")
+    return value
+
+
+def cron_inference(args: list[str]) -> dict[str, str]:
+    return {field: args[args.index(flag) + 1] for flag, field in CRON_INFERENCE_FIELDS.items()
+            if flag in args}
+
+
 def plan_crons(home: Path, python_exe: str, deliver: str, *, has_soul: bool, executable: Path | None,
-               maintenance_time: str | None = None):
+               maintenance_time: str | None = None, maintenance_model: str | None = None,
+               maintenance_provider: str | None = None, maintenance_effort: str | None = None):
     existing = cron_jobs(home)
     commands = []
+    inference = []
+    for flag, value in (("--model", maintenance_model), ("--provider", maintenance_provider),
+                        ("--reasoning-effort", maintenance_effort)):
+        if value is not None:
+            inference.extend([flag, value])
+    requested = cron_inference(inference)
     for name, schedule, kind, payload in CRON_JOBS:
         matches = matching_cron_jobs(existing, name)
         if matches:
@@ -526,8 +548,20 @@ def plan_crons(home: Path, python_exe: str, deliver: str, *, has_soul: bool, exe
             valid, detail = cron_job_matches(home, matches[0], kind, payload, has_soul=has_soul)
             if not valid:
                 raise ValueError(f"{name}: {detail}")
-            if kind == "agent" and maintenance_time:
+            if kind == "agent":
                 print(f"Keeping existing Hermes archive job {matches[0]['id']} at {matches[0]['schedule']['expr']}.")
+                for key in CRON_INFERENCE_FIELDS.values():
+                    print(f"  {key.replace('_', ' ')}: {matches[0].get(key) or 'Hermes default'}")
+                if requested and any(matches[0].get(key) != value for key, value in requested.items()):
+                    # Setup and upgrades intentionally preserve existing scheduler jobs.
+                    # Hermes' native editor can change an existing inference route.
+                    command = ["hermes", "cron", "edit", matches[0]["id"], *inference]
+                    print(f"Keeping the existing inference settings for archive job {matches[0]['id']}. "
+                          "The installation options set a new job's model. "
+                          "Use the Hermes scheduled task editor or cron edit in this profile to change this job.")
+                    print("  Bash: " + shlex.join(command))
+                    print("  PowerShell: & " + " ".join(
+                        f"'{arg.translate(POWERSHELL_APOSTROPHES)}'" for arg in command))
             continue
         if kind == "agent" and maintenance_time:
             hour, minute = map(int, parse_time(maintenance_time).split(":"))
@@ -535,6 +569,7 @@ def plan_crons(home: Path, python_exe: str, deliver: str, *, has_soul: bool, exe
         args = ["create", schedule]
         if kind == "agent":
             args.append(render_prompt(home, python_exe))
+            args.extend(inference)
         else:
             args.extend(["--no-agent", "--script", payload])
         commands.append((name, args + ["--name", name, "--catch-up", "on", "--deliver", deliver]))
@@ -548,6 +583,7 @@ def plan_crons(home: Path, python_exe: str, deliver: str, *, has_soul: bool, exe
     # Cleanup of the disposable probe must not override its capability result.
     with tempfile.TemporaryDirectory(prefix="obsidian-cron-probe-", ignore_cleanup_errors=True) as isolated:
         flags = {"--name", "--catch-up", "--deliver", "--script", "--no-agent"}
+        flags.update(flag for _, args in commands for flag in CRON_INFERENCE_FIELDS if flag in args)
         closest_missing = None
         for cli in candidates:
             try:
@@ -606,6 +642,9 @@ def apply_install(home: Path | None, folders: list[Path], changes: list[FileChan
             if (result.returncode or len(saved) != 1 or saved[0].get("enabled") is not True
                     or saved[0].get("schedule", {}).get("expr") != args[1]):
                 raise RuntimeError(f"Could not verify cron job: {name} (exit {result.returncode})")
+            requested = cron_inference(args)
+            if any(saved[0].get(key) != value for key, value in requested.items()):
+                raise RuntimeError(f"Hermes did not save the requested inference settings for {name}")
         if verify_cmd:
             result = command_output(verify_cmd)
             print(result.stdout.strip() or result.stderr.strip())
@@ -685,6 +724,12 @@ def main() -> int:
     ap.set_defaults(with_cron=False)
     ap.add_argument("--hermes-maintenance-time", type=parse_time, metavar="HH:MM",
                     help="Local start time for a new Hermes archive job created with --with-cron")
+    ap.add_argument("--hermes-maintenance-model", type=parse_inference_choice, metavar="MODEL",
+                    help="Optional model for a new Hermes archive job (otherwise follow Hermes configuration)")
+    ap.add_argument("--hermes-maintenance-provider", type=parse_inference_choice, metavar="PROVIDER",
+                    help="Optional configured provider for a new Hermes archive job")
+    ap.add_argument("--hermes-maintenance-effort", choices=REASONING_EFFORTS, metavar="LEVEL",
+                    help="Optional reasoning effort for a new Hermes archive job")
     ap.add_argument("--daily-backup", type=parse_time, metavar="HH:MM",
                     help="Schedule a verified local backup for this vault with the host scheduler")
     ap.add_argument("--deliver", default="local", help="Delivery target for new cron jobs")
@@ -699,6 +744,10 @@ def main() -> int:
         ap.error("--daily-backup requires an installation, not --print-mcp-config")
     if args.hermes_maintenance_time and not args.with_cron:
         ap.error("--hermes-maintenance-time requires --with-cron")
+    if any(value is not None for value in (args.hermes_maintenance_model, args.hermes_maintenance_provider,
+                                          args.hermes_maintenance_effort)):
+        if not args.with_cron or args.vault_only or args.print_mcp_config:
+            ap.error("Hermes maintenance inference options require --with-cron and a Hermes profile installation")
     if args.hermes_direct_tools and (args.vault_only or args.print_mcp_config):
         ap.error("--hermes-direct-tools requires a Hermes profile installation")
     if args.quick_start and args.hermes_home is None and (
@@ -752,7 +801,10 @@ def main() -> int:
                     has_soul = not args.skip_soul or (soul.is_file() and MARK_BEGIN in soul.read_text(encoding="utf-8"))
                     cli, prior_ids, commands = plan_crons(
                         home, sys.executable, args.deliver, has_soul=has_soul, executable=args.hermes_cli,
-                        maintenance_time=args.hermes_maintenance_time)
+                        maintenance_time=args.hermes_maintenance_time,
+                        maintenance_model=args.hermes_maintenance_model,
+                        maintenance_provider=args.hermes_maintenance_provider,
+                        maintenance_effort=args.hermes_maintenance_effort)
                     verifier.append("--with-cron")
                 if args.skip_soul:
                     verifier.append("--skip-soul")
@@ -777,8 +829,12 @@ def main() -> int:
                     print(f"Directory: {path}")
             for change in changes:
                 print(f"{'Update' if change.before is not None else 'Create'}: {change.path}")
-            for name, _ in commands:
-                print(f"Cron: {name}")
+            for name, cron_args in commands:
+                print(f"Cron: {name} | {cron_args[1]}")
+                if name == CRON_JOBS[0][0]:
+                    selected = cron_inference(cron_args)
+                    for key in CRON_INFERENCE_FIELDS.values():
+                        print(f"  {key.replace('_', ' ')}: {selected.get(key, 'Hermes default')}")
             if args.daily_backup:
                 print(f"Daily local backup: {args.daily_backup} (local time)")
             if args.apply:

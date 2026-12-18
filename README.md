@@ -217,7 +217,7 @@ With an existing semantic search setup, a second local embedding model can compl
 
 For a specific claim, request a focused excerpt with `"passage": {"person": "Riley", "event": "pilot review", "time": "2026-06-12"}`. Include at least one literal anchor from the question or a source. The tool looks for them in one sentence on a source line and returns the intact paragraph when it fits. A returned `passage` gives verbatim text and a character range `[start, end)` in the revision `rev`, using the same offsets as `obsidian_read_note`. Read the surrounding note if the quote is missing or leaves attribution, event status, or timing unclear.
 
-In **v1.27.0**, open Integrations and select **OpenCode** (v2) or **DeepSeek Harness** (desktop profile). Install the connection, choose whether to allow confirmed takeaways, then restart that client. [Setup and rollback](docs/platform-support.md#opencode-and-deepseek-harness)
+In **v1.27.1**, open Integrations and select **OpenCode** (v2) or **DeepSeek Harness** (desktop profile). Install the connection, choose whether to allow confirmed takeaways, then restart that client. [Setup and rollback](docs/platform-support.md#opencode-and-deepseek-harness)
 
 In **Integrations**, select a connected client and open **Chat capture**. Choose **Automatic** to let the agent save confirmed takeaways, **Decisions and projects only** for a narrower scope, or **Manual** to pause it. Restart the client. Ambiguous matches appear in **Pending Notes**. [Live capture and corrections](docs/live-capture.md).
 
@@ -235,7 +235,7 @@ Use the optional Git project memory command to bind a checkout, record a verifie
 
 ## Daily maintenance
 
-Schedule a verified local vault backup from the desktop app, from setup, or with an agent. The [daily maintenance guide](docs/maintenance.md) covers the host scheduler, the last-run receipt, and Hermes conversation archive scheduling. For a one-off backup and archive verification, see [Data and backups](#data-and-backups).
+Schedule a verified local vault backup from the desktop app, from setup, or with an agent. The [daily maintenance guide](docs/maintenance.md) covers the host scheduler, the last-run receipt, and choosing a separate model for Hermes conversation archive scheduling. For a one-off backup and archive verification, see [Data and backups](#data-and-backups).
 
 ## Disable or uninstall
 
