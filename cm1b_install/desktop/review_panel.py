@@ -4,17 +4,72 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from hashlib import sha256
+import os
+import stat
 from threading import Event
 from time import monotonic
 import tkinter as tk
 from tkinter import ttk
 
 from payload.scripts.osb_platform import hermes_home
-from payload.scripts.review_queue import ReviewError
+from payload.scripts.review_queue import ReviewError, target_path
 from ..guarded_review import ARCHIVE_WRITE_UNAVAILABLE, GuardedReview
 from ..review import Draft, Preview, Review, archive_title, draft_order
 from .appearance import round_panel
 from .window import ASH, BRIGHT, COPPER, DARK_LINE, GRAPHITE, MUTED, OBSIDIAN, PAPER
+
+
+# The archive writer admits these wiki note categories only. Its preview
+# remains authoritative for permissions, content, duplicates and revisions.
+ARCHIVE_FOLDERS = frozenset(("projects", "decisions", "concepts", "people",
+                             "research", "goals", "finances", "health"))
+
+
+def note_choices(vault: Path, guarded: bool, cancel: Event) -> tuple[str, ...]:
+    """Enumerate names off the UI thread without opening notes or following links."""
+    results = []
+    todo = [vault]
+    while todo and not cancel.is_set():
+        parent = todo.pop()
+        try:
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    if cancel.is_set():
+                        return ()
+                    if entry.name.startswith("."):
+                        continue
+                    path = Path(entry.path)
+                    relative = path.relative_to(vault)
+                    parts = relative.parts
+                    if guarded and (parts[0] != "wiki" or len(parts) > 1 and parts[1] not in ARCHIVE_FOLDERS):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
+                        if stat.S_ISDIR(info.st_mode):
+                            todo.append(path)
+                        elif stat.S_ISREG(info.st_mode) and path.lstat().st_nlink == 1:
+                            if guarded and (len(parts) < 3 or relative.suffix != ".md"):
+                                continue
+                            if relative.suffix.lower() == ".md":
+                                results.append(target_path(relative.as_posix()))
+                    except (OSError, ReviewError):
+                        continue
+        except OSError:
+            continue
+    return tuple(sorted(results, key=str.casefold))
+
+
+def new_destination(row: Draft) -> str:
+    if row.path and (row.approved_kind or row.recommendation) != "existing":
+        return row.path
+    if not row.verified or row.status != "pending" or not row.body:
+        return ""
+    # Never use an untrusted chat title as a path. This is only an editable proposal.
+    folder = "wiki/research/Maintenance review" if row.id.startswith("guarded:") else "Inbox"
+    return f"{folder}/Capture {sha256(row.id.encode()).hexdigest()[:12]}.md"
 
 
 class ReviewPanel(tk.Frame):
@@ -22,6 +77,11 @@ class ReviewPanel(tk.Frame):
         super().__init__(parent, background=PAPER)
         self.app, self.root = app, app.root
         self.poll_worker = ThreadPoolExecutor(max_workers=1)
+        self.note_worker = ThreadPoolExecutor(max_workers=1)
+        self.note_scan = None
+        self.note_timer = None
+        self.note_names = ()
+        self.last_kind = "new"
         self.polling = False
         self.poll_timer = None
         self.poll_cancel: Event | None = None
@@ -262,14 +322,62 @@ class ReviewPanel(tk.Frame):
 
     def draft_destination(self, row: Draft) -> tuple[str, str]:
         existing = (row.approved_kind or row.recommendation) == "existing"
-        return self.app.t("Append to note" if existing else "Create note"), row.path
+        return self.app.t("Append to note" if existing else "Create note"), (row.path if existing else new_destination(row))
+
+    def sync_choices(self, row):
+        if not row:
+            self.path_picker.configure(values=())
+        elif self.selected_kind() == "existing":
+            saved = (row.path,) if row.path and (row.approved_kind or row.recommendation) == "existing" else ()
+            self.path_picker.configure(values=tuple(dict.fromkeys((*saved, *row.suggestions, *self.note_names))))
+        else:
+            self.path_picker.configure(values=tuple(filter(None, (new_destination(row),))))
+
+    def stop_scan(self):
+        if self.note_scan is not None:
+            self.note_scan.set()
+            self.note_scan = None
+        if self.note_timer is not None:
+            self.root.after_cancel(self.note_timer)
+            self.note_timer = None
+
+    def scan_choices(self, row):
+        self.stop_scan()
+        self.note_names = ()
+        self.sync_choices(row)
+        if not self.vault or not row or self.selected_kind() != "existing" or row.status == "saved":
+            return
+        cancel = self.note_scan = Event()
+        future = self.note_worker.submit(note_choices, self.vault, row.id.startswith("guarded:"), cancel)
+
+        def finish():
+            if cancel.is_set():
+                return
+            if not future.done():
+                self.note_timer = self.root.after(25, finish)
+                return
+            self.note_timer = self.note_scan = None
+            self.note_names = future.result()
+            self.sync_choices(row)
+            self.refresh_controls()
+
+        self.note_timer = self.root.after(10, finish)
+
 
     def explain_destination(self, row: Draft) -> str:
         if row.status == "saved":
             return self.app.t("Saved destination")
         if row.status == "approved" and row.path:
             return self.app.t("Approved destination")
+        if self.selected_kind() == "existing" and not self.path.get().strip():
+            if self.note_scan is not None:
+                return self.app.t("Finding notes in this vault…")
+            if not self.path_picker.cget("values"):
+                return self.app.t("No eligible notes found. Enter a path or choose Create note.")
+            return self.app.t("Choose a note from the list, then select Review changes.")
         if row.verified:
+            if not row.path and self.selected_kind() == "new":
+                return self.app.t("Edit the proposed path if needed, then select Review changes.")
             if (self.kind.get(), self.path.get()) != self.draft_destination(row):
                 return self.app.t("Your selection · review the change before approving")
             if row.recommendation == "existing":
@@ -296,7 +404,6 @@ class ReviewPanel(tk.Frame):
             self.title.set(row.title)
             status = row.status.title() if row.verified or row.status == "saved" else "Unverified"
             self.origin.set(f"{self.app.t(row.origin)}  ·  {self.app.t(status)}")
-            self.path_picker.configure(values=tuple(dict.fromkeys(path for path in (row.path, *row.suggestions) if path)))
             kind, path = destination or self.draft_destination(row)
         self.setting_destination = True
         try:
@@ -304,6 +411,9 @@ class ReviewPanel(tk.Frame):
             self.path.set(path)
         finally:
             self.setting_destination = False
+        self.last_kind = self.selected_kind()
+        self.choices = {self.last_kind: self.path.get()}
+        self.scan_choices(row)
         if row is not None:
             preview = row.suggested_preview if row.verified and row.status == "pending" else None
             if self.review_matches(preview):
@@ -326,21 +436,35 @@ class ReviewPanel(tk.Frame):
             if self.plan and self.plan.id.startswith("guarded:"):
                 self.meta.set(self.app.t(self.comparison_notice(self.plan)))
             else:
-                self.meta.set(self.app.t(self.archive_warning))
+                message = self.archive_warning
+                if message == ARCHIVE_WRITE_UNAVAILABLE:
+                    message = "Choose a destination and review the change to enable approval."
+                self.meta.set(self.app.t(message))
             self.read_archive()
 
     def destination_selected(self, _event) -> None:
-        row = self.rows.get(self.selected_id)
-        if row:
-            path = self.path.get()
-            existing = path in row.suggestions or path == row.path and row.approved_kind == "existing"
-            self.kind.set(self.app.t("Append to note" if existing else "Create note"))
+        # A chosen vault note is still an append even when it was not a suggestion.
+        self.refresh_controls()
 
     def destination_changed(self, *_args) -> None:
         if self.setting_destination:
             return
         row = self.rows.get(self.selected_id)
         self.cancel_read()
+        self.read_error = ""
+        if row and self.last_kind != self.selected_kind():
+            self.choices[self.last_kind] = self.path.get()
+            self.last_kind = self.selected_kind()
+            existing = (row.approved_kind or row.recommendation) == "existing"
+            self.setting_destination = True
+            try:
+                default = new_destination(row) if self.last_kind == "new" else row.path if existing else ""
+                self.path.set(self.choices.get(self.last_kind, default))
+            finally:
+                self.setting_destination = False
+            self.scan_choices(row)
+        if row and self.plan is None:
+            self.meta.set(self.app.t("Choose a destination and review the change to enable approval."))
         if self.plan is not None:
             self.plan = None
             self.show_current = False
@@ -442,6 +566,8 @@ class ReviewPanel(tk.Frame):
             "Draft status unavailable." if warning else "No drafts awaiting review in this vault."))
         if warning in ("", ARCHIVE_WRITE_UNAVAILABLE) and self.plan and self.plan.id.startswith("guarded:"):
             warning = self.comparison_notice(self.plan)
+        elif warning == ARCHIVE_WRITE_UNAVAILABLE and pending:
+            warning = "Choose a destination and review the change to enable approval."
         elif approved and not warning and self.plan is None:
             warning = "Approved drafts are saved after verification."
         self.meta.set(self.app.t(warning))
@@ -478,6 +604,7 @@ class ReviewPanel(tk.Frame):
             self.missing.set("Choose a target vault to see its drafts.")
             return
         if force:
+            self.scan_choices(self.rows.get(self.selected_id))
             self.cancel_read()
             self.read_error = ""
         if self.polling and not background and self.after_poll is None:
@@ -601,6 +728,8 @@ class ReviewPanel(tk.Frame):
 
     def close(self) -> None:
         self.cancel_read()
+        self.stop_scan()
+        self.note_worker.shutdown(wait=False, cancel_futures=True)
         if self.poll_cancel is not None:
             self.poll_cancel.set()
         if self.poll_timer is not None:
@@ -736,7 +865,8 @@ class ReviewPanel(tk.Frame):
             self.meta.set(self.app.t(self.comparison_notice(plan)))
             self.app.notice_text("")
 
-        self.meta.set(self.app.t("Checking the draft before showing the change…"))
+        self.meta.set(self.app.t("Checking the destination and approval. This can take a few minutes." if guarded
+                                 else "Checking the draft before showing the change…"))
         self.inspect(lambda cancel: self.service(vault).preview(row.id, kind, path, cancel=cancel),
                      applicable, show, failed)
 

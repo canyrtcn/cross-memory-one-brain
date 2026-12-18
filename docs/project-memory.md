@@ -34,3 +34,16 @@ uv run --locked python -B payload/mcp/project_memory.py hook-config --repo "REPO
 ```
 
 The hook returns the bound project's latest checkpoint at startup, resume, and context compaction. It labels the saved prose as untrusted data, delivers it as JSON, and includes a fixed reminder to record durable milestones when relevant. The hook verifies the checkout and binding using the event's working directory. It reads project memory locally and leaves capture as an explicit command. An unavailable binding or a checkout outside the binding produces no context. For other MCP clients, run `brief` when beginning a new session.
+
+## Give a new checkout project instructions
+
+After binding, preview a project-specific memory rule. Use the second command only if the checkout should contain the instruction file.
+
+~~~text
+uv run --locked python -B payload/mcp/project_memory.py guide --repo "REPO_PATH" --client codex
+uv run --locked python -B payload/mcp/project_memory.py guide --repo "REPO_PATH" --client codex --apply
+~~~
+
+The guide uses AGENTS.md for Codex, OpenCode, DeepSeek Harness and Hermes. Select claude for CLAUDE.md. For other clients, copy the preview into a trusted workspace rule if supported. Existing files are never overwritten. A merge_manually result returns the proposed text for review. Remove only the added guidance to opt out. The project ID is visible in that file, so review it before sharing the checkout.
+
+This links the agent to the bound checkpoint and a folder-scoped search. It does not sync source files, import arbitrary Markdown, or turn on live capture by itself. A session hook supplies startup context where supported. Tools still require client permission.

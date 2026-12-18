@@ -326,6 +326,50 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertIn(ident, panel.rows)
         self.assertIn("Keep the original identifiers.", panel.body.get("1.0", "end"))
 
+    def test_targetless_archive_lists_notes_and_requires_the_exact_review(self):
+        from cm1b_install.review import Draft, Preview
+
+        panel = self.open_review_fixture()
+        name = "wiki/projects/Compatibility.md"
+        vault = panel.vault
+        for target in (name, "wiki/projects/.hidden.md", "index.md", "wiki/logs/Daily.md", "wiki/projects/file.txt"):
+            path = vault / target
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("Original note", encoding="utf-8")
+        row = Draft("guarded:" + "b" * 24, "A decision", "pending", "Guarded archive", "",
+                    body="Use the stable release.", fingerprint=("body", "source"))
+        panel.render_rows([row], "")
+        self.assertTrue(panel.path.get().endswith(".md"))
+        self.assertTrue(panel.preview_button.instate(["!disabled"]))
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+        panel.kind_picker.current(1)
+        deadline = time.monotonic() + 5
+        while panel.note_scan is not None:
+            self.window.update()
+            self.assertLess(time.monotonic(), deadline)
+        self.assertEqual(tuple(panel.path_picker["values"]), (name,))
+        self.assertFalse(panel.path.get())
+        panel.path_picker.current(0)
+        panel.path_picker.event_generate("<<ComboboxSelected>>")
+        self.assertEqual(panel.selected_kind(), "existing")
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+        with patch.object(panel, "service") as service:
+            review = service.return_value
+            plan = Preview(row.id, row.title, row.body, "existing", name, "a" * 12,
+                           "b" * 64, "Original note", row.fingerprint)
+            review.preview.return_value = plan
+            self.invoke(panel.preview_button, "Review changes")
+            self.assertTrue(panel.approve_button.instate(["!disabled"]))
+            panel.path.set(name + ".md")
+            panel.approve()
+            review.approve.assert_not_called()
+            panel.path.set(name)
+            self.invoke(panel.preview_button, "Review changes")
+            review.list_cached.return_value = ([replace(row, status="approved", path=name)], "")
+            self.invoke(panel.approve_button, "Approve")
+            review.approve.assert_called_once_with(plan)
+            self.assertEqual((vault / name).read_text(encoding="utf-8"), "Original note")
+
     def test_append_comparison_shows_exact_addition_and_requires_the_visible_review(self):
         from cm1b_install.review import Review
 

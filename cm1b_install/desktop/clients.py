@@ -176,4 +176,17 @@ def find_clients(desktop: Desktop) -> list[Client]:
                           antigravity_cli or antigravity_gui))
     if antigravity_gui and desktop_mcp.is_file():
         clients.append(Client("antigravity", "Antigravity", "Legacy IDE settings", desktop_mcp, True))
+    config_root = Path(env.get("XDG_CONFIG_HOME") or home / ".config").expanduser().absolute()
+    oc = config_root / "opencode"
+    config = next((oc / filename for filename in ("opencode.json", "opencode.jsonc", "config.json")
+                   if (oc / filename).exists()), oc / "opencode.json")
+    opencode = (executable("opencode", "OpenCode", "@opencode-aidesktop") or mac_app("OpenCode")
+                or "opencode" in names or desktop.command_exists("opencode", home / ".opencode/bin"))
+    if windows:
+        opencode = opencode or executable("OpenCode", "@opencode-aidesktop", "OpenCode")
+    clients.append(Client("opencode", "OpenCode", "Global settings", config, opencode))
+    profile = Path(env.get("DSH_HOME") or home / ".dsh").expanduser().absolute() / "profiles/desktop"
+    dsh = (executable("DeepSeek Harness", "DeepSeek Harness") or mac_app("DeepSeek Harness")
+           or "deepseek harness" in names or (profile / "cordis.yml").is_file())
+    clients.append(Client("deepseek", "DeepSeek Harness", "Desktop profile", profile / "cordis.patch.yml", dsh))
     return clients

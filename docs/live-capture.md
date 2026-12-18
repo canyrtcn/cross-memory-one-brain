@@ -11,6 +11,8 @@ Add `OBSIDIAN_LIVE_CAPTURE` with the string value `1` to the `env` mapping of th
 | Codex | `[mcp_servers.cm1b.env]` in the active TOML configuration |
 | Claude Code | `env` on the `cm1b` stdio server in the active MCP configuration |
 | Hermes | `mcp_servers.obsidian.env` in the selected Hermes profile |
+| OpenCode v2 | environment on mcp.servers.cm1b in opencode.json |
+| DeepSeek Harness | env on the desktop profile's CM1B stdio plugin config |
 | Antigravity | `env` on the active `cm1b` entry in `mcp_config.json` |
 
 CM1B supplies instructions at MCP initialization when this setting is enabled. If a client does not pass server instructions to its model, add the following rule to its trusted local instructions. Use `AGENTS.md` for Codex, `CLAUDE.md` for Claude Code, `SOUL.md` for Hermes, or a workspace rule for Antigravity. In Hermes, ensure the session can discover `obsidian_capture`. Keep workspace-specific preferences out of shared commits.

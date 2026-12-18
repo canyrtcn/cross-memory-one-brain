@@ -29,6 +29,7 @@ cm1b_install/desktop/clients.py
 cm1b_install/desktop/connections.py
 cm1b_install/desktop/embedding_panel.py
 cm1b_install/desktop/localization.py
+cm1b_install/desktop/native_profiles.py
 cm1b_install/desktop/review_panel.py
 cm1b_install/desktop/settings_panel.py
 cm1b_install/desktop/updates.py

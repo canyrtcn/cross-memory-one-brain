@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, font, ttk
+from tkinter import filedialog, font, messagebox, ttk
 import webbrowser
 
 from payload.scripts.review_queue import ReviewError
@@ -762,7 +762,7 @@ class IntegrationWindow:
             item = str(index)
             self.rows[item] = client, status
             name = client.name if name_counts[client.name] == 1 else f"{client.name} · {client.scope.removesuffix(' settings')}"
-            self.apps.insert("", "end", item, text=name, image=self.images[client.kind, False],
+            self.apps.insert("", "end", item, text=name, image=self.images.get((client.kind, False), self.images["link", False]),
                              values=(self.t(status.state),))
             if client.installed and first_installed is None:
                 first_installed = item
@@ -937,7 +937,17 @@ class IntegrationWindow:
             self.notice_text(self.t("{client} · {state}. Reopen the app or reload its MCP servers.",
                                     client=client.name, state=self.t(status.state)))
 
-        self.run(lambda: change_integration(self.desktop, client, action.operation, action.vault), show,
+        options = {}
+        if action.operation == "install" and client.kind in ("opencode", "deepseek"):
+            capture = messagebox.askyesnocancel(
+                client.name,
+                self.t("Allow this agent to save confirmed takeaways during chats? "
+                       "Choose No for ordinary MCP tools only. Cancel leaves settings unchanged."),
+                parent=self.root)
+            if capture is None:
+                return
+            options["live_capture"] = capture
+        self.run(lambda: change_integration(self.desktop, client, action.operation, action.vault, **options), show,
                  self.t("Changing the {client} connection…", client=client.name),
                  self.t("Could not update the {client} connection.", client=client.name))
 

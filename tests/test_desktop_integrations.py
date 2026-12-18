@@ -56,6 +56,9 @@ class DesktopIntegrations(unittest.TestCase):
         self.clients["claude-desktop"] = Client(
             "claude-desktop", "Claude", "Desktop app", self.desktop.roaming / "Claude/config.json", True)
         originals = {
+            "opencode": b'{\n  "theme": "system", "mcp": {"servers": {"other": {"type":"local","command":["example"]}}}}\n',
+            "deepseek": (b"# Desktop profile\n- id: mcp-other\n  name: '@deepseek-ai/dsh-mcp-client'\n"
+                         b"  config: {serverName: other, transport: stdio, command: example}\n"),
             "codex": b'# Project setting\nmodel = "example"\n[mcp_servers.other]\nurl = "https://example.com"\n',
             "hermes": b"# Profile setting\r\nmodel: example\r\nmcp_servers:\r\n  other: {enabled: false}\r\n",
         }
@@ -85,6 +88,42 @@ class DesktopIntegrations(unittest.TestCase):
                     self.assertTrue(client.config.read_bytes().startswith(original.splitlines()[0]))
                 if kind == "hermes":
                     self.assertIn(b"# Profile setting\r\n", client.config.read_bytes())
+
+    def test_native_profile_shapes_and_explicit_capture(self):
+        import yaml
+        for kind in ("opencode", "deepseek"):
+            client = self.clients[kind]
+            with self.subTest(kind=kind), patch(
+                    "setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                change_integration(self.desktop, client, "install", self.vault, live_capture=True)
+                if kind == "opencode":
+                    entry = json.loads(client.config.read_bytes())["mcp"]["servers"]["cm1b"]
+                    self.assertEqual(entry["type"], "local")
+                    self.assertEqual(entry["command"][-2:], ["--vault", str(self.vault)])
+                    self.assertEqual(entry["environment"]["OBSIDIAN_LIVE_CAPTURE"], "1")
+                    self.assertNotIn("enabled", entry)
+                else:
+                    plugin, = yaml.safe_load(client.config.read_bytes())
+                    self.assertEqual(plugin["name"], "@deepseek-ai/dsh-mcp-client")
+                    config = plugin["config"]
+                    self.assertEqual((config["serverName"], config["transport"]), ("cm1b", "stdio"))
+                    self.assertEqual(config["env"]["OBSIDIAN_LIVE_CAPTURE"], "1")
+                change_integration(self.desktop, client, "disable")
+                change_integration(self.desktop, client, "enable", self.vault)
+                self.assertIn(b"OBSIDIAN_LIVE_CAPTURE", client.config.read_bytes())
+
+    def test_custom_or_colliding_profiles_are_preserved(self):
+        for kind, config in (
+                ("opencode", b'{"mcp":{"servers":{"cm1b":{"type":"remote","url":"https://example.com"}}}}'),
+                ("opencode", b'{"mcp":{"legacy":{"type":"local","command":["example"]}}}'),
+                ("deepseek", b"- id: mcp-cm1b\\n  name: another-plugin\\n")):
+            client = self.clients[kind]
+            with self.subTest(kind=kind):
+                client.config.parent.mkdir(parents=True, exist_ok=True)
+                client.config.write_bytes(config)
+                with self.assertRaises(ValueError):
+                    change_integration(self.desktop, client, "install", self.vault)
+                self.assertEqual(client.config.read_bytes(), config)
 
     def test_refuses_foreign_entries_and_restores_failed_claude_enable(self):
         client = self.clients["claude-code"]

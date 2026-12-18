@@ -94,6 +94,23 @@ class ProjectMemoryTests(unittest.TestCase):
             repo = source.Repository.detect(checkout)
             yield repo, memory.load_binding(repo)
 
+    def test_project_guide_is_opt_in_scoped_and_never_overwrites_existing_guidance(self):
+        bound = self.bind()
+        path = self.checkout / "AGENTS.md"
+        preview = self.command("guide", "--client", "codex")
+        self.assertFalse(path.exists())
+        self.assertEqual(preview["status"], "preview")
+        self.assertIn(bound["note"], preview["instructions"])
+        self.assertNotIn(str(self.root), preview["instructions"])
+        for agent, status in (("opencode", "created"), ("deepseek", "present")):
+            self.assertEqual(self.command("guide", "--client", agent, "--apply")["status"], status)
+        self.assertEqual(path.read_bytes(), preview["instructions"].encode())
+        path.write_bytes(b"# Existing guidance")
+        self.assertEqual(self.command("guide", "--client", "codex", "--apply")["status"], "merge_manually")
+        self.assertEqual(path.read_bytes(), b"# Existing guidance")
+        self.assertEqual(self.command("guide", "--client", "claude", "--apply")["file"], "CLAUDE.md")
+        self.assertFalse(list(self.vault.rglob("*.md")))
+
     def test_same_worktrees_and_clones_use_the_same_project(self):
         self.assertEqual(self.command("detect"), {"status": "unbound", "head": self.commit})
         first = self.bind()

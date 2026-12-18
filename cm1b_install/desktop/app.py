@@ -17,7 +17,7 @@ def sandbox_desktop(root: Path) -> Desktop:
     executables = desktop.home / ".local/bin"
     executables.mkdir(parents=True)
     suffix = ".exe" if desktop.platform == "win32" else ""
-    for name in ("claude", "codex", "hermes", "agy"):
+    for name in ("claude", "codex", "hermes", "agy", "opencode", "DeepSeek Harness"):
         (executables / (name + suffix)).touch()
     vaults = [root / "Personal Vault", root / "Project Notes"]
     for vault in vaults:

@@ -126,6 +126,22 @@ TURKISH = {
     "Unverified": "Kontrol ediliyor",
     "Guarded archive": "Hermes arşivi",
     "Create note": "Yeni not",
+    "Allow this agent to save confirmed takeaways during chats? "
+    "Choose No for ordinary MCP tools only. Cancel leaves settings unchanged.":
+        "Bu ajan sohbet sırasında doğrulanmış bilgileri kaydedebilsin mi? "
+        "Yalnızca normal MCP araçları için Hayır'ı seç. İptal edersen ayarlar değişmez.",
+    "Desktop profile": "Masaüstü profili",
+    "Finding notes in this vault…": "Kasadaki notlar aranıyor…",
+    "No eligible notes found. Enter a path or choose Create note.":
+        "Uygun not bulunamadı. Bir yol gir veya Yeni not'u seç.",
+    "Choose a note from the list, then select Review changes.":
+        "Listeden bir not seç, ardından Değişikliği göster'e bas.",
+    "Edit the proposed path if needed, then select Review changes.":
+        "İstersen dosya adını değiştir. Ardından Değişikliği göster'e bas.",
+    "Choose a destination and review the change to enable approval.":
+        "Onaylamak için hedefi seç ve değişikliği incele.",
+    "Checking the destination and approval. This can take a few minutes.":
+        "Hedef ve onay yetkisi kontrol ediliyor. Birkaç dakika sürebilir.",
     "Append to note": "Mevcut nota ekle",
     "Review changes": "Değişikliği göster",
     "Approve": "Onayla",

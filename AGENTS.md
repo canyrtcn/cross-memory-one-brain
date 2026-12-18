@@ -58,3 +58,7 @@ Add `--daily-backup HH:MM` to both the preview and apply commands when the user 
 Reload MCP or open a fresh session in the configured client and check for tools such as `obsidian_search` and `obsidian_read_note`. The installer checks MCP in a temporary vault. Use an example vault for the [cross-client note test](README.md#verify-the-handoff).
 
 Report the client and configuration scope, the resolved vault path, and the verification result. If you cannot access the client or its host, report which step is pending and share the generated settings if they were produced on that host.
+
+## OpenCode and DeepSeek Harness
+
+Use the desktop Integrations page or follow the native [profile instructions](docs/platform-support.md#opencode-and-deepseek-harness). Check the client's actual tool list after restarting it. Ask before enabling live capture. If the user requests project guidance, bind that repository, preview the project memory guide and preserve existing instructions. Never import a checkout or copy chat history into a vault by default.

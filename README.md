@@ -19,7 +19,7 @@ CM1B is a shared **second brain** for project decisions and the plans, routines,
 
 ## Install with an agent
 
-Open this repository in Hermes, Codex, Claude Code, Google Antigravity, or another agent with terminal access. You can also send the repository link with the request below. The agent needs a terminal on the machine that runs your MCP client. [Agent installation instructions](AGENTS.md)
+Open this repository in Hermes, Codex, Claude Code, Google Antigravity, OpenCode, DeepSeek Harness, or another agent with terminal access. You can also send the repository link with the request below. The agent needs a terminal on the machine that runs your MCP client. [Agent installation instructions](AGENTS.md)
 
 ```text
 Install CM1B from this repository. Follow AGENTS.md to preview the setup,
@@ -217,11 +217,13 @@ With an existing semantic search setup, a second local embedding model can compl
 
 For a specific claim, request a focused excerpt with `"passage": {"person": "Riley", "event": "pilot review", "time": "2026-06-12"}`. Include at least one literal anchor from the question or a source. The tool looks for them in one sentence on a source line and returns the intact paragraph when it fits. A returned `passage` gives verbatim text and a character range `[start, end)` in the revision `rev`, using the same offsets as `obsidian_read_note`. Read the surrounding note if the quote is missing or leaves attribution, event status, or timing unclear.
 
+In **v1.26.0**, open Integrations and select **OpenCode** (v2) or **DeepSeek Harness** (desktop profile). Install the connection, choose whether to allow confirmed takeaways, then restart that client. [Setup and rollback](docs/platform-support.md#opencode-and-deepseek-harness)
+
 For opt-in takeaways saved during a conversation, see [Live capture](docs/live-capture.md).
 
 ### Project memory in a shared vault
 
-Give each code repository a stable folder such as `wiki/projects/checkout-api`. Put that folder in the repository's `AGENTS.md` for Codex or `CLAUDE.md` for Claude Code so the agent can load the right context when a new session starts.
+For a bound checkout, [preview or create a project instruction file](docs/project-memory.md#give-a-new-checkout-project-instructions). For manual setup, give each code repository a stable folder such as `wiki/projects/checkout-api`. Put that folder in the repository's `AGENTS.md` for Codex or `CLAUDE.md` for Claude Code so the agent can load the right context when a new session starts.
 
 - Open the project's overview by its exact path. For a specific question, pass the project folder as `folder` to `obsidian_search` and read the returned note paths.
 - Save durable decisions, verified test results, and handoffs under that folder when the project has something new to retain. Include a Git commit or pull request as evidence when available.

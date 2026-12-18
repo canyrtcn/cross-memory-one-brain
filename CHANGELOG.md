@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.26.0
+
+- Browse eligible existing notes even without archive suggestions. Review an editable destination before approving a draft.
+- Connect OpenCode v2 and DeepSeek Harness from Integrations with opt-in live capture.
+- Preview or create project-specific agent guidance without overwriting existing instructions.
+
 ## 1.25.1
 
 - Use accelerated vector comparison when the Python runtime supports it.

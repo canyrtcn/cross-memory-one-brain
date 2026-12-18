@@ -23,12 +23,13 @@ from tools.release_manifest import check_manifest
 from .. import setup_cli as setup
 from ..guarded_review import GuardedReview
 from .clients import Client, Desktop
+from .native_profiles import HarnessConfig, opencode_entry, opencode_server
 
 SERVER = setup.PAYLOAD / "mcp/server.py"
 FORMATS = {"codex": "toml", "hermes": "yaml"}
 # Claude has no user-wide on/off flag for this configuration. Keep its disabled
 # server in CM1B's local state, outside the client's active server list.
-DISABLE_FLAGS = {"codex": ("enabled", False), "hermes": ("enabled", False), "antigravity": ("disabled", True)}
+DISABLE_FLAGS = {"opencode": ("disabled", True), "codex": ("enabled", False), "hermes": ("enabled", False), "antigravity": ("disabled", True)}
 
 
 @dataclass(frozen=True)
@@ -63,10 +64,19 @@ def json_bytes(data) -> bytes:
 
 class Configuration:
     def __init__(self, client: Client):
+        self.kind = client.kind
         self.format = FORMATS.get(client.kind, "json")
         self.namespace = "mcpServers" if self.format == "json" else "mcp_servers"
+        if client.kind == "opencode":
+            self.namespace = "servers"
+            if client.config.suffix == ".jsonc" or (client.config.parent / "opencode.jsonc").exists():
+                raise ValueError("OpenCode uses JSONC. Add the MCP entry manually to preserve comments.")
         self.before = setup.read_existing(client.config)
         self.text = (self.before or b"").decode("utf-8-sig")
+        if self.kind == "deepseek":
+            self.harness = HarnessConfig(self.text)
+            self.servers = self.harness.servers
+            return
         try:
             if self.format == "toml":
                 self.document = tomlkit.parse(self.text)
@@ -83,7 +93,14 @@ class Configuration:
             raise ValueError(f"Check the format of {client.config.name}.") from error
         if self.document is None:
             self.document = {}
-        self.servers = self.value.get(self.namespace)
+        settings = self.value
+        if self.kind == "opencode":
+            settings = self.value.get("mcp", {})
+            if not isinstance(settings, dict) or any(
+                    isinstance(value, dict) and value.get("type") in ("local", "remote")
+                    for key, value in settings.items() if key != "servers"):
+                raise ValueError("OpenCode v2 requires mcp.servers. Migrate the legacy configuration first.")
+        self.servers = settings.get(self.namespace)
         if self.servers is None:
             self.servers = {}
         if not isinstance(self.servers, dict):
@@ -103,6 +120,10 @@ class Configuration:
         return value
 
     def edit(self, name: str, entry: dict | None) -> bytes | None:
+        if self.kind == "deepseek":
+            return self.harness.edit(name, entry, self.before)
+        if self.kind == "opencode" and entry is not None:
+            entry = opencode_entry(entry)
         expected = dict(self.servers)
         if entry is None:
             expected.pop(name, None)
@@ -110,9 +131,10 @@ class Configuration:
             expected[name] = entry
         if expected == self.servers:
             return self.before
-        if self.document.get(self.namespace) is None:
-            self.document[self.namespace] = {}
-        servers = self.document[self.namespace]
+        section = self.document.setdefault("mcp", {}) if self.kind == "opencode" else self.document
+        if section.get(self.namespace) is None:
+            section[self.namespace] = {}
+        servers = section[self.namespace]
         if entry is None:
             del servers[name]
         elif isinstance(servers.get(name), dict):
@@ -133,13 +155,18 @@ class Configuration:
             text = json_bytes(self.document).decode("utf-8")
         if "\r\n" in self.text:
             text = text.replace("\r\n", "\n").replace("\n", "\r\n")
-        if self.parse(text) != {**self.value, self.namespace: expected}:
+        verified = {**self.value, self.namespace: expected}
+        if self.kind == "opencode":
+            verified = {**self.value, "mcp": {**self.value.get("mcp", {}), self.namespace: expected}}
+        if self.parse(text) != verified:
             raise ValueError("This edit would change settings outside the CM1B entry. Review the app settings.")
         bom = codecs.BOM_UTF8 if (self.before or b"").startswith(codecs.BOM_UTF8) else b""
         return bom + text.encode("utf-8")
 
 
 def existing_connection(client: Client, name: str, entry) -> Connection | None:
+    if client.kind == "opencode":
+        entry = opencode_server(entry)
     target = setup.stdio_target(entry)
     if target is None:
         return None
@@ -187,13 +214,13 @@ def locate_connection(client: Client, config: Configuration, parked: bytes | Non
         saved = json.loads(parked, object_pairs_hook=json_object)
         if saved is not None:
             if not isinstance(saved, dict) or saved.get("name") not in ("cm1b", "obsidian"):
-                raise ValueError("Check the saved Claude integration settings.")
+                raise ValueError("Check the saved integration settings.")
             name = saved["name"]
             if name in config.servers:
                 raise ValueError(f"The app already uses the {name} server name.")
             match = existing_connection(client, name, saved.get("entry"))
             if match is None:
-                raise ValueError("Check the saved Claude integration settings.")
+                raise ValueError("Check the saved integration settings.")
             return name, Connection(name, match.entry, match.vault, match.script, False)
     if primary not in config.servers:
         return primary, None
@@ -311,7 +338,8 @@ def upgrade_hermes(desktop: Desktop, client: Client, vault: Path, folders: list[
     setup.apply_install(home, [*folders, backup], changes, None, set(), [], verify)
 
 
-def change_integration(desktop: Desktop, client: Client, action: str, vault: Path | None = None) -> Status:
+def change_integration(desktop: Desktop, client: Client, action: str, vault: Path | None = None,
+                       *, live_capture: bool | None = None) -> Status:
     if action not in ("install", "connect", "enable", "disable", "upgrade"):
         raise ValueError("Choose an integration action.")
     state = parked_path(desktop, client)
@@ -392,6 +420,8 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             verifier = [str(python), "-B", str(setup.PKG / "verify.py"), "--vault", str(vault), "--vault-only",
                         "--mcp-server", str(script)]
 
+        if action == "install" and live_capture is not None and client.kind in ("opencode", "deepseek"):
+            entry["env"] = {**entry.get("env", {}), "OBSIDIAN_LIVE_CAPTURE": "1" if live_capture else "0"}
         is_parked_upgrade = action == "upgrade" and not connection.enabled and flag is None
         after = config.before if is_parked_upgrade else config.edit(name, entry)
         if after != config.before:
