@@ -179,8 +179,16 @@ class DesktopWindowTests(unittest.TestCase):
         self.app.primary.invoke()
         self.assertEqual(client.config.read_bytes() if client.config.exists() else None, before)
         self.consent.return_value = True
-        self.invoke(self.app.primary, "Install connection")
-        self.assertEqual(self.app.selected()[2].capture, "1")
+        # A Tk build may return an empty string for an empty menu index, which
+        # Python 3.10 cannot convert to an integer. Avoid querying that index.
+        import tkinter as tk
+        menu = self.app.capture_menu
+        with patch.object(menu, "index", side_effect=tk.TclError('expected integer but got ""')):
+            self.invoke(self.app.primary, "Install connection")
+            self.assertEqual(self.app.selected()[2].capture, "1")
+            commands = [menu.entrycget(i, "command") for i in (0, 1, 2, 4)]
+            self.app.render_inspector()
+            self.assertEqual(commands, [menu.entrycget(i, "command") for i in (0, 1, 2, 4)])
         self.app.capture_menu.invoke(1)
         self.wait()
         self.assertEqual(self.app.selected()[2].capture, "economical")

@@ -656,6 +656,12 @@ class IntegrationWindow:
         self.disable.grid(row=1, column=1, sticky="w")
         self.capture_button = ttk.Menubutton(self.actions)
         self.capture_menu = tk.Menu(self.capture_button, tearoff=False)
+        self.capture_modes = (("Automatic", "1", True), ("Decisions and projects only", "economical", "economical"),
+                              ("Manual", "0", False))
+        for label, _, value in self.capture_modes:
+            self.capture_menu.add_command(label=self.t(label), command=lambda mode=value: self.choose_capture(mode))
+        self.capture_menu.add_separator()
+        self.capture_menu.add_command(label=self.t("Last vault capture"), command=self.choose_capture)
         self.capture_button.configure(menu=self.capture_menu)
         self.capture_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(self.px(5), 0))
 
@@ -836,17 +842,11 @@ class IntegrationWindow:
             self.primary.grid()
             self.actions.grid()
         if connected and status.vault is not None:
-            modes = (("Automatic", "1", True), ("Decisions and projects only", "economical", "economical"),
-                     ("Manual", "0", False))
-            mode = next((name for name, code, _ in modes if status.capture == code), "Profile default")
+            mode = next((name for name, code, _ in self.capture_modes if status.capture == code), "Profile default")
             self.capture_button.configure(text=self.t("Chat capture") + " · " + self.t(mode), state=state)
-            self.capture_menu.delete(0, "end")
-            for label, _, value in modes:
-                self.capture_menu.add_command(label=self.t(label), command=lambda selected=value: self.apply(
-                    item, Action("Chat capture", "capture", status.vault), capture_mode=selected))
-            self.capture_menu.add_separator()
-            self.capture_menu.add_command(label=self.t("Last vault capture"),
-                                          command=lambda: self.show_capture(status.vault))
+            for i, (label, _, _) in enumerate(self.capture_modes):
+                self.capture_menu.entryconfigure(i, label=self.t(label))
+            self.capture_menu.entryconfigure(len(self.capture_modes) + 1, label=self.t("Last vault capture"))
             self.capture_button.grid()
             self.actions.grid()
         if status.state in ("Connected", "Needs repair"):
@@ -942,6 +942,18 @@ class IntegrationWindow:
         if directory:
             self.run(lambda: validate_vault(self.desktop, Path(directory)), self.set_vault,
                      "Checking the selected vault…", "Could not choose that vault.")
+
+    def choose_capture(self, mode=None) -> None:
+        selected = self.selected()
+        if self.busy or not selected:
+            return
+        item, _, status = selected
+        if status.state != "Connected" or status.vault is None:
+            return
+        if mode is None:
+            self.show_capture(status.vault)
+        else:
+            self.apply(item, Action("Chat capture", "capture", status.vault), capture_mode=mode)
 
     def show_capture(self, vault: Path) -> None:
         def show(info):
