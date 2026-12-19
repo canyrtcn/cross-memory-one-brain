@@ -1,6 +1,6 @@
 # Benchmarks
 
-## v1.25.1 benchmark scorecards
+## Benchmark scorecards
 
 The two tests answer different questions. LoCoMo checks whether search finds the supporting notes. LongMemEval-S checks whether a reader can use the retrieved material to answer a question or recognize that the evidence is insufficient.
 
@@ -8,16 +8,16 @@ Both CM1B modes used the same local BGE small English v1.5 index. The optional s
 
 ### LoCoMo
 
-[LoCoMo](https://snap-research.github.io/locomo/) covers long conversations. We evaluated **1,533 labeled questions across ten conversations** and ranked the profiles by All@5. CM1B Default retrieved every required source in the first five results for 1,234 questions. Evidence did so for 1,248.
+[LoCoMo](https://snap-research.github.io/locomo/) covers long conversations. We reran both retrieval modes using the **CM1B v1.27.2 local candidate** on the same 1,533 labeled questions across ten conversations and ranked the profiles by All@5. CM1B Default retrieved every required source in the first five results for 1,234 questions. Evidence did so for 1,248.
 
-[![LoCoMo retrieval ranking with Hit@1, All@5, All@10 and multi-source All@5.](assets/benchmarks/v1.25.1/locomo.png)](assets/benchmarks/v1.25.1/locomo.png)
+[![LoCoMo retrieval ranking with Hit@1, Hit@10, All@5, All@10, multi-source All@5, Recall@5 and Recall@10.](assets/benchmarks/v1.27.2/locomo.png)](assets/benchmarks/v1.27.2/locomo.png)
 
 *Development is ongoing. Results may change as the software and evaluation methods improve.*
 
 | Rank | Profile | Hit@1 | All@5 | All@10 | Multi-source All@5 |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | CM1B Evidence (v1.25.1 · BGE) | 68.82% | 81.41% | 88.13% | 37.46% |
-| 2 | CM1B Default (v1.25.1 · BGE) | 68.69% | 80.50% | 88.13% | 35.65% |
+| 1 | CM1B Evidence (v1.27.2 candidate · BGE) | 68.82% | 81.41% | 88.13% | 37.46% |
+| 2 | CM1B Default (v1.27.2 candidate · BGE) | 68.69% | 80.50% | 88.13% | 35.65% |
 | 3 | AVENOX (3.20.0) | 66.47% | 77.43% | 85.32% | 25.38% |
 | 4 | MemPalace (3.12.0) | 62.75% | 75.86% | 86.30% | 25.68% |
 | 5 | Basic Memory (1.0.0) | 62.69% | 75.73% | 85.84% | 31.12% |
@@ -26,14 +26,16 @@ Both CM1B modes used the same local BGE small English v1.5 index. The optional s
 | 8 | QMD (Hybrid · 2.9.0) | 39.27% | 50.03% | 60.86% | 14.20% |
 
 - **Hit@1** counts questions where the first result is a labeled source.
+- **Hit@10** counts questions with at least one labeled source among the first ten results.
 - **All@5** and **All@10** require every labeled source within the first five or ten results.
 - **Multi-source All@5** applies the same rule to the 331 questions with at least two labeled sources.
+- **Recall@5** and **Recall@10** measure the average fraction of required sources found within the first five or ten results.
 
 These scores measure retrieval only. We did not score generated answers on LoCoMo.
 
 ### LongMemEval-S
 
-We used a fixed **24-question sample** from the [500-question LongMemEval-S dataset](https://github.com/xiaowu0162/LongMemEval). Eighteen questions have answers in the source material. Six require the reader to abstain. Each correct answer or correct abstention earns one point.
+The retained v1.25.1 evaluation uses a fixed **24-question sample** from the [500-question LongMemEval-S dataset](https://github.com/xiaowu0162/LongMemEval). Eighteen questions have answers in the source material. Six require the reader to abstain. Each correct answer or correct abstention earns one point.
 
 [![LongMemEval-S answer ranking on a shared 24-question sample. Both CM1B modes scored 12 out of 24.](assets/benchmarks/v1.25.1/longmemeval-s.png)](assets/benchmarks/v1.25.1/longmemeval-s.png)
 
