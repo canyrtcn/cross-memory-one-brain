@@ -11,7 +11,7 @@
 
 <h1 align="center">Cross Memory One Brain (CM1B)</h1>
 
-CM1B is a shared **second brain** for project decisions and the plans, routines, and commitments of everyday life. Hermes, Codex, Google Antigravity, and Claude Code connect to one Obsidian vault. Save a note in one client, find it in another, and edit the same Markdown file in Obsidian.
+CM1B is a shared **second brain** for project decisions and the plans, routines, and commitments of everyday life. Hermes, Codex, Google Antigravity, Claude Code, Claude Desktop, OpenCode, and DeepSeek Harness connect to one Obsidian vault. Save a note in one client, find it in another, and edit the same Markdown file in Obsidian.
 
 **Fast, accurate recall is central to CM1B.** Local search caches unchanged notes between queries and prioritizes strong matches in note titles and aliases. Each result points to the source note so agents can verify what they retrieve.
 
@@ -63,7 +63,7 @@ uv run --locked python -B -m cm1b_install.desktop
 2. Open **Integrations** and select an app to see its connection and next step. Use **Install connection** to set it up, **Switch vault** to change an active connection, or **Disable** and **Enable** to pause and restore it.
 3. Reopen the app or reload its MCP servers.
 
-The window manages local MCP settings for Codex, Claude Desktop, Claude Code, Hermes, and Antigravity. It uses user settings for Codex, Claude Code and Antigravity, and the initialized profile selected by `HERMES_HOME` or the platform default for Hermes. Use a separate Hermes profile when connecting another vault alongside a managed profile with backup settings. Use the [client instructions](#connect-a-client) for project-specific settings or optional Hermes maintenance and direct tool loading.
+The window manages local MCP settings for Codex, Claude Desktop, Claude Code, Hermes, Antigravity, OpenCode, and DeepSeek Harness. It uses user settings for Codex, Claude Code and Antigravity, and the initialized profile selected by `HERMES_HOME` or the platform default for Hermes. Use a separate Hermes profile when connecting another vault alongside a managed profile with backup settings. Use the [client instructions](#connect-a-client) for project-specific settings or optional Hermes maintenance and direct tool loading.
 
 Open **Pending Notes** in the same window to review a maintenance draft, choose its destination, and track whether it has been saved. The [review guide](docs/pending-notes.md) covers the terminal menu, notifications, window controls, and backup recovery.
 
@@ -121,7 +121,7 @@ uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --print-mcp-
 
 ## Platform support
 
-[![Supported platforms and MCP clients for CM1B v1.25.1. Windows, Linux, and macOS are shown alongside Claude Code, Codex, Hermes, and Antigravity.](docs/assets/platform-support.png)](docs/platform-support.md)
+[![Supported platforms and MCP clients for CM1B v1.27.1. Windows, Linux, and macOS; Claude Code, Codex, Hermes, Antigravity, Claude Desktop, OpenCode, and DeepSeek Harness.](docs/assets/platform-support.png)](docs/platform-support.md)
 
 | Operating system | Terminal for setup | Default Hermes profile | File locking |
 | --- | --- | --- | --- |
@@ -137,7 +137,7 @@ CI runs on Windows, Ubuntu, and Apple Silicon macOS with Python 3.10 and 3.14. I
 
 Both vault setup routes print an `obsidian` entry under `mcpServers`. For the commands below, take `PYTHON_PATH` from `command` and take `SERVER_PATH` and `VAULT_PATH` from `args`. Use the literal paths in your shell and preserve the generated escaping when editing JSON. The client examples call the connection `cm1b`. Hermes uses the installer-managed name `obsidian`.
 
-[Codex CLI](#codex-cli) · [Google Antigravity](#google-antigravity-cli-and-ide) · [Claude Code](#claude-code) · [Hermes](#hermes)
+[Codex CLI](#codex-cli) · [Google Antigravity](#google-antigravity-cli-and-ide) · [Claude Code](#claude-code) · [Claude Desktop](#other-stdio-mcp-clients) · [Hermes](#hermes) · [OpenCode and DeepSeek Harness](docs/platform-support.md#opencode-and-deepseek-harness)
 
 ### Codex CLI
 
@@ -202,6 +202,8 @@ uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-h
 Selective loading with Tool Search active requires a Hermes build that supports `tools.tool_search.keep`. The installer adds any missing entries to that list. For earlier Hermes builds, `--hermes-direct-tools=all` turns off Tool Search for the selected profile and sends the full schemas of all enabled tools. Open a fresh Hermes session after applying. [Hermes Tool Search](https://hermes-agent.nousresearch.com/docs/user-guide/features/tool-search)
 
 ### Other stdio MCP clients
+
+For Claude Desktop, use the desktop connection manager described in [Desktop setup](#desktop-setup). For OpenCode and DeepSeek Harness, follow the [client-specific setup and rollback guide](docs/platform-support.md#opencode-and-deepseek-harness).
 
 Add a local stdio server in your client's MCP settings. Use the generated `command` as the executable and pass `args` as separate arguments. If the client uses `mcpServers` JSON, merge the generated entry alongside your existing servers. Reload MCP or open a new session to check that the Obsidian tools are available.
 

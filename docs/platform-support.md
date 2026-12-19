@@ -49,7 +49,7 @@ Real Hermes scheduler execution with a model provider, the Antigravity IDE sessi
 
 ## Platform banner credits
 
-The operating system icons come from Devicon. Larry Ewing created the Linux penguin, Tux, using GIMP. The client icons are the assets bundled with the CM1B desktop integration manager. [Devicon](https://github.com/devicons/devicon/tree/master/icons) · [Tux credit](https://www.kernel.org/faq.html) · [Client icon sources](../cm1b_install/desktop/assets/providers/SOURCES.md)
+The operating system icons come from Devicon. Larry Ewing created the Linux penguin, Tux, using GIMP. The Claude Code, Claude Desktop, Codex, Hermes, and Antigravity icons are the assets bundled with the CM1B desktop integration manager. The OpenCode and DeepSeek Harness icons come from their official desktop application distributions. [Devicon](https://github.com/devicons/devicon/tree/master/icons) · [Tux credit](https://www.kernel.org/faq.html) · [Client icon sources](../cm1b_install/desktop/assets/providers/SOURCES.md)
 
 ## OpenCode and DeepSeek Harness
 
