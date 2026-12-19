@@ -39,7 +39,7 @@ APP_ICON = ASSETS / "cm1b-app-icon.png.b64"
 GITHUB_ICON = ASSETS / "github-mark.png.b64"
 GITHUB_ICON_SIZES = (16, 20, 24, 28, 32, 40, 48)
 GITHUB_PROFILE = "https://github.com/canyrtcn"
-PROVIDER_ICONS = ("claude-code", "claude-desktop", "codex", "hermes", "antigravity")
+PROVIDER_ICONS = ("claude-code", "claude-desktop", "codex", "hermes", "antigravity", "opencode", "deepseek")
 PROVIDER_ICON_SIZES = (16, 24, 30, 36, 42, 48, 60, 72)
 
 

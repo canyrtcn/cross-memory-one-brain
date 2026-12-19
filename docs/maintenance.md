@@ -33,6 +33,8 @@ Hermes has an additional opt-in agent job that reviews its own conversation arch
 
 ### Choose the archive model
 
+In the desktop application, open **Settings → Maintenance model** for the selected vault. For an existing supported Hermes archive job, enter the provider and model identifiers configured in Hermes, choose its reasoning effort, and save. Unset fields follow the Hermes profile defaults. This controls the conversation archive. Local vault backups run independently.
+
 For a new Hermes schedule, combine `--with-cron` with `--hermes-maintenance-time 22:30`. Use the optional inference settings in CM1B 1.27.1 to pin the archive job to a configured provider and model. Replace the placeholders with identifiers available in the selected Hermes profile:
 
 ```sh

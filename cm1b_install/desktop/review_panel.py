@@ -7,6 +7,7 @@ from pathlib import Path
 from hashlib import sha256
 import os
 import stat
+import unicodedata
 from threading import Event
 from time import monotonic
 import tkinter as tk
@@ -15,15 +16,113 @@ from tkinter import ttk
 from payload.scripts.osb_platform import hermes_home
 from payload.scripts.review_queue import ReviewError, target_path
 from ..guarded_review import ARCHIVE_WRITE_UNAVAILABLE, GuardedReview
-from ..review import Draft, Preview, Review, archive_title, draft_order
+from ..review import Draft, Preview, Review, archive_title, draft_order, resulting_note
 from .appearance import round_panel
-from .window import ASH, BRIGHT, COPPER, DARK_LINE, GRAPHITE, MUTED, OBSIDIAN, PAPER
+from .window import ASH, BRIGHT, CARD, COPPER, DARK_LINE, GRAPHITE, INK, MUTED, OBSIDIAN, PAPER, SELECTED
 
 
 # The archive writer admits these wiki note categories only. Its preview
 # remains authoritative for permissions, content, duplicates and revisions.
 ARCHIVE_FOLDERS = frozenset(("projects", "decisions", "concepts", "people",
                              "research", "goals", "finances", "health"))
+NOTE_MENU_LIMIT = 30
+
+
+def note_search_key(text: str) -> str:
+    folded = unicodedata.normalize("NFKD", text.casefold().replace("ı", "i"))
+    return "".join(char for char in folded if not unicodedata.combining(char))
+
+
+def matching_notes(paths, query, suggestions=()):
+    """Match every search word against names and folders, ranking titles first."""
+    words = note_search_key(query.strip()).split()
+    recommended = set(suggestions)
+    matches = []
+    for path in dict.fromkeys(paths):
+        name = note_search_key(Path(path).stem)
+        key = note_search_key(path)
+        if all(word in key for word in words):
+            matches.append((not all(word in name for word in words), path not in recommended,
+                            not name.startswith(" ".join(words)), key, path))
+    return tuple(row[-1] for row in sorted(matches))
+
+
+class NotePicker(tk.Toplevel):
+    def __init__(self, panel):
+        super().__init__(panel.root)
+        self.panel = panel
+        self.app = app = panel.app
+        self.configure(background=PAPER, padx=app.px(16), pady=app.px(14))
+        self.title(app.t("Find an existing note"))
+        self.transient(panel.root)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(3, weight=1)
+        self.query = tk.StringVar(master=self)
+        self.count = tk.StringVar(master=self)
+        app.label(self, "Find an existing note", size=19, display=True, background=PAPER).grid(row=0, column=0, sticky="w")
+        app.label(self, "Search by note name or folder", size=10, color=MUTED, background=PAPER).grid(
+            row=1, column=0, sticky="w", pady=(app.px(7), app.px(3)))
+        self.entry = ttk.Entry(self, textvariable=self.query, style="Backup.TEntry", font=(app.family, 11))
+        self.entry.grid(row=2, column=0, sticky="ew", pady=(0, app.px(8)))
+        frame = tk.Frame(self, background=PAPER)
+        frame.grid(row=3, column=0, sticky="nsew")
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        self.results = tk.Listbox(frame, height=9, font=(app.family, 11), exportselection=False,
+                                  background=CARD, foreground=INK, selectbackground=SELECTED, selectforeground=INK,
+                                  relief="flat", highlightthickness=1, selectmode="browse", activestyle="dotbox")
+        self.results.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(frame, command=self.results.yview, orient="vertical")
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.results.configure(yscrollcommand=scroll.set)
+        app.label(self, variable=self.count, size=9, color=MUTED, background=PAPER).grid(
+            row=4, column=0, sticky="w", pady=(app.px(6), 0))
+        self.choose_button = ttk.Button(self, text=app.t("Select note"), command=self.choose, style="Primary.TButton")
+        self.choose_button.grid(row=5, column=0, sticky="e", pady=(app.px(8), 0))
+        self.results.bind("<Double-Button-1>", self.choose)
+        self.results.bind("<Return>", self.choose)
+        self.results.bind("<<ListboxSelect>>", lambda _: self.update_selection())
+        self.entry.bind("<Down>", lambda _: self.results.focus_set())
+        self.entry.bind("<Return>", self.choose)
+        self.bind("<Escape>", lambda _: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.query.trace_add("write", lambda *_: self.refresh())
+        self.minsize(app.px(370), app.px(290))
+        self.geometry(f"{app.px(620)}x{app.px(430)}")
+        self.refresh()
+        self.grab_set()
+        self.entry.focus_set()
+
+    def refresh(self):
+        previous = self.results.get(self.results.curselection()[0]) if self.results.curselection() else None
+        paths, suggestions = self.panel.eligible_notes()
+        matches = matching_notes(paths, self.query.get(), suggestions)
+        self.results.delete(0, "end")
+        visible = matches[:200]
+        if visible:
+            self.results.insert("end", *visible)
+            index = visible.index(previous) if previous in visible else 0
+            self.results.selection_set(index)
+            self.results.activate(index)
+        self.count.set(self.app.t("{shown} of {total} matching notes", shown=len(visible), total=len(matches)))
+        self.update_selection()
+
+    def update_selection(self):
+        self.choose_button.configure(state="normal" if self.results.curselection() else "disabled")
+
+    def choose(self, _event=None):
+        indices = self.results.curselection()
+        if indices and self.panel.selected_kind() == "existing":
+            self.panel.path.set(self.results.get(indices[0]))
+            self.close()
+        return "break"
+
+    def close(self):
+        self.panel.note_picker = None
+        for widget in tuple(self.app._captions):
+            if str(widget).startswith(str(self) + "."):
+                self.app._captions.pop(widget)
+        self.destroy()
 
 
 def note_choices(vault: Path, guarded: bool, cancel: Event) -> tuple[str, ...]:
@@ -81,6 +180,7 @@ class ReviewPanel(tk.Frame):
         self.note_scan = None
         self.note_timer = None
         self.note_names = ()
+        self.note_picker = None
         self.last_kind = "new"
         self.polling = False
         self.poll_timer = None
@@ -192,7 +292,7 @@ class ReviewPanel(tk.Frame):
 
         destination = tk.Frame(self.detail, background=OBSIDIAN, pady=px(8))
         destination.grid(row=3, column=0, sticky="ew")
-        destination.columnconfigure(2, weight=1)
+        destination.columnconfigure(1, weight=1)
         destination_label = app.label(destination, variable=self.destination_hint, size=9, bold=True,
                                       color=ASH, background=OBSIDIAN)
         destination_label.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, px(4)))
@@ -202,9 +302,13 @@ class ReviewPanel(tk.Frame):
                                         values=(app.t("Create note"), app.t("Append to note")))
         self.kind_picker.grid(row=1, column=0, sticky="ew", padx=(0, px(6)))
         self.path_picker = ttk.Combobox(destination, textvariable=self.path, width=1, style="Reader.TCombobox")
-        self.path_picker.grid(row=1, column=1, columnspan=2, sticky="ew")
+        self.path_picker.grid(row=1, column=1, sticky="ew")
         self.path_picker.bind("<<ComboboxSelected>>", self.destination_selected)
         self.path_picker.bind("<Return>", lambda _: self.preview())
+        self.path_picker.configure(postcommand=lambda: self.sync_choices(self.rows.get(self.selected_id)))
+        self.find_button = app.caption(ttk.Button(destination, command=self.find_note, style="Reader.TButton"), "Find note")
+        self.find_button.grid(row=1, column=2, padx=(px(6), 0))
+        self.find_button.grid_remove()
         self.path.trace_add("write", self.destination_changed)
         self.kind.trace_add("write", self.destination_changed)
 
@@ -289,9 +393,10 @@ class ReviewPanel(tk.Frame):
             self.display_title.configure(font=(self.app.display_family, size))
         self.app.wrap(self.display_title, width)
 
-    def render_text(self, *sections: tuple[str, str, str]) -> None:
+    def render_text(self, *sections: tuple[str, str, str]) -> str:
         self.body.configure(state="normal")
         self.body.delete("1.0", "end")
+        start = "1.0"
         for label, content, style in sections:
             if self.body.index("end-1c") != "1.0":
                 self.body.insert("end-1c", "\n")
@@ -304,8 +409,11 @@ class ReviewPanel(tk.Frame):
                     line_start = f"{start}+{index}lines"
                     self.body.tag_add("heading", line_start, f"{line_start} lineend")
                     self.body.tag_add("markup", line_start, f"{line_start}+{line.index(' ') + 1}chars")
+                elif line.startswith("<!-- cm1b-review:"):
+                    self.body.tag_add("markup", f"{start}+{index}lines", f"{start}+{index+1}lines")
         self.body.configure(state="disabled")
         self.body.yview_moveto(0)
+        return start
 
     def render_draft(self, row: Draft) -> None:
         if row.status == "saved":
@@ -328,10 +436,33 @@ class ReviewPanel(tk.Frame):
         if not row:
             self.path_picker.configure(values=())
         elif self.selected_kind() == "existing":
-            saved = (row.path,) if row.path and (row.approved_kind or row.recommendation) == "existing" else ()
-            self.path_picker.configure(values=tuple(dict.fromkeys((*saved, *row.suggestions, *self.note_names))))
+            paths, suggestions = self.eligible_notes()
+            text = self.path.get().strip()
+            # A selected path may be replaced with any other note. Partial
+            # input filters immediately without opening a native popup.
+            query = "" if text in paths else text
+            matches = matching_notes(paths, query, suggestions)
+            self.path_picker.configure(values=matches[:NOTE_MENU_LIMIT])
         else:
             self.path_picker.configure(values=tuple(filter(None, (new_destination(row),))))
+        if self.note_picker is not None and self.note_picker.winfo_exists():
+            self.note_picker.refresh()
+
+    def eligible_notes(self):
+        row = self.rows.get(self.selected_id)
+        if row is None:
+            return (), ()
+        suggested = (row.path,) if row.path and (row.approved_kind or row.recommendation) == "existing" else ()
+        suggested = tuple(dict.fromkeys((*suggested, *row.suggestions)))
+        return tuple(dict.fromkeys((*suggested, *self.note_names))), suggested
+
+    def find_note(self):
+        if (self.selected_kind() != "existing" or not self.rows.get(self.selected_id) or self.app.busy):
+            return
+        if self.note_picker is not None:
+            self.note_picker.lift()
+            return
+        self.note_picker = NotePicker(self)
 
     def stop_scan(self):
         if self.note_scan is not None:
@@ -374,7 +505,7 @@ class ReviewPanel(tk.Frame):
                 return self.app.t("Finding notes in this vault…")
             if not self.path_picker.cget("values"):
                 return self.app.t("No eligible notes found. Enter a path or choose Create note.")
-            return self.app.t("Choose a note from the list, then select Review changes.")
+            return self.app.t("Search by name or folder, or select Find note.")
         if row.verified:
             if not row.path and self.selected_kind() == "new":
                 return self.app.t("Edit the proposed path if needed, then select Review changes.")
@@ -390,6 +521,8 @@ class ReviewPanel(tk.Frame):
         return self.app.t("Checking the note and its destination…")
 
     def reset_detail(self, destination=None) -> None:
+        if self.note_picker is not None:
+            self.note_picker.close()
         self.plan = None
         self.show_current = False
         self.current_button.grid_remove()
@@ -417,8 +550,8 @@ class ReviewPanel(tk.Frame):
         if row is not None:
             preview = row.suggested_preview if row.verified and row.status == "pending" else None
             if self.review_matches(preview):
-                self.plan = preview
-                self.render_comparison(preview)
+                if self.render_comparison(preview):
+                    self.plan = preview
                 if preview.kind == "existing" and preview.current:
                     self.current_button.configure(text=self.app.t("Full current note"))
                     self.current_button.grid()
@@ -453,6 +586,8 @@ class ReviewPanel(tk.Frame):
         self.cancel_read()
         self.read_error = ""
         if row and self.last_kind != self.selected_kind():
+            if self.note_picker is not None:
+                self.note_picker.close()
             self.choices[self.last_kind] = self.path.get()
             self.last_kind = self.selected_kind()
             existing = (row.approved_kind or row.recommendation) == "existing"
@@ -463,6 +598,8 @@ class ReviewPanel(tk.Frame):
             finally:
                 self.setting_destination = False
             self.scan_choices(row)
+        else:
+            self.sync_choices(row)
         if row and self.plan is None:
             self.meta.set(self.app.t("Choose a destination and review the change to enable approval."))
         if self.plan is not None:
@@ -490,7 +627,10 @@ class ReviewPanel(tk.Frame):
         guarded = row is not None and row.id.startswith("guarded:")
         editable = not waiting and row is not None and row.status != "saved"
         reviewed = self.review_matches(self.plan)
-        has_destination = bool(self.path.get().strip())
+        try:
+            has_destination = bool(target_path(self.path.get().strip()))
+        except ReviewError:
+            has_destination = False
         archive_idle = self.after_poll is None and self.read_cancel is None
         can_confirm = not guarded or (row.status == "pending" and row.verified and not self.polling
                                       and not self.transient_review_warning(self.archive_warning)
@@ -519,6 +659,11 @@ class ReviewPanel(tk.Frame):
             target = state if editable else "disabled"
             if str(picker.cget("state")) != target:
                 picker.configure(state=target)
+        self.find_button.configure(state="normal" if editable else "disabled")
+        if editable and self.selected_kind() == "existing":
+            self.find_button.grid()
+        else:
+            self.find_button.grid_remove()
 
     @staticmethod
     def comparison_notice(plan: Preview) -> str:
@@ -727,6 +872,8 @@ class ReviewPanel(tk.Frame):
         return warning.startswith(("Guarded maintenance is running.", "Archive verification timed out."))
 
     def close(self) -> None:
+        if self.note_picker is not None:
+            self.note_picker.close()
         self.cancel_read()
         self.stop_scan()
         self.note_worker.shutdown(wait=False, cancel_futures=True)
@@ -851,7 +998,9 @@ class ReviewPanel(tk.Frame):
                 return
             self.title.set(plan.title)
             self.origin.set(f"{row.origin}  ·  Verified preview")
-            self.render_comparison(plan)
+            if not self.render_comparison(plan):
+                failed("The note format needs attention before it can be saved.")
+                return
             if plan.kind == "existing" and plan.current:
                 self.current_button.configure(text="Full current note")
                 self.current_button.grid()
@@ -910,17 +1059,25 @@ class ReviewPanel(tk.Frame):
 
         self.inspect(lambda cancel: self.service(vault).open_archive(row, cancel=cancel), applicable, show, failed)
 
-    def render_comparison(self, plan: Preview) -> None:
-        where = self.app.t("New note" if plan.kind == "new" else "Append to existing note")
-        target = (where, plan.path, "context")
-        content = (self.app.t("Text to save" if plan.kind == "new" else "Text to append"), plan.body, "addition")
-        if not plan.current:
-            self.render_text(target, content)
-            return
-        current = plan.current.rstrip()
-        tail = "\n".join(line for line in current.splitlines()[-4:] if line.strip())[-600:]
-        label = "End of current note" if tail != current else "Current note"
-        self.render_text(target, content, (self.app.t(label), tail or self.app.t("Empty note"), "context"))
+    def render_comparison(self, plan: Preview) -> bool:
+        t = self.app.t
+        try:
+            document, addition = resulting_note(plan)
+        except ValueError:
+            self.render_text((t("Proposed note text"), plan.body, ""),
+                             ("", t("The note format needs attention before it can be saved."), "context"))
+            return False
+        action = ("Create a new note at this location." if plan.kind == "new" else
+                  "Append the highlighted text at the end. Existing paragraphs are kept, and the updated date is refreshed.")
+        line = self.render_text((t("Destination"), plan.path, "context"), ("", t(action), "context"),
+                                (t("Complete note after saving"), document, ""))
+        if addition is not None:
+            # The prefix ends on a line boundary for appends. Highlight the
+            # actual addition in its final location, and scroll to it.
+            start = self.body.index(f"{line} + {document[:addition].count(chr(10))} lines")
+            self.body.tag_add("addition", start, "end-1c")
+            self.body.see(start)
+        return True
 
     def toggle_current(self) -> None:
         plan = self.plan
@@ -928,10 +1085,10 @@ class ReviewPanel(tk.Frame):
             return
         self.show_current = not self.show_current
         if self.show_current:
-            self.render_text(("Full current note", plan.current or "Empty note", "context"))
+            self.render_text((self.app.t("Full current note"), plan.current or self.app.t("Empty note"), "context"))
         else:
             self.render_comparison(plan)
-        self.current_button.configure(text="Show changes" if self.show_current else "Full current note")
+        self.current_button.configure(text=self.app.t("Show result" if self.show_current else "Full current note"))
         self.refresh_controls()
 
     def approve(self) -> None:

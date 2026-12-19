@@ -1,0 +1,76 @@
+"""Archive model preferences edit only the selected archive's route."""
+import json
+from pathlib import Path
+from hashlib import sha256
+from subprocess import CompletedProcess
+import unittest
+from unittest.mock import patch
+
+from cm1b_install import maintenance_model as mm
+from cm1b_install.guarded_review import GuardedReview
+from payload.scripts.review_queue import ReviewError
+from tests.filesystem import TemporaryDirectory
+
+
+class ArchiveModelTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory(prefix="cm1b-inference-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.vault = self.root / "vault"
+        self.profile = self.root / "profile"
+        for directory in (self.vault, self.profile / "scripts", self.profile / "cache"):
+            directory.mkdir(parents=True)
+
+    def test_native_edit_uses_job_id_and_preserves_other_definitions(self):
+        before = {"id": "fixture-archive", "name": "Obsidian daily maintenance", "prompt": "fixed prompt",
+                  "schedule": {"kind": "cron", "expr": "30 22 * * *"}, "enabled": True,
+                  "model": "previous", "provider": "provider", "reasoning_effort": "high"}
+        after = dict(before, model="different", reasoning_effort="medium")
+        with patch.object(mm, "_guarded_settings", return_value=None), patch.object(mm, "_native_job", side_effect=[
+                before, before, before, after]), patch.object(mm.setup, "hermes_cli", return_value=["hermes"]), \
+                patch.object(mm.setup, "command_output", side_effect=[
+                    CompletedProcess([], 0, "--model --provider --reasoning-effort --unpin", ""),
+                    CompletedProcess([], 0, "updated", "")]) as runner:
+            prior = mm.model_settings(self.vault, self.profile)
+            updated = mm.save_model_settings(self.vault, self.profile, prior, "different", "provider", "medium")
+            self.assertEqual((updated.model, updated.effort), ("different", "medium"))
+            self.assertEqual(runner.call_args.args, (["hermes", "cron", "edit", before["id"], "--model", "different",
+                                                      "--provider", "provider", "--reasoning-effort=medium"], self.profile))
+
+    def test_guarded_preference_requires_matching_verified_provider(self):
+        carrier = self.root / "carrier"
+        (carrier / "launch").mkdir(parents=True)
+        payload = carrier / "writer.py"
+        payload.write_bytes(b"fixture provider")
+        requirements = {"writer.py": sha256(payload.read_bytes()).hexdigest()}
+        store = self.profile / GuardedReview.MANIFEST
+        store.write_text(json.dumps({"code_sha256": requirements}), encoding="utf8")
+        (self.profile / GuardedReview.LAUNCH).write_text(json.dumps({"launcher": str(carrier / "launch/entry.py")}), encoding="utf8")
+        capability = self.root / mm.CAPABILITY
+        capability.parent.mkdir(parents=True)
+        capability.write_text(json.dumps({"protocol": "cm1b.guarded-maintenance-model.v1", "requires": requirements,
+                                          "default": "gemini-fixture-high", "models": ["gemini-fixture-xhigh"]}), encoding="utf8")
+        (self.root / "distribution/manifest.json").write_text(json.dumps({"files": {mm.CAPABILITY:
+            sha256(capability.read_bytes()).hexdigest()}}), encoding="utf8")
+        prior_manifest = store.read_bytes()
+        with patch.object(GuardedReview, "binding", return_value=("a" * 64, None)), patch.object(mm, "_agy_models",
+                return_value={"gemini-fixture-high", "gemini-fixture-xhigh"}):
+            prior = mm.model_settings(self.vault, self.profile, root=self.root)
+            self.assertEqual((prior.model, prior.effort), ("gemini-fixture-high", "high"))
+            self.assertFalse((self.profile / mm.PREFERENCE).exists())
+            saved = mm.save_model_settings(self.vault, self.profile, prior, "gemini-fixture-xhigh", "agy", "xhigh", root=self.root)
+            self.assertEqual(saved.model, "gemini-fixture-xhigh")
+            self.assertEqual(store.read_bytes(), prior_manifest)
+            with self.assertRaisesRegex(ReviewError, "changed"):
+                mm.save_model_settings(self.vault, self.profile, prior, "gemini-fixture-high", "agy", "high", root=self.root)
+            with self.assertRaisesRegex(ReviewError, "High or XHigh"):
+                mm.save_model_settings(self.vault, self.profile, saved, "gemini-fixture-xhigh", "other", "high", root=self.root)
+            self.assertEqual(mm.model_settings(self.vault, self.profile, root=self.root), saved)
+            payload.write_bytes(b"changed provider")
+            with self.assertRaisesRegex(ReviewError, "verified provider"):
+                mm.model_settings(self.vault, self.profile, root=self.root)
+
+
+if __name__ == "__main__":
+    unittest.main()

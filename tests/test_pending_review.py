@@ -13,7 +13,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from cm1b_install.guarded_review import GuardedReview
-from cm1b_install.review import Review, cli, terminal
+from cm1b_install.review import Preview, Review, cli, terminal, resulting_note, validated_preview
 from cm1b_install.setup_cli import PAYLOAD
 from payload.scripts import review_queue
 from payload.scripts.osb_platform import file_lock
@@ -49,6 +49,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.review.list()[0][0].status, "saved")
         before = target.read_bytes()
         self.assertIn(plan.body.encode(), before)
+        self.assertEqual(before.decode(), resulting_note(plan)[0])
         self.review.save(self.key)
         self.assertEqual(target.read_bytes(), before)
 
@@ -68,7 +69,15 @@ class ReviewTests(unittest.TestCase):
         result = target.read_text(encoding="utf-8")
         self.assertIn("Concurrent editor change.", result)
         self.assertIn(fresh.body, result)
+        self.assertEqual(result, resulting_note(fresh)[0])
         self.assertEqual(self.review.list()[0][0].status, "saved")
+
+    def test_guarded_creation_with_invalid_note_format_fails_before_approval(self):
+        invalid = Preview("guarded:" + "a" * 24, "Notes", "## Heading only", "new",
+                          "wiki/research/Notes.md", None, "b" * 64)
+        with self.assertRaisesRegex(review_queue.ReviewError, "format needs attention"):
+            validated_preview(invalid)
+        self.assertFalse((self.vault / invalid.path).exists())
 
     def test_interrupted_receipt_recovers_without_duplicate_note_or_write(self):
         path = self.review.list()[0][0].path

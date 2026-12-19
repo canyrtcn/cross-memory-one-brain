@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.27.2
+
+- View and edit the selected vault's archive inference settings from Settings.
+- Search existing note destinations by title and folder and preview the complete resulting Markdown before approval.
+- Include the OpenCode and DeepSeek Harness icons in Integrations.
+
 ## 1.27.1
 
 - Select a model, provider and reasoning effort for a new Hermes conversation archive job. Verify the saved settings and preserve existing scheduled jobs.

@@ -4,9 +4,10 @@ from __future__ import annotations
 import argparse
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from datetime import date
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import unicodedata
@@ -80,6 +81,53 @@ class Preview:
     confirmation: str | None = field(repr=False)
     current: str = field(default="", repr=False)
     fingerprint: tuple[str, str] | None = field(default=None, repr=False)
+    section: str = field(default="", repr=False)
+
+
+def review_section(vault_key: str, key: str, path: str, body: str) -> str:
+    marker = f"<!-- cm1b-review:{digest([vault_key, key, path])} -->"
+    return f"{body}\n\n{marker}"
+
+
+def resulting_note(plan: Preview, *, today: str | None = None) -> tuple[str, int | None]:
+    """Preview the writer's complete Markdown and the start of the added section.
+
+    Use the writer's pure formatting functions. Dates reflect the preview day;
+    a later save stamps its own date. No vault or global environment is changed.
+    """
+    from payload.mcp import vault_ops
+
+    day = today or date.today().isoformat()
+    section = (plan.section or plan.body).strip()
+    guarded = plan.id.startswith("guarded:")
+    if plan.kind == "existing":
+        fields, body, _ = vault_ops._split_frontmatter(plan.current)
+        tail = body.rstrip()
+        if tail == section or tail.endswith("\n\n" + section):
+            return plan.current, None
+        fields = vault_ops._apply_fields(fields, {"updated": day})
+        frontmatter = "---\n" + "\n".join(fields).strip("\n") + "\n---\n\n"
+        prefix = frontmatter + (tail + "\n\n").lstrip("\n")
+        return prefix + section + "\n", len(prefix)
+    title, note_type, summary = plan.title, "note", plan.title
+    if guarded:
+        path = PurePosixPath(plan.path)
+        title, summary = path.stem, None
+        note_type = {"projects": "project", "decisions": "decision", "concepts": "concept",
+                     "people": "person", "research": "research", "goals": "goal",
+                     "finances": "finance", "health": "health"}.get(path.parts[1] if len(path.parts) > 2 else "", "note")
+    fields = [f"title: {json.dumps(title, ensure_ascii=False)}", f"type: {note_type}", f"date: {day}",
+              "tags:", f"  - {note_type}", "ai-first: true", "source: mcp"]
+    markdown = "---\n" + "\n".join(fields) + "\n---\n\n" + vault_ops._prepare_note_content(section, summary)
+    return markdown, 0
+
+
+def validated_preview(plan: Preview) -> Preview:
+    try:
+        resulting_note(plan)
+    except ValueError as error:
+        raise ReviewError("The note format needs attention before it can be saved.") from error
+    return plan
 
 
 class Review:
@@ -115,10 +163,19 @@ class Review:
             if body:
                 title = value.get("display_title") or archive_title(key)
             proposal = value.get("suggested_preview") if body else None
+            # An existing target needs its full revision-bound content before
+            # approval. List responses only carry the proposed addition.
+            if proposal and proposal["kind"] != "new":
+                proposal = None
             fingerprint = value.get("body_sha256", ""), value.get("source_sha256", "")
             preview = (Preview(draft_id, title, body, proposal["kind"], proposal["path"],
                                proposal["expected_rev"], proposal["confirm"],
                                fingerprint=fingerprint) if proposal else None)
+            if preview:
+                try:
+                    validated_preview(preview)
+                except ReviewError:
+                    preview = None
             rows.append(Draft(draft_id, title, value["status"], "Guarded archive", value.get("path", ""), body,
                               suggestions=tuple(value.get("suggestions", ())), approved_kind=value.get("approved_kind", ""),
                               verified=verified, excerpt=excerpt,
@@ -280,7 +337,8 @@ class Review:
             body = result["draft"]
             title, _ = draft_description(body, archive_title(operation))
             fingerprint = result["body_sha256"], result["source_sha256"]
-            return Preview(key, title, body, kind, result["path"], revision, result.get("confirm"), current, fingerprint)
+            return validated_preview(Preview(key, title, body, kind, result["path"], revision,
+                                             result.get("confirm"), current, fingerprint))
         item = self._get(key)
         if item["status"] == "saved":
             raise ReviewError("This draft was already saved.")
@@ -295,7 +353,9 @@ class Review:
             raise ReviewError("This note already exists. Choose Append to note." if rev else
                               "This note does not exist. Choose Create note or select an existing note.")
         token = digest([self.queue.key, key, kind, path, rev])
-        return Preview(key, title, body, kind, path, rev, token, current)
+        plan = Preview(key, title, body, kind, path, rev, token, current,
+                       section=review_section(self.queue.key, key, path, body))
+        return validated_preview(plan)
 
     def approve(self, preview: Preview) -> None:
         if preview.confirmation is None:
@@ -329,8 +389,7 @@ class Review:
                     or plan["confirmation"] != digest([self.queue.key, key, kind, path, rev])):
                 raise ReviewError("Open a new preview and approve this draft again.")
             title, body = clean_content(item["title"], item["body"])
-            marker = f"<!-- cm1b-review:{digest([self.queue.key, key, path])} -->"
-            section = f"{body}\n\n{marker}"
+            section = review_section(self.queue.key, key, path, body)
             write = {"path": path, "append": section, "expected_rev": rev} if kind == "existing" else {
                 "path": path, "title": title, "content": section, "summary": title,
             }

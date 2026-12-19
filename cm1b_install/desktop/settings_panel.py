@@ -13,6 +13,7 @@ from tkinter import messagebox, ttk
 from ..maintenance import backup_folder, manage, parse_time
 from .embedding_panel import EmbeddingPanel
 from .localization import LANGUAGES
+from .maintenance_model_panel import MaintenanceModelPanel
 from .window import CARD, INK, MUTED, PAPER, RULE
 
 
@@ -39,7 +40,7 @@ class SettingsPanel(tk.Frame):
 
         px = app.px
         self.heading = app.page_heading(self, "Settings")
-        app.label(self.heading, "Manage the app, vault backups, and local search.", size=11, color=MUTED, background=PAPER).grid(
+        app.label(self.heading, "Manage the app, maintenance, backups, and local search.", size=11, color=MUTED, background=PAPER).grid(
             row=1, column=0, sticky="w", pady=(px(5), 0))
 
         self.canvas = tk.Canvas(self, highlightthickness=0, background=PAPER, borderwidth=0)
@@ -69,9 +70,11 @@ class SettingsPanel(tk.Frame):
 
         self.system_title = app.label(content, "System", size=12, bold=True, background=PAPER)
         self.system_title.grid(row=2, column=0, sticky="w", pady=(px(12), 0))
-        system = self.section(content, 3)
+        self.archive_model = MaintenanceModelPanel(self.section(content, 3), app)
+        system = self.section(content, 4)
         system.columnconfigure(0, weight=1)
-        app.label(system, "Daily vault backup", size=19, display=True).grid(row=0, column=0, sticky="ew")
+        self.backup_title = app.label(system, "Daily vault backup", size=19, display=True)
+        self.backup_title.grid(row=0, column=0, sticky="ew")
         self.reset_button = ttk.Button(system, command=self.request_reload, style="Quiet.TButton")
         app.caption(self.reset_button, "Refresh backup status").grid(row=0, column=1, sticky="e")
 
@@ -114,15 +117,16 @@ class SettingsPanel(tk.Frame):
         self.off_button = ttk.Button(actions, command=lambda: self.change_schedule("remove"), style="Quiet.TButton")
         app.caption(self.off_button, "Turn off schedule").grid(row=1, column=2, sticky="w")
         app.label(content, "Search", size=12, bold=True, background=PAPER).grid(
-            row=4, column=0, sticky="w", pady=(px(12), 0))
-        self.embedding = EmbeddingPanel(self.section(content, 5), app)
+            row=5, column=0, sticky="w", pady=(px(12), 0))
+        self.embedding = EmbeddingPanel(self.section(content, 6), app)
         if self.app.desktop.sandbox is not None:
             app.label(content, "Sandbox changes stay in this preview.", size=9, color=MUTED, background=PAPER).grid(
-                row=6, column=0, sticky="w", pady=px(8))
+                row=7, column=0, sticky="w", pady=px(8))
 
         # Keep keyboard-focused controls reachable in a short window.
         for control in (self.language_picker, self.reset_button, location, self.open_button, self.time_entry,
-                        self.save_button, self.off_button, *self.embedding.fields, self.embedding.test_button,
+                        self.save_button, self.off_button, *self.archive_model.fields, self.archive_model.save_button,
+                        self.archive_model.refresh_button, *self.embedding.fields, self.embedding.test_button,
                         self.embedding.enable_button, self.embedding.off_button, self.embedding.stop_button):
             control.bind("<FocusIn>", self.show_control)
         widgets = [content]
@@ -161,7 +165,7 @@ class SettingsPanel(tk.Frame):
             if bounds and bounds[3] > visible:
                 actions_bottom = (canvas.canvasy(0) + self.save_button.winfo_rooty() - canvas.winfo_rooty()
                                   + self.save_button.winfo_height() + self.app.px(8))
-                title_top = canvas.canvasy(0) + self.system_title.winfo_rooty() - canvas.winfo_rooty()
+                title_top = canvas.canvasy(0) + self.backup_title.winfo_rooty() - canvas.winfo_rooty()
                 top = max(title_top - self.app.px(6), actions_bottom - visible)
                 canvas.yview_moveto(top / bounds[3])
 
@@ -190,6 +194,7 @@ class SettingsPanel(tk.Frame):
             self.folder_available = self.unavailable = False
             self.needs_read = self.vault is not None
             self.time.set("22:30")
+        self.archive_model.sync(self.vault)
         if self.needs_read and self.vault is not None and not self.app.busy:
             self.needs_read = False
             self.read_schedule()

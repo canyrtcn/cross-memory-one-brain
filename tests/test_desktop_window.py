@@ -397,6 +397,61 @@ class DesktopWindowTests(unittest.TestCase):
             review.approve.assert_called_once_with(plan)
             self.assertEqual((vault / name).read_text(encoding="utf-8"), "Original note")
 
+    def test_note_picker_searches_titles_and_folders_in_a_large_vault(self):
+        from cm1b_install.desktop.review_panel import NOTE_MENU_LIMIT
+        from cm1b_install.review import Draft
+
+        panel = self.open_review_fixture()
+        for index in range(90):
+            path = panel.vault / f"wiki/projects/Fixture {index:03d}.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("Original content.\n", encoding="utf8")
+        target = panel.vault / "wiki/concepts/Teknoloji Kurulumu.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("Original device details.\n", encoding="utf8")
+        row = Draft("guarded:" + "d" * 24, "Device fact", "pending", "Guarded archive", "",
+                    body="The test device uses a different display.")
+        panel.render_rows([row], "")
+        panel.kind_picker.current(1)
+        deadline = time.monotonic() + 5
+        while panel.note_scan is not None:
+            self.window.update()
+            self.assertLess(time.monotonic(), deadline)
+        self.assertLessEqual(len(panel.path_picker["values"]), NOTE_MENU_LIMIT)
+        panel.path.set("teknoloji")
+        self.assertEqual(tuple(panel.path_picker["values"]), ("wiki/concepts/Teknoloji Kurulumu.md",))
+        self.assertTrue(panel.preview_button.instate(["disabled"]))
+        panel.find_button.invoke()
+        self.window.update()
+        picker = panel.note_picker
+        picker.query.set("concepts teknoloji kur")
+        self.window.update()
+        self.assertEqual(picker.results.size(), 1)
+        picker.choose_button.invoke()
+        self.window.update()
+        self.assertIsNone(panel.note_picker)
+        self.assertEqual(panel.path.get(), "wiki/concepts/Teknoloji Kurulumu.md")
+        self.assertTrue(panel.preview_button.instate(["!disabled"]))
+        self.assertTrue(panel.approve_button.instate(["disabled"]))
+        self.assertEqual(target.read_text(encoding="utf8"), "Original device details.\n")
+
+    def test_maintenance_model_controls_and_new_client_icons(self):
+        self.app.open_view(self.app.settings)
+        self.wait()
+        panel = self.app.settings.archive_model
+        self.assertEqual(panel.active.backend, "example")
+        panel.model.set("example-model")
+        panel.provider.set("example-provider")
+        panel.effort.set("medium")
+        self.invoke(panel.save_button, "Save maintenance model")
+        self.assertEqual((panel.active.model, panel.active.provider, panel.active.effort),
+                         ("example-model", "example-provider", "medium"))
+        self.assertIn("example-model", panel.status.get())
+        for name in ("opencode", "deepseek"):
+            icon = self.app.images[name, False]
+            self.assertTrue(any(not icon.transparency_get(x, y) for x in range(icon.width())
+                                for y in range(icon.height())))
+
     def test_append_comparison_shows_exact_addition_and_requires_the_visible_review(self):
         from cm1b_install.review import Review
 
@@ -415,10 +470,12 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertTrue(panel.approve_button.instate(["disabled"]))
         self.invoke(panel.preview_button, "Review changes")
         displayed = panel.body.get("1.0", "end")
-        self.assertIn("End of current note", displayed)
+        self.assertIn("Complete note after saving", displayed)
+        self.assertIn("Existing line 0.", displayed)
         self.assertIn("Existing line 9.", displayed)
-        self.assertIn("Text to append", displayed)
+        self.assertIn("Append the highlighted text at the end.", displayed)
         self.assertIn(body, displayed)
+        self.assertLess(displayed.index("Existing line 9."), displayed.index(body))
         self.assertEqual(len(panel.body.tag_ranges("addition")), 2)
         self.assertEqual(target.read_bytes(), existing.encode())
         self.assertTrue(panel.approve_button.instate(["!disabled"]))
@@ -428,7 +485,7 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertTrue(panel.approve_button.instate(["disabled"]))
         panel.approve()
         self.assertEqual(service.queue.read()["drafts"][ident]["status"], "pending")
-        self.invoke(panel.current_button, "Show changes")
+        self.invoke(panel.current_button, "Show result")
         self.assertTrue(panel.approve_button.instate(["!disabled"]))
         panel.kind.set("Create note")
         self.assertTrue(panel.approve_button.instate(["disabled"]))
@@ -489,7 +546,7 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertTrue(panel.approve_button.instate(["disabled"]))
         self.assertNotIn("Unverified text", panel.body.get("1.0", "end"))
         path = "wiki/research/Release notes.md"
-        body = "## Release notes\n\nTwo checks belong in the upgrade guide."
+        body = "Two checks belong in the upgrade guide.\n\n## Release notes\n\nVerify both checks."
         with patch.object(panel, "service") as service:
             review = service.return_value
             review.open_archive.return_value = replace(row, title="Release notes", body=body, path=path,

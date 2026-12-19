@@ -24,11 +24,14 @@ cm1b_install/desktop/assets/providers/antigravity.png.b64
 cm1b_install/desktop/assets/providers/claude-code.png.b64
 cm1b_install/desktop/assets/providers/claude-desktop.png.b64
 cm1b_install/desktop/assets/providers/codex.png.b64
+cm1b_install/desktop/assets/providers/deepseek.png.b64
 cm1b_install/desktop/assets/providers/hermes.png.b64
+cm1b_install/desktop/assets/providers/opencode.png.b64
 cm1b_install/desktop/clients.py
 cm1b_install/desktop/connections.py
 cm1b_install/desktop/embedding_panel.py
 cm1b_install/desktop/localization.py
+cm1b_install/desktop/maintenance_model_panel.py
 cm1b_install/desktop/native_profiles.py
 cm1b_install/desktop/review_panel.py
 cm1b_install/desktop/settings_panel.py
@@ -37,6 +40,7 @@ cm1b_install/desktop/updates_panel.py
 cm1b_install/desktop/window.py
 cm1b_install/guarded_review.py
 cm1b_install/maintenance.py
+cm1b_install/maintenance_model.py
 cm1b_install/maintenance_scheduler.py
 cm1b_install/maintenance_windows.ps1
 cm1b_install/review.py
@@ -102,6 +106,7 @@ tests/test_desktop_integrations.py
 tests/test_desktop_window.py
 tests/test_live_capture.py
 tests/test_local_embeddings.py
+tests/test_maintenance_model.py
 tests/test_maintenance_schedule.py
 tests/test_pending_review.py
 tests/test_portability.py
