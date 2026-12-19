@@ -11,7 +11,7 @@ from .window import MUTED
 
 
 class MaintenanceModelPanel:
-    def __init__(self, frame, app):
+    def __init__(self, frame, app, wrap_label):
         self.app = app
         self.vault = self.active = None
         self.reload = self.catalog_pending = False
@@ -35,10 +35,10 @@ class MaintenanceModelPanel:
         intro = app.label(frame, "The selected provider receives the approved archive context during scheduled maintenance.",
                           size=10, color=MUTED)
         intro.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(px(5), px(5)))
-        intro.bind("<Configure>", lambda event: app.wrap(intro, event.width))
+        wrap_label(intro)
         status = app.label(frame, variable=self.status, size=10, bold=True)
         status.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(0, px(8)))
-        status.bind("<Configure>", lambda event: app.wrap(status, event.width))
+        wrap_label(status)
         choices = []
         for column, label, var in ((0, "Provider", self.provider), (1, "Model ID", self.model),
                                    (2, "Reasoning effort", self.effort)):

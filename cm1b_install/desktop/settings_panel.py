@@ -34,6 +34,9 @@ class SettingsPanel(tk.Frame):
         self.location_hint = tk.StringVar()
         self.last_backup = tk.StringVar()
         self.time = tk.StringVar(value="22:30")
+        self.wrapped_labels = []
+        self.content_width = 0
+        self.content_bounds = None
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
 
@@ -52,8 +55,8 @@ class SettingsPanel(tk.Frame):
         content = tk.Frame(self.canvas, background=PAPER)
         self.content = self.canvas.create_window(0, 0, window=content, anchor="nw")
         content.columnconfigure(0, weight=1)
-        content.bind("<Configure>", lambda _: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
-        self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(self.content, width=event.width))
+        content.bind("<Configure>", self.update_scroll_region)
+        self.canvas.bind("<Configure>", self.resize_content)
         self.canvas.bind("<MouseWheel>", lambda event: self.scroll(-1 if event.delta > 0 else 1))
         self.canvas.bind("<Button-4>", lambda _: self.scroll(-1))
         self.canvas.bind("<Button-5>", lambda _: self.scroll(1))
@@ -71,7 +74,7 @@ class SettingsPanel(tk.Frame):
 
         self.system_title = app.label(content, "System", size=12, bold=True, background=PAPER)
         self.system_title.grid(row=2, column=0, sticky="w", pady=(px(12), 0))
-        self.archive_model = MaintenanceModelPanel(self.section(content, 3), app)
+        self.archive_model = MaintenanceModelPanel(self.section(content, 3), app, self.wrap_label)
         system = self.section(content, 4)
         system.columnconfigure(0, weight=1)
         self.backup_title = app.label(system, "Daily vault backup", size=19, display=True)
@@ -82,19 +85,19 @@ class SettingsPanel(tk.Frame):
         intro = app.label(system, "CM1B saves and verifies a ZIP of this vault daily. Your notes stay in place.",
                           size=10, color=INK)
         intro.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(7), 0))
-        intro.bind("<Configure>", lambda event: app.wrap(intro, event.width))
+        self.wrap_label(intro)
         timing = app.label(system, "The schedule uses local time and can run with CM1B closed.",
                            size=9, color=MUTED)
         timing.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(px(3), px(10)))
-        timing.bind("<Configure>", lambda event: app.wrap(timing, event.width))
+        self.wrap_label(timing)
 
         summary = tk.Frame(system, background=CARD)
         summary.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, px(10)))
         for column, width in enumerate((2, 2, 3)):
             summary.columnconfigure(column, weight=width, uniform="backup")
-        self.field(summary, 0, "Backup vault", self.vault_name)
-        self.field(summary, 1, "Schedule", self.schedule)
-        self.field(summary, 2, "Last backup", self.last_backup)
+        self.field(summary, 0, "Backup vault", self.vault_name, 2 / 7)
+        self.field(summary, 1, "Schedule", self.schedule, 2 / 7)
+        self.field(summary, 2, "Last backup", self.last_backup, 3 / 7)
 
         app.label(system, "Backup location", size=9, bold=True).grid(row=4, column=0, sticky="w")
         self.location, location = app.path_field(system)
@@ -104,7 +107,7 @@ class SettingsPanel(tk.Frame):
         self.open_button.grid(row=5, column=1, sticky="e", padx=(px(8), 0))
         location_help = app.label(system, variable=self.location_hint, size=9, color=MUTED)
         location_help.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(px(2), px(8)))
-        location_help.bind("<Configure>", lambda event: app.wrap(location_help, event.width))
+        self.wrap_label(location_help)
 
         actions = tk.Frame(system, background=CARD)
         actions.grid(row=7, column=0, columnspan=2, sticky="ew")
@@ -119,7 +122,7 @@ class SettingsPanel(tk.Frame):
         app.caption(self.off_button, "Turn off schedule").grid(row=1, column=2, sticky="w")
         app.label(content, "Search", size=12, bold=True, background=PAPER).grid(
             row=5, column=0, sticky="w", pady=(px(12), 0))
-        self.embedding = EmbeddingPanel(self.section(content, 6), app)
+        self.embedding = EmbeddingPanel(self.section(content, 6), app, self.wrap_label)
         if self.app.desktop.sandbox is not None:
             app.label(content, "Sandbox changes stay in this preview.", size=9, color=MUTED, background=PAPER).grid(
                 row=7, column=0, sticky="w", pady=px(8))
@@ -147,19 +150,39 @@ class SettingsPanel(tk.Frame):
         frame.grid(row=row, column=0, sticky="ew", pady=(px(6), 0))
         return frame
 
-    def field(self, parent, column, name, variable):
+    def field(self, parent, column, name, variable, fraction):
         px = self.app.px
         self.app.label(parent, name, size=9, bold=True).grid(row=0, column=column, sticky="w")
         value = self.app.label(parent, variable=variable, size=10)
         value.grid(row=1, column=column, sticky="new", padx=(0, px(10)), pady=(px(4), 0))
-        value.bind("<Configure>", lambda event: self.app.wrap(value, event.width))
+        self.wrap_label(value, fraction, px(10))
+
+    def wrap_label(self, label, fraction=1, inset=0):
+        self.wrapped_labels.append((label, fraction, inset))
+
+    def resize_content(self, event):
+        if event.width <= 1 or event.width == self.content_width:
+            return
+        self.content_width = event.width
+        self.canvas.itemconfigure(self.content, width=self.content_width)
+        # Use the viewport width as input. A label's own requested width changes
+        # when it wraps and can feed back into Tk's grid on X11.
+        width = self.content_width - 2 * (self.app.px(16) + 1)
+        for label, fraction, inset in self.wrapped_labels:
+            self.app.wrap(label, int(width * fraction) - inset)
+
+    def update_scroll_region(self, _event):
+        bounds = self.canvas.bbox(self.content)
+        if bounds and bounds != self.content_bounds:
+            self.content_bounds = bounds
+            self.canvas.configure(scrollregion=bounds)
 
     def scroll(self, direction):
         self.canvas.yview_scroll(direction, "units")
         return "break"
 
     def show_backup(self):
-        if self.app.active_view is self:
+        if self.app.active_view is self and self.canvas.winfo_ismapped():
             canvas = self.canvas
             bounds = canvas.bbox("all")
             visible = canvas.winfo_height()

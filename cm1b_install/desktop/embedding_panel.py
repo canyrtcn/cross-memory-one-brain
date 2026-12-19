@@ -14,7 +14,7 @@ from .window import INK, MUTED
 
 
 class EmbeddingPanel:
-    def __init__(self, frame, app):
+    def __init__(self, frame, app, wrap_label):
         self.app = app
         self.vault: Path | None = None
         self.active: dict | None = None
@@ -32,7 +32,7 @@ class EmbeddingPanel:
                          "Use a model from Ollama or a compatible local server. Enabling it indexes eligible notes for this vault.",
                          size=10, color=MUTED)
         hint.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(5), px(8)))
-        hint.bind("<Configure>", lambda event: app.wrap(hint, event.width))
+        wrap_label(hint)
         self.fields = []
         for row, label, variable in ((2, "Local endpoint", self.endpoint), (3, "Model name", self.model),
                                      (4, "Input format", self.format)):
@@ -46,7 +46,7 @@ class EmbeddingPanel:
             self.fields.append(control)
         status = app.label(frame, variable=self.status, size=10, color=INK)
         status.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(px(5), 0))
-        status.bind("<Configure>", lambda event: app.wrap(status, event.width))
+        wrap_label(status)
         for column, (caption, action, style) in enumerate((
             ("Test model", self.test, "Quiet.TButton"),
             ("Build index and enable", self.enable, "Update.TButton"),
