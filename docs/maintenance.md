@@ -33,7 +33,14 @@ Hermes has an additional opt-in agent job that reviews its own conversation arch
 
 ### Choose the archive model
 
-In the desktop application, open **Settings → Maintenance model** for the selected vault. For an existing supported Hermes archive job, enter the provider and model identifiers configured in Hermes, choose its reasoning effort, and save. Unset fields follow the Hermes profile defaults. This controls the conversation archive. Local vault backups run independently.
+In the desktop application, open **Settings → Maintenance model** for the selected vault. Choose a provider, select a model from its list and choose the reasoning effort it supports. Use **Refresh model list** after adding or removing models. This controls the conversation archive. Local vault backups run independently.
+
+An existing Hermes archive job uses credentials and providers configured in the selected Hermes profile. The picker lists its configured model IDs and reads the OpenCode Go or Codex catalog when applicable. You can enter a model ID that your Hermes provider supports. Blank fields follow Hermes defaults. Sign into the provider in Hermes before running the job. [Hermes and OpenCode](https://opencode.ai/docs/console/harnesses/hermes/)
+
+A compatible guarded archive worker can offer detected Antigravity (AGY), Codex and OpenCode command-line clients, local Ollama, OpenCode Go, and an OpenAI-compatible API. Local command-line providers use the account already signed in on that machine. The worker sends checked input for text analysis and verifies the reply before the normal vault write checks.
+
+- For **OpenCode Go**, set `OPENCODE_API_KEY` in the account environment available to the scheduled process, or enter the name of another environment variable containing the key. CM1B sends OpenCode's required `x-opencode-session` header. [OpenCode Go catalog](https://opencode.ai/docs/console/api/models/) · [OpenCode session header](https://opencode.ai/docs/console/harnesses/#sessions)
+- For an **OpenAI-compatible API**, enter its base URL and the name of an environment variable containing its key, if needed. The provider must expose `/models` and `/chat/completions`. HTTPS and local loopback HTTP are supported. Refresh to see model IDs. The saved setting holds the variable name. The API key stays in the environment.
 
 For a new Hermes schedule, combine `--with-cron` with `--hermes-maintenance-time 22:30`. Use the optional inference settings in CM1B 1.27.1 to pin the archive job to a configured provider and model. Replace the placeholders with identifiers available in the selected Hermes profile:
 

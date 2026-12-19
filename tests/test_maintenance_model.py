@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from cm1b_install import maintenance_model as mm
+from cm1b_install.maintenance_providers import ModelOption
 from cm1b_install.guarded_review import GuardedReview
 from payload.scripts.review_queue import ReviewError
 from tests.filesystem import TemporaryDirectory
@@ -54,8 +55,10 @@ class ArchiveModelTests(unittest.TestCase):
         (self.root / "distribution/manifest.json").write_text(json.dumps({"files": {mm.CAPABILITY:
             sha256(capability.read_bytes()).hexdigest()}}), encoding="utf8")
         prior_manifest = store.read_bytes()
-        with patch.object(GuardedReview, "binding", return_value=("a" * 64, None)), patch.object(mm, "_agy_models",
-                return_value={"gemini-fixture-high", "gemini-fixture-xhigh"}):
+        catalog = (ModelOption("gemini-fixture-high", "Fixture High", ("high",)),
+                   ModelOption("gemini-fixture-xhigh", "Fixture XHigh", ("xhigh",)))
+        with patch.object(GuardedReview, "binding", return_value=("a" * 64, None)), patch.object(
+                mm, "model_catalog", return_value=catalog):
             prior = mm.model_settings(self.vault, self.profile, root=self.root)
             self.assertEqual((prior.model, prior.effort), ("gemini-fixture-high", "high"))
             self.assertFalse((self.profile / mm.PREFERENCE).exists())
@@ -64,9 +67,22 @@ class ArchiveModelTests(unittest.TestCase):
             self.assertEqual(store.read_bytes(), prior_manifest)
             with self.assertRaisesRegex(ReviewError, "changed"):
                 mm.save_model_settings(self.vault, self.profile, prior, "gemini-fixture-high", "agy", "high", root=self.root)
-            with self.assertRaisesRegex(ReviewError, "High or XHigh"):
+            with self.assertRaisesRegex(ReviewError, "supported by this archive"):
                 mm.save_model_settings(self.vault, self.profile, saved, "gemini-fixture-xhigh", "other", "high", root=self.root)
             self.assertEqual(mm.model_settings(self.vault, self.profile, root=self.root), saved)
+            cap = json.loads(capability.read_bytes())
+            cap["protocol"] = "cm1b.guarded-maintenance-model.v2"
+            capability.write_text(json.dumps(cap), encoding="utf8")
+            (self.root / "distribution/manifest.json").write_text(json.dumps({"files": {mm.CAPABILITY:
+                sha256(capability.read_bytes()).hexdigest()}}), encoding="utf8")
+            with patch.object(mm, "discovered_providers", return_value=("agy", "codex-cli")), patch.object(
+                    mm, "model_catalog", return_value=(ModelOption("fixture", "Fixture", ("high",)),)):
+                prior = mm.model_settings(self.vault, self.profile, root=self.root)
+                self.assertIn("codex-cli", prior.providers)
+                saved = mm.save_model_settings(self.vault, self.profile, prior, "fixture", "codex-cli", "high",
+                                               root=self.root)
+                self.assertEqual((saved.provider, saved.model, saved.effort), ("codex-cli", "fixture", "high"))
+                self.assertEqual(store.read_bytes(), prior_manifest)
             payload.write_bytes(b"changed provider")
             with self.assertRaisesRegex(ReviewError, "verified provider"):
                 mm.model_settings(self.vault, self.profile, root=self.root)

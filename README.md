@@ -15,7 +15,7 @@ CM1B is a shared **second brain** for project decisions and the plans, routines,
 
 **Fast, accurate recall is central to CM1B.** Local search caches unchanged notes between queries and prioritizes strong matches in note titles and aliases. Each result points to the source note so agents can verify what they retrieve.
 
-[Windows download](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Verify the handoff](#verify-the-handoff) · [Troubleshooting](#troubleshooting) · [Data and backups](#data-and-backups)
+[Desktop downloads](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Verify the handoff](#verify-the-handoff) · [Troubleshooting](#troubleshooting) · [Data and backups](#data-and-backups)
 
 ## Install with an agent
 
@@ -51,7 +51,7 @@ Install uv and a 64-bit build of Python 3.10 or later. Get the Windows ZIP below
 
 ### Desktop setup
 
-On Windows x64, extract `CM1B-Windows-x64.zip` to a folder you plan to keep and double-click **CM1B.exe**. The package includes Python and its dependencies. From a source ZIP, open **CM1B.cmd** after installing uv and Python with Tk support. [Downloads](https://github.com/canyrtcn/cross-memory-one-brain/releases) · [Windows EXE guide](docs/windows-exe.md)
+Download the desktop package for Windows x64, macOS Apple Silicon or Intel, or Linux x64. Extract it to a folder you plan to keep and open **CM1B.exe** (Windows), **CM1B.app** (macOS), or **CM1B** (Linux). The packages include Python, Tk, and the dependencies. [Downloads](https://github.com/canyrtcn/cross-memory-one-brain/releases) · [Desktop package guide](docs/launchers.md)
 
 From a source checkout, use this command with Tk-enabled Python.
 
@@ -67,7 +67,7 @@ The window manages local MCP settings for Codex, Claude Desktop, Claude Code, He
 
 Open **Pending Notes** in the same window to review a maintenance draft, choose its destination, and track whether it has been saved. The [review guide](docs/pending-notes.md) covers the terminal menu, notifications, window controls, and backup recovery.
 
-Open **Settings** for language and backup options. Use **Updates** to check for a stable release and prepare it alongside the installed version. [Upgrade and rollback guide](docs/upgrading.md)
+Open **Settings** for language, backups, and the model used by an installed conversation archive. Use **Updates** to check for a stable release and prepare it alongside the installed version. [Maintenance model guide](docs/maintenance.md#choose-the-archive-model) · [Upgrade and rollback guide](docs/upgrading.md)
 
 To try the app with disposable vaults, draft notes, and settings, run `CM1B.exe --sandbox` from the Windows x64 package, `CM1B.cmd --sandbox` from the source ZIP, or this command from a source checkout.
 

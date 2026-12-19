@@ -44,6 +44,7 @@ def sandbox_desktop(root: Path) -> Desktop:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m cm1b_install.desktop", description=__doc__)
     parser.add_argument("--sandbox", action="store_true", help="Use disposable app settings and vault folders")
+    parser.add_argument("--sandbox-smoke", action="store_true", help="Verify the packaged GUI in a disposable vault and exit")
     args = parser.parse_args()
     try:
         import tkinter as tk
@@ -58,7 +59,7 @@ def main() -> int:
               file=sys.stderr)
         return 1
     root.withdraw()
-    if args.sandbox:
+    if args.sandbox or args.sandbox_smoke:
         with tempfile.TemporaryDirectory(prefix="cm1b-desktop-") as path:
             from payload.scripts.review_queue import Queue
 
@@ -71,8 +72,15 @@ def main() -> int:
             queue.add("Release documentation checklist",
                       "Check the upgrade and rollback instructions before creating a release package.",
                       {"kind": "local"})
-            IntegrationWindow(root, desktop)
+            window = IntegrationWindow(root, desktop)
             root.deiconify()
+            if args.sandbox_smoke:
+                root.update_idletasks()
+                if not root.winfo_viewable() or root.tk.call("tk", "windowingsystem") not in ("win32", "aqua", "x11"):
+                    root.destroy()
+                    return 1
+                print("CM1B desktop sandbox opened")
+                root.after(200, window.close)
             root.mainloop()
     else:
         IntegrationWindow(root, Desktop.current())

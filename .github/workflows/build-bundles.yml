@@ -1,0 +1,57 @@
+name: Desktop packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Build and open ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, asset: CM1B-Linux-x64}
+          - {os: macos-15, asset: CM1B-macOS-arm64}
+          - {os: macos-15-intel, asset: CM1B-macOS-x64}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.12.17"
+          python-version: "3.14"
+          enable-cache: false
+      - name: Install the Linux display server
+        if: runner.os == 'Linux'
+        run: sudo apt-get install --no-install-recommends -y xvfb xauth libx11-6 libxft2 libxext6 libfontconfig1
+      - name: Build the bundle and verify a relocated GUI launch
+        shell: bash
+        env:
+          PACKAGE_NAME: ${{ matrix.asset }}
+        run: |
+          uv python install 3.14
+          python_bin="$(uv python find --managed-python 3.14)"
+          python_home="$("$python_bin" -IB -c 'import sys; print(sys.base_prefix)')"
+          output="$RUNNER_TEMP/cm1b-app-bundle"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a "$python_bin" -B -m tools.build_unix --python-home "$python_home" --output "$output"
+          else
+            if [[ "$(uname -m)" == x86_64 ]]; then
+              export OPENSSL_DIR="$(brew --prefix openssl@3)"
+              test -f "$OPENSSL_DIR/include/openssl/ssl.h"
+              rustc --version
+            fi
+            "$python_bin" -B -m tools.build_unix --python-home "$python_home" --output "$output"
+          fi
+          test -n "$(find "$output" -maxdepth 1 -name "$PACKAGE_NAME.*" -print -quit)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ runner.temp }}/cm1b-app-bundle/*
+          if-no-files-found: error

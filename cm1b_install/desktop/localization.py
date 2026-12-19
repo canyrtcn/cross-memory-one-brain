@@ -12,6 +12,25 @@ LANGUAGES = {"en": "English", "tr": "Türkçe"}
 TURKISH = {
     "Manage the app, maintenance, backups, and local search.": "Uygulamayı, bakımı, yedekleri ve yerel aramayı yönetin.",
     "Maintenance model": "Bakım modeli",
+    "Refresh model list": "Model listesini yenile",
+    "Provider default": "Sağlayıcının varsayılanı",
+    "The selected provider receives the approved archive context during scheduled maintenance.":
+        "Planlı bakımda doğrulanmış arşiv bağlamı seçilen sağlayıcıya gönderilir.",
+    "API base URL": "API adresi",
+    "API key environment variable": "API anahtarının ortam değişkeni",
+    "Enter the API base URL, then refresh the model list.": "API adresini girip model listesini yenileyin.",
+    "Refreshing available models…": "Model listesi güncelleniyor…",
+    "Could not refresh the model list.": "Model listesi güncellenemedi.",
+    "{count} models available": "{count} model bulundu",
+    "No models listed. Check the selected provider.": "Model bulunamadı. Sağlayıcının ayarlarını kontrol edin.",
+    "Change maintenance provider": "Bakım sağlayıcısını değiştir",
+    "Allow scheduled archive maintenance to send its checked context to {provider}?":
+        "Planlı bakım, doğrulanan arşiv bağlamını {provider} sağlayıcısına gönderebilir mi?",
+    "OpenAI-compatible API": "OpenAI uyumlu API",
+    "Set the API key environment variable for this provider and refresh.":
+        "Bu sağlayıcı için API anahtarının ortam değişkenini ayarlayın ve listeyi yenileyin.",
+    "This model or reasoning effort is unavailable. Refresh the model list.":
+        "Bu model veya akıl yürütme düzeyi kullanılamıyor. Model listesini yenileyin.",
     "Choose the model used to extract and save durable information during scheduled archive maintenance.": "Planlı bakımda kalıcı bilgileri çıkarıp kaydetmek için kullanılacak modeli seçin.",
     "Current model · {model}": "Etkin model · {model}",
     "Model ID": "Model adı",

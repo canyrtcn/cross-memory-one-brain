@@ -2,6 +2,7 @@
 .github/CONTRIBUTING.md
 .github/PULL_REQUEST_TEMPLATE.md
 .github/RELEASING.md
+.github/workflows/build-bundles.yml
 .github/workflows/ci.yml
 .github/workflows/native-clients.yml
 .gitignore
@@ -41,6 +42,7 @@ cm1b_install/desktop/window.py
 cm1b_install/guarded_review.py
 cm1b_install/maintenance.py
 cm1b_install/maintenance_model.py
+cm1b_install/maintenance_providers.py
 cm1b_install/maintenance_scheduler.py
 cm1b_install/maintenance_windows.ps1
 cm1b_install/review.py
@@ -58,6 +60,7 @@ docs/assets/cm1b-system-map.svg
 docs/assets/obsidian-graph-example.svg
 docs/assets/platform-support.png
 docs/benchmarks.md
+docs/launchers.md
 docs/live-capture.md
 docs/local-embeddings.md
 docs/maintenance.md
@@ -107,6 +110,7 @@ tests/test_desktop_window.py
 tests/test_live_capture.py
 tests/test_local_embeddings.py
 tests/test_maintenance_model.py
+tests/test_maintenance_providers.py
 tests/test_maintenance_schedule.py
 tests/test_pending_review.py
 tests/test_portability.py
@@ -117,9 +121,11 @@ tests/test_vault_maintenance.py
 tests/test_write_history.py
 tools/__init__.py
 tools/build_supplemental_index.py
+tools/build_unix.py
 tools/build_windows.py
 tools/privacy_check.py
 tools/release_manifest.py
+tools/unix_launcher.c
 tools/windows_launcher.cs
 try_setup.py
 uv.lock

@@ -452,6 +452,40 @@ class DesktopWindowTests(unittest.TestCase):
             self.assertTrue(any(not icon.transparency_get(x, y) for x in range(icon.width())
                                 for y in range(icon.height())))
 
+    def test_archive_provider_picker_refreshes_model_names_and_reasoning(self):
+        from cm1b_install.maintenance_model import ArchiveModel
+        from cm1b_install.maintenance_providers import ModelOption
+
+        self.app.open_view(self.app.settings)
+        self.wait()
+        panel = self.app.settings.archive_model
+        panel.set_active(ArchiveModel("guarded", "gemini-fixture-high", "agy", "high",
+                                     options=("gemini-fixture-high", "gemini-fixture-xhigh"),
+                                     providers=("agy", "codex-cli", "chat-api")))
+        panel.effort_picker.set("xhigh")
+        panel.effort_picker.event_generate("<<ComboboxSelected>>")
+        self.assertEqual(panel.model_id(), "gemini-fixture-xhigh")
+        self.assertTrue(panel.provider_picker.instate(["readonly", "!disabled"]))
+        catalog = "cm1b_install.desktop.maintenance_model_panel.model_catalog"
+        with patch(catalog, return_value=(ModelOption("fixture-first", "First model", ("", "medium")),)):
+            panel.provider_picker.set("Codex CLI")
+            panel.provider_picker.event_generate("<<ComboboxSelected>>")
+            self.wait()
+        self.assertEqual(panel.model_id(), "fixture-first")
+        self.assertIn("First model", str(panel.model_picker.cget("values")))
+        self.assertIn("medium", panel.effort_picker.cget("values"))
+        panel.provider_picker.set("OpenAI-compatible API")
+        panel.provider_picker.event_generate("<<ComboboxSelected>>")
+        self.assertFalse(panel.model_picker.cget("values"))
+        self.assertTrue(panel.api_url.instate(["!disabled", "!readonly"]))
+        panel.base_url.set("https://models.example/v1")
+        panel.key_env.set("TEST_MODEL_KEY")
+        with patch(catalog, return_value=(ModelOption("fixture-new", "New model", ("high",)),)) as load:
+            self.invoke(panel.refresh_button, "Refresh model list")
+        load.assert_called_once_with("chat-api", base_url="https://models.example/v1", key_env="TEST_MODEL_KEY")
+        self.assertEqual(panel.model_id(), "fixture-new")
+        self.assertEqual(panel.selected_effort(), "high")
+
     def test_append_comparison_shows_exact_addition_and_requires_the_visible_review(self):
         from cm1b_install.review import Review
 

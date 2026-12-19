@@ -5,10 +5,8 @@ from dataclasses import dataclass
 from argparse import ArgumentTypeError
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -18,12 +16,14 @@ from . import setup_cli as setup
 from .desktop.clients import Client
 from .desktop.connections import Configuration, locate_connection
 from .guarded_review import GuardedReview
+from .maintenance_providers import (AGY_VARIANT, API_PROVIDERS, ProviderError, ProviderSelection,
+                                    discovered_providers, model_catalog)
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CAPABILITY = "distribution/archive-reader/maintenance-model.json"
 PREFERENCE = "scripts/n15recur-model.json"
-AGY_MODEL = re.compile(r"gemini-[a-z0-9]+(?:-[a-z0-9]+)*-(high|xhigh)\Z")
+AGY_MODEL = AGY_VARIANT
 
 
 @dataclass(frozen=True)
@@ -35,6 +35,9 @@ class ArchiveModel:
     revision: str = ""
     job_id: str = ""
     options: tuple[str, ...] = ()
+    providers: tuple[str, ...] = ()
+    base_url: str = ""
+    key_env: str = ""
 
 
 def _identifier(value: str) -> str:
@@ -61,7 +64,9 @@ def _guarded_settings(vault: Path, profile: Path, root: Path) -> ArchiveModel | 
     approved = json.loads(read_private(profile / GuardedReview.MANIFEST) or b"{}")
     launch = json.loads(read_private(profile / GuardedReview.LAUNCH) or b"{}")
     requirements = cap.get("requires")
-    if (cap.get("protocol") != "cm1b.guarded-maintenance-model.v1" or not isinstance(requirements, dict)
+    protocol = cap.get("protocol")
+    if (protocol not in ("cm1b.guarded-maintenance-model.v1", "cm1b.guarded-maintenance-model.v2")
+            or not isinstance(requirements, dict)
             or not requirements or any(approved.get("code_sha256", {}).get(name) != digest
                                        for name, digest in requirements.items())):
         return ArchiveModel("unsupported")
@@ -74,21 +79,24 @@ def _guarded_settings(vault: Path, profile: Path, root: Path) -> ArchiveModel | 
     if not isinstance(default, str) or not AGY_MODEL.fullmatch(default):
         raise ReviewError("The archive model settings need a verified provider update.")
     options = tuple(model for model in cap.get("models", ()) if isinstance(model, str) and AGY_MODEL.fullmatch(model))
+    providers = ("agy",) if protocol.endswith(".v1") else tuple(dict.fromkeys(("agy", *discovered_providers())))
     preference = read_private(profile / PREFERENCE)
-    model = default
+    selection = ProviderSelection("agy", default, AGY_MODEL.fullmatch(default)[2])
     if preference and len(preference) <= 4096:
         try:
             value = json.loads(preference)
-            candidate = value.get("model", "")
-            match = AGY_MODEL.fullmatch(candidate) if isinstance(candidate, str) else None
-            if (value.keys() == {"version", "model", "effort"} and type(value["version"]) is int and value["version"] == 1
-                    and match and value["effort"] == match.group(1)):
-                model = candidate
+            if value.keys() == {"version", "model", "effort"} and type(value["version"]) is int and value["version"] == 1:
+                selection = ProviderSelection("agy", value["model"], value["effort"]).checked()
+            elif (protocol.endswith(".v2") and value.keys() == {"version", "provider", "model", "effort", "base_url", "key_env"}
+                  and type(value["version"]) is int and value["version"] == 2):
+                selection = ProviderSelection(value["provider"], value["model"], value["effort"],
+                                              value["base_url"], value["key_env"]).checked()
         except (ValueError, TypeError, AttributeError):
             pass  # The provider uses its verified default for an unreadable preference.
-    return ArchiveModel("guarded", model, "agy", AGY_MODEL.fullmatch(model).group(1),
+    return ArchiveModel("guarded", selection.model, selection.provider, selection.effort,
                         sha256((binding[0] + sha256(preference or b"").hexdigest()).encode()).hexdigest(),
-                        options=tuple(dict.fromkeys((model, *options))))
+                        options=options, providers=tuple(dict.fromkeys((selection.provider, *providers))),
+                        base_url=selection.base_url, key_env=selection.key_env)
 
 
 def _native_job(vault: Path, profile: Path) -> dict | None:
@@ -126,44 +134,77 @@ def model_settings(vault: Path, profile: Path, *, root: Path = ROOT) -> ArchiveM
     return guarded if guarded is not None else _native_state(_native_job(vault, profile))
 
 
-def _agy_models(profile: Path) -> set[str]:
-    cli = shutil.which("agy") or shutil.which("agy", path=str(profile.parent / "agy/bin"))
-    if cli is None:
-        raise ReviewError("Antigravity CLI is unavailable. Refresh after checking its installation.")
-    result = subprocess.run([cli, "models"], stdin=subprocess.DEVNULL, capture_output=True,
-                            encoding="utf-8", errors="replace", timeout=15,
-                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-    if result.returncode:
-        raise ReviewError("Antigravity could not list the available models. Try again.")
-    return {line.split("\t", 1)[0].strip() for line in result.stdout.splitlines()}
+def native_inference_catalog(profile: Path, provider: str):
+    """Read the model IDs exposed by this Hermes profile and its configured provider."""
+    from .maintenance_providers import EFFORTS, MODEL_ID, ModelOption, native_cli
+
+    config = Configuration(Client("hermes", "Hermes", "Local profile", profile / "config.yaml", True)).value
+    known = config.get("providers")
+    known = known if isinstance(known, dict) else {}
+    primary = config.get("model")
+    primary = primary if isinstance(primary, dict) else {"default": primary}
+    if primary.get("provider"):
+        known = {primary["provider"]: primary, **known}
+    providers = {key for key in known if isinstance(key, str) and MODEL_ID.fullmatch(key)}
+    providers.add("opencode-go")
+    if native_cli("codex-cli"):
+        providers.add("openai-codex")
+    details = known.get(provider or primary.get("provider"), {})
+    details = details if isinstance(details, dict) else {}
+    names = details.get("models")
+    names = list(names) if isinstance(names, (list, dict)) else []
+    default = details.get("model") or details.get("default")
+    choices = tuple(ModelOption(name, name, EFFORTS) for name in dict.fromkeys(
+        name for name in [default, *names] if isinstance(name, str) and MODEL_ID.fullmatch(name)))
+    if provider == "opencode-go":
+        choices = model_catalog("go-api")
+    elif provider == "openai-codex" and native_cli("codex-cli"):
+        choices = model_catalog("codex-cli")
+    elif provider == "ollama":
+        choices = model_catalog("ollama")
+    return tuple(sorted(providers)), choices
 
 
 def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: str, provider: str, effort: str,
-                        *, root: Path = ROOT) -> ArchiveModel:
+                        *, base_url="", key_env="", root: Path = ROOT) -> ArchiveModel:
     vault, profile = vault.resolve(strict=True), profile.resolve()
     model, provider = _identifier(model), _identifier(provider)
     if effort and effort not in setup.REASONING_EFFORTS:
         raise ReviewError("Choose a supported reasoning effort.")
     if prior.backend == "guarded":
-        match = AGY_MODEL.fullmatch(model)
-        if not match or provider != "agy" or effort != match.group(1):
-            raise ReviewError("Choose an Antigravity High or XHigh model for this archive.")
-        if model not in _agy_models(profile):
-            raise ReviewError("This model is not available in Antigravity. Choose another model.")
+        if provider not in prior.providers:
+            raise ReviewError("Choose a provider supported by this archive.")
+        try:
+            selection = ProviderSelection(provider, model, effort, base_url, key_env).checked()
+            catalog = model_catalog(provider, base_url=base_url, key_env=key_env)
+            if not any(entry.id == model and effort in entry.efforts for entry in catalog):
+                raise ProviderError("This model or reasoning effort is unavailable. Refresh the model list.")
+            if provider in API_PROVIDERS:
+                from .maintenance_providers import api_key
+                api_key(selection, required=True)
+        except ProviderError as error:
+            raise ReviewError(str(error)) from None
         guard = GuardedReview(Queue(vault), profile)
         with file_lock(filesafe(profile / guard.LIFECYCLE), timeout=1):
-            if model_settings(vault, profile, root=root) != prior:
+            current = model_settings(vault, profile, root=root)
+            if current.backend != prior.backend or current.revision != prior.revision or provider not in current.providers:
                 raise ReviewError("The archive settings changed. Refresh before saving.")
             path = filesafe(profile / PREFERENCE)
             old = read_private(path)
-            content = (json.dumps({"version": 1, "model": model, "effort": effort}) + "\n").encode()
+            if provider == "agy":
+                value = {"version": 1, "model": model, "effort": effort}
+            else:
+                value = {"version": 2, "provider": provider, "model": model, "effort": effort,
+                         "base_url": base_url, "key_env": key_env}
+            content = (json.dumps(value) + "\n").encode()
             if old != content:
                 if old is not None:
                     replace_private(path.with_suffix(".previous.json"), old)
                 replace_private(path, content)
             try:
                 result = model_settings(vault, profile, root=root)
-                if (result.model, result.provider, result.effort) != (model, provider, effort):
+                if (result.model, result.provider, result.effort, result.base_url, result.key_env) != (
+                        model, provider, effort, base_url, key_env):
                     raise ReviewError("Archive preference verification failed.")
             except Exception:
                 if old is None:

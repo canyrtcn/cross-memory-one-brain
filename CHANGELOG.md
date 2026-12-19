@@ -3,6 +3,8 @@
 ## 1.27.2
 
 - View and edit the selected vault's archive inference settings from Settings.
+- Refresh available models, select a supported reasoning effort and configure optional model APIs for compatible archive workers.
+- Add portable Linux x64 and macOS Apple Silicon and Intel desktop downloads.
 - Search existing note destinations by title and folder and preview the complete resulting Markdown before approval.
 - Include the OpenCode and DeepSeek Harness icons in Integrations.
 
