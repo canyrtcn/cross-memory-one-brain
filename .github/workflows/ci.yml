@@ -68,7 +68,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          xvfb-run -a -s '-screen 0 1440x1000x24' bash -c 'openbox >/tmp/cm1b-openbox.log 2>&1 & sleep 1; uv run --no-sync python -B -m unittest discover -v'
+          xvfb-run -a -s '-screen 0 1440x1000x24' bash -c 'openbox >/tmp/cm1b-openbox.log 2>&1 & sleep 1; uv run --no-sync python -B -c "import faulthandler, unittest; faulthandler.dump_traceback_later(420, exit=True); unittest.main(module=None)" discover -v'
       - name: Run the full test suite
         if: runner.os != 'Linux'
         run: uv run --no-sync python -B -m unittest discover -v

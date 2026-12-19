@@ -1124,6 +1124,23 @@ class DesktopWindowTests(unittest.TestCase):
             self.assertTrue(view.off_button.instate(["disabled"]))
             self.assertTrue(view.reset_button.instate(["!disabled"]))
 
+    def test_settings_scrollbar_does_not_resize_wrapped_content(self):
+        from tkinter import ttk
+
+        self.window.deiconify()
+        self.app.open_view(self.app.settings)
+        self.wait()
+        panel = self.app.settings
+        panel.canvas.configure(yscrollcommand="")
+        scrollbar = next(widget for widget in panel.winfo_children() if isinstance(widget, ttk.Scrollbar))
+        scrollbar.grid()
+        self.window.update_idletasks()
+        width = panel.canvas.winfo_width()
+        self.assertGreater(width, 1)
+        scrollbar.grid_remove()
+        self.window.update_idletasks()
+        self.assertEqual(panel.canvas.winfo_width(), width)
+
     def test_open_backup_folder_does_not_wait_for_the_linux_file_manager_to_close(self):
         app, view = self.app, self.app.settings
         self.invoke(app.backup_button, "Daily backup…")

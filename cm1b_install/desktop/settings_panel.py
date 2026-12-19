@@ -35,7 +35,6 @@ class SettingsPanel(tk.Frame):
         self.last_backup = tk.StringVar()
         self.time = tk.StringVar(value="22:30")
         self.columnconfigure(0, weight=1)
-        self.columnconfigure(1, minsize=app.px(12))
         self.rowconfigure(1, weight=1)
 
         px = app.px
@@ -46,6 +45,8 @@ class SettingsPanel(tk.Frame):
         self.canvas = tk.Canvas(self, highlightthickness=0, background=PAPER, borderwidth=0)
         self.canvas.grid(row=1, column=0, sticky="nsew")
         scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview, style="Apps.Vertical.TScrollbar")
+        # Auto-hiding the scrollbar must leave wrapped settings at the same width.
+        self.columnconfigure(1, minsize=scrollbar.winfo_reqwidth() + px(6))
         scrollbar.grid(row=1, column=1, sticky="ns", padx=(px(6), 0))
         self.canvas.configure(yscrollcommand=lambda start, end: app.show_scrollbar(scrollbar, start, end))
         content = tk.Frame(self.canvas, background=PAPER)
