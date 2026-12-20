@@ -758,6 +758,7 @@ class DesktopWindowTests(unittest.TestCase):
 
         with patch.object(panel, "service") as service:
             service.return_value.guarded.signature.return_value = panel.signature
+            service.return_value.guarded.maintenance_holds.return_value = (2, 1)
             service.return_value.list_cached.return_value = ([pending], "")
             service.return_value.list_checked.side_effect = listing
             panel.refresh(force=True)
@@ -768,6 +769,7 @@ class DesktopWindowTests(unittest.TestCase):
             try:
                 self.assertTrue(entered.is_set())
                 self.assertIn(body, panel.body.get("1.0", "end"))
+                self.assertIn("Content 2 · Source 1", panel.hold_status.cget("text"))
                 self.assertTrue(panel.approve_button.instate(["disabled"]))
             finally:
                 finish.set()
@@ -797,6 +799,7 @@ class DesktopWindowTests(unittest.TestCase):
 
         with patch.object(panel, "service") as service:
             service.return_value.guarded.signature.return_value = (*panel.authority, "new receipt")
+            service.return_value.guarded.maintenance_holds.return_value = (1, 0)
             service.return_value.list_cached.return_value = ([cached], "")
             service.return_value.list_checked.side_effect = list_guarded
             panel.refresh()
@@ -813,6 +816,7 @@ class DesktopWindowTests(unittest.TestCase):
             self.assertIn(body, panel.body.get("1.0", "end"))
             service.return_value.open_archive.assert_not_called()
             service.return_value.guarded.signature.return_value = (99, 2, 3, 4, 5, 6, "new receipt")
+            service.return_value.guarded.maintenance_holds.return_value = (0, 0)
             service.return_value.list_checked.side_effect = None
             service.return_value.list_checked.return_value = (
                 [cached], "The archive setup changed after verification.", False)
@@ -820,6 +824,7 @@ class DesktopWindowTests(unittest.TestCase):
             self.wait()
         self.assertNotIn(body, panel.body.get("1.0", "end"))
         self.assertTrue(panel.approve_button.instate(["disabled"]))
+        self.assertFalse(panel.hold_status.winfo_manager())
 
     def test_window_close_cancels_the_inflight_comparison(self):
         from cm1b_install.review import Draft
