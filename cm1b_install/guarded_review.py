@@ -1,6 +1,7 @@
 """Optional adapter for an already enabled local guarded archive provider."""
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime
 import errno
@@ -339,6 +340,20 @@ class GuardedReview:
         rows, finished = self.completed_receipt(proof)
         return {row["operation"]: (row, finished) for row in rows if row.get("disposition") == "NOTE"
                 and row.get("advanced") is True and isinstance(row.get("operation"), str)}
+
+    def maintenance_holds(self) -> tuple[int, int]:
+        """Summarize the last run for this vault without opening a draft or provider."""
+        try:
+            active = self.binding()
+            if active is None:
+                return 0, 0
+            rows, _ = self.completed_receipt(active[0])
+        except (ReviewError, OSError):
+            return 0, 0
+        counts = Counter(row["disposition"] for row in rows if row.get("advanced") is False
+                         and row.get("disposition") in ("SEMANTIC_PUBLICATION_UNAVAILABLE",
+                                                        "SEMANTIC_SELECTION_UNAVAILABLE"))
+        return counts["SEMANTIC_PUBLICATION_UNAVAILABLE"], counts["SEMANTIC_SELECTION_UNAVAILABLE"]
 
     @staticmethod
     def checked_result(rows, key, expected):

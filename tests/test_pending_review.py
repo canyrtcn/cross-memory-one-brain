@@ -319,7 +319,11 @@ raise SystemExit(1 if request.suggested else 0)
                "hold_reason": "VERIFIED_DRAFT_TARGET_REQUIRED", "body_sha256": self.body, "draft": "Private fixture"}
         data = {"purpose": "maintenance", "status": "completed", "approval_sha256": self.release,
                 "finished_at": "2026-01-01T00:00:00+00:00",
-                "results": [row, {**row, "operation": "e" * 24, "hold_reason": "DRAFT_REQUIRES_PARTITION"}]}
+                "results": [row, {**row, "operation": "e" * 24, "hold_reason": "DRAFT_REQUIRES_PARTITION"},
+                            {**row, "operation": "1" * 24, "disposition": "SEMANTIC_PUBLICATION_UNAVAILABLE"},
+                            {**row, "operation": "2" * 24, "disposition": "SEMANTIC_SELECTION_UNAVAILABLE"},
+                            {**row, "operation": "3" * 24, "advanced": True,
+                             "disposition": "SEMANTIC_SELECTION_UNAVAILABLE"}]}
         receipt.write_text(json.dumps(data), encoding="utf-8")
         with patch.object(self.provider, "binding", return_value=(self.release, Path(sys.executable))):
             with patch.object(self.provider, "invoke") as invoke:
@@ -328,10 +332,12 @@ raise SystemExit(1 if request.suggested else 0)
                 [draft] = rows
                 self.assertEqual((draft.id, draft.body, draft.path, draft.verified),
                                  ("guarded:" + self.key, "", "", False))
+                self.assertEqual(self.provider.maintenance_holds(), (1, 1))
                 invoke.assert_not_called()
             data["approval_sha256"] = "e" * 64
             receipt.write_text(json.dumps(data), encoding="utf-8")
             self.assertEqual(self.review.list_cached()[0], [])
+            self.assertEqual(self.provider.maintenance_holds(), (0, 0))
 
     def test_provider_waits_for_maintenance_and_reports_guard_refusals_without_private_diagnostics(self):
         # This fixture exercises the standalone provider, even in a paired desktop bundle.

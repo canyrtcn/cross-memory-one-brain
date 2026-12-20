@@ -952,6 +952,9 @@ class DesktopWindowTests(unittest.TestCase):
             def signature(self):
                 return ("synthetic",)
 
+            def maintenance_holds(self):
+                return 6, 1
+
         class Service:
             def __init__(self, vault):
                 self.guarded = Archive() if vault == testcase.personal else None
@@ -993,6 +996,7 @@ class DesktopWindowTests(unittest.TestCase):
             self.assertFalse(app.integrations.winfo_ismapped())
             self.assertEqual(app.page_takefocus(str(app.integrations), "1", str(app.apps)), "0")
             self.assertEqual(set(panel.rows), {local.id, cached.id})
+            self.assertIn("Content 6 · Source 1", panel.hold_status.cget("text"))
             panel.list.selection_set(cached.id)
             window.update()
             self.assertFalse(app.busy)
@@ -1026,6 +1030,7 @@ class DesktopWindowTests(unittest.TestCase):
             self.select_vault(self.project)
             until(lambda: cancelled.is_set() and not panel.polling)
             self.assertEqual(panel.rows, {})
+            self.assertFalse(panel.hold_status.winfo_ismapped())
             self.assertNotIn("Local text", panel.body.get("1.0", "end"))
         self.assertEqual(self.callback_errors, [])
 

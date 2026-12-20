@@ -198,6 +198,7 @@ class ReviewPanel(tk.Frame):
         self.authority = ()
         self.retry_at = 0.0
         self.archive_warning = ""
+        self.archive_holds = (0, 0)
         self.title_width = None
         self.show_list_status = True
         self.local_revision = 0
@@ -222,6 +223,9 @@ class ReviewPanel(tk.Frame):
         self.backup_button.grid(row=0, column=2, rowspan=2)
         app.label(heading, variable=self.missing, size=11, color=MUTED, background=PAPER).grid(
             row=1, column=0, sticky="w", pady=(app.px(5), 0))
+        self.hold_status = app.label(self, "", size=10, color=MUTED, background=PAPER)
+        self.hold_status.grid(row=1, column=0, sticky="ew", pady=(0, app.px(8)))
+        self.hold_status.grid_remove()
         hint = app.label(self, variable=self.meta, color=MUTED, background=PAPER, size=9)
         hint.grid(row=3, column=0, sticky="ew", pady=(app.px(5), 0))
         hint.bind("<Configure>", lambda event: app.wrap(hint, event.width))
@@ -339,6 +343,7 @@ class ReviewPanel(tk.Frame):
 
     def layout(self, event) -> None:
         px = self.app.px
+        self.app.wrap(self.hold_status, event.width)
         # A short, narrow window still needs room for the draft and its actions.
         stacked = event.width < px(705) and event.height >= px(410)
         show_status = stacked or event.width >= px(760)
@@ -717,6 +722,15 @@ class ReviewPanel(tk.Frame):
             warning = "Approved drafts are saved after verification."
         self.meta.set(self.app.t(warning))
         self.app.show_pending_count(pending)
+        content, source = self.archive_holds
+        if content or source:
+            self.hold_status.configure(text=self.app.t(
+                "Last maintenance held archive records for verification · Content {content} · Source {source}",
+                content=content, source=source))
+            if not self.hold_status.winfo_manager():
+                self.hold_status.grid()
+        elif self.hold_status.winfo_manager():
+            self.hold_status.grid_remove()
 
     def keep_archive(self, rows: list[Draft], *, approved=None) -> list[Draft]:
         """Apply a local queue update without replacing a verified archive view."""
@@ -742,6 +756,7 @@ class ReviewPanel(tk.Frame):
             self.signature = self.authority = ()
             self.retry_at = 0.0
             self.archive_warning = ""
+            self.archive_holds = (0, 0)
             self.alerts = ()
             self.render_rows([], "")
         self.refresh_controls()
@@ -769,7 +784,9 @@ class ReviewPanel(tk.Frame):
         def snapshot():
             service = self.service(selected)
             signature = service.guarded.signature() if service.guarded else ()
-            return service, signature, service.list_cached()
+            rows, warning = service.list_cached()
+            holds = service.guarded.maintenance_holds() if service.guarded and not warning else (0, 0)
+            return service, signature, rows, warning, holds
 
         def preserve_local(rows):
             if local_revision == self.local_revision:
@@ -820,7 +837,7 @@ class ReviewPanel(tk.Frame):
             finish(rows, warning, service)
 
         def show(result):
-            service, signature, (rows, warning) = result
+            service, signature, rows, warning, self.archive_holds = result
             authority = GuardedReview.authority_signature(signature)
             same_authority = bool(authority and authority == self.authority and not warning)
             self.authority = authority
@@ -859,6 +876,7 @@ class ReviewPanel(tk.Frame):
                 self.signature = self.authority = ()
                 self.retry_at = monotonic() + 60
                 self.archive_warning = "CM1B could not refresh drafts. Select Refresh to retry."
+                self.archive_holds = (0, 0)
                 finish([replace(row, verified=False, title=archive_title(row.id.removeprefix("guarded:")),
                                 body="", excerpt="", suggested_preview=None)
                         if row.id.startswith("guarded:") else row for row in self.rows.values()],

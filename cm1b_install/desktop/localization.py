@@ -234,6 +234,8 @@ TURKISH = {
     "Checking the draft before showing the change…": "Değişiklik hazırlanıyor. Bu sırada diğer taslaklara bakabilirsin.",
     "Checking the note and its destination…": "Not ve kayıt yeri kontrol ediliyor…",
     "Checking for drafts…": "Taslaklar kontrol ediliyor…",
+    "Last maintenance held archive records for verification · Content {content} · Source {source}":
+        "Son bakımda doğrulama nedeniyle bekletilen arşiv kayıtları · İçerik {content} · Kaynak {source}",
     "Draft status unavailable.": "Taslaklar şu an doğrulanamadı.",
     "No drafts awaiting review in this vault.": "Bu kasada onay bekleyen taslak yok.",
     "{pending} to review   ·   {approved} approved   ·   {saved} saved":
