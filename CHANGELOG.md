@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.27.3
+
+- Show counts for archive items waiting for content or source verification in Pending Notes. The counts come from the selected vault's last completed maintenance run.
+
 ## 1.27.2
 
 - View and edit the selected vault's archive inference settings from Settings.

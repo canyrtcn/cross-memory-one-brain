@@ -1,6 +1,6 @@
 {
   "name": "cross-memory-one-brain",
-  "version": "1.27.2",
+  "version": "1.27.3",
   "files": {
     ".gitattributes": "d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c",
     ".github/CONTRIBUTING.md": "a1256157af81d8bee802fd481e87926926d987e7167392ab6b34d09c14a65492",
@@ -11,7 +11,7 @@
     ".github/workflows/native-clients.yml": "5367eafa7bc03b6900f0ab814c2fa15a7e8685de8c66ef486ac071d0b3ebe714",
     ".gitignore": "613d6fea5834a555686128d36c8e9fd3b6961804690bd1a68866915c48a3cec1",
     "AGENTS.md": "5583638f2aa0a34f1b2924ea3865001e40fd393caa579c694b4b17620b697b7c",
-    "CHANGELOG.md": "ea4bf72755fc062bf4fbec3d5b9811c69bec43c5010d58a1f3f247a25687c407",
+    "CHANGELOG.md": "6173f5aa62e364de0635b165de3a1302158a2baf110469a292bf65d5614ad7ae",
     "CM1B.cmd": "91b7c23077965eea7507321d64aeb3a147e740da04813bad7177d1c8e4c01644",
     "LICENSE": "1708d9cf6f99459bb7cfcbe9ef3499e224dcd1122f48936445fc8f177f030640",
     "README.md": "4298f333ff1ab8a2660e18502b785f1861f1c95c6757f088f878f4a49c452eda",
@@ -103,7 +103,7 @@
     "payload/skills/scripts/osb_env.py": "2f21daf26e7b5d1f04e4b58c8b9d36793215c01be0e2ac54a3a4bbf434bbb850",
     "payload/soul/soul_snippet.md": "0a45947596d95945cb88c83cb7c7c166b90969f30df123a627b12b95b03af4e1",
     "payload/vault_skeleton/README.md": "76e8c8b0389b14a3ccdd18d2226e9066e469347dcbb2af4a10211f5258854e3d",
-    "pyproject.toml": "0a259a5dbacb2b1f372cb34fc4205fa06bbce74b759ecb5a09874f2336f2aae5",
+    "pyproject.toml": "658ec08591994f945ddb08bfcbb7ae7bacc5130dfa084b9f41554463ffce7496",
     "setup.py": "a290b1947d3e1602a067ada36b58328379ac894a5b9f3c7f020b0a8536de1aee",
     "tests/__init__.py": "b114afc174a3fe390da0432be164a78b6cf6f63ef3b024f1644a202085bafc14",
     "tests/filesystem.py": "6639a3b875d1f872212257d53742a8d72447f27d67e527472fff4ad53aa8dad0",
@@ -132,7 +132,7 @@
     "tools/unix_launcher.c": "9d9390e9cddb1e7674ce1ccc3dabba1865ef9fafd61db7d9233b5894155c4ae0",
     "tools/windows_launcher.cs": "45eaf7fc471004fd8150dc4cda040c7278707f686e2f8591b69898341e12e8e6",
     "try_setup.py": "d304251329cdf562f592eec6bfbf7307f42d081f30952305c074670286bef09e",
-    "uv.lock": "84dda88a4b6e5fcf8d7a3bcf72d78fcfb9f8615dae990fe1ace0ff6e6cee3cf4",
+    "uv.lock": "a549d8e37ac116b8c787681ccfa49e5ba0a3ac2f977345df02cb28c6831b35cd",
     "verify.py": "427c73a11274212977c2e94927c9d9205c52a15bf5ceea37c8f7432687171c4b"
   }
 }
