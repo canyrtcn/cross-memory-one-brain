@@ -403,10 +403,12 @@ class DesktopIntegrations(unittest.TestCase):
                              ["mcp__obsidian__*"])
 
     def test_live_capture_instructions_managed_across_all_supported_clients(self):
+        hermes_soul = (self.desktop.local_data / "hermes/SOUL.md" if sys.platform == "win32"
+                       else self.desktop.home / ".hermes/SOUL.md")
         expected_paths = {
             "codex": self.desktop.home / ".codex/AGENTS.md",
             "claude-code": self.desktop.home / ".claude/CLAUDE.md",
-            "hermes": self.desktop.local_data / "hermes/SOUL.md",
+            "hermes": hermes_soul,
             "antigravity": self.desktop.home / ".gemini/config/GEMINI.md",
             "opencode": self.desktop.home / ".config/opencode/AGENTS.md",
             "deepseek": self.desktop.home / ".dsh/AGENTS.md",
