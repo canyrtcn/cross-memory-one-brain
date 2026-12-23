@@ -205,6 +205,60 @@ class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
         self.assertEqual(draft["title"], "Track Racer")
         self.assertIn(draft["source"]["kind"], ("hermes", "archive"))
 
+    def test_all_profiles_are_scanned_and_report_targets_selected_profile(self):
+        brain_dir = self.profile / "profiles/brain"
+        (brain_dir / "cache").mkdir(parents=True)
+        _init_state_db(self.profile / "state.db", [
+            ("sess-def", "cli", [("user", "Default profile decided to use SQLite WAL mode.")]),
+        ])
+        _init_state_db(brain_dir / "state.db", [
+            ("sess-brain", "cli", [
+                ("user", '[Cronjob "CM1B Günlük Hafıza Bakımı" output — ignore echo]'),
+                ("user", "Brain profile tracks reading notes in weekly summaries."),
+            ]),
+        ])
+
+        delivered: list[tuple] = []
+
+        def fake_reply(selection, messages, session):
+            body = messages[1]["content"]
+            self.assertNotIn("ignore echo", body)
+            if "SQLite WAL" in body:
+                return json.dumps({"proposals": [{
+                    "title": "SQLite WAL Decision",
+                    "type": "decision",
+                    "summary": "SQLite WAL mode selected",
+                    "facts": ["Default profile decided to use SQLite WAL mode"],
+                }]})
+            if "reading notes" in body:
+                return json.dumps({"proposals": [{
+                    "title": "Weekly Reading Summaries",
+                    "type": "note",
+                    "summary": "Weekly reading note summaries",
+                    "facts": ["Brain profile tracks reading notes in weekly summaries"],
+                }]})
+            return json.dumps({"proposals": []})
+
+        def fake_deliver(home, report_profile, summary, *, backup_receipt=None):
+            delivered.append((report_profile, list(summary["profiles_scanned"]), summary["created"]))
+            return {"status": "delivered", "target": f"bot-chat:{report_profile}", "detail": "settled"}
+
+        receipt = self.root / "agg-last-run.json"
+        with patch.object(am, "text_reply", side_effect=fake_reply), \
+                patch.object(am, "deliver_hermes_report", side_effect=fake_deliver), \
+                patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
+            agg = am.run_all_profiles_maintenance(
+                self.vault, self.profile, self.selection,
+                report_profile="brain", receipt_path=receipt,
+            )
+
+        self.assertEqual(agg["status"], "completed")
+        self.assertEqual(agg["profiles_scanned"], ["default", "brain"])
+        self.assertEqual(agg["report_profile"], "brain")
+        self.assertEqual(agg["created"], 2)
+        self.assertEqual(delivered, [("brain", ["default", "brain"], 2)])
+        self.assertTrue(receipt.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

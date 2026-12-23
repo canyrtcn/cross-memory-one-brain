@@ -72,9 +72,9 @@ def archive_receipt_path(vault: Path, *, state_root: Path | None = None) -> Path
 
 
 def hermes_profiles(home: Path | None = None) -> tuple[str, ...]:
-    """Return available Hermes profile selectors: default, all, plus any named profiles."""
+    """Return available Hermes report profiles: default plus any named profiles."""
     base = (home or hermes_home()).expanduser().resolve()
-    names: list[str] = ["default", "all"]
+    names: list[str] = ["default"]
     profiles_dir = base / "profiles"
     if profiles_dir.is_dir():
         for child in sorted(profiles_dir.iterdir(), key=lambda p: p.name.casefold()):
@@ -86,29 +86,34 @@ def hermes_profiles(home: Path | None = None) -> tuple[str, ...]:
 
 
 def normalize_hermes_profile(value: str | None) -> str:
-    """Validate and normalize a Hermes profile selector."""
+    """Validate and normalize a Hermes report profile name ('default' or '<name>')."""
     text = (value or "").strip()
-    if not text or text == "default":
+    if not text or text in ("default", "all"):
         return "default"
-    if text == "all":
-        return "all"
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", text) is None:
         raise ValueError("Choose a valid Hermes profile name.")
     return text
 
 
-def resolve_hermes_profiles(selector: str | None, home: Path | None = None) -> list[Path]:
-    """Resolve a profile selector ('default', 'all', or '<name>') to concrete profile directories."""
+def all_hermes_profiles(home: Path | None = None) -> list[Path]:
+    """Return every Hermes profile directory (default + profiles/*) that has a state.db."""
     base = (home or hermes_home()).expanduser().resolve()
-    chosen = normalize_hermes_profile(selector)
+    candidates = [base]
+    for name in hermes_profiles(base):
+        if name != "default":
+            candidates.append(base / "profiles" / name)
+    return [path for path in candidates if (path / "state.db").is_file()]
+
+
+def resolve_hermes_profiles(selector: str | None, home: Path | None = None) -> list[Path]:
+    """Resolve an explicit selector ('all', 'default', or '<name>') to profile directories."""
+    base = (home or hermes_home()).expanduser().resolve()
+    raw = (selector or "").strip()
+    if raw == "all":
+        return all_hermes_profiles(base)
+    chosen = normalize_hermes_profile(raw)
     if chosen == "default":
         return [base]
-    if chosen == "all":
-        targets = [base]
-        for name in hermes_profiles(base):
-            if name not in ("default", "all"):
-                targets.append(base / "profiles" / name)
-        return [path for path in targets if (path / "state.db").is_file()]
     target = (base / "profiles" / chosen).resolve()
     if not target.is_relative_to(base / "profiles"):
         raise ValueError("Choose a valid Hermes profile name.")
@@ -294,30 +299,34 @@ def execute(config: Path, owner: str) -> int:
         try:
             loaded = read_archive_config(vault, state_root=root.parent)
             if loaded is not None:
-                selection, hermes_profile = loaded
-                targets = [p for p in resolve_hermes_profiles(hermes_profile, hermes_home())
-                           if (p / "state.db").is_file()]
-                if targets:
-                    from cm1b_install.archive_maintenance import run_archive_maintenance
-                    runs = []
-                    for target_profile in targets:
-                        runs.append(run_archive_maintenance(
-                            vault, target_profile, selection, receipt_path=root / "archive-last-run.json",
-                        ))
+                selection, report_profile = loaded
+                home = hermes_home()
+                if all_hermes_profiles(home):
+                    from cm1b_install.archive_maintenance import run_all_profiles_maintenance
+                    agg = run_all_profiles_maintenance(
+                        vault,
+                        home,
+                        selection,
+                        report_profile=report_profile,
+                        backup_receipt=receipt,
+                        receipt_path=root / "archive-last-run.json",
+                    )
                     receipt["archive"] = {
-                        "status": "completed_with_errors" if any(r["status"] != "completed" for r in runs) else "completed",
+                        "status": agg["status"],
                         "provider": selection.provider,
                         "model": selection.model,
-                        "hermes_profile": hermes_profile,
-                        "profiles_scanned": [r["profile"] for r in runs],
-                        "scanned": sum(r["scanned"] for r in runs),
-                        "created": sum(r["created"] for r in runs),
-                        "updated": sum(r["updated"] for r in runs),
-                        "staged": sum(r["staged"] for r in runs),
-                        "opted_out": sum(r["opted_out"] for r in runs),
+                        "report_profile": report_profile,
+                        "profiles_scanned": agg["profiles_scanned"],
+                        "scanned": agg["scanned"],
+                        "created": agg["created"],
+                        "updated": agg["updated"],
+                        "staged": agg["staged"],
+                        "opted_out": agg["opted_out"],
+                        "errors": len(agg["errors"]),
+                        "report_delivery": agg.get("report_delivery"),
                     }
         except (OSError, RuntimeError, ValueError, ProviderError, SQLiteError) as error:
-            receipt["archive"] = {"status": "failed", "error": type(error).__name__}
+            receipt["archive"] = {"status": "failed", "error": type(error).__name__, "detail": str(error)[:200]}
         receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
         write_bytes(root / "last-run.json", _json(receipt))
         return code

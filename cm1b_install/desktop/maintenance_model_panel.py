@@ -67,7 +67,8 @@ class MaintenanceModelPanel:
         api.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(px(4), px(7)))
         prof = self.profile_fields = ttk.Frame(frame)
         prof.columnconfigure(0, weight=1)
-        app.label(prof, "Hermes profile", size=9, bold=True).grid(row=0, column=0, sticky="w")
+        app.label(prof, "Maintenance report profile (all profiles are scanned)", size=9, bold=True).grid(
+            row=0, column=0, sticky="w")
         self.hermes_profile_picker = ttk.Combobox(prof, textvariable=self.hermes_profile, width=1, style="Vault.TCombobox")
         self.hermes_profile_picker.grid(row=1, column=0, sticky="ew", pady=(px(3), 0))
         prof.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, px(7)))
@@ -105,15 +106,11 @@ class MaintenanceModelPanel:
         value = self.hermes_profile.get().strip()
         if not value or value == self.app.t("Default profile"):
             return "default"
-        if value == self.app.t("All Hermes profiles"):
-            return "all"
         return value
 
     def _hermes_profile_label(self, key: str) -> str:
-        if key == "default":
+        if key in ("", "default", "all"):
             return self.app.t("Default profile")
-        if key == "all":
-            return self.app.t("All Hermes profiles")
         return key
 
     def api_values(self):

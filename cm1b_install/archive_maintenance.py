@@ -31,8 +31,10 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import unicodedata
+from uuid import uuid4
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -123,6 +125,11 @@ def redact_text(text: str) -> tuple[str, int]:
     return out, count
 
 
+def _is_cron_echo(text: str) -> bool:
+    stripped = (text or "").lstrip()
+    return stripped.startswith(('[Cronjob "', "Cronjob Response:"))
+
+
 def redact_records(records: list[dict]) -> tuple[list[dict], int]:
     """Gate 1: redact secrets in place without locking whole sessions on benign paths."""
     cleaned: list[dict] = []
@@ -130,6 +137,8 @@ def redact_records(records: list[dict]) -> tuple[list[dict], int]:
     for row in records:
         role = str(row.get("role") or "")
         content = str(row.get("content") or "")
+        if role in ("user", "assistant") and _is_cron_echo(content):
+            continue
         redacted, count = redact_text(content)
         total_redactions += count
         if role == "tool" and (count > 0 or len(redacted) > MAX_TOOL_CHARS):
@@ -585,6 +594,177 @@ def run_archive_maintenance(
     return summary
 
 
+def _hermes_python(home: Path) -> Path | None:
+    """Locate the Python interpreter that can import Hermes's scheduler delivery module."""
+    candidates: list[Path] = []
+    if os.name == "nt":
+        candidates.append(home / "hermes-agent/.venv/Scripts/python.exe")
+        tools = home / "tools"
+        if tools.is_dir():
+            candidates.extend(sorted(tools.glob("python-*/python.exe"), reverse=True))
+    else:
+        candidates.append(home / "hermes-agent/.venv/bin/python")
+        tools = home / "tools"
+        if tools.is_dir():
+            candidates.extend(sorted(tools.glob("python-*/bin/python3"), reverse=True))
+    return next((path for path in candidates if path.is_file()), None)
+
+
+def format_maintenance_report(summary: dict, *, backup_receipt: dict | None = None) -> str:
+    """Render a short, secret-free maintenance summary for Hermes Bot Chat delivery."""
+    lines = [
+        f"CM1B Günlük Hafıza Bakımı ({summary.get('status', 'completed')})",
+        f"Model: {summary.get('provider', '')} / {summary.get('model', '')}"
+        + (f" ({summary['effort']})" if summary.get("effort") else ""),
+    ]
+    if backup_receipt:
+        b_status = backup_receipt.get("status", "unknown")
+        b_archive = backup_receipt.get("archive", "")
+        lines.append(f"Kasa yedeği: {b_status}" + (f" ({b_archive})" if b_archive else ""))
+    profiles = summary.get("profiles_scanned") or []
+    lines.append(f"Taranan profiller ({len(profiles)}): {', '.join(profiles) if profiles else '-'}")
+    lines.append(
+        f"Oturum: {summary.get('scanned', 0)}/{summary.get('eligible_count', 0)} | "
+        f"Yeni not: {summary.get('created', 0)} | Güncellenen: {summary.get('updated', 0)} | "
+        f"Onay bekleyen: {summary.get('staged', 0)} | Opt-out: {summary.get('opted_out', 0)} | "
+        f"NOOP: {summary.get('noop', 0)} | Maskelenen gizli veri: {summary.get('redactions', 0)}"
+    )
+    errs = summary.get("errors") or []
+    if errs:
+        lines.append(f"Hata sayısı: {len(errs)}")
+    return "\n".join(lines)
+
+
+def deliver_hermes_report(
+    home: Path,
+    report_profile: str,
+    summary: dict,
+    *,
+    backup_receipt: dict | None = None,
+) -> dict:
+    """Deliver a concise maintenance report to the selected Hermes profile's Bot Chat."""
+    agent_dir = home / "hermes-agent"
+    python_exe = _hermes_python(home)
+    target = "default" if not report_profile or report_profile == "default" else report_profile
+    if not agent_dir.is_dir() or python_exe is None:
+        return {"status": "skipped", "target": f"bot-chat:{target}", "reason": "hermes_runtime_unavailable"}
+    report_text = format_maintenance_report(summary, backup_receipt=backup_receipt)
+    payload = {
+        "agent_dir": str(agent_dir),
+        "profile": "" if target == "default" else target,
+        "run_id": uuid4().hex,
+        "content": report_text,
+    }
+    script = (
+        "import json, sys\n"
+        "data = json.loads(sys.stdin.read())\n"
+        "sys.path.insert(0, data['agent_dir'])\n"
+        "from cron.scheduler_delivery import _deliver_to_bot_chat\n"
+        "job = {'id': 'cm1b-daily-maintenance', 'name': 'CM1B Günlük Hafıza Bakımı', 'execution_id': data['run_id']}\n"
+        "err = _deliver_to_bot_chat(job, data['content'], data['profile'])\n"
+        "print(json.dumps({'ok': err is None, 'detail': err or 'settled'}))\n"
+    )
+    env = dict(os.environ)
+    env["HERMES_HOME"] = str(home)
+    try:
+        proc = subprocess.run(
+            [str(python_exe), "-B", "-X", "utf8", "-c", script],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=25,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            reply = json.loads(proc.stdout.strip().splitlines()[-1])
+            return {
+                "status": "delivered" if reply.get("ok") else "queued_or_unverified",
+                "target": f"bot-chat:{target}",
+                "detail": str(reply.get("detail") or "")[:200],
+            }
+        return {"status": "unverified", "target": f"bot-chat:{target}", "detail": f"exit={proc.returncode}"}
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {"status": "unverified", "target": f"bot-chat:{target}", "detail": type(exc).__name__}
+
+
+def run_all_profiles_maintenance(
+    vault: Path,
+    home: Path,
+    selection: ProviderSelection,
+    *,
+    report_profile: str = "default",
+    backup_receipt: dict | None = None,
+    window_days: int = 14,
+    limit: int = 20,
+    write_mode: str = "auto",
+    dry_run: bool = False,
+    receipt_path: Path | None = None,
+) -> dict:
+    """Always scan every Hermes profile (default + profiles/*) and deliver report to report_profile."""
+    from cm1b_install import maintenance
+
+    vault = vault.expanduser().resolve(strict=True)
+    home = home.expanduser().resolve()
+    selection.checked()
+    report_target = maintenance.normalize_hermes_profile(report_profile)
+    targets = maintenance.all_hermes_profiles(home)
+
+    started = datetime.now(timezone.utc).isoformat()
+    runs: list[dict] = []
+    errors: list[dict] = []
+    profile_labels: list[str] = []
+    for target_dir in targets:
+        label = "default" if target_dir == home else target_dir.name
+        profile_labels.append(label)
+        try:
+            res = run_archive_maintenance(
+                vault, target_dir, selection,
+                window_days=window_days, limit=limit,
+                write_mode=write_mode, dry_run=dry_run,
+                receipt_path=None,
+            )
+            res["profile_name"] = label
+            runs.append(res)
+            for err in res.get("errors") or []:
+                errors.append({"profile": label, **err})
+        except (OSError, RuntimeError, ValueError, ProviderError, sqlite3.Error) as exc:
+            errors.append({"profile": label, "error": type(exc).__name__, "detail": str(exc)[:200]})
+
+    agg: dict = {
+        "started_at": started,
+        "status": "dry_run" if dry_run else ("completed_with_errors" if errors else "completed"),
+        "vault": str(vault),
+        "home": str(home),
+        "report_profile": report_target,
+        "provider": selection.provider,
+        "model": selection.model,
+        "effort": selection.effort,
+        "write_mode": write_mode,
+        "dry_run": dry_run,
+        "profiles_scanned": profile_labels,
+        "eligible_count": sum(int(r.get("eligible_count", 0)) for r in runs),
+        "scanned": sum(int(r.get("scanned", 0)) for r in runs),
+        "created": sum(int(r.get("created", 0)) for r in runs),
+        "updated": sum(int(r.get("updated", 0)) for r in runs),
+        "staged": sum(int(r.get("staged", 0)) for r in runs),
+        "opted_out": sum(int(r.get("opted_out", 0)) for r in runs),
+        "noop": sum(int(r.get("noop", 0)) for r in runs),
+        "redactions": sum(int(r.get("redactions", 0)) for r in runs),
+        "rejected_proposals": sum(int(r.get("rejected_proposals", 0)) for r in runs),
+        "errors": errors,
+        "runs": runs,
+    }
+    if not dry_run:
+        agg["report_delivery"] = deliver_hermes_report(home, report_target, agg, backup_receipt=backup_receipt)
+    agg["finished_at"] = datetime.now(timezone.utc).isoformat()
+    if receipt_path is not None:
+        replace_private(receipt_path, (json.dumps(agg, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    return agg
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vault", type=Path, required=True)
@@ -613,25 +793,25 @@ def main() -> int:
             print("ERROR: No archive maintenance model configured for this vault.", file=sys.stderr)
             return 1
         selection, configured_profile = loaded
-    if args.profile is not None:
-        targets = [args.profile.expanduser().resolve()]
-    else:
-        selector = args.hermes_profile or configured_profile
-        targets = maintenance.resolve_hermes_profiles(selector, hermes_home())
     receipt = None if args.dry_run else maintenance.archive_receipt_path(vault)
-    results = [
-        run_archive_maintenance(
-            vault, target, selection,
+    if args.profile is not None:
+        output = run_archive_maintenance(
+            vault, args.profile.expanduser().resolve(), selection,
             window_days=args.window_days, limit=args.limit,
             write_mode=args.write_mode, dry_run=args.dry_run,
             receipt_path=receipt,
         )
-        for target in targets
-    ]
-    output = results[0] if len(results) == 1 else {"status": "dry_run" if args.dry_run else "completed", "runs": results}
+    else:
+        report_target = maintenance.normalize_hermes_profile(args.hermes_profile or configured_profile)
+        output = run_all_profiles_maintenance(
+            vault, hermes_home(), selection,
+            report_profile=report_target,
+            window_days=args.window_days, limit=args.limit,
+            write_mode=args.write_mode, dry_run=args.dry_run,
+            receipt_path=receipt,
+        )
     print(json.dumps(output, ensure_ascii=False, indent=2))
-    ok_states = ("completed", "dry_run", "skipped_no_state_db")
-    return 0 if all(r["status"] in ok_states for r in results) else 1
+    return 0 if output["status"] in ("completed", "dry_run", "skipped_no_state_db") else 1
 
 
 if __name__ == "__main__":

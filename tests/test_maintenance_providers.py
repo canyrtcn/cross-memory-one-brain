@@ -104,6 +104,30 @@ class MaintenanceProvidersTests(unittest.TestCase):
         with self.assertRaisesRegex(providers.ProviderError, "did not complete"):
             providers._agy_text(err_lines, "gemini-helium-high")
 
+    def test_text_reply_tolerates_windows_tempdir_cleanup_permission_error(self):
+        sel = providers.ProviderSelection("agy", "gemini-helium-high", "high")
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "[]"}]
+        real_td = providers.TemporaryDirectory
+
+        class LockedCleanupDir:
+            def __init__(self, *args, **kwargs):
+                self.ignore = kwargs.get("ignore_cleanup_errors", False)
+                self._inner = real_td(*args, **kwargs)
+
+            def __enter__(self):
+                return self._inner.__enter__()
+
+            def __exit__(self, exc_type, exc, tb):
+                self._inner.__exit__(exc_type, exc, tb)
+                if not self.ignore:
+                    raise PermissionError("simulated WinError 32")
+                return False
+
+        with patch.object(providers, "TemporaryDirectory", LockedCleanupDir), \
+                patch.object(providers, "native_cli", return_value=providers.Path("agy.exe")), \
+                patch.object(providers, "_agy_reply", return_value='{"proposals": []}'):
+            self.assertEqual(providers.text_reply(sel, msgs, "ses_locked1234"), '{"proposals": []}')
+
 
 if __name__ == "__main__":
     unittest.main()
