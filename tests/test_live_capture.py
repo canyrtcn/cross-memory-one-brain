@@ -376,3 +376,103 @@ class LiveCapture(unittest.TestCase):
 
         anyio.run(scenario)
         self.assertEqual(self.snapshot(), before)
+
+    def test_readable_filename_and_word_boundary_title(self):
+        turkish = (
+            "İstanbul dağıtım planında kullanıcı, tek uygulama içinde ayarlardan Türkçe "
+            "veya İngilizce seçebilmeyi istiyor."
+        )
+        self.assertTrue(turkish[:72].endswith("Türk"))
+        saved = self.capture(turkish, "decision")
+        self.assertEqual(saved["status"], "saved", saved)
+        rel = saved["saved"]
+        self.assertTrue(rel.startswith("Inbox/live-captures/"))
+        stem = rel[len("Inbox/live-captures/"):-3]
+        self.assertNotRegex(stem, r"^[0-9a-f]{64}$")
+        self.assertRegex(stem, r"^istanbul dağıtım planında .+ - [0-9a-f]{12}$")
+        raw = (self.vault / rel).read_text(encoding="utf-8")
+        fields, _, valid = server.vault_ops._split_frontmatter(raw)
+        self.assertTrue(valid)
+        title = json.loads(fields[0].partition(":")[2])
+        self.assertLessEqual(len(title), 72)
+        self.assertEqual(title, "İstanbul dağıtım planında kullanıcı, tek uygulama içinde ayarlardan")
+        digest = server.live_capture.sha256(server.live_capture._identity(turkish).encode("utf-8")).hexdigest()
+        self.assertIn(f"capture-digest: {digest}", fields)
+        # Equivalent casing/spacing maps to the same deterministic path.
+        before = self.snapshot()
+        repeat = self.capture(turkish.replace("Türkçe", "türkçe").replace(" ", "  "), "project_fact")
+        self.assertEqual(repeat["status"], "already_recorded")
+        self.assertEqual(repeat["path"], rel)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_legacy_full_hash_capture_deduplicates_and_corrects(self):
+        sentence = "The workstation has 16 GB of memory for local compilation and analysis runs."
+        digest = server.live_capture.sha256(server.live_capture._identity(sentence).encode("utf-8")).hexdigest()
+        legacy = f"Inbox/live-captures/{digest}.md"
+        legacy_file = self.vault / legacy
+        legacy_file.parent.mkdir(parents=True, exist_ok=True)
+        legacy_body = (
+            "---\n"
+            f"title: {json.dumps(sentence[:72].strip(), ensure_ascii=False)}\n"
+            "type: note\n"
+            "date: 2026-12-12\n"
+            "tags:\n"
+            "  - live-capture\n"
+            "  - personal-context\n"
+            "ai-first: true\n"
+            "source: cm1b-live-capture\n"
+            "status: captured\n"
+            "---\n\n"
+            "## For future agent\n"
+            f"{sentence}\n"
+        )
+        legacy_file.write_text(legacy_body, encoding="utf-8")
+        before = self.snapshot()
+        dup = self.capture(sentence, "personal_context")
+        self.assertEqual(dup["status"], "already_recorded")
+        self.assertEqual(dup["path"], legacy)
+        self.assertEqual(self.snapshot(), before)
+        # Single-measurement correction keeps the legacy path stable and supports undo.
+        updated_sentence = sentence.replace("16 GB", "32 GB")
+        rev = server.vault_ops._note_rev(legacy_file)
+        corrected = json.loads(server.obsidian_capture(
+            updated_sentence, live_type="personal_context", replaces=legacy, expected_rev=rev,
+        ))
+        self.assertEqual(corrected["status"], "updated", corrected)
+        self.assertEqual(corrected["updated"], legacy)
+        self.assertEqual(list(self.snapshot()), [legacy])
+        self.assertIn(b"32 GB", self.snapshot()[legacy])
+        self.assertTrue(json.loads(server.obsidian_undo_operation(
+            operation_id=corrected["undo_operation"], apply=True,
+        ))["applied"])
+        self.assertEqual(self.snapshot(), before)
+        # Manual edit to a legacy slot cannot be bypassed by creating a second readable note.
+        legacy_file.write_bytes(before[legacy] + b"\nManual detail.\n")
+        edited_snapshot = self.snapshot()
+        self.assertEqual(self.capture(sentence, "personal_context")["status"], "needs_review")
+        self.assertEqual(self.snapshot(), edited_snapshot)
+
+    def test_live_capture_path_validation_rejects_unsafe_names(self):
+        check = server.vault_ops._is_live_capture_path
+        self.assertTrue(check("Inbox/live-captures/" + "a" * 64 + ".md"))
+        self.assertTrue(check("Inbox/live-captures/readable note - 0123456789ab.md"))
+        for bad in (
+            "Inbox/other.md",
+            "Inbox/live-captures/plain-note.md",
+            "Inbox/live-captures/nested/note - 0123456789ab.md",
+            "Inbox/live-captures/../escape - 0123456789ab.md",
+            "Inbox/live-captures/.hidden - 0123456789ab.md",
+            "Inbox/live-captures/bad#link - 0123456789ab.md",
+            "Inbox/live-captures/bad[link] - 0123456789ab.md",
+            "Inbox/live-captures/ - 0123456789ab.md",
+        ):
+            self.assertFalse(check(bad), bad)
+        if os.name == "nt" and not str(self.vault).startswith("\\\\?\\"):
+            rel = "Inbox/live-captures/readable note - 0123456789ab.md"
+            expected = self.vault / Path(rel)
+            prefix = os.sep * 2 + "?" + os.sep
+            with patch.object(Path, "resolve", return_value=Path(prefix + str(expected))):
+                self.assertEqual(server.vault_ops._resolve_in_vault(self.vault, rel), expected)
+            unc = prefix + os.sep.join(("UNC", "host", "share", "x.md"))
+            with patch.object(Path, "resolve", return_value=Path(unc)):
+                self.assertIsNone(server.vault_ops._resolve_in_vault(self.vault, rel))

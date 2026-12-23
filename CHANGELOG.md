@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.27.4
+
+- Name new live-capture notes under `Inbox/live-captures/` with a readable word-boundary title and a short 12-character digest suffix instead of a raw 64-character hex hash, and keep frontmatter titles on clean word boundaries. Preserve deduplication and measurement corrections for existing full-hash notes.
+- Keep `obsidian_capture` in `tools.tool_search.keep` when enabling chat capture on a Hermes profile that already uses selective Tool Search loading.
+- Normalize Windows `\\?\` drive prefixes returned transiently during concurrent vault path resolution.
+
 ## 1.27.3
 
 - Show counts for archive items waiting for content or source verification in Pending Notes. The counts come from the selected vault's last completed maintenance run.

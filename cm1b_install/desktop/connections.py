@@ -340,6 +340,15 @@ def upgrade_hermes(desktop: Desktop, client: Client, vault: Path, folders: list[
     setup.apply_install(home, [*folders, backup], changes, None, set(), [], verify)
 
 
+def _hermes_with_capture_tool(data: bytes | None, server_name: str) -> bytes | None:
+    if data is None:
+        return None
+    bom = codecs.BOM_UTF8 if data.startswith(codecs.BOM_UTF8) else b""
+    text = data[len(bom):].decode("utf-8")
+    updated = setup.config_with_capture_tool(text, server_name)
+    return data if updated == text else bom + updated.encode("utf-8")
+
+
 def change_integration(desktop: Desktop, client: Client, action: str, vault: Path | None = None,
                        *, live_capture: bool | str | None = None) -> Status:
     if action not in ("install", "connect", "enable", "disable", "upgrade", "capture"):
@@ -388,6 +397,8 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
                 raise ValueError("Check the server environment before enabling chat capture.")
             entry["env"] = {**env, "OBSIDIAN_LIVE_CAPTURE": mode}
             after = config.edit(name, entry)
+            if client.kind == "hermes" and mode in ("1", "economical"):
+                after = _hermes_with_capture_tool(after, name)
             if after != config.before:
                 setup.apply_install(None, [], [setup.FileChange(client.config, config.before, after)], None, set(), [], None)
             return client_status(desktop, client)
@@ -444,6 +455,10 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             entry["env"] = {**entry.get("env", {}), "OBSIDIAN_LIVE_CAPTURE": mode}
         is_parked_upgrade = action == "upgrade" and not connection.enabled and flag is None
         after = config.before if is_parked_upgrade else config.edit(name, entry)
+        if (not is_parked_upgrade and client.kind == "hermes"
+                and action in ("install", "connect") and live_capture is not None
+                and mode in ("1", "economical")):
+            after = _hermes_with_capture_tool(after, name)
         if after != config.before:
             changes.append(setup.FileChange(client.config, config.before, after))
         if is_parked_upgrade:

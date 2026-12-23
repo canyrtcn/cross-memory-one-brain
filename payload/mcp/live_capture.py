@@ -112,6 +112,28 @@ def _identity(text: str) -> str:
     return unicodedata.normalize("NFKC", " ".join(text.split())).casefold()
 
 
+def _short_title(sentence: str, limit: int = 72) -> str:
+    if len(sentence) <= limit:
+        return sentence
+    cut = sentence.rfind(" ", 0, limit + 1)
+    head = sentence[:cut] if cut >= max(12, limit // 2) else sentence[:limit]
+    cleaned = head.rstrip(" ,;:-—–'’\"([{/")
+    return cleaned or sentence[:limit].strip()
+
+
+def _capture_path(identity: str, digest: str) -> str:
+    # Derive strictly from normalized identity so equivalent casing/spacing maps
+    # to one deterministic filename across case-sensitive and case-insensitive hosts.
+    normalized = unicodedata.normalize("NFC", identity.replace("i\u0307", "i"))
+    cleaned = re.sub(r"['’]+", "", normalized)
+    cleaned = "".join(ch if (ch.isalnum() or ch in " -") else " " for ch in cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -")
+    prefix = _short_title(cleaned, limit=48).strip(" -") if cleaned else ""
+    if not prefix:
+        prefix = "capture"
+    return f"Inbox/live-captures/{prefix} - {digest[:12]}.md"
+
+
 def _result_for_existing(target, path, sentence):
     needs_review = {"status": "needs_review", "path": path, "written": False}
     # A Windows filter or sync client can briefly deny sharing even after
@@ -164,16 +186,27 @@ def _capture(text, kind, replaces, expected_rev):
     if _PRIVATE_TEXT.search(identity) or not sentence[0].isalnum():
         return {"status": "skipped", "reason": "private_or_unsupported_text", "written": False}
     digest = sha256(identity.encode("utf-8")).hexdigest()
-    path = f"Inbox/live-captures/{digest}.md"
+    path = _capture_path(identity, digest)
+    legacy_path = f"Inbox/live-captures/{digest}.md"
+    title = _short_title(sentence)
     # save_note already refuses existing paths and publishes create-only.
     # Do not inspect a competing writer's note before it has left the lock.
     vault = vault_ops.resolve_vault()
     if replaces is not None or expected_rev is not None:
         return _correct(vault, sentence, kind, replaces, expected_rev)
+    legacy_target = vault_ops._resolve_in_vault(vault, legacy_path)
+    if legacy_target is not None and legacy_target.exists():
+        try:
+            with vault_ops._vault_lock(vault):
+                existing = _result_for_existing(legacy_target, legacy_path, sentence)
+                if existing is not None:
+                    return existing
+        except OSError:
+            return {"status": "needs_review", "reason": "capture_unavailable", "written": False}
     result = vault_ops.save_note(
-        sentence[:72], sentence, note_type="decision" if kind == "decision" else "note",
+        title, sentence, note_type="decision" if kind == "decision" else "note",
         path=path, tags=["live-capture", kind.replace("_", "-")],
-        set_fields={"source": SOURCE, "status": "captured"},
+        set_fields={"source": SOURCE, "status": "captured", "capture-digest": digest},
         review_similar=True, _live_capture=True,
     )
     if result.get("saved") and result.get("rev"):
@@ -192,15 +225,15 @@ def _capture(text, kind, replaces, expected_rev):
     return {"status": "needs_review", **result}
 
 
-_CAPTURE = re.compile(r"Inbox/live-captures/([0-9a-f]{64})\.md")
+_LEGACY_CAPTURE = re.compile(r"Inbox/live-captures/([0-9a-f]{64})\.md")
 _MEASUREMENT = re.compile(r"(?<![\w.,-])\d+(?:[.,]\d+)?(?=[ ]*(?:[KMGT]i?B|[KMGT]?Hz|ms|cm|kg|mm|GB/s|W|mAh|%)?(?:\s|[.,;:]?$))", re.I)
 
 
 def _correct(vault, sentence, kind, path, rev):
     """Only revise an explicitly identified, untouched single measurement."""
-    match = _CAPTURE.fullmatch(path or "")
-    if not match or not re.fullmatch(r"[a-f0-9]{12}", rev or ""):
+    if not vault_ops._is_live_capture_path(path or "") or not re.fullmatch(r"[a-f0-9]{12}", rev or ""):
         return {"status": "skipped", "reason": "read_previous_capture", "written": False}
+    legacy_match = _LEGACY_CAPTURE.fullmatch(path)
     review = {"status": "needs_review", "path": path, "reason": "check_correction", "written": False}
     target = vault_ops._resolve_in_vault(vault, path)
     if target is None:
@@ -212,19 +245,31 @@ def _correct(vault, sentence, kind, path, rev):
         return {**review, "reason": "stale_correction"}
     fields, body, valid = vault_ops._split_frontmatter(old)
     previous = body.rstrip("\n").split("\n")[-1]
-    if not valid or not previous or not previous[0].isalnum() or len(fields) not in (9, 11):
+    if not valid or not previous or not previous[0].isalnum() or len(fields) not in (9, 10, 11):
         return review
     old_digest = sha256(_identity(previous).encode()).hexdigest()
-    expected = ["title: " + json.dumps(previous[:72].strip(), ensure_ascii=False),
+    valid_titles = {
+        "title: " + json.dumps(_short_title(previous), ensure_ascii=False),
+        "title: " + json.dumps(previous[:72].strip(), ensure_ascii=False),
+    }
+    if fields[0] not in valid_titles:
+        return review
+    expected = [fields[0],
                 "type: " + ("decision" if kind == "decision" else "note"), fields[2],
                 "tags:", "  - live-capture", "  - " + kind.replace("_", "-"),
                 "ai-first: true", "source: " + SOURCE, "status: captured"]
-    if len(fields) == 11:
+    if len(fields) == 9:
+        if not legacy_match or legacy_match[1] != old_digest:
+            return review
+    elif len(fields) == 10:
+        expected.append("capture-digest: " + old_digest)
+        if not ((legacy_match and legacy_match[1] == old_digest)
+                or path.endswith(f" - {old_digest[:12]}.md")):
+            return review
+    else:
         expected.extend(["capture-digest: " + old_digest, fields[10]])
         if not re.fullmatch(r"updated: \d{4}-\d{2}-\d{2}", fields[10]):
             return review
-    elif match[1] != old_digest:
-        return review
     if (fields != expected or not re.fullmatch(r"date: \d{4}-\d{2}-\d{2}", fields[2])
             or old != "---\n" + "\n".join(fields) + "\n---\n\n" + vault_ops._prepare_note_content(previous)
             or vault_ops._CLOSED_EVENT_RE.search(previous)):
@@ -242,7 +287,7 @@ def _correct(vault, sentence, kind, path, rev):
     if not (re.match(r" *(?:[KMGT]i?B|[KMGT]?Hz|ms|cm|kg|mm|W|mAh)\b| *%", previous[field.end():], re.I)
             or previous[:field.start()].rstrip().endswith("%")):
         return review
-    fields[0] = "title: " + json.dumps(sentence[:72].strip(), ensure_ascii=False)
+    fields[0] = "title: " + json.dumps(_short_title(sentence), ensure_ascii=False)
     fields[9:] = ["capture-digest: " + sha256(_identity(sentence).encode()).hexdigest(),
                   "updated: " + date.today().isoformat()]
     new = "---\n" + "\n".join(fields) + "\n---\n\n" + vault_ops._prepare_note_content(sentence)
@@ -270,9 +315,9 @@ def _propose(queue, result, sentence):
     if not paths:
         result.update(queued=False)
         return
-    if (len(paths) == 1 and _CAPTURE.fullmatch(paths[0])
+    if (len(paths) == 1 and vault_ops._is_live_capture_path(paths[0])
             and (not result.get("path") or result.get("reason") == "stale_correction")):
-        # The stable path of a corrected note still uses its first content hash.
+        # The stable path of a corrected note still uses its original filename.
         with vault_ops._vault_lock(queue.vault):
             target = vault_ops._resolve_in_vault(queue.vault, paths[0])
             previous = _result_for_existing(target, paths[0], sentence) if target else None
@@ -281,7 +326,7 @@ def _propose(queue, result, sentence):
                 result.update(previous)
                 return
     source = {"kind": "live", "targets": sorted(set(paths))}
-    key = queue.add(sentence[:72], sentence, source)
+    key = queue.add(_short_title(sentence), sentence, source)
     state = queue.read()["drafts"][key]["status"]
     result.update(queued=state == "pending", draft_id=key, review_status=state,
                   reason=result.get("reason", "similar_note"))

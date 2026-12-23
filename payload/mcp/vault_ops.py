@@ -1959,6 +1959,26 @@ def _run_post_write(vault: Path, rel: str, action: str) -> Optional[Dict[str, An
     return {"ran": True, "ok": p.returncode == 0, "detail": (err[-1] if err else "ok")[:300]}
 
 
+_LIVE_CAPTURE_LEGACY_RE = re.compile(r"[0-9a-f]{64}")
+_LIVE_CAPTURE_SHORT_RE = re.compile(r"[0-9a-f]{12}")
+_LIVE_CAPTURE_BAD_CHARS_RE = re.compile(r'[<>:"|?*#^\[\]\x00-\x1f]')
+
+
+def _is_live_capture_path(rel: str) -> bool:
+    if not isinstance(rel, str) or not rel.startswith("Inbox/live-captures/") or not rel.endswith(".md"):
+        return False
+    stem = rel[len("Inbox/live-captures/"):-3]
+    if "/" in stem or "\\" in stem or ".." in stem:
+        return False
+    if _LIVE_CAPTURE_LEGACY_RE.fullmatch(stem):
+        return True
+    prefix, sep, short = stem.rpartition(" - ")
+    return (bool(sep) and bool(_LIVE_CAPTURE_SHORT_RE.fullmatch(short))
+            and 1 <= len(prefix) <= 80
+            and prefix == prefix.strip() and not prefix.startswith(".")
+            and not _LIVE_CAPTURE_BAD_CHARS_RE.search(prefix))
+
+
 def _bookkeep(vault: Path, action: str, rel: str, description: str, *, summary: Optional[str] = None,
               live_capture: bool = False) -> Dict[str, Any]:
     """A committed note stays successful even if validation/index/log/hook fails."""
@@ -1975,7 +1995,7 @@ def _bookkeep(vault: Path, action: str, rel: str, description: str, *, summary: 
             failures["validation"] = "validation returned an error"
         # An in-turn memory has its own content address and undo record.
         # A background publisher can own the shared catalog and log.
-        if not (live_capture and re.fullmatch(r"Inbox/live-captures/[0-9a-f]{64}\.md", rel)):
+        if not (live_capture and _is_live_capture_path(rel)):
             if summary is not None:
                 attempt("index", lambda: _add_index_entry(vault, rel, summary))
             attempt("log", lambda: _append_log_line(vault, action, description))
@@ -2645,7 +2665,7 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Option
                         "rev": cur_rev}
         replaced = text.replace(old_text, new_text, 1)
         if _live_capture:
-            if not exp or text != old_text or not re.fullmatch(r"Inbox/live-captures/[0-9a-f]{64}\.md", rel):
+            if not exp or text != old_text or not _is_live_capture_path(rel):
                 return {"blocked": True, "written": False}
             fields, _, _ = _split_frontmatter(replaced)
             title = json.loads(fields[0].partition(":")[2])
@@ -3593,6 +3613,11 @@ def _resolve_in_vault(vault: Path, rel: str, *, markdown_only: bool = True) -> O
             if _linked(info):
                 return None
         target = candidate.resolve()
+        if os.name == "nt":
+            s_target, s_vault = str(target), str(vault)
+            if (s_target.startswith("\\\\?\\") and not s_vault.startswith("\\\\?\\")
+                    and len(s_target) >= 7 and s_target[4].isalpha() and s_target[5:7] == ":\\"):
+                target = Path(s_target[4:])
     except (OSError, RuntimeError, ValueError):
         return None
     if vault != target and vault not in target.parents:

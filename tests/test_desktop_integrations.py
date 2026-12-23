@@ -352,3 +352,48 @@ class DesktopIntegrations(unittest.TestCase):
             self.assertFalse((self.vault / path).exists())
 
         anyio.run(handoff)
+
+    def test_hermes_capture_enable_adds_obsidian_capture_to_selective_keep(self):
+        import yaml
+
+        client = self.clients["hermes"]
+        original = (
+            b"# Profile setting\r\n"
+            b"tools:\r\n"
+            b"  tool_search:\r\n"
+            b"    enabled: auto # Keep selective tool search\r\n"
+            b"    keep:\r\n"
+            b"      - user_tool # Preserve user tool\r\n"
+            b"      - mcp__obsidian__obsidian_search\r\n"
+            b"mcp_servers: {}\r\n"
+        )
+        client.config.write_bytes(original)
+        with patch("setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            change_integration(self.desktop, client, "install", self.vault, live_capture=True)
+            after = client.config.read_bytes()
+            keep = yaml.safe_load(after)["tools"]["tool_search"]["keep"]
+            self.assertIn("mcp__obsidian__obsidian_capture", keep)
+            self.assertIn("user_tool", keep)
+            self.assertIn(b"# Preserve user tool\r\n", after)
+            self.assertNotIn(b"\n", after.replace(b"\r\n", b""))
+
+            # Idempotent on economical mode and preserves keep when capture is paused.
+            change_integration(self.desktop, client, "capture", self.vault, live_capture="economical")
+            keep_econ = yaml.safe_load(client.config.read_bytes())["tools"]["tool_search"]["keep"]
+            self.assertEqual(keep_econ.count("mcp__obsidian__obsidian_capture"), 1)
+            change_integration(self.desktop, client, "capture", self.vault, live_capture=False)
+            self.assertEqual(yaml.safe_load(client.config.read_bytes())["tools"]["tool_search"]["keep"], keep_econ)
+
+            # Wildcard match or tool_search off leaves keep untouched.
+            wildcard = (
+                b"tools:\n"
+                b"  tool_search:\n"
+                b"    enabled: auto\n"
+                b"    keep:\n"
+                b"      - 'mcp__obsidian__*'\n"
+                b"mcp_servers: {}\n"
+            )
+            client.config.write_bytes(wildcard)
+            change_integration(self.desktop, client, "install", self.vault, live_capture=True)
+            self.assertEqual(yaml.safe_load(client.config.read_bytes())["tools"]["tool_search"]["keep"],
+                             ["mcp__obsidian__*"])

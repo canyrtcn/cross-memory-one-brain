@@ -387,6 +387,34 @@ def config_with_direct_tools(text: str, mode: str) -> str:
     return updated
 
 
+def config_with_capture_tool(text: str, server_name: str = "obsidian") -> str:
+    """Keep obsidian_capture discoverable when selective Tool Search keep is configured."""
+    config = yaml.safe_load(text)
+    if not isinstance(config, dict):
+        return text
+    settings = tool_search_settings(config)
+    if tool_search_is_off(settings):
+        return text
+    keep = settings.get("keep")
+    if not isinstance(keep, list) or not all(isinstance(pattern, str) for pattern in keep):
+        return text
+    tool = f"mcp__{server_name}__obsidian_capture"
+    if any(fnmatchcase(tool, pattern.strip()) for pattern in keep):
+        return text
+    root = yaml.compose(text)
+    tools = yaml_child(root, "tools")
+    search = yaml_child(tools, "tool_search")
+    keep_node = yaml_child(search, "keep")
+    if not isinstance(keep_node, yaml.SequenceNode):
+        return text
+    updated = yaml_with_tool_patterns(text, keep_node, [tool])
+    expected = {**config, "tools": {**(config.get("tools") or {}),
+                                    "tool_search": {**settings, "keep": [tool, *keep]}}}
+    if yaml.safe_load(updated) != expected:
+        raise ValueError("The proposed Tool Search edit changed other YAML values")
+    return updated
+
+
 def soul_with_block(text: str) -> str:
     snippet = (PAYLOAD / "soul/soul_snippet.md").read_text(encoding="utf-8").strip()
     newline = "\r\n" if "\r\n" in text else "\n"
