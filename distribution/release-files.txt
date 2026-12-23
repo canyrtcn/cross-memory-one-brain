@@ -31,6 +31,7 @@ cm1b_install/desktop/assets/providers/opencode.png.b64
 cm1b_install/desktop/clients.py
 cm1b_install/desktop/connections.py
 cm1b_install/desktop/embedding_panel.py
+cm1b_install/desktop/live_instructions.py
 cm1b_install/desktop/localization.py
 cm1b_install/desktop/maintenance_model_panel.py
 cm1b_install/desktop/native_profiles.py

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.27.5
+
+- Automatically manage a short, marker-bounded English live-capture instruction block in each client's local instruction file (`AGENTS.md` for Codex, OpenCode, and DeepSeek Harness; `CLAUDE.md` for Claude Code; `SOUL.md` for Hermes; `GEMINI.md` for Antigravity) whenever chat capture is enabled or changed through Integrations. Switching to Manual, switching vaults without capture, or disabling the connection removes only the managed block while backing up and preserving existing user instructions.
+
 ## 1.27.4
 
 - Name new live-capture notes under `Inbox/live-captures/` with a readable word-boundary title and a short 12-character digest suffix instead of a raw 64-character hex hash, and keep frontmatter titles on clean word boundaries. Preserve deduplication and measurement corrections for existing full-hash notes.

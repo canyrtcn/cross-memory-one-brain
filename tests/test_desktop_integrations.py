@@ -15,7 +15,11 @@ import yaml
 from cm1b_install.desktop.app import sandbox_desktop
 from cm1b_install.desktop.clients import Client, find_clients
 from cm1b_install.desktop.connections import Configuration, change_integration, client_status, parked_path
-from setup import apply_install, payload_mapping, plan_files
+from cm1b_install.desktop.live_instructions import (
+    AUTOMATIC_RULE, ECONOMICAL_RULE, MARK_BEGIN as CAPTURE_BEGIN, MARK_END as CAPTURE_END,
+    instruction_file, sync_instruction_bytes,
+)
+from setup import apply_install, payload_mapping, plan_files, soul_with_block
 from tests.filesystem import TemporaryDirectory
 from verify import call_tool
 
@@ -397,3 +401,159 @@ class DesktopIntegrations(unittest.TestCase):
             change_integration(self.desktop, client, "install", self.vault, live_capture=True)
             self.assertEqual(yaml.safe_load(client.config.read_bytes())["tools"]["tool_search"]["keep"],
                              ["mcp__obsidian__*"])
+
+    def test_live_capture_instructions_managed_across_all_supported_clients(self):
+        expected_paths = {
+            "codex": self.desktop.home / ".codex/AGENTS.md",
+            "claude-code": self.desktop.home / ".claude/CLAUDE.md",
+            "hermes": self.desktop.local_data / "hermes/SOUL.md",
+            "antigravity": self.desktop.home / ".gemini/config/GEMINI.md",
+            "opencode": self.desktop.home / ".config/opencode/AGENTS.md",
+            "deepseek": self.desktop.home / ".dsh/AGENTS.md",
+        }
+        for kind, expected_path in expected_paths.items():
+            client = self.clients[kind]
+            self.assertEqual(instruction_file(self.desktop, client), expected_path)
+            with self.subTest(kind=kind), patch(
+                    "setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                if kind in ("codex", "hermes"):
+                    client.config.write_text("model: example\n" if kind == "hermes" else "# New profile\n",
+                                             encoding="utf-8")
+                # Installing with live_capture=False does not create an instruction file.
+                change_integration(self.desktop, client, "install", self.vault, live_capture=False)
+                self.assertFalse(expected_path.exists())
+
+                # Enabling automatic capture creates the English marker-bounded block.
+                change_integration(self.desktop, client, "capture", self.vault, live_capture=True)
+                content = expected_path.read_text(encoding="utf-8")
+                self.assertIn(CAPTURE_BEGIN, content)
+                self.assertIn(CAPTURE_END, content)
+                self.assertIn(AUTOMATIC_RULE, content)
+                first_bytes = expected_path.read_bytes()
+
+                # Repeating the same mode is idempotent and creates no extra backups.
+                change_integration(self.desktop, client, "capture", self.vault, live_capture=True)
+                self.assertEqual(expected_path.read_bytes(), first_bytes)
+                self.assertEqual(list(expected_path.parent.glob(expected_path.name + ".*.bak")), [])
+
+                # Switching to economical updates only the managed block.
+                change_integration(self.desktop, client, "capture", self.vault, live_capture="economical")
+                econ = expected_path.read_text(encoding="utf-8")
+                self.assertIn(ECONOMICAL_RULE, econ)
+                self.assertNotIn(AUTOMATIC_RULE, econ)
+                self.assertEqual(len(list(expected_path.parent.glob(expected_path.name + ".*.bak"))), 1)
+
+                # Disabling removes the managed block; re-enabling restores it.
+                change_integration(self.desktop, client, "disable")
+                self.assertNotIn(CAPTURE_BEGIN, expected_path.read_text(encoding="utf-8"))
+                change_integration(self.desktop, client, "enable", self.vault)
+                self.assertIn(ECONOMICAL_RULE, expected_path.read_text(encoding="utf-8"))
+
+                # Switching to Manual or switching vaults without capture removes the managed block.
+                change_integration(self.desktop, client, "capture", self.vault, live_capture=False)
+                self.assertEqual(expected_path.read_text(encoding="utf-8"), "")
+                change_integration(self.desktop, client, "capture", self.vault, live_capture=True)
+                self.assertIn(AUTOMATIC_RULE, expected_path.read_text(encoding="utf-8"))
+                change_integration(self.desktop, client, "connect", self.other_vault)
+                self.assertEqual(expected_path.read_text(encoding="utf-8"), "")
+
+        # Claude Desktop has no local instruction file.
+        desktop_claude = Client(
+            "claude-desktop", "Claude", "Desktop app",
+            self.desktop.roaming / "Claude/claude_desktop_config.json", True,
+        )
+        self.assertIsNone(instruction_file(self.desktop, desktop_claude))
+        # Antigravity Legacy IDE maps to ~/.gemini/GEMINI.md and custom CLAUDE_CONFIG_DIR maps inside it.
+        legacy_agy = Client(
+            "antigravity", "Antigravity", "Legacy IDE settings",
+            self.desktop.home / ".gemini/antigravity/mcp_config.json", True,
+        )
+        self.assertEqual(instruction_file(self.desktop, legacy_agy), self.desktop.home / ".gemini/GEMINI.md")
+        custom_claude_dir = self.desktop.sandbox / "claude-custom"
+        custom_desktop = replace(self.desktop, env={"CLAUDE_CONFIG_DIR": str(custom_claude_dir)})
+        custom_claude = Client("claude-code", "Claude Code", "All projects",
+                               custom_claude_dir / ".claude.json", True)
+        self.assertEqual(instruction_file(custom_desktop, custom_claude), custom_claude_dir / "CLAUDE.md")
+
+    def test_live_capture_instructions_preserve_user_content_bom_crlf_and_fail_closed(self):
+        # Preserve surrounding text, CRLF line endings, and UTF-8 BOM across add/update/remove.
+        original = b"\xef\xbb\xbf# Custom rules\r\n\r\nKeep user guidance intact.\r\n"
+        added = sync_instruction_bytes(original, "1", "AGENTS.md")
+        self.assertTrue(added.startswith(b"\xef\xbb\xbf# Custom rules\r\n\r\nKeep user guidance intact.\r\n\r\n"))
+        self.assertNotIn(b"\n", added.replace(b"\r\n", b""))
+        self.assertIn(AUTOMATIC_RULE.replace("\n", "\r\n").encode("utf-8"), added)
+        removed = sync_instruction_bytes(added, "0", "AGENTS.md")
+        self.assertEqual(removed, original)
+
+        # Preserve content both before and after an embedded block.
+        middle = (
+            b"# Header\r\n\r\n"
+            + (f"{CAPTURE_BEGIN}\r\nold\r\n{CAPTURE_END}").encode("utf-8")
+            + b"\r\n\r\n# Footer\r\n"
+        )
+        updated = sync_instruction_bytes(middle, "economical", "AGENTS.md")
+        self.assertTrue(updated.startswith(b"# Header\r\n\r\n" + CAPTURE_BEGIN.encode("utf-8")))
+        self.assertTrue(updated.endswith(CAPTURE_END.encode("utf-8") + b"\r\n\r\n# Footer\r\n"))
+        self.assertEqual(sync_instruction_bytes(updated, "0", "AGENTS.md"), b"# Header\r\n\r\n# Footer\r\n")
+
+        # Malformed markers, NUL bytes, or invalid UTF-8 fail closed before modifying client config.
+        client = self.clients["opencode"]
+        rule = instruction_file(self.desktop, client)
+        rule.parent.mkdir(parents=True, exist_ok=True)
+        original_config = b'{"theme":"system"}\n'
+        client.config.write_bytes(original_config)
+        for bad in (
+            CAPTURE_BEGIN.encode("utf-8") + b"\nmissing end\n",
+            f"{CAPTURE_END}\n{CAPTURE_BEGIN}\n".encode("utf-8"),
+            b"binary\x00data",
+            b"\xff\xfeinvalid",
+        ):
+            with self.subTest(bad=bad[:16]):
+                rule.write_bytes(bad)
+                with patch("setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                    with self.assertRaises(ValueError):
+                        change_integration(self.desktop, client, "install", self.vault, live_capture=True)
+                self.assertEqual(client.config.read_bytes(), original_config)
+                self.assertEqual(rule.read_bytes(), bad)
+
+        # Verification failure writes neither client config nor instruction file.
+        rule.unlink()
+        failing = subprocess.CompletedProcess([], 1, "", "Verification failed.")
+        with patch("setup.command_output", return_value=failing):
+            with self.assertRaisesRegex(RuntimeError, "were not changed"):
+                change_integration(self.desktop, client, "install", self.vault, live_capture=True)
+        self.assertEqual(client.config.read_bytes(), original_config)
+        self.assertFalse(rule.exists())
+
+    def test_hermes_soul_coexists_with_obsidian_brain_and_live_capture_blocks(self):
+        client = self.clients["hermes"]
+        home = client.config.parent
+        soul = home / "SOUL.md"
+        client.config.write_text("# Preserve profile\nmodel: example\n", encoding="utf-8")
+        soul.write_text("# Custom Persona\n\nKeep my own rules.\n", encoding="utf-8")
+        changes, backup = plan_files(home, self.vault, sys.executable, upgrade=False, skip_soul=False)
+        apply_install(home, [backup], changes, None, set(), [], None)
+        self.assertIn("<!-- BEGIN OBSIDIAN-BRAIN -->", soul.read_text(encoding="utf-8"))
+
+        # Enabling chat capture adds CM1B-LIVE-CAPTURE without disturbing OBSIDIAN-BRAIN or persona.
+        change_integration(self.desktop, client, "capture", self.vault, live_capture=True)
+        combined = soul.read_text(encoding="utf-8")
+        self.assertIn("# Custom Persona", combined)
+        self.assertIn("<!-- BEGIN OBSIDIAN-BRAIN -->", combined)
+        self.assertIn(CAPTURE_BEGIN, combined)
+        self.assertIn(AUTOMATIC_RULE, combined)
+
+        # Updating the managed OBSIDIAN-BRAIN block via setup_cli preserves CM1B-LIVE-CAPTURE.
+        self.assertIn(CAPTURE_BEGIN, soul_with_block(combined))
+        self.assertIn(AUTOMATIC_RULE, soul_with_block(combined))
+
+        # Upgrading a managed Hermes install with live capture enabled retains both blocks and verifies cleanly.
+        server = payload_mapping(home)[0][1]
+        server.write_bytes(server.read_bytes() + b"\n# Previous package\n")
+        updated = change_integration(self.desktop, client, "upgrade", self.vault)
+        self.assertEqual((updated.state, updated.upgrade_available), ("Connected", False))
+        after_upgrade = soul.read_text(encoding="utf-8")
+        self.assertIn("# Custom Persona", after_upgrade)
+        self.assertIn("<!-- BEGIN OBSIDIAN-BRAIN -->", after_upgrade)
+        self.assertIn(CAPTURE_BEGIN, after_upgrade)
+        self.assertIn(AUTOMATIC_RULE, after_upgrade)

@@ -23,6 +23,7 @@ from tools.release_manifest import check_manifest
 from .. import setup_cli as setup
 from ..guarded_review import GuardedReview
 from .clients import Client, Desktop
+from .live_instructions import instruction_file, sync_instruction_bytes
 from .native_profiles import HarnessConfig, opencode_entry, opencode_server
 
 SERVER = setup.PAYLOAD / "mcp/server.py"
@@ -323,15 +324,40 @@ def integration_entry(client: Client, vault: Path, connection: Connection | None
     return python, entry
 
 
-def upgrade_hermes(desktop: Desktop, client: Client, vault: Path, folders: list[Path]) -> None:
+def _instruction_change(rule: Path | None, mode: str | None) -> setup.FileChange | None:
+    if rule is None or mode not in ("1", "economical", "0"):
+        return None
+    before = setup.read_existing(rule)
+    after = sync_instruction_bytes(before, mode, rule.name)
+    if after is None or after == before:
+        return None
+    return setup.FileChange(rule, before, after)
+
+
+def upgrade_hermes(desktop: Desktop, client: Client, vault: Path, folders: list[Path],
+                   capture_mode: str | None = None) -> None:
     home = client.config.parent
     if vault.is_relative_to(home) or home.is_relative_to(setup.PKG) or setup.PKG.is_relative_to(home):
         raise ValueError("Choose separate directories for the CM1B source, vault, and Hermes profile.")
     check_manifest(setup.PKG)
-    soul = setup.read_existing(home / "SOUL.md") or b""
+    soul_path = home / "SOUL.md"
+    soul = setup.read_existing(soul_path) or b""
     skip_soul = not any(mark.encode("utf-8") in soul for mark in (setup.MARK_BEGIN, setup.MARK_END))
     python = str(integration_python())
     changes, backup = setup.plan_files(home, vault, python, upgrade=True, skip_soul=skip_soul)
+    if capture_mode in ("1", "economical"):
+        soul_index = next((index for index, change in enumerate(changes) if change.path == soul_path), None)
+        if soul_index is not None:
+            existing = changes[soul_index]
+            updated = sync_instruction_bytes(existing.after, capture_mode, soul_path.name)
+            if updated is None or updated == existing.before:
+                changes.pop(soul_index)
+            else:
+                changes[soul_index] = setup.FileChange(soul_path, existing.before, updated)
+        else:
+            rule_change = _instruction_change(soul_path, capture_mode)
+            if rule_change is not None:
+                changes.append(rule_change)
     if desktop.sandbox is not None and not backup.is_relative_to(desktop.sandbox):
         raise ValueError("Choose a backup folder inside the CM1B sandbox.")
     verify = [python, "-B", str(setup.PKG / "verify.py"), "--vault", str(vault), "--hermes", str(home)]
@@ -354,8 +380,12 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
     if action not in ("install", "connect", "enable", "disable", "upgrade", "capture"):
         raise ValueError("Choose an integration action.")
     state = parked_path(desktop, client)
+    rule = instruction_file(desktop, client)
+    checked_paths = [client.config, state]
+    if rule is not None:
+        checked_paths.append(rule)
     if desktop.sandbox is not None and any(
-        not path.resolve().is_relative_to(desktop.sandbox) for path in (client.config, state)
+        not path.resolve().is_relative_to(desktop.sandbox) for path in checked_paths
     ):
         raise ValueError("Choose a client configuration inside the CM1B sandbox.")
     folders = []
@@ -363,11 +393,14 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
         if not client.installed or vault is None:
             raise ValueError("Select an installed app and an Obsidian vault.")
         vault = validate_vault(desktop, vault)
-        if client.config.is_relative_to(vault):
+        if client.config.is_relative_to(vault) or (rule is not None and rule.is_relative_to(vault)):
             raise ValueError("Choose a vault folder outside the app settings.")
         folders = [vault / name for name in setup.VAULT_DIRS]
     scope = client.config.parent if client.kind == "hermes" else client.config
-    lock_paths = {os.path.normcase(str(path.resolve())) for path in (scope, vault) if path is not None}
+    lock_targets = [scope, vault]
+    if rule is not None and not (client.kind == "hermes" and rule.parent == scope):
+        lock_targets.append(rule)
+    lock_paths = {os.path.normcase(str(path.resolve())) for path in lock_targets if path is not None}
     lock_root = desktop.sandbox / "locks" if desktop.sandbox is not None else Path(tempfile.gettempdir())
     with ExitStack() as locks:
         for path in sorted(lock_paths):
@@ -399,8 +432,14 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             after = config.edit(name, entry)
             if client.kind == "hermes" and mode in ("1", "economical"):
                 after = _hermes_with_capture_tool(after, name)
+            capture_changes = []
             if after != config.before:
-                setup.apply_install(None, [], [setup.FileChange(client.config, config.before, after)], None, set(), [], None)
+                capture_changes.append(setup.FileChange(client.config, config.before, after))
+            rule_change = _instruction_change(rule, mode)
+            if rule_change is not None:
+                capture_changes.append(rule_change)
+            if capture_changes:
+                setup.apply_install(None, [], capture_changes, None, set(), [], None)
             return client_status(desktop, client)
         verifier = None
         if action == "upgrade":
@@ -413,7 +452,9 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             if {"PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"} & connection.entry.get("env", {}).keys():
                 raise ValueError("Review the custom Python environment before upgrading this connection.")
             if managed_hermes(client, connection):
-                upgrade_hermes(desktop, client, vault, folders)
+                hermes_mode = (connection.entry.get("env", {}).get("OBSIDIAN_LIVE_CAPTURE")
+                               if connection.enabled else None)
+                upgrade_hermes(desktop, client, vault, folders, capture_mode=hermes_mode)
                 return client_status(desktop, client)
         if action == "disable":
             if connection is None or not connection.enabled:
@@ -452,7 +493,10 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
         if action == "connect" and connection and connection.vault != vault and live_capture is None:
             live_capture, mode = False, "0"
         if action in ("install", "connect") and live_capture is not None:
-            entry["env"] = {**entry.get("env", {}), "OBSIDIAN_LIVE_CAPTURE": mode}
+            env = entry.get("env", {})
+            if not isinstance(env, dict) or (mode != "0" and env.get("OBSIDIAN_READ_ONLY") == "1"):
+                raise ValueError("Check the server environment before enabling chat capture.")
+            entry["env"] = {**env, "OBSIDIAN_LIVE_CAPTURE": mode}
         is_parked_upgrade = action == "upgrade" and not connection.enabled and flag is None
         after = config.before if is_parked_upgrade else config.edit(name, entry)
         if (not is_parked_upgrade and client.kind == "hermes"
@@ -461,6 +505,20 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             after = _hermes_with_capture_tool(after, name)
         if after != config.before:
             changes.append(setup.FileChange(client.config, config.before, after))
+        if action == "disable":
+            rule_mode = "0"
+        elif is_parked_upgrade or (action == "upgrade" and not connection.enabled):
+            rule_mode = None
+        else:
+            env = entry.get("env", {}) if isinstance(entry, dict) else {}
+            configured_mode = env.get("OBSIDIAN_LIVE_CAPTURE") if isinstance(env, dict) else None
+            if action == "upgrade":
+                rule_mode = configured_mode if configured_mode in ("1", "economical") else None
+            else:
+                rule_mode = configured_mode if configured_mode in ("1", "economical", "0") else None
+        rule_change = _instruction_change(rule, rule_mode)
+        if rule_change is not None:
+            changes.append(rule_change)
         if is_parked_upgrade:
             changes.append(setup.FileChange(state, parked, json_bytes({"name": name, "entry": entry})))
         elif action != "disable" and flag is None and parked not in (None, b"null\n"):

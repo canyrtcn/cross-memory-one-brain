@@ -221,7 +221,7 @@ For a specific claim, request a focused excerpt with `"passage": {"person": "Ril
 
 In **v1.27.1**, open Integrations and select **OpenCode** (v2) or **DeepSeek Harness** (desktop profile). Install the connection, choose whether to allow confirmed takeaways, then restart that client. [Setup and rollback](docs/platform-support.md#opencode-and-deepseek-harness)
 
-In **Integrations**, select a connected client and open **Chat capture**. Choose **Automatic** to let the agent save confirmed takeaways, **Decisions and projects only** for a narrower scope, or **Manual** to pause it. Restart the client. Ambiguous matches appear in **Pending Notes**. [Live capture and corrections](docs/live-capture.md).
+In **Integrations**, select a connected client and open **Chat capture**. Choose **Automatic** to let the agent save confirmed takeaways, **Decisions and projects only** for a narrower scope, or **Manual** to pause it. CM1B also manages a matching marker-bounded English live-capture rule block in each supported client's local instruction file (`AGENTS.md`, `CLAUDE.md`, `SOUL.md`, or `GEMINI.md`) and removes only that block when capture is paused or disabled. Restart the client. Ambiguous matches appear in **Pending Notes**. [Live capture and corrections](docs/live-capture.md).
 
 ### Project memory in a shared vault
 
