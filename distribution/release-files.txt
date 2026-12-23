@@ -55,7 +55,7 @@ docs/assets/badges/mcp.svg
 docs/assets/badges/platforms.svg
 docs/assets/badges/python.svg
 docs/assets/benchmarks/v1.25.1/longmemeval-s.png
-docs/assets/benchmarks/v1.27.2/locomo.png
+docs/assets/benchmarks/v1.27.5/locomo.png
 docs/assets/cm1b-brand-hero.svg
 docs/assets/cm1b-system-map.svg
 docs/assets/obsidian-graph-example.svg

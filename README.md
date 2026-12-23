@@ -274,14 +274,14 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 ### LoCoMo
 
-In a local evaluation of the **CM1B v1.27.2 candidate** on 1,533 labeled questions, CM1B retrieved all required sources in the first five results for **1,248 questions in Evidence mode** and **1,234 in Default mode**. Both modes used the same local BGE model.
+In a local evaluation of **CM1B v1.27.5** on 1,533 labeled questions, CM1B retrieved all required sources in the first five results for **1,248 questions in Evidence mode** and **1,234 in Default mode**. Both modes used the same local BGE model.
 
 | Profile | Hit@1 | All@5 | All@10 | Multi-source All@5 |
 | --- | ---: | ---: | ---: | ---: |
 | CM1B Evidence | 68.82% | 81.41% | 88.13% | 37.46% |
 | CM1B Default | 68.69% | 80.50% | 88.13% | 35.65% |
 
-[![LoCoMo retrieval results for the CM1B v1.27.2 candidate and six comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.27.2/locomo.png)](docs/assets/benchmarks/v1.27.2/locomo.png)
+[![LoCoMo retrieval results for CM1B v1.27.5 and six comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.27.5/locomo.png)](docs/assets/benchmarks/v1.27.5/locomo.png)
 
 *Development is ongoing. Results may change as the software and evaluation methods improve.*
 

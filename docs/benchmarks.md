@@ -8,16 +8,16 @@ Both CM1B modes used the same local BGE small English v1.5 index. The optional s
 
 ### LoCoMo
 
-[LoCoMo](https://snap-research.github.io/locomo/) covers long conversations. We reran both retrieval modes using the **CM1B v1.27.2 local candidate** on the same 1,533 labeled questions across ten conversations and ranked the profiles by All@5. CM1B Default retrieved every required source in the first five results for 1,234 questions. Evidence did so for 1,248.
+[LoCoMo](https://snap-research.github.io/locomo/) covers long conversations. We reran both retrieval modes using **CM1B v1.27.5** on the same 1,533 labeled questions across ten conversations and ranked the profiles by All@5. CM1B Default retrieved every required source in the first five results for 1,234 questions. Evidence did so for 1,248.
 
-[![LoCoMo retrieval ranking with Hit@1, Hit@10, All@5, All@10, multi-source All@5, Recall@5 and Recall@10.](assets/benchmarks/v1.27.2/locomo.png)](assets/benchmarks/v1.27.2/locomo.png)
+[![LoCoMo retrieval ranking with Hit@1, Hit@10, All@5, All@10, multi-source All@5, Recall@5 and Recall@10.](assets/benchmarks/v1.27.5/locomo.png)](assets/benchmarks/v1.27.5/locomo.png)
 
 *Development is ongoing. Results may change as the software and evaluation methods improve.*
 
 | Rank | Profile | Hit@1 | All@5 | All@10 | Multi-source All@5 |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | CM1B Evidence (v1.27.2 candidate · BGE) | 68.82% | 81.41% | 88.13% | 37.46% |
-| 2 | CM1B Default (v1.27.2 candidate · BGE) | 68.69% | 80.50% | 88.13% | 35.65% |
+| 1 | CM1B Evidence (v1.27.5 · BGE) | 68.82% | 81.41% | 88.13% | 37.46% |
+| 2 | CM1B Default (v1.27.5 · BGE) | 68.69% | 80.50% | 88.13% | 35.65% |
 | 3 | AVENOX (3.20.0) | 66.47% | 77.43% | 85.32% | 25.38% |
 | 4 | MemPalace (3.12.0) | 62.75% | 75.86% | 86.30% | 25.68% |
 | 5 | Basic Memory (1.0.0) | 62.69% | 75.73% | 85.84% | 31.12% |

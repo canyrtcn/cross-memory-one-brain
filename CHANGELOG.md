@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.27.6
+
+- Name undated-path `Inbox/` captures (`obsidian_save_note` without `path` and `obsidian_capture` without `live_type`) with readable, word-boundary titles preserving spaces and Unicode characters instead of lowercase hyphenated slugs, and strip redundant capture-date prefixes or suffixes so dates are not repeated in filenames.
+- Update the LoCoMo retrieval benchmark chart in `README.md` and `docs/benchmarks.md` from the v1.27.5 local evaluation run (1,533 questions, identical retrieval scores and rankings).
+
 ## 1.27.5
 
 - Automatically manage a short, marker-bounded English live-capture instruction block in each client's local instruction file (`AGENTS.md` for Codex, OpenCode, and DeepSeek Harness; `CLAUDE.md` for Claude Code; `SOUL.md` for Hermes; `GEMINI.md` for Antigravity) whenever chat capture is enabled or changed through Integrations. Switching to Manual, switching vaults without capture, or disabling the connection removes only the managed block while backing up and preserving existing user instructions.

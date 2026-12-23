@@ -2403,7 +2403,7 @@ def save_note(
             return {"error": "path is in a protected directory"}
     else:
         inbox = vault / _NOTES_DIR
-        target = _resolve_in_vault(vault, f"{_NOTES_DIR}/{date} - {_slug(title)}.md")
+        target = _resolve_in_vault(vault, f"{_NOTES_DIR}/{date} - {_inbox_name(title, date)}.md")
         if target is None:
             return {"error": "capture path is outside the vault or uses a link", "written": False}
 
@@ -3646,6 +3646,25 @@ def _read_safe(path: Path, *, limit: int = 4_000_000) -> Optional[str]:
         return _SafeText(path.read_text(encoding="utf-8-sig"), limit)
     except (OSError, UnicodeError):
         return None
+
+
+_INBOX_UNSAFE_RE = re.compile(r'[<>:"/\\|?*#^\[\]\x00-\x1f]')
+
+
+def _inbox_name(title: str, date: str, limit: int = 72) -> str:
+    """Build a readable, safe Inbox filename stem without hyphen-slugging or double dates."""
+    text = unicodedata.normalize("NFC", " ".join((title or "").split()))
+    esc = re.escape(date)
+    text = re.sub(rf"^(?:\({esc}\)|\[{esc}\]|{esc})(?:[\s\-–—:|]+|$)", "", text)
+    text = re.sub(rf"(?:^|[\s\-–—:|]+)(?:\({esc}\)|\[{esc}\]|{esc})$", "", text)
+    text = text.replace("->", " ").replace("=>", " ")
+    text = _INBOX_UNSAFE_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip(" .-–—_")
+    if len(text) > limit:
+        cut = text.rfind(" ", 0, limit + 1)
+        head = text[:cut] if cut >= max(12, limit // 2) else text[:limit]
+        text = head.rstrip(" ,;:-–—'’\"([{/._") or text[:limit].strip(" .-–—_")
+    return text or "untitled"
 
 
 def _slug(text: str) -> str:

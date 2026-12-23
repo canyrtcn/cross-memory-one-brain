@@ -980,6 +980,38 @@ class VaultP1(unittest.TestCase):
         self.assertTrue(result.get("read_truncated"))
         self.assertFalse(result["ok"])
 
+    def test_inbox_name_readable_no_double_date_and_word_boundary(self):
+        today = "2026-12-23"
+        cases = (
+            (f"Voice STT: local model -> cloud engine ({today})", "Voice STT local model cloud engine"),
+            (f"Voice STT rolled out to all profiles ({today})", "Voice STT rolled out to all profiles"),
+            (f"{today} - Türkçe başlık denemesi", "Türkçe başlık denemesi"),
+            (today, "untitled"),
+            ("bad#link[1]/../escape: test?", "bad link 1 .. escape test"),
+            ("2026-11-15 tarihli geçmiş toplantı notu", "2026-11-15 tarihli geçmiş toplantı notu"),
+            ("   spaced   title   with   tabs\t ", "spaced title with tabs"),
+        )
+        for title, expected in cases:
+            with self.subTest(title=title):
+                self.assertEqual(V._inbox_name(title, today), expected)
+        long_title = "İstanbul dağıtım planında kullanıcı tek uygulama içinde ayarlardan Türkçe veya İngilizce seçebilmeli"
+        truncated = V._inbox_name(long_title, today, limit=72)
+        self.assertLessEqual(len(truncated), 72)
+        self.assertEqual(truncated, "İstanbul dağıtım planında kullanıcı tek uygulama içinde ayarlardan")
+
+    def test_save_note_and_capture_idea_use_readable_inbox_filenames(self):
+        from datetime import datetime
+        today = datetime.now().strftime("%Y-%m-%d")
+        saved = V.save_note(f"Audio STT rollout ({today})", "All profiles switched to cloud transcription.")
+        self.assertEqual(saved.get("saved"), f"Inbox/{today} - Audio STT rollout.md", saved)
+        self.assertTrue(V.validate_note(saved["saved"])["ok"])
+        self.assertTrue((self.root / saved["saved"]).is_file())
+        duplicate = V.save_note(f"Audio STT rollout ({today})", "Second write with same title on same day.")
+        self.assertIn("error", duplicate)
+        idea = V.capture_idea("Short readable idea capture for inbox")
+        self.assertEqual(idea.get("saved"), f"Inbox/{today} - Short readable idea capture for inbox.md", idea)
+        self.assertTrue(V.validate_note(idea["saved"])["ok"])
+
 
 class MaintenanceP1(unittest.TestCase):
     NOW = 1_800_000_000.0
