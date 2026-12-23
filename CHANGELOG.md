@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.28.0
+
+- Add a portable, zero-seal CM1B conversation archive maintenance engine (`cm1b_install.archive_maintenance`) that runs cleanly alongside verified daily vault backups without brittle host/config/SOUL byte seals.
+- Open **Settings → Maintenance model** to every CM1B user out of the box across Antigravity CLI (`agy`, including `low`/`medium`/`high`/`xhigh` and `claude-*` variants), Codex CLI, OpenCode CLI, Ollama, OpenCode Go API, and OpenAI-compatible APIs — eliminating `unsupported` lockouts when no legacy guarded capability file is present.
+- Implement isolated, tool-free `agy` CLI `stream-json` execution in `cm1b_install.maintenance_providers.text_reply`.
+- Include built-in deterministic secret/credential redaction (redacting secrets in place without silently locking whole sessions over benign paths), explicit TR/EN user opt-out (`SOURCE_OPTED_OUT`), and practical schema/echo/grounding checks (max 1 repair attempt, no multi-retry stalls), writing strictly through standard `vault_ops` (`expected_rev`, `duplicate_candidates`), `session_dedupe` operations, and **Pending Notes**.
+
 ## 1.27.6
 
 - Name undated-path `Inbox/` captures (`obsidian_save_note` without `path` and `obsidian_capture` without `live_type`) with readable, word-boundary titles preserving spaces and Unicode characters instead of lowercase hyphenated slugs, and strip redundant capture-date prefixes or suffixes so dates are not repeated in filenames.

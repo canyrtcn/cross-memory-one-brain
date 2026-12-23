@@ -76,9 +76,13 @@ class MaintenanceModelPanel:
                 return client.config.parent
         return hermes_home()
 
+    def _is_multi_provider(self, active=None) -> bool:
+        target = self.active if active is None else active
+        return bool(target and target.backend in ("guarded", "cm1b"))
+
     def provider_key(self):
         displayed = self.provider.get().strip()
-        if self.active and self.active.backend == "guarded":
+        if self._is_multi_provider():
             return next((key for key, label in PROVIDERS.items() if self.app.t(label) == displayed), displayed)
         return displayed
 
@@ -119,7 +123,7 @@ class MaintenanceModelPanel:
         if self.active is None or self.active.backend in ("none", "unsupported"):
             self.reload = self.vault is not None
         else:
-            if self.active.backend == "guarded":
+            if self._is_multi_provider():
                 self.refresh_providers()
             self.catalog_pending = True
         self.sync(self.vault)
@@ -127,7 +131,7 @@ class MaintenanceModelPanel:
     def refresh_providers(self):
         from ..maintenance_providers import discovered_providers
 
-        if "chat-api" in self.active.providers:
+        if self.active.backend == "cm1b" or "chat-api" in self.active.providers:
             providers = (*self.active.providers, *discovered_providers())
             self.active = replace(self.active, providers=tuple(dict.fromkeys(providers)))
 
@@ -142,7 +146,7 @@ class MaintenanceModelPanel:
         def show(result):
             if vault == self.vault:
                 self.set_active(result)
-                if result.backend in ("hermes", "guarded"):
+                if result.backend in ("hermes", "guarded", "cm1b"):
                     self.catalog_pending = result.provider not in ("chat-api", "go-api", "ollama")
 
         self.app.run(work, show, "Reading the archive model…", "Could not read the archive model settings.")
@@ -174,7 +178,7 @@ class MaintenanceModelPanel:
         self.sync(self.vault)
 
     def load_catalog(self):
-        if self.active is None or self.active.backend not in ("guarded", "hermes"):
+        if self.active is None or self.active.backend not in ("guarded", "cm1b", "hermes"):
             return
         provider, vault = self.provider_key(), self.vault
         backend, profile = self.active.backend, self.profile()
@@ -219,7 +223,7 @@ class MaintenanceModelPanel:
             match = AGY_VARIANT.fullmatch(ident)
             if match:
                 known = {item.id for item in self.models} | set(self.active.options) | {ident}
-                levels = tuple(e for e in ("high", "xhigh") if f"{match[1]}-{e}" in known)
+                levels = tuple(e for e in ("low", "medium", "high", "xhigh") if f"{match[1]}-{e}" in known)
                 self.effort.set(match[2])
         if provider == "ollama" and not option:
             levels = ("",)
@@ -238,9 +242,10 @@ class MaintenanceModelPanel:
         backend = self.active.backend if self.active else ""
         provider = self.provider_key()
         t = self.app.t
-        if backend in ("hermes", "guarded", "example"):
-            status = t("Current model · {model}", model=self.active.model or t("Hermes default"))
-            if backend == "guarded":
+        if backend in ("hermes", "guarded", "cm1b", "example"):
+            status = t("Current model · {model}", model=self.active.model or (
+                t("Not configured") if backend == "cm1b" else t("Hermes default")))
+            if backend in ("guarded", "cm1b"):
                 status += " · " + t(PROVIDERS.get(self.active.provider, self.active.provider))
             elif backend == "example":
                 status += " · " + t("Sandbox preview")
@@ -255,16 +260,16 @@ class MaintenanceModelPanel:
         else:
             status = t("Reading the archive model…" if self.app.busy else "Refresh to read the archive model settings.")
         self.status.set(status)
-        editable = backend in ("hermes", "guarded", "example") and not self.app.busy
+        editable = backend in ("hermes", "guarded", "cm1b", "example") and not self.app.busy
         self.refresh_button.configure(state="normal" if self.vault and not self.app.busy else "disabled")
         self.save_button.configure(state="normal" if editable else "disabled")
-        choices = (tuple(t(PROVIDERS[key]) for key in self.active.providers) if backend == "guarded" else
+        choices = (tuple(t(PROVIDERS[key]) for key in self.active.providers) if backend in ("guarded", "cm1b") else
                    tuple(dict.fromkeys(("", *self.native_providers, self.active.provider))) if editable else ())
-        self.provider_picker.configure(state=("readonly" if backend == "guarded" else "normal") if editable else "disabled",
+        self.provider_picker.configure(state=("readonly" if backend in ("guarded", "cm1b") else "normal") if editable else "disabled",
                                        values=choices)
         self.model_picker.configure(state="normal" if editable else "disabled")
         self.effort_picker.configure(state="readonly" if editable else "disabled")
-        if backend == "guarded" and provider in ("go-api", "chat-api"):
+        if backend in ("guarded", "cm1b") and provider in ("go-api", "chat-api"):
             self.api_fields.grid()
         else:
             self.api_fields.grid_remove()
@@ -279,7 +284,7 @@ class MaintenanceModelPanel:
         prior, vault, profile = self.active, self.vault, self.profile()
         model, provider, effort = self.model_id(), self.provider_key(), self.selected_effort()
         base_url, key_env = self.api_values()
-        if prior.backend == "guarded" and (provider != prior.provider or base_url != prior.base_url):
+        if prior.backend in ("guarded", "cm1b") and (provider != prior.provider or base_url != prior.base_url):
             if not messagebox.askyesno(self.app.t("Change maintenance provider"), self.app.t(
                     "Allow scheduled archive maintenance to send its checked context to {provider}?",
                     provider=base_url or PROVIDERS.get(provider, provider)), parent=self.app.root):

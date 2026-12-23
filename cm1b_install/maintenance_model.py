@@ -12,11 +12,12 @@ from tempfile import TemporaryDirectory
 
 from payload.scripts.osb_platform import file_lock
 from payload.scripts.review_queue import Queue, ReviewError, filesafe, read_private, replace_private
+from . import maintenance as maint
 from . import setup_cli as setup
 from .desktop.clients import Client
 from .desktop.connections import Configuration, locate_connection
 from .guarded_review import GuardedReview
-from .maintenance_providers import (AGY_VARIANT, API_PROVIDERS, ProviderError, ProviderSelection,
+from .maintenance_providers import (AGY_VARIANT, API_PROVIDERS, PROVIDERS, ProviderError, ProviderSelection,
                                     discovered_providers, model_catalog)
 
 
@@ -56,7 +57,7 @@ def _guarded_settings(vault: Path, profile: Path, root: Path) -> ArchiveModel | 
         return None
     raw = read_private(root / CAPABILITY)
     if raw is None:
-        return ArchiveModel("unsupported")
+        return None
     manifest = json.loads(read_private(root / "distribution/manifest.json") or b"{}")
     if manifest.get("files", {}).get(CAPABILITY) != sha256(raw).hexdigest():
         raise ReviewError("The archive model settings need a verified provider update.")
@@ -128,10 +129,42 @@ def _native_state(job) -> ArchiveModel:
     return ArchiveModel("hermes", model, provider, effort, rev, job["id"])
 
 
+def _portable_settings(vault: Path) -> ArchiveModel:
+    """Vault-scoped CM1B archive model settings available to every user without n15recur."""
+    path = maint.archive_model_path(vault)
+    raw = read_private(path)
+    selection = maint.read_archive_model(vault)
+    detected = discovered_providers()
+    if selection is None:
+        default_provider = detected[0] if detected else "go-api"
+        providers = detected if detected else tuple(PROVIDERS)
+        rev = sha256(b"cm1b-portable:empty").hexdigest()
+        return ArchiveModel("cm1b", "", default_provider, "", rev, providers=providers)
+    providers = tuple(dict.fromkeys((selection.provider, *detected)))
+    rev = sha256(b"cm1b-portable:" + (raw or b"")).hexdigest()
+    return ArchiveModel(
+        "cm1b",
+        selection.model,
+        selection.provider,
+        selection.effort,
+        rev,
+        providers=providers,
+        base_url=selection.base_url,
+        key_env=selection.key_env,
+    )
+
+
 def model_settings(vault: Path, profile: Path, *, root: Path = ROOT) -> ArchiveModel:
     vault, profile = vault.resolve(strict=True), profile.resolve()
     guarded = _guarded_settings(vault, profile, root)
-    return guarded if guarded is not None else _native_state(_native_job(vault, profile))
+    if guarded is not None and guarded.backend == "guarded":
+        return guarded
+    if maint.read_archive_model(vault) is not None:
+        return _portable_settings(vault)
+    native = _native_job(vault, profile)
+    if native is not None:
+        return _native_state(native)
+    return _portable_settings(vault)
 
 
 def native_inference_catalog(profile: Path, provider: str):
@@ -149,6 +182,8 @@ def native_inference_catalog(profile: Path, provider: str):
     providers.add("opencode-go")
     if native_cli("codex-cli"):
         providers.add("openai-codex")
+    for key in discovered_providers():
+        providers.add(key)
     details = known.get(provider or primary.get("provider"), {})
     details = details if isinstance(details, dict) else {}
     names = details.get("models")
@@ -160,8 +195,8 @@ def native_inference_catalog(profile: Path, provider: str):
         choices = model_catalog("go-api")
     elif provider == "openai-codex" and native_cli("codex-cli"):
         choices = model_catalog("codex-cli")
-    elif provider == "ollama":
-        choices = model_catalog("ollama")
+    elif provider in ("agy", "codex-cli", "opencode-cli", "ollama", "go-api"):
+        choices = model_catalog(provider)
     return tuple(sorted(providers)), choices
 
 
@@ -171,6 +206,48 @@ def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: 
     model, provider = _identifier(model), _identifier(provider)
     if effort and effort not in setup.REASONING_EFFORTS:
         raise ReviewError("Choose a supported reasoning effort.")
+    if prior.backend == "cm1b" or (prior.backend == "hermes" and provider in PROVIDERS and provider != "ollama"):
+        if provider not in PROVIDERS:
+            raise ReviewError("Choose a supported maintenance provider.")
+        try:
+            selection = ProviderSelection(provider, model, effort, base_url, key_env).checked()
+            catalog = model_catalog(provider, base_url=base_url, key_env=key_env)
+            if not any(entry.id == model and effort in entry.efforts for entry in catalog):
+                raise ProviderError("This model or reasoning effort is unavailable. Refresh the model list.")
+            if provider in API_PROVIDERS:
+                from .maintenance_providers import api_key
+                api_key(selection, required=True)
+        except ProviderError as error:
+            raise ReviewError(str(error)) from None
+        path = filesafe(maint.archive_model_path(vault))
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with file_lock(filesafe(path.parent / "archive-model.lock"), timeout=2):
+            current = model_settings(vault, profile, root=root)
+            if current.backend != prior.backend or current.revision != prior.revision:
+                raise ReviewError("The archive settings changed. Refresh before saving.")
+            old = read_private(path)
+            value = {
+                "version": 1,
+                "provider": provider,
+                "model": model,
+                "effort": effort,
+                "base_url": base_url,
+                "key_env": key_env,
+            }
+            content = (json.dumps(value, sort_keys=True) + "\n").encode("utf-8")
+            if old != content:
+                if old is not None:
+                    replace_private(path.with_suffix(".previous.json"), old)
+                replace_private(path, content)
+            result = _portable_settings(vault)
+            if (result.model, result.provider, result.effort, result.base_url, result.key_env) != (
+                    model, provider, effort, base_url, key_env):
+                if old is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    replace_private(path, old)
+                raise ReviewError("Archive preference verification failed.")
+            return result
     if prior.backend == "guarded":
         if provider not in prior.providers:
             raise ReviewError("Choose a provider supported by this archive.")

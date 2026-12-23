@@ -76,6 +76,34 @@ class MaintenanceProvidersTests(unittest.TestCase):
         with self.assertRaisesRegex(providers.ProviderError, "single archive turn"):
             providers._codex_text('{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}')
 
+    def test_agy_stream_json_parser_and_variants(self):
+        for slug, effort in (
+            ("gemini-helium-high", "high"),
+            ("gemini-4-neon-xhigh", "xhigh"),
+            ("gemini-4-carbon-medium", "medium"),
+            ("claude-sonnet-5-5-low", "low"),
+        ):
+            sel = providers.ProviderSelection("agy", slug, effort).checked()
+            self.assertEqual(sel.route, ("agy", slug, effort))
+        ok_lines = [
+            json.dumps({"event": "init", "init": {"model": "gemini-helium-high", "permission_mode": "strict"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "step_index": 0, "text_delta": '{"proposals": []}'}}),
+            json.dumps({"event": "result", "result": {"status": "ok", "response": '{"proposals": []}'}}),
+        ]
+        self.assertEqual(providers._agy_text(ok_lines, "gemini-helium-high"), '{"proposals": []}')
+        tool_lines = [
+            json.dumps({"event": "init", "init": {"model": "gemini-helium-high"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_info": {"name": "read_file"}}}),
+        ]
+        with self.assertRaisesRegex(providers.ProviderError, "tool"):
+            providers._agy_text(tool_lines, "gemini-helium-high")
+        err_lines = [
+            json.dumps({"event": "init", "init": {"model": "gemini-helium-high"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "error_message"}}),
+        ]
+        with self.assertRaisesRegex(providers.ProviderError, "did not complete"):
+            providers._agy_text(err_lines, "gemini-helium-high")
+
 
 if __name__ == "__main__":
     unittest.main()

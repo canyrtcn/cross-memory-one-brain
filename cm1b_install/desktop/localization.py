@@ -38,6 +38,7 @@ TURKISH = {
     "Reasoning effort": "Akıl yürütme düzeyi",
     "Antigravity archive": "Antigravity arşiv bakımı",
     "Hermes default": "Hermes varsayılanı",
+    "Not configured": "Ayarlanmadı",
     "Blank fields inherit Hermes settings.": "Boş alanlarda Hermes ayarları kullanılır.",
     "Save maintenance model": "Bakım modelini kaydet",
     "Choose a vault to see its maintenance model.": "Bakım modelini görmek için bir kasa seçin.",

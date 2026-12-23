@@ -12,6 +12,7 @@ CM1B.cmd
 LICENSE
 README.md
 cm1b_install/__init__.py
+cm1b_install/archive_maintenance.py
 cm1b_install/archive_reader.py
 cm1b_install/desktop/__init__.py
 cm1b_install/desktop/__main__.py
@@ -105,6 +106,7 @@ setup.py
 tests/__init__.py
 tests/filesystem.py
 tests/native_clients.py
+tests/test_archive_maintenance.py
 tests/test_cron_compatibility.py
 tests/test_desktop_integrations.py
 tests/test_desktop_window.py

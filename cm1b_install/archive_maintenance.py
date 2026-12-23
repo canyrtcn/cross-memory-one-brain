@@ -1,0 +1,626 @@
+"""Portable, zero-seal CM1B conversation archive maintenance engine.
+
+Runs scheduled or on-demand archive extraction using any configured provider in
+``cm1b_install.maintenance_providers`` (Antigravity CLI, Codex CLI, OpenCode
+CLI, Ollama, OpenCode Go API, or an OpenAI-compatible API).
+
+Safety & quality gates built in (without brittle host/config/SOUL byte seals):
+1. Deterministic secret & credential redaction (redacts secrets in place and
+   omits credential-bearing tool blobs without locking whole sessions over
+   benign file paths).
+2. Explicit user opt-out detection (TR + EN privacy instructions -> skip and
+   advance cursor cleanly as ``SOURCE_OPTED_OUT``).
+3. Practical schema, verbatim-echo, and source-grounding checks (softened
+   bounds, at most 1 repair attempt — no multi-retry stalls).
+
+Vault writes exclusively use standard ``payload.mcp.vault_ops`` primitives
+(``expected_rev``, ``duplicate_candidates``, ``Inbox/automatic-notes/``),
+``payload.scripts.session_dedupe`` idempotent operations & cursors, and
+``payload.scripts.review_queue.Queue`` (Pending Notes) for ambiguous or
+duplicate-blocked proposals.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager, redirect_stdout
+from datetime import datetime, timezone
+import hashlib
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import unicodedata
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from cm1b_install.maintenance_providers import ProviderError, ProviderSelection, text_reply
+from payload.mcp import vault_ops
+from payload.scripts import session_dedupe as dedupe
+from payload.scripts.osb_platform import hermes_home
+from payload.scripts.review_queue import Queue, ReviewError, SENSITIVE, clean_content, replace_private
+
+
+REDACTED = "[REDACTED_SECRET]"
+TOOL_REDACTED = '{"omitted":"tool_output_redacted"}'
+MAX_RESPONSE_CHARS = 32_000
+MAX_TOOL_CHARS = 4_000
+
+SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\S*"),
+    re.compile(r"\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|"
+               r"ghs_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{24,}|xox[baprs]-[A-Za-z0-9-]{16,})\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b"),
+    re.compile(r"(?i)(\b(?:api[ _-]?key|client[ _-]?secret|access[ _-]?token|refresh[ _-]?token|"
+               r"auth[ _-]?token|secret[ _-]?key|password|passwd|private[ _-]?key)\b\s*[:=]\s*)"
+               r"(['\"]?[^\s'\",;]{4,}['\"]?)"),
+)
+
+_OPT_OUT_RE = re.compile(
+    r"\b(?:"
+    r"(?:do not|don t|dont|never) (?:save|store|record|remember|log|persist)"
+    r"|off the record"
+    r"|keep (?:it|this|that) private"
+    r"|aramizda kalsin"
+    r"|(?:bunu|sunu|bu bilgiyi|bu mesaji|bunu da) (?:kaydetme|not alma|saklama|hafizaya alma)(?:yin)?"
+    r"|aklinda tutma"
+    r"|kaydetme(?:yin)?(?: lutfen)?$"
+    r")\b"
+)
+
+_WORD_RE = re.compile(r"[a-z0-9]+", re.ASCII)
+_TOKEN_RE = re.compile(r"[a-z0-9]{4,}|\d+(?:[.,]\d+)?", re.ASCII)
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_EMAIL_OR_PATH_RE = re.compile(
+    r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:[A-Z]:[/\\]|/(?:users|home)/)\S+",
+    re.IGNORECASE,
+)
+
+SYSTEM_PROMPT = (
+    "You are CM1B's conversation archive extractor. Analyze the JSON conversation "
+    "evidence and extract ONLY durable, user-confirmed facts (decisions, work preferences, "
+    "project facts, stable personal/technical context). Skip small talk, transient tasks, "
+    "questions, unconfirmed hypotheses, raw transcripts, and secrets.\n\n"
+    "Reply with STRICT JSON only (no markdown outside JSON) matching:\n"
+    '{"proposals": [{"title": "Short readable title", "type": "note|project|decision|concept", '
+    '"summary": "One short sentence", "facts": ["Concise factual bullet in the user language"]}]}\n'
+    'If nothing durable remains, reply exactly: {"proposals": []}'
+)
+
+
+def _norm_words(text: str) -> tuple[str, ...]:
+    normalized = unicodedata.normalize("NFKD", text.casefold().replace("ı", "i"))
+    ascii_text = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    return tuple(_WORD_RE.findall(ascii_text))
+
+
+def _anchor_tokens(text: str) -> set[str]:
+    normalized = unicodedata.normalize("NFKD", text.casefold().replace("ı", "i"))
+    ascii_text = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    return set(_TOKEN_RE.findall(ascii_text))
+
+
+def contains_secret(text: str) -> bool:
+    return any(pattern.search(text) for pattern in SECRET_PATTERNS)
+
+
+def redact_text(text: str) -> tuple[str, int]:
+    """Deterministically redact credentials and secrets from text."""
+    if not text:
+        return "", 0
+    count = 0
+    out = text
+    for idx, pattern in enumerate(SECRET_PATTERNS):
+        if idx == len(SECRET_PATTERNS) - 1:
+            out, n = pattern.subn(lambda m: m.group(1) + REDACTED, out)
+        else:
+            out, n = pattern.subn(REDACTED, out)
+        count += n
+    return out, count
+
+
+def redact_records(records: list[dict]) -> tuple[list[dict], int]:
+    """Gate 1: redact secrets in place without locking whole sessions on benign paths."""
+    cleaned: list[dict] = []
+    total_redactions = 0
+    for row in records:
+        role = str(row.get("role") or "")
+        content = str(row.get("content") or "")
+        redacted, count = redact_text(content)
+        total_redactions += count
+        if role == "tool" and (count > 0 or len(redacted) > MAX_TOOL_CHARS):
+            redacted = TOOL_REDACTED
+            if count == 0:
+                total_redactions += 1
+        entry = {"id": row.get("id"), "role": role, "content": redacted}
+        if "timestamp" in row:
+            entry["timestamp"] = row["timestamp"]
+        cleaned.append(entry)
+    return cleaned, total_redactions
+
+
+def explicit_opt_out(records: list[dict]) -> bool:
+    """Gate 2: honor explicit user privacy / do-not-save instructions (TR + EN)."""
+    for row in records:
+        if row.get("role") != "user":
+            continue
+        text = str(row.get("content") or "").strip()
+        if not text:
+            continue
+        words = " ".join(_norm_words(text))
+        if _OPT_OUT_RE.search(words):
+            return True
+    return False
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip()
+    return text
+
+
+def parse_proposals(raw: str) -> list[dict]:
+    if not isinstance(raw, str) or len(raw) > MAX_RESPONSE_CHARS:
+        raise ValueError("Archive response exceeds size bounds.")
+    data = json.loads(_strip_json_fences(raw))
+    if not isinstance(data, dict) or not isinstance(data.get("proposals"), list):
+        raise ValueError("Archive response must be a JSON object with a proposals list.")
+    return data["proposals"]
+
+
+def is_verbatim_echo(fact: str, user_turns: list[str]) -> bool:
+    """Reject raw transcript copy-paste without penalizing concise normal notes."""
+    fact_words = _norm_words(fact)
+    if len(fact_words) < 20:
+        return False
+    fact_joined = " ".join(fact_words)
+    for turn in user_turns:
+        turn_words = _norm_words(turn)
+        if len(turn_words) < 20:
+            continue
+        turn_joined = " ".join(turn_words)
+        # 20+ consecutive words copied verbatim from a user turn
+        for start in range(0, len(fact_words) - 19):
+            chunk = " ".join(fact_words[start:start + 20])
+            if chunk in turn_joined:
+                return True
+        if len(turn_words) >= 25 and fact_joined in turn_joined:
+            return True
+        if len(turn_words) >= 25:
+            overlap = len(set(fact_words) & set(turn_words)) / max(1, len(set(fact_words)))
+            if overlap > 0.85 and len(fact_words) >= 25:
+                return True
+    return False
+
+
+def is_grounded(fact: str, evidence_tokens: set[str]) -> bool:
+    """Verify proposed fact shares meaningful anchor tokens with source evidence."""
+    fact_tokens = _anchor_tokens(fact)
+    if not fact_tokens or not evidence_tokens:
+        return False
+    return bool(fact_tokens & evidence_tokens)
+
+
+def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[list[dict], list[str]]:
+    """Gate 3: practical schema, echo, secret, and source-grounding filter."""
+    user_turns = [str(r.get("content") or "") for r in records if r.get("role") == "user"]
+    evidence_text = "\n".join(str(r.get("content") or "") for r in records if r.get("role") in ("user", "assistant"))
+    evidence_tokens = _anchor_tokens(evidence_text)
+    accepted: list[dict] = []
+    rejected_reasons: list[str] = []
+
+    for item in raw_proposals[:10]:
+        if not isinstance(item, dict):
+            rejected_reasons.append("invalid_item")
+            continue
+        title = unicodedata.normalize("NFC", str(item.get("title") or "").strip())
+        note_type = str(item.get("type") or "note").strip().lower()
+        if note_type not in ("note", "project", "decision", "concept", "person", "goal", "research"):
+            note_type = "note"
+        summary = unicodedata.normalize("NFC", str(item.get("summary") or "").strip())
+        facts_in = item.get("facts")
+        if (not 3 <= len(title) <= 120 or "\n" in title or "\r" in title or "?" in title
+                or contains_secret(title) or not isinstance(facts_in, list) or not facts_in):
+            rejected_reasons.append("invalid_title_or_facts")
+            continue
+        clean_facts: list[str] = []
+        for raw_fact in facts_in[:8]:
+            fact = unicodedata.normalize("NFC", str(raw_fact or "").strip().lstrip("-* ").strip())
+            if not 8 <= len(fact) <= 600 or "\n" in fact or "?" in fact:
+                rejected_reasons.append("fact_bounds")
+                continue
+            if contains_secret(fact) or REDACTED in fact:
+                rejected_reasons.append("fact_secret")
+                continue
+            if is_verbatim_echo(fact, user_turns):
+                rejected_reasons.append("verbatim_echo")
+                continue
+            if not is_grounded(fact, evidence_tokens):
+                rejected_reasons.append("ungrounded")
+                continue
+            if fact not in clean_facts:
+                clean_facts.append(fact)
+        if not clean_facts:
+            continue
+        if summary and (contains_secret(summary) or len(summary) > 240):
+            summary = ""
+        accepted.append({
+            "title": title,
+            "type": note_type,
+            "summary": summary or clean_facts[0][:180],
+            "facts": clean_facts,
+        })
+    return accepted, rejected_reasons
+
+
+@contextmanager
+def _bind_dedupe(profile: Path):
+    """Temporarily bind session_dedupe globals to a specific Hermes profile."""
+    old = (dedupe.STATE, dedupe.LOCK, dedupe.BAK, dedupe.DB)
+    state = profile / "cache" / "obsidian_processed_sessions.json"
+    dedupe.STATE = state
+    dedupe.LOCK = state.with_suffix(".lock")
+    dedupe.BAK = Path(str(state) + ".bak")
+    dedupe.DB = profile / "state.db"
+    try:
+        yield
+    finally:
+        dedupe.STATE, dedupe.LOCK, dedupe.BAK, dedupe.DB = old
+
+
+@contextmanager
+def _bind_vault(vault: Path):
+    old_env = os.environ.get("OBSIDIAN_VAULT_PATH")
+    os.environ["OBSIDIAN_VAULT_PATH"] = str(vault)
+    try:
+        yield
+    finally:
+        if old_env is None:
+            os.environ.pop("OBSIDIAN_VAULT_PATH", None)
+        else:
+            os.environ["OBSIDIAN_VAULT_PATH"] = old_env
+
+
+def _call_dedupe(fn, *args, **kwargs) -> dict:
+    buf = StringIO()
+    with redirect_stdout(buf):
+        rc = fn(*args, **kwargs)
+    out = buf.getvalue().strip()
+    data = json.loads(out) if out else {}
+    if rc != 0:
+        raise RuntimeError(data.get("error") or f"session_dedupe returned {rc}")
+    return data
+
+
+def _read_session_records(profile: Path, sid: str, seen_from: dict, upto_id: int) -> list[dict]:
+    guard = "id > ?" if seen_from.get("id") is not None else "timestamp > ?"
+    baseline = seen_from["id"] if seen_from.get("id") is not None else seen_from.get("timestamp", 0)
+    db_path = profile / "state.db"
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            "select id, role, content, timestamp from messages "
+            f"where session_id=? and role in ('user','assistant','tool') and {guard} and id<=? order by id",
+            (sid, baseline, upto_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def _safe_automatic_path(title: str) -> str:
+    cleaned = _UNSAFE_FILENAME_RE.sub(" ", title)
+    cleaned = " ".join(cleaned.split()).strip(" .")[:80].strip(" .") or "Archive Note"
+    return f"Inbox/automatic-notes/{cleaned}.md"
+
+
+def _sanitize_for_queue(text: str) -> str:
+    text, _ = redact_text(text)
+    return _EMAIL_OR_PATH_RE.sub("[redacted-local-ref]", text)
+
+
+def _format_bullets(facts: list[str], today: str) -> str:
+    lines = []
+    for fact in facts:
+        if re.search(r"\(\d{4}-\d{2}-\d{2}\)\s*$", fact):
+            lines.append(f"- {fact}")
+        else:
+            lines.append(f"- {fact.rstrip('.')} ({today})")
+    return "\n".join(lines)
+
+
+def _stage_proposal(queue: Queue, profile: Path, oid: str, proposal: dict, today: str) -> str | None:
+    title = _sanitize_for_queue(proposal["title"])
+    body = _sanitize_for_queue(_format_bullets(proposal["facts"], today))
+    try:
+        clean_title, clean_body = clean_content(title, body)
+        try:
+            proof = dedupe._review_proof(profile, oid, queue.key)
+            source = {"kind": "hermes", "profile": str(profile), "operation": oid, "sha256": proof}
+        except dedupe.StateError:
+            source = {"kind": "archive", "operation": oid}
+        return queue.add(clean_title, clean_body, source)
+    except ReviewError:
+        return None
+
+
+def _apply_proposal(vault: Path, queue: Queue, profile: Path, oid: str, proposal: dict,
+                    today: str, write_mode: str) -> str:
+    """Apply one validated proposal via standard vault_ops (expected_rev + duplicate gate) or Pending Notes."""
+    step_key = "prop-" + hashlib.sha256(proposal["title"].casefold().encode("utf-8")).hexdigest()[:12]
+    if write_mode == "review":
+        staged = _stage_proposal(queue, profile, oid, proposal, today)
+        return "staged" if staged else "skipped"
+
+    raw_hits = vault_ops.search(proposal["title"], limit=5)
+    hits = raw_hits.get("results", []) if isinstance(raw_hits, dict) else list(raw_hits or [])
+    exact = [h for h in hits if h.get("match") == "exact" or
+             Path(str(h.get("path", ""))).stem.casefold() == proposal["title"].casefold()]
+    bullets = _format_bullets(proposal["facts"], today)
+
+    if len(exact) == 1:
+        target = exact[0]["path"]
+        op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="update")
+        if op.get("action") == "NOOP":
+            return "noop"
+        note = vault_ops.read_note(target)
+        if note.get("error") or note.get("read_truncated") or not note.get("rev"):
+            staged = _stage_proposal(queue, profile, oid, proposal, today)
+            return "staged" if staged else "skipped"
+        existing_body = str(note.get("content") or "")
+        fresh_facts = [f for f in proposal["facts"] if f.rstrip(".").casefold() not in existing_body.casefold()]
+        if not fresh_facts:
+            _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
+            return "noop"
+        res = vault_ops.update_note(
+            target,
+            append="\n" + _format_bullets(fresh_facts, today),
+            expected_rev=note["rev"],
+        )
+        if res.get("written"):
+            _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
+            return "updated"
+        staged = _stage_proposal(queue, profile, oid, proposal, today)
+        return "staged" if staged else "skipped"
+
+    if len(exact) > 1:
+        staged = _stage_proposal(queue, profile, oid, proposal, today)
+        return "staged" if staged else "skipped"
+
+    target = _safe_automatic_path(proposal["title"])
+    op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="create")
+    if op.get("action") == "NOOP":
+        return "noop"
+    res = vault_ops.save_note(
+        proposal["title"],
+        bullets,
+        note_type=proposal["type"],
+        path=target,
+        summary=proposal["summary"],
+        allow_duplicate=False,
+    )
+    if res.get("written"):
+        _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="create")
+        return "created"
+    if res.get("blocked") or res.get("duplicate_candidates"):
+        staged = _stage_proposal(queue, profile, oid, proposal, today)
+        return "staged" if staged else "skipped"
+    return "skipped"
+
+
+def _extract_with_provider(selection: ProviderSelection, records: list[dict], session_id: str) -> list[dict]:
+    payload = json.dumps(records, ensure_ascii=False)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": payload},
+    ]
+    stable_session = "ses_" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
+    raw = text_reply(selection, messages, stable_session)
+    try:
+        return parse_proposals(raw)
+    except ValueError:
+        # At most 1 lightweight repair attempt — never a multi-retry stall.
+        repair_messages = [
+            {"role": "system", "content": SYSTEM_PROMPT + "\nPrevious output was not valid JSON. Return ONLY valid JSON."},
+            {"role": "user", "content": payload},
+        ]
+        raw2 = text_reply(selection, repair_messages, stable_session)
+        return parse_proposals(raw2)
+
+
+def run_archive_maintenance(
+    vault: Path,
+    profile: Path,
+    selection: ProviderSelection,
+    *,
+    window_days: int = 14,
+    limit: int = 20,
+    write_mode: str = "auto",
+    dry_run: bool = False,
+    receipt_path: Path | None = None,
+) -> dict:
+    """Scan unprocessed Hermes sessions and apply or stage validated durable facts."""
+    vault = vault.expanduser().resolve(strict=True)
+    profile = profile.expanduser().resolve()
+    selection.checked()
+    if write_mode not in ("auto", "review"):
+        raise ValueError("write_mode must be 'auto' or 'review'")
+
+    started = datetime.now(timezone.utc).isoformat()
+    today = datetime.now().strftime("%Y-%m-%d")
+    summary: dict = {
+        "started_at": started,
+        "status": "dry_run" if dry_run else "completed",
+        "vault": str(vault),
+        "profile": str(profile),
+        "provider": selection.provider,
+        "model": selection.model,
+        "effort": selection.effort,
+        "write_mode": write_mode,
+        "dry_run": dry_run,
+        "eligible_count": 0,
+        "scanned": 0,
+        "created": 0,
+        "updated": 0,
+        "staged": 0,
+        "opted_out": 0,
+        "noop": 0,
+        "redactions": 0,
+        "rejected_proposals": 0,
+        "errors": [],
+    }
+    if not (profile / "state.db").is_file():
+        summary["status"] = "skipped_no_state_db"
+        summary["finished_at"] = datetime.now(timezone.utc).isoformat()
+        return summary
+
+    queue = Queue(vault)
+    with _bind_dedupe(profile), _bind_vault(vault):
+        if dry_run:
+            # 100% read-only inspection: never mutates .work.json, cursor, or vault.
+            seen = dedupe._load()
+            summary["cursor_sessions"] = len(seen)
+            con = sqlite3.connect(f"file:{profile / 'state.db'}?mode=ro", uri=True)
+            try:
+                con.row_factory = sqlite3.Row
+                cutoff = datetime.now(timezone.utc).timestamp() - window_days * 86400
+                rows = con.execute(
+                    "select id, source from sessions where coalesce(source, '') not in ('cron','subagent') "
+                    "order by coalesce(last_activity_at, ended_at, started_at), id"
+                ).fetchall()
+                eligible_sessions = []
+                for row in rows:
+                    wm = dedupe._watermark(seen.get(row["id"]))
+                    guard = "id > ?" if wm["id"] is not None else "timestamp > ?"
+                    val = wm["id"] if wm["id"] is not None else wm["timestamp"]
+                    unseen = con.execute(
+                        f"select id, role, content, timestamp from messages where session_id=? "
+                        f"and role in ('user','assistant') and {guard} order by id",
+                        (row["id"], val),
+                    ).fetchall()
+                    if not unseen or not any(m["timestamp"] >= cutoff for m in unseen):
+                        continue
+                    eligible_sessions.append((row["id"], wm, unseen[-1]["id"]))
+                summary["eligible_count"] = len(eligible_sessions)
+                for sid, wm, upto_id in eligible_sessions[:limit]:
+                    recs = _read_session_records(profile, sid, wm, upto_id)
+                    _, redactions = redact_records(recs)
+                    summary["redactions"] += redactions
+                    if explicit_opt_out(recs):
+                        summary["opted_out"] += 1
+                    summary["scanned"] += 1
+            finally:
+                con.close()
+            summary["finished_at"] = datetime.now(timezone.utc).isoformat()
+            return summary
+
+        cand = _call_dedupe(dedupe.candidates, None, 0, limit, False, window_days)
+        sessions = cand.get("sessions", [])
+        summary["eligible_count"] = int(cand.get("eligible_count", len(sessions)))
+        for item in sessions:
+            sid = item["id"]
+            oid = item["operation_id"]
+            upto_id = int(item["seen_upto"]["id"])
+            records = _read_session_records(profile, sid, item["seen_from"], upto_id)
+            safe_records, redactions = redact_records(records)
+            summary["redactions"] += redactions
+            summary["scanned"] += 1
+
+            if explicit_opt_out(safe_records):
+                summary["opted_out"] += 1
+                _call_dedupe(dedupe.mark, [sid], note="SOURCE_OPTED_OUT", seen_upto_id=upto_id)
+                continue
+
+            text_records = [r for r in safe_records if r.get("role") in ("user", "assistant") and r.get("content")]
+            if not text_records:
+                summary["noop"] += 1
+                _call_dedupe(dedupe.mark, [sid], note="NOOP", seen_upto_id=upto_id)
+                continue
+
+            try:
+                raw_proposals = _extract_with_provider(selection, safe_records, sid)
+            except (ProviderError, ValueError) as exc:
+                summary["errors"].append({"session": sid, "error": str(exc)})
+                continue
+
+            valid, rejected = validate_proposals(raw_proposals, safe_records)
+            summary["rejected_proposals"] += len(rejected)
+            if not valid:
+                summary["noop"] += 1
+                _call_dedupe(dedupe.mark, [sid], note="NOOP", seen_upto_id=upto_id)
+                continue
+
+            staged_any = False
+            outcomes: list[str] = []
+            for proposal in valid:
+                outcome = _apply_proposal(vault, queue, profile, oid, proposal, today, write_mode)
+                outcomes.append(outcome)
+                if outcome == "created":
+                    summary["created"] += 1
+                elif outcome == "updated":
+                    summary["updated"] += 1
+                elif outcome == "staged":
+                    summary["staged"] += 1
+                    staged_any = True
+                elif outcome == "noop":
+                    summary["noop"] += 1
+
+            if not staged_any:
+                _call_dedupe(dedupe.mark, [sid], note=",".join(sorted(set(outcomes))) or "NOOP",
+                             seen_upto_id=upto_id)
+
+    if summary["errors"]:
+        summary["status"] = "completed_with_errors"
+    summary["finished_at"] = datetime.now(timezone.utc).isoformat()
+    if receipt_path is not None:
+        replace_private(receipt_path, (json.dumps(summary, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    return summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--vault", type=Path, required=True)
+    parser.add_argument("--profile", type=Path, default=None)
+    parser.add_argument("--provider", default="")
+    parser.add_argument("--model", default="")
+    parser.add_argument("--effort", default="")
+    parser.add_argument("--base-url", default="")
+    parser.add_argument("--key-env", default="")
+    parser.add_argument("--window-days", type=int, default=14)
+    parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--write-mode", choices=("auto", "review"), default="auto")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    from cm1b_install import maintenance
+
+    vault = args.vault.expanduser().resolve()
+    profile = (args.profile or hermes_home()).expanduser().resolve()
+    if args.provider and args.model:
+        selection = ProviderSelection(args.provider, args.model, args.effort, args.base_url, args.key_env).checked()
+    else:
+        selection = maintenance.read_archive_model(vault)
+        if selection is None:
+            print("ERROR: No archive maintenance model configured for this vault.", file=sys.stderr)
+            return 1
+    receipt = None if args.dry_run else maintenance.archive_receipt_path(vault)
+    result = run_archive_maintenance(
+        vault, profile, selection,
+        window_days=args.window_days, limit=args.limit,
+        write_mode=args.write_mode, dry_run=args.dry_run,
+        receipt_path=receipt,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result["status"] in ("completed", "dry_run", "skipped_no_state_db") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

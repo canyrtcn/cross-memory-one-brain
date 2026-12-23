@@ -25,7 +25,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@+-]{0,199}\Z")
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,79}\Z")
-AGY_VARIANT = re.compile(r"(gemini-[a-z0-9]+(?:-[a-z0-9]+)*?)-(high|xhigh)\Z")
+AGY_VARIANT = re.compile(r"((?:gemini|claude)-[a-z0-9]+(?:-[a-z0-9]+)*?)-(low|medium|high|xhigh)\Z")
 EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 GO_BASE = "https://opencode.ai/inference/go/openai/v1"
 GO_MODELS = "https://opencode.ai/inference/go/v1/models"
@@ -460,6 +460,175 @@ def _opencode_reply(cli: Path, selection: ProviderSelection, directory: str, pro
     return body
 
 
+def _agy_text(lines: list[str], expected_model: str) -> str:
+    """Parse Antigravity CLI stream-json NDJSON output and enforce a single tool-free turn."""
+    init_seen = False
+    steps: set[int] = set()
+    deltas: list[str] = []
+    final_response: str | None = None
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        if len(raw) > RESPONSE_LIMIT:
+            raise ProviderError("Antigravity CLI returned an oversized archive event.")
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError:
+            raise ProviderError("Antigravity CLI returned an invalid archive receipt.") from None
+        if not isinstance(event, dict):
+            raise ProviderError("Antigravity CLI returned an invalid archive receipt.")
+        kind = event.get("event")
+        if kind == "init":
+            info = event.get("init") or {}
+            if not isinstance(info, dict) or (expected_model and info.get("model") not in (None, expected_model)):
+                raise ProviderError("Antigravity CLI used an unexpected archive model.")
+            init_seen = True
+        elif kind == "step_update":
+            step = event.get("step_update") or {}
+            if not isinstance(step, dict):
+                continue
+            step_type = step.get("step_type")
+            if step_type == "error_message":
+                raise ProviderError("Antigravity CLI did not complete the archive request.")
+            if step_type == "tool" or step.get("tool_info") or step.get("subagent_info"):
+                raise ProviderError("Antigravity CLI attempted to use a tool during archive analysis.")
+            if step_type == "agent_response":
+                idx = step.get("step_index")
+                if idx is not None:
+                    steps.add(idx)
+                    if len(steps) > 1:
+                        raise ProviderError("Antigravity CLI did not complete a single archive turn.")
+                delta = step.get("text_delta")
+                if isinstance(delta, str):
+                    deltas.append(delta)
+        elif kind == "result":
+            result = event.get("result") or {}
+            status = str(result.get("status") or "").lower()
+            if status not in ("ok", "success"):
+                raise ProviderError("Antigravity CLI did not return a successful archive result.")
+            resp = result.get("response")
+            if isinstance(resp, str) and resp.strip():
+                final_response = resp.strip()
+    body = final_response if final_response is not None else "".join(deltas).strip()
+    if not init_seen or not body:
+        raise ProviderError("Antigravity CLI returned an incomplete or empty archive reply.")
+    return body
+
+
+def _agy_reply(cli: Path, selection: ProviderSelection, directory: str, prompt: str) -> str:
+    """Invoke Antigravity CLI in isolated strict tool-free stream-json mode."""
+    settings_path = Path(directory) / "cm1b-agy-settings.json"
+    settings_path.write_text(json.dumps({
+        "toolPermission": "strict",
+        "permissions": {
+            "deny": [
+                "read_file(*)",
+                "write_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "command(*)",
+                "mcp(*)",
+            ],
+        },
+    }), encoding="utf-8")
+    env = dict(os.environ)
+    env["AGY_CLI_HIDE_ACCOUNT_INFO"] = "1"
+    argv = [
+        str(cli),
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--model", selection.model,
+        "--effort", selection.effort,
+        "--disable-slash-commands",
+        "--sandbox",
+        "--mode", "auto",
+        "--settings", str(settings_path),
+    ]
+    lines: list[str] = []
+    sent = False
+    try:
+        with subprocess.Popen(
+            argv,
+            cwd=directory,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        ) as child:
+            assert child.stdin is not None and child.stdout is not None
+            messages: Queue = Queue(512)
+
+            def listen():
+                try:
+                    for raw_line in child.stdout:
+                        if len(raw_line) > RESPONSE_LIMIT:
+                            messages.put(None)
+                            return
+                        messages.put(raw_line)
+                    messages.put(None)
+                except (OSError, ValueError):
+                    messages.put(None)
+
+            reader = Thread(target=listen, daemon=True)
+            reader.start()
+            deadline = monotonic() + 180
+            try:
+                while monotonic() < deadline:
+                    try:
+                        line = messages.get(timeout=min(1.0, max(0.05, deadline - monotonic())))
+                    except Empty:
+                        if child.poll() is not None:
+                            break
+                        continue
+                    if line is None:
+                        break
+                    lines.append(line)
+                    try:
+                        parsed = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(parsed, dict):
+                        continue
+                    ev = parsed.get("event")
+                    if ev == "init" and not sent:
+                        packet = {"event": "user", "message": {"role": "user", "content": prompt}}
+                        child.stdin.write(json.dumps(packet, ensure_ascii=False) + "\n")
+                        child.stdin.flush()
+                        sent = True
+                    elif ev == "step_update":
+                        step = parsed.get("step_update") or {}
+                        if isinstance(step, dict) and (
+                            step.get("step_type") in ("error_message", "tool")
+                            or step.get("tool_info") or step.get("subagent_info")
+                        ):
+                            break
+                    elif ev == "result":
+                        break
+                else:
+                    raise ProviderError("Antigravity CLI timed out during archive analysis.")
+            finally:
+                try:
+                    child.stdin.close()
+                except OSError:
+                    pass
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                reader.join(timeout=1)
+    except ProviderError:
+        raise
+    except (OSError, subprocess.SubprocessError):
+        raise ProviderError("Antigravity CLI could not complete the archive request.") from None
+    return _agy_text(lines, selection.model)
+
+
 def text_reply(selection: ProviderSelection, messages: list[dict], session: str, *, scratch=None) -> str:
     selection.checked()
     if selection.provider in API_PROVIDERS:
@@ -495,5 +664,7 @@ def text_reply(selection: ProviderSelection, messages: list[dict], session: str,
                 raise
             except (ValueError, TypeError, KeyError, AttributeError):
                 raise ProviderError("OpenCode returned an incompatible archive receipt.") from None
+        elif selection.provider == "agy":
+            return _agy_reply(cli, selection, directory, prompt)
         else:
-            raise ProviderError("This provider needs its verified archive adapter.")
+            raise ProviderError("This provider is not supported for archive analysis.")

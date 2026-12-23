@@ -20,6 +20,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cm1b_install.maintenance_scheduler import owned_bytes, scheduler, write_bytes
+from cm1b_install.maintenance_providers import ProviderError, ProviderSelection
 from payload.scripts import vault_backup
 from payload.scripts.osb_platform import file_lock, hermes_home
 from payload.scripts.review_queue import Queue
@@ -56,6 +57,34 @@ def backup_folder(vault: Path, *, state_root: Path | None = None) -> Path:
     """Return the verified archive location without creating a directory or a task."""
     vault, _, root = _scope(vault, state_root)
     return vault_backup.backup_destination(vault, root / "archives")
+
+
+def archive_model_path(vault: Path, *, state_root: Path | None = None) -> Path:
+    """Return the vault-scoped portable archive model preference path."""
+    _, _, root = _scope(vault, state_root)
+    return root / "archive-model.json"
+
+
+def archive_receipt_path(vault: Path, *, state_root: Path | None = None) -> Path:
+    """Return the vault-scoped portable archive maintenance receipt path."""
+    _, _, root = _scope(vault, state_root)
+    return root / "archive-last-run.json"
+
+
+def read_archive_model(vault: Path, *, state_root: Path | None = None) -> ProviderSelection | None:
+    """Load the saved portable archive model selection for this vault, if any."""
+    raw = owned_bytes(archive_model_path(vault, state_root=state_root))
+    if not raw or len(raw) > 4096:
+        return None
+    try:
+        data = json.loads(raw)
+        if (isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1
+                and set(data) == {"version", "provider", "model", "effort", "base_url", "key_env"}):
+            return ProviderSelection(data["provider"], data["model"], data["effort"],
+                                     data["base_url"], data["key_env"]).checked()
+    except (ValueError, TypeError, ProviderError):
+        return None
+    return None
 
 def _read_plan(path: Path, vault: Path) -> dict | None:
     raw = owned_bytes(path)
@@ -208,6 +237,26 @@ def execute(config: Path, owner: str) -> int:
                 receipt["review"] = {"status": "verified", "portable": result, "guarded": guarded}
         except (OSError, RuntimeError, ValueError, BadZipFile, SQLiteError, subprocess.SubprocessError) as error:
             receipt["review"] = {"status": "failed", "error": type(error).__name__}
+        try:
+            selection = read_archive_model(vault, state_root=root.parent)
+            profile = hermes_home()
+            if selection is not None and (profile / "state.db").is_file():
+                from cm1b_install.archive_maintenance import run_archive_maintenance
+                archive_result = run_archive_maintenance(
+                    vault, profile, selection, receipt_path=root / "archive-last-run.json",
+                )
+                receipt["archive"] = {
+                    "status": archive_result["status"],
+                    "provider": archive_result["provider"],
+                    "model": archive_result["model"],
+                    "scanned": archive_result["scanned"],
+                    "created": archive_result["created"],
+                    "updated": archive_result["updated"],
+                    "staged": archive_result["staged"],
+                    "opted_out": archive_result["opted_out"],
+                }
+        except (OSError, RuntimeError, ValueError, ProviderError, SQLiteError) as error:
+            receipt["archive"] = {"status": "failed", "error": type(error).__name__}
         receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
         write_bytes(root / "last-run.json", _json(receipt))
         return code

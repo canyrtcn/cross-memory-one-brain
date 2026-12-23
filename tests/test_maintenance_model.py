@@ -87,6 +87,29 @@ class ArchiveModelTests(unittest.TestCase):
             with self.assertRaisesRegex(ReviewError, "verified provider"):
                 mm.model_settings(self.vault, self.profile, root=self.root)
 
+    def test_portable_cm1b_model_settings_work_without_n15recur_or_capability_file(self):
+        catalog = (
+            ModelOption("gemini-helium-high", "Gemini Helium (High)", ("high",)),
+            ModelOption("gemini-4-neon-xhigh", "Gemini Neon (XHigh)", ("xhigh",)),
+        )
+        with patch.object(mm.maint, "_state_root", return_value=self.root / "CM1B/maintenance"), \
+                patch.object(mm, "discovered_providers", return_value=("agy", "codex-cli", "go-api", "chat-api")), \
+                patch.object(mm, "model_catalog", return_value=catalog), \
+                patch.object(mm, "_native_job", return_value=None):
+            # Even if a guarded binding exists without a legacy maintenance-model.json, never lock into unsupported.
+            with patch.object(GuardedReview, "binding", return_value=("a" * 64, None)):
+                prior = mm.model_settings(self.vault, self.profile, root=self.root)
+            self.assertEqual(prior.backend, "cm1b")
+            self.assertIn("agy", prior.providers)
+            saved = mm.save_model_settings(self.vault, self.profile, prior, "gemini-helium-high", "agy", "high",
+                                           root=self.root)
+            self.assertEqual((saved.backend, saved.provider, saved.model, saved.effort),
+                             ("cm1b", "agy", "gemini-helium-high", "high"))
+            self.assertEqual(mm.model_settings(self.vault, self.profile, root=self.root), saved)
+            reloaded = mm.maint.read_archive_model(self.vault, state_root=self.root / "CM1B/maintenance")
+            self.assertEqual((reloaded.provider, reloaded.model, reloaded.effort),
+                             ("agy", "gemini-helium-high", "high"))
+
 
 if __name__ == "__main__":
     unittest.main()

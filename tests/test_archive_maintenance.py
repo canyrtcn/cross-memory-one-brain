@@ -1,0 +1,210 @@
+"""Verify CM1B's portable, zero-seal archive maintenance engine and its 3 built-in gates."""
+import json
+from pathlib import Path
+import sqlite3
+import time
+import unittest
+from unittest.mock import patch
+
+from cm1b_install import archive_maintenance as am
+from cm1b_install.maintenance_providers import ProviderSelection
+from payload.scripts.review_queue import Queue
+from tests.filesystem import TemporaryDirectory
+
+
+def _init_state_db(db_path: Path, sessions: list[tuple[str, str, list[tuple[str, str]]]]) -> None:
+    con = sqlite3.connect(db_path)
+    try:
+        con.executescript(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT,
+                source TEXT,
+                message_count INTEGER,
+                started_at REAL,
+                ended_at REAL,
+                last_activity_at REAL
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                role TEXT,
+                content TEXT,
+                timestamp REAL
+            );
+            """
+        )
+        now = time.time()
+        for sid, source, msgs in sessions:
+            con.execute(
+                "INSERT INTO sessions (id, title, source, message_count, started_at, last_activity_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (sid, sid, source, len(msgs), now - 60, now - 10),
+            )
+            for idx, (role, content) in enumerate(msgs):
+                con.execute(
+                    "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)",
+                    (sid, role, content, now - 50 + idx),
+                )
+        con.commit()
+    finally:
+        con.close()
+
+
+class ArchiveMaintenanceGatesTests(unittest.TestCase):
+    def test_gate1_redacts_secrets_without_blocking_benign_paths(self):
+        fake_openai = "sk-" + "proj-" + "AbCdEfGhIjKlMnOpQrSt1234"
+        fake_gh = "ghp_" + "1234567890abcdef1234567890"
+        fake_kv = "api_" + "key=" + "fixturesecret99"
+        records = [
+            {"id": 1, "role": "user", "content": f"Using token {fake_openai} and {fake_kv}"},
+            {"id": 2, "role": "tool", "content": "Read screenshot at workspace/captures/screen.png ok"},
+            {"id": 3, "role": "tool", "content": f"env dump {fake_gh}"},
+        ]
+        cleaned, count = am.redact_records(records)
+        self.assertGreaterEqual(count, 3)
+        self.assertNotIn(fake_openai, cleaned[0]["content"])
+        self.assertNotIn("fixturesecret99", cleaned[0]["content"])
+        self.assertIn(am.REDACTED, cleaned[0]["content"])
+        # Benign local image reference is NOT dropped or session-locked
+        self.assertIn("screen.png", cleaned[1]["content"])
+        # Credential-bearing tool output is cleanly omitted in place
+        self.assertEqual(cleaned[2]["content"], am.TOOL_REDACTED)
+
+    def test_gate2_detects_turkish_and_english_opt_out(self):
+        self.assertTrue(am.explicit_opt_out([{"role": "user", "content": "Bu bilgiyi kaydetme lütfen."}]))
+        self.assertTrue(am.explicit_opt_out([{"role": "user", "content": "Aramızda kalsın, not alma"}]))
+        self.assertTrue(am.explicit_opt_out([{"role": "user", "content": "Please do not save this, off the record."}]))
+        self.assertFalse(am.explicit_opt_out([{"role": "user", "content": "Relay Tracker v0.1.1 release is live."}]))
+
+    def test_gate3_rejects_verbatim_echo_ungrounded_and_secrets_while_accepting_clean_facts(self):
+        fake_openai = "sk-" + "proj-" + "AbCdEfGhIjKlMnOpQrSt1234"
+        long_turn = (
+            "Today I worked extensively on configuring the portable backup runner across Windows Linux and macOS "
+            "machines so every user gets identical reliable vault snapshots without brittle config checksums anywhere"
+        )
+        records = [
+            {"id": 1, "role": "user", "content": long_turn},
+            {"id": 2, "role": "user", "content": "We switched Relay Tracker to v0.1.1 with native tray support."},
+        ]
+        proposals = [
+            {
+                "title": "Relay Tracker Release",
+                "type": "project",
+                "summary": "Relay Tracker updated to v0.1.1",
+                "facts": [
+                    "Relay Tracker was updated to v0.1.1 with native tray support",  # clean & grounded
+                    long_turn,  # verbatim echo -> rejected
+                    "Saturn has eighty three confirmed moons in orbit",  # ungrounded -> rejected
+                    f"Relay Tracker token {fake_openai} stored",  # secret -> rejected
+                ],
+            }
+        ]
+        valid, reasons = am.validate_proposals(proposals, records)
+        self.assertEqual(len(valid), 1)
+        self.assertEqual(valid[0]["facts"], ["Relay Tracker was updated to v0.1.1 with native tray support"])
+        self.assertIn("verbatim_echo", reasons)
+        self.assertIn("ungrounded", reasons)
+        self.assertIn("fact_secret", reasons)
+
+
+class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory(prefix="cm1b-archive-e2e-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.vault = self.root / "vault"
+        self.profile = self.root / "profile"
+        (self.vault / "wiki/projects").mkdir(parents=True)
+        (self.vault / "Inbox").mkdir(parents=True)
+        (self.profile / "cache").mkdir(parents=True)
+        (self.vault / "wiki/projects/Relay Tracker.md").write_text(
+            "---\ntype: project\ndate: 2026-12-20\ntags:\n  - project\nai-first: true\n---\n\n"
+            "## For future agent\nRelay Tracker utility.\n\n- Initial v0.1.0 setup (2026-12-20)\n",
+            encoding="utf-8",
+        )
+        self.selection = ProviderSelection("agy", "gemini-fixture-high", "high")
+
+    def test_dry_run_is_strictly_read_only_and_makes_no_provider_calls(self):
+        fake_kv = "api_" + "key=" + "fixture12345"
+        _init_state_db(self.profile / "state.db", [
+            ("sess-1", "cli", [("user", f"Bunu kaydetme, {fake_kv}")]),
+            ("sess-2", "cli", [("user", "Relay Tracker v0.1.1 shipped with tray UI.")]),
+        ])
+        with patch.object(am, "text_reply", side_effect=AssertionError("dry_run must not call provider")):
+            res = am.run_archive_maintenance(self.vault, self.profile, self.selection, dry_run=True)
+        self.assertEqual(res["status"], "dry_run")
+        self.assertEqual(res["eligible_count"], 2)
+        self.assertEqual(res["scanned"], 2)
+        self.assertEqual(res["opted_out"], 1)
+        self.assertGreaterEqual(res["redactions"], 1)
+        self.assertFalse((self.profile / "cache/obsidian_processed_sessions.json").exists())
+        self.assertFalse((self.profile / "cache/obsidian_processed_sessions.json.work.json").exists())
+
+    def test_end_to_end_create_update_opt_out_and_duplicate_staging(self):
+        fake_pw = "pass" + "word=" + "fixture12345"
+        _init_state_db(self.profile / "state.db", [
+            ("sess-optout", "cli", [("user", f"Aramızda kalsın, {fake_pw} kaydetme")]),
+            ("sess-update", "cli", [("user", "Relay Tracker v0.1.1 added desktop tray popup.")]),
+            ("sess-create", "cli", [("user", "Door Sensor monitors entry via USB camera and OpenCV.")]),
+        ])
+
+        def fake_reply(selection, messages, session):
+            body = messages[1]["content"]
+            if "Relay Tracker" in body:
+                return json.dumps({"proposals": [{
+                    "title": "Relay Tracker",
+                    "type": "project",
+                    "summary": "Relay Tracker v0.1.1 tray update",
+                    "facts": ["Relay Tracker v0.1.1 added desktop tray popup"],
+                }]})
+            if "Door Sensor" in body:
+                return "```json\n" + json.dumps({"proposals": [{
+                    "title": "Door Sensor",
+                    "type": "project",
+                    "summary": "Entry monitor with USB camera and OpenCV",
+                    "facts": ["Door Sensor monitors entry via USB camera and OpenCV"],
+                }]}) + "\n```"
+            return json.dumps({"proposals": []})
+
+        receipt = self.root / "archive-last-run.json"
+        with patch.object(am, "text_reply", side_effect=fake_reply), \
+                patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
+            res = am.run_archive_maintenance(self.vault, self.profile, self.selection, receipt_path=receipt)
+
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["opted_out"], 1)
+        self.assertEqual(res["updated"], 1)
+        self.assertEqual(res["created"], 1)
+        self.assertTrue(receipt.is_file())
+        self.assertIn("desktop tray popup", (self.vault / "wiki/projects/Relay Tracker.md").read_text(encoding="utf-8"))
+        created_note = self.vault / "Inbox/automatic-notes/Door Sensor.md"
+        self.assertTrue(created_note.is_file())
+        self.assertIn("USB camera and OpenCV", created_note.read_text(encoding="utf-8"))
+        cursor = json.loads((self.profile / "cache/obsidian_processed_sessions.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(cursor.keys()), {"sess-optout", "sess-update", "sess-create"})
+
+    def test_review_mode_stages_into_pending_notes_queue(self):
+        _init_state_db(self.profile / "state.db", [
+            ("sess-rev", "cli", [("user", "Track Racer uses an HTML5 canvas engine.")]),
+        ])
+        reply = json.dumps({"proposals": [{
+            "title": "Track Racer",
+            "type": "project",
+            "summary": "HTML5 canvas racer",
+            "facts": ["Track Racer uses an HTML5 canvas engine"],
+        }]})
+        with patch.object(am, "text_reply", return_value=reply), \
+                patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
+            res = am.run_archive_maintenance(self.vault, self.profile, self.selection, write_mode="review")
+            qdata = Queue(self.vault, root=self.root / "state").read()
+        self.assertEqual(res["staged"], 1)
+        self.assertEqual(len(qdata["drafts"]), 1)
+        draft = next(iter(qdata["drafts"].values()))
+        self.assertEqual(draft["title"], "Track Racer")
+        self.assertIn(draft["source"]["kind"], ("hermes", "archive"))
+
+
+if __name__ == "__main__":
+    unittest.main()
