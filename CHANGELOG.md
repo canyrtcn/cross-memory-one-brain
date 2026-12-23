@@ -3,7 +3,7 @@
 ## 1.28.0
 
 - Add a portable, zero-seal CM1B conversation archive maintenance engine (`cm1b_install.archive_maintenance`) that runs cleanly alongside verified daily vault backups without brittle host/config/SOUL byte seals.
-- Open **Settings → Maintenance model** to every CM1B user out of the box across Antigravity CLI (`agy`, including `low`/`medium`/`high`/`xhigh` and `claude-*` variants), Codex CLI, OpenCode CLI, Ollama, OpenCode Go API, and OpenAI-compatible APIs — eliminating `unsupported` lockouts when no legacy guarded capability file is present.
+- Open **Settings → Maintenance model** to every CM1B user out of the box across Antigravity CLI (`agy`, including `low`/`medium`/`high`/`xhigh` and `claude-*` variants), Codex CLI, OpenCode CLI, Ollama, OpenCode Go API, and OpenAI-compatible APIs — with built-in Hermes profile selection (`Default profile`, `All Hermes profiles`, or any named profile under `profiles/`, such as `brain`) and zero `unsupported` lockouts.
 - Implement isolated, tool-free `agy` CLI `stream-json` execution in `cm1b_install.maintenance_providers.text_reply`.
 - Include built-in deterministic secret/credential redaction (redacting secrets in place without silently locking whole sessions over benign paths), explicit TR/EN user opt-out (`SOURCE_OPTED_OUT`), and practical schema/echo/grounding checks (max 1 repair attempt, no multi-retry stalls), writing strictly through standard `vault_ops` (`expected_rev`, `duplicate_candidates`), `session_dedupe` operations, and **Pending Notes**.
 

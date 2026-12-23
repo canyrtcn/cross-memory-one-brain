@@ -88,6 +88,8 @@ class ArchiveModelTests(unittest.TestCase):
                 mm.model_settings(self.vault, self.profile, root=self.root)
 
     def test_portable_cm1b_model_settings_work_without_n15recur_or_capability_file(self):
+        (self.profile / "profiles/brain").mkdir(parents=True)
+        (self.profile / "profiles/brain/config.yaml").write_text("model: test\n", encoding="utf-8")
         catalog = (
             ModelOption("gemini-helium-high", "Gemini Helium (High)", ("high",)),
             ModelOption("gemini-4-neon-xhigh", "Gemini Neon (XHigh)", ("xhigh",)),
@@ -101,14 +103,17 @@ class ArchiveModelTests(unittest.TestCase):
                 prior = mm.model_settings(self.vault, self.profile, root=self.root)
             self.assertEqual(prior.backend, "cm1b")
             self.assertIn("agy", prior.providers)
+            self.assertIn("brain", prior.hermes_profiles)
             saved = mm.save_model_settings(self.vault, self.profile, prior, "gemini-helium-high", "agy", "high",
-                                           root=self.root)
-            self.assertEqual((saved.backend, saved.provider, saved.model, saved.effort),
-                             ("cm1b", "agy", "gemini-helium-high", "high"))
+                                           hermes_profile="brain", root=self.root)
+            self.assertEqual((saved.backend, saved.provider, saved.model, saved.effort, saved.hermes_profile),
+                             ("cm1b", "agy", "gemini-helium-high", "high", "brain"))
             self.assertEqual(mm.model_settings(self.vault, self.profile, root=self.root), saved)
-            reloaded = mm.maint.read_archive_model(self.vault, state_root=self.root / "CM1B/maintenance")
-            self.assertEqual((reloaded.provider, reloaded.model, reloaded.effort),
-                             ("agy", "gemini-helium-high", "high"))
+            reloaded, prof_name = mm.maint.read_archive_config(self.vault, state_root=self.root / "CM1B/maintenance")
+            self.assertEqual((reloaded.provider, reloaded.model, reloaded.effort, prof_name),
+                             ("agy", "gemini-helium-high", "high", "brain"))
+            self.assertEqual(mm.maint.resolve_hermes_profiles("brain", self.profile),
+                             [(self.profile / "profiles/brain").resolve()])
 
 
 if __name__ == "__main__":

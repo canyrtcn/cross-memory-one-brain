@@ -589,6 +589,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vault", type=Path, required=True)
     parser.add_argument("--profile", type=Path, default=None)
+    parser.add_argument("--hermes-profile", default="")
     parser.add_argument("--provider", default="")
     parser.add_argument("--model", default="")
     parser.add_argument("--effort", default="")
@@ -603,23 +604,34 @@ def main() -> int:
     from cm1b_install import maintenance
 
     vault = args.vault.expanduser().resolve()
-    profile = (args.profile or hermes_home()).expanduser().resolve()
+    configured_profile = "default"
     if args.provider and args.model:
         selection = ProviderSelection(args.provider, args.model, args.effort, args.base_url, args.key_env).checked()
     else:
-        selection = maintenance.read_archive_model(vault)
-        if selection is None:
+        loaded = maintenance.read_archive_config(vault)
+        if loaded is None:
             print("ERROR: No archive maintenance model configured for this vault.", file=sys.stderr)
             return 1
+        selection, configured_profile = loaded
+    if args.profile is not None:
+        targets = [args.profile.expanduser().resolve()]
+    else:
+        selector = args.hermes_profile or configured_profile
+        targets = maintenance.resolve_hermes_profiles(selector, hermes_home())
     receipt = None if args.dry_run else maintenance.archive_receipt_path(vault)
-    result = run_archive_maintenance(
-        vault, profile, selection,
-        window_days=args.window_days, limit=args.limit,
-        write_mode=args.write_mode, dry_run=args.dry_run,
-        receipt_path=receipt,
-    )
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0 if result["status"] in ("completed", "dry_run", "skipped_no_state_db") else 1
+    results = [
+        run_archive_maintenance(
+            vault, target, selection,
+            window_days=args.window_days, limit=args.limit,
+            write_mode=args.write_mode, dry_run=args.dry_run,
+            receipt_path=receipt,
+        )
+        for target in targets
+    ]
+    output = results[0] if len(results) == 1 else {"status": "dry_run" if args.dry_run else "completed", "runs": results}
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    ok_states = ("completed", "dry_run", "skipped_no_state_db")
+    return 0 if all(r["status"] in ok_states for r in results) else 1
 
 
 if __name__ == "__main__":

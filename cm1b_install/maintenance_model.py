@@ -39,6 +39,8 @@ class ArchiveModel:
     providers: tuple[str, ...] = ()
     base_url: str = ""
     key_env: str = ""
+    hermes_profile: str = "default"
+    hermes_profiles: tuple[str, ...] = ("default", "all")
 
 
 def _identifier(value: str) -> str:
@@ -129,18 +131,22 @@ def _native_state(job) -> ArchiveModel:
     return ArchiveModel("hermes", model, provider, effort, rev, job["id"])
 
 
-def _portable_settings(vault: Path) -> ArchiveModel:
+def _portable_settings(vault: Path, profile: Path | None = None) -> ArchiveModel:
     """Vault-scoped CM1B archive model settings available to every user without n15recur."""
     path = maint.archive_model_path(vault)
     raw = read_private(path)
-    selection = maint.read_archive_model(vault)
+    loaded = maint.read_archive_config(vault)
     detected = discovered_providers()
-    if selection is None:
+    avail_profiles = maint.hermes_profiles(profile)
+    if loaded is None:
         default_provider = detected[0] if detected else "go-api"
         providers = detected if detected else tuple(PROVIDERS)
         rev = sha256(b"cm1b-portable:empty").hexdigest()
-        return ArchiveModel("cm1b", "", default_provider, "", rev, providers=providers)
+        return ArchiveModel("cm1b", "", default_provider, "", rev, providers=providers,
+                            hermes_profile="default", hermes_profiles=avail_profiles)
+    selection, hermes_profile = loaded
     providers = tuple(dict.fromkeys((selection.provider, *detected)))
+    profile_choices = tuple(dict.fromkeys((hermes_profile, *avail_profiles)))
     rev = sha256(b"cm1b-portable:" + (raw or b"")).hexdigest()
     return ArchiveModel(
         "cm1b",
@@ -151,6 +157,8 @@ def _portable_settings(vault: Path) -> ArchiveModel:
         providers=providers,
         base_url=selection.base_url,
         key_env=selection.key_env,
+        hermes_profile=hermes_profile,
+        hermes_profiles=profile_choices,
     )
 
 
@@ -159,12 +167,12 @@ def model_settings(vault: Path, profile: Path, *, root: Path = ROOT) -> ArchiveM
     guarded = _guarded_settings(vault, profile, root)
     if guarded is not None and guarded.backend == "guarded":
         return guarded
-    if maint.read_archive_model(vault) is not None:
-        return _portable_settings(vault)
+    if maint.read_archive_config(vault) is not None:
+        return _portable_settings(vault, profile)
     native = _native_job(vault, profile)
     if native is not None:
         return _native_state(native)
-    return _portable_settings(vault)
+    return _portable_settings(vault, profile)
 
 
 def native_inference_catalog(profile: Path, provider: str):
@@ -201,7 +209,7 @@ def native_inference_catalog(profile: Path, provider: str):
 
 
 def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: str, provider: str, effort: str,
-                        *, base_url="", key_env="", root: Path = ROOT) -> ArchiveModel:
+                        *, base_url="", key_env="", hermes_profile: str = "default", root: Path = ROOT) -> ArchiveModel:
     vault, profile = vault.resolve(strict=True), profile.resolve()
     model, provider = _identifier(model), _identifier(provider)
     if effort and effort not in setup.REASONING_EFFORTS:
@@ -209,6 +217,10 @@ def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: 
     if prior.backend == "cm1b" or (prior.backend == "hermes" and provider in PROVIDERS and provider != "ollama"):
         if provider not in PROVIDERS:
             raise ReviewError("Choose a supported maintenance provider.")
+        try:
+            chosen_profile = maint.normalize_hermes_profile(hermes_profile)
+        except ValueError as error:
+            raise ReviewError(str(error)) from None
         try:
             selection = ProviderSelection(provider, model, effort, base_url, key_env).checked()
             catalog = model_catalog(provider, base_url=base_url, key_env=key_env)
@@ -233,15 +245,16 @@ def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: 
                 "effort": effort,
                 "base_url": base_url,
                 "key_env": key_env,
+                "hermes_profile": chosen_profile,
             }
             content = (json.dumps(value, sort_keys=True) + "\n").encode("utf-8")
             if old != content:
                 if old is not None:
                     replace_private(path.with_suffix(".previous.json"), old)
                 replace_private(path, content)
-            result = _portable_settings(vault)
-            if (result.model, result.provider, result.effort, result.base_url, result.key_env) != (
-                    model, provider, effort, base_url, key_env):
+            result = _portable_settings(vault, profile)
+            if (result.model, result.provider, result.effort, result.base_url, result.key_env,
+                    result.hermes_profile) != (model, provider, effort, base_url, key_env, chosen_profile):
                 if old is None:
                     path.unlink(missing_ok=True)
                 else:

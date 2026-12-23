@@ -71,20 +71,74 @@ def archive_receipt_path(vault: Path, *, state_root: Path | None = None) -> Path
     return root / "archive-last-run.json"
 
 
-def read_archive_model(vault: Path, *, state_root: Path | None = None) -> ProviderSelection | None:
-    """Load the saved portable archive model selection for this vault, if any."""
+def hermes_profiles(home: Path | None = None) -> tuple[str, ...]:
+    """Return available Hermes profile selectors: default, all, plus any named profiles."""
+    base = (home or hermes_home()).expanduser().resolve()
+    names: list[str] = ["default", "all"]
+    profiles_dir = base / "profiles"
+    if profiles_dir.is_dir():
+        for child in sorted(profiles_dir.iterdir(), key=lambda p: p.name.casefold()):
+            if (child.is_dir() and not child.name.startswith(".")
+                    and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", child.name)
+                    and ((child / "config.yaml").is_file() or (child / "state.db").is_file())):
+                names.append(child.name)
+    return tuple(names)
+
+
+def normalize_hermes_profile(value: str | None) -> str:
+    """Validate and normalize a Hermes profile selector."""
+    text = (value or "").strip()
+    if not text or text == "default":
+        return "default"
+    if text == "all":
+        return "all"
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", text) is None:
+        raise ValueError("Choose a valid Hermes profile name.")
+    return text
+
+
+def resolve_hermes_profiles(selector: str | None, home: Path | None = None) -> list[Path]:
+    """Resolve a profile selector ('default', 'all', or '<name>') to concrete profile directories."""
+    base = (home or hermes_home()).expanduser().resolve()
+    chosen = normalize_hermes_profile(selector)
+    if chosen == "default":
+        return [base]
+    if chosen == "all":
+        targets = [base]
+        for name in hermes_profiles(base):
+            if name not in ("default", "all"):
+                targets.append(base / "profiles" / name)
+        return [path for path in targets if (path / "state.db").is_file()]
+    target = (base / "profiles" / chosen).resolve()
+    if not target.is_relative_to(base / "profiles"):
+        raise ValueError("Choose a valid Hermes profile name.")
+    return [target]
+
+
+def read_archive_config(vault: Path, *, state_root: Path | None = None) -> tuple[ProviderSelection, str] | None:
+    """Load the saved portable archive model selection and Hermes profile selector."""
     raw = owned_bytes(archive_model_path(vault, state_root=state_root))
     if not raw or len(raw) > 4096:
         return None
     try:
         data = json.loads(raw)
+        allowed = {"version", "provider", "model", "effort", "base_url", "key_env"}
+        optional = {"hermes_profile"}
         if (isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1
-                and set(data) == {"version", "provider", "model", "effort", "base_url", "key_env"}):
-            return ProviderSelection(data["provider"], data["model"], data["effort"],
-                                     data["base_url"], data["key_env"]).checked()
+                and allowed <= set(data) <= (allowed | optional)):
+            selection = ProviderSelection(data["provider"], data["model"], data["effort"],
+                                          data["base_url"], data["key_env"]).checked()
+            profile_name = normalize_hermes_profile(data.get("hermes_profile"))
+            return selection, profile_name
     except (ValueError, TypeError, ProviderError):
         return None
     return None
+
+
+def read_archive_model(vault: Path, *, state_root: Path | None = None) -> ProviderSelection | None:
+    """Load the saved portable archive model selection for this vault, if any."""
+    loaded = read_archive_config(vault, state_root=state_root)
+    return loaded[0] if loaded is not None else None
 
 def _read_plan(path: Path, vault: Path) -> dict | None:
     raw = owned_bytes(path)
@@ -238,23 +292,30 @@ def execute(config: Path, owner: str) -> int:
         except (OSError, RuntimeError, ValueError, BadZipFile, SQLiteError, subprocess.SubprocessError) as error:
             receipt["review"] = {"status": "failed", "error": type(error).__name__}
         try:
-            selection = read_archive_model(vault, state_root=root.parent)
-            profile = hermes_home()
-            if selection is not None and (profile / "state.db").is_file():
-                from cm1b_install.archive_maintenance import run_archive_maintenance
-                archive_result = run_archive_maintenance(
-                    vault, profile, selection, receipt_path=root / "archive-last-run.json",
-                )
-                receipt["archive"] = {
-                    "status": archive_result["status"],
-                    "provider": archive_result["provider"],
-                    "model": archive_result["model"],
-                    "scanned": archive_result["scanned"],
-                    "created": archive_result["created"],
-                    "updated": archive_result["updated"],
-                    "staged": archive_result["staged"],
-                    "opted_out": archive_result["opted_out"],
-                }
+            loaded = read_archive_config(vault, state_root=root.parent)
+            if loaded is not None:
+                selection, hermes_profile = loaded
+                targets = [p for p in resolve_hermes_profiles(hermes_profile, hermes_home())
+                           if (p / "state.db").is_file()]
+                if targets:
+                    from cm1b_install.archive_maintenance import run_archive_maintenance
+                    runs = []
+                    for target_profile in targets:
+                        runs.append(run_archive_maintenance(
+                            vault, target_profile, selection, receipt_path=root / "archive-last-run.json",
+                        ))
+                    receipt["archive"] = {
+                        "status": "completed_with_errors" if any(r["status"] != "completed" for r in runs) else "completed",
+                        "provider": selection.provider,
+                        "model": selection.model,
+                        "hermes_profile": hermes_profile,
+                        "profiles_scanned": [r["profile"] for r in runs],
+                        "scanned": sum(r["scanned"] for r in runs),
+                        "created": sum(r["created"] for r in runs),
+                        "updated": sum(r["updated"] for r in runs),
+                        "staged": sum(r["staged"] for r in runs),
+                        "opted_out": sum(r["opted_out"] for r in runs),
+                    }
         except (OSError, RuntimeError, ValueError, ProviderError, SQLiteError) as error:
             receipt["archive"] = {"status": "failed", "error": type(error).__name__}
         receipt["finished_at"] = datetime.now(timezone.utc).isoformat()

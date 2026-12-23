@@ -25,6 +25,7 @@ class MaintenanceModelPanel:
         self.effort = tk.StringVar()
         self.base_url = tk.StringVar()
         self.key_env = tk.StringVar()
+        self.hermes_profile = tk.StringVar()
         px = app.px
         for column, weight in enumerate((2, 4, 1)):
             frame.columnconfigure(column, weight=weight)
@@ -64,10 +65,16 @@ class MaintenanceModelPanel:
         self.api_key = ttk.Entry(api, textvariable=self.key_env, style="Backup.TEntry")
         self.api_key.grid(row=1, column=1, sticky="ew", pady=(px(3), 0))
         api.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(px(4), px(7)))
-        self.fields = [*choices, self.api_url, self.api_key]
+        prof = self.profile_fields = ttk.Frame(frame)
+        prof.columnconfigure(0, weight=1)
+        app.label(prof, "Hermes profile", size=9, bold=True).grid(row=0, column=0, sticky="w")
+        self.hermes_profile_picker = ttk.Combobox(prof, textvariable=self.hermes_profile, width=1, style="Vault.TCombobox")
+        self.hermes_profile_picker.grid(row=1, column=0, sticky="ew", pady=(px(3), 0))
+        prof.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, px(7)))
+        self.fields = [*choices, self.api_url, self.api_key, self.hermes_profile_picker]
         self.save_button = app.caption(ttk.Button(frame, command=self.save, style="Update.TButton"),
                                        "Save maintenance model")
-        self.save_button.grid(row=6, column=0, columnspan=3, sticky="w", pady=(px(3), 0))
+        self.save_button.grid(row=7, column=0, columnspan=3, sticky="w", pady=(px(3), 0))
         self.render()
 
     def profile(self):
@@ -94,6 +101,21 @@ class MaintenanceModelPanel:
         value = self.effort.get().strip()
         return "" if value == self.app.t("Provider default") else value
 
+    def selected_hermes_profile(self):
+        value = self.hermes_profile.get().strip()
+        if not value or value == self.app.t("Default profile"):
+            return "default"
+        if value == self.app.t("All Hermes profiles"):
+            return "all"
+        return value
+
+    def _hermes_profile_label(self, key: str) -> str:
+        if key == "default":
+            return self.app.t("Default profile")
+        if key == "all":
+            return self.app.t("All Hermes profiles")
+        return key
+
     def api_values(self):
         provider = self.provider_key()
         return (self.base_url.get().strip() if provider == "chat-api" else "",
@@ -106,7 +128,7 @@ class MaintenanceModelPanel:
             self.labels = {}
             self.model_picker.configure(values=())
             self.native_providers = ()
-            for var in (self.model, self.provider, self.effort, self.base_url, self.key_env):
+            for var in (self.model, self.provider, self.effort, self.base_url, self.key_env, self.hermes_profile):
                 var.set("")
             self.reload = vault is not None
             self.catalog_pending = False
@@ -158,6 +180,7 @@ class MaintenanceModelPanel:
         self.effort.set(active.effort)
         self.base_url.set(active.base_url or (GO_BASE if active.provider == "go-api" else ""))
         self.key_env.set(active.key_env)
+        self.hermes_profile.set(self._hermes_profile_label(active.hermes_profile or "default"))
         self.render()
 
     def provider_changed(self, _event=None):
@@ -273,6 +296,12 @@ class MaintenanceModelPanel:
             self.api_fields.grid()
         else:
             self.api_fields.grid_remove()
+        if backend == "cm1b":
+            prof_choices = tuple(self._hermes_profile_label(p) for p in self.active.hermes_profiles)
+            self.hermes_profile_picker.configure(state="readonly" if editable else "disabled", values=prof_choices)
+            self.profile_fields.grid()
+        else:
+            self.profile_fields.grid_remove()
         self.api_url.configure(state="normal" if editable and provider == "chat-api" else "readonly")
         self.api_key.configure(state="normal" if editable else "disabled")
         if editable and not self.effort_picker.cget("values"):
@@ -284,6 +313,7 @@ class MaintenanceModelPanel:
         prior, vault, profile = self.active, self.vault, self.profile()
         model, provider, effort = self.model_id(), self.provider_key(), self.selected_effort()
         base_url, key_env = self.api_values()
+        hermes_profile = self.selected_hermes_profile()
         if prior.backend in ("guarded", "cm1b") and (provider != prior.provider or base_url != prior.base_url):
             if not messagebox.askyesno(self.app.t("Change maintenance provider"), self.app.t(
                     "Allow scheduled archive maintenance to send its checked context to {provider}?",
@@ -295,7 +325,11 @@ class MaintenanceModelPanel:
                 value = replace(prior, model=model, provider=provider, effort=effort)
                 self.examples[vault] = value
                 return value
-            return save_model_settings(vault, profile, prior, model, provider, effort, base_url=base_url, key_env=key_env)
+            if prior.backend == "cm1b":
+                return save_model_settings(vault, profile, prior, model, provider, effort,
+                                           base_url=base_url, key_env=key_env, hermes_profile=hermes_profile)
+            return save_model_settings(vault, profile, prior, model, provider, effort,
+                                       base_url=base_url, key_env=key_env)
 
         def show(result):
             if self.vault == vault:
