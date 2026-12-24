@@ -1,13 +1,50 @@
-"""Archive model preferences for the selected vault."""
+"""Archive model preferences and dedicated schedule for the selected vault."""
 from dataclasses import replace
+from datetime import datetime
+import subprocess
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from payload.scripts.osb_platform import hermes_home
+from .. import archive_schedule
+from ..maintenance import SOURCE_CLIENTS, SOURCE_LABELS, parse_day, parse_frequency, parse_time, parse_weekday
 from ..maintenance_model import ArchiveModel, model_settings, native_inference_catalog, save_model_settings
 from ..maintenance_providers import (AGY_VARIANT, API_PROVIDERS, EFFORTS, GO_BASE, PROVIDERS,
                                      ModelOption, model_catalog)
-from .window import MUTED
+from ..maintenance_scheduler import FREQUENCIES, WEEKDAYS
+from .window import CARD, MUTED, RULE
+
+
+FREQUENCY_LABELS = {
+    "daily": "Daily",
+    "twice_daily": "Twice daily",
+    "weekly": "Weekly",
+    "monthly": "Monthly",
+}
+
+
+def format_cadence(t, status: dict | None, *, fallback_off: str = "Off") -> str:
+    if not status:
+        return t(fallback_off)
+    time_text = status.get("time")
+    if status.get("registered") and time_text:
+        if not status.get("active", True):
+            return t("Paused by the system") + " · " + time_text + ". " + t("Save the time to register the job again.")
+        freq = status.get("frequency") or "daily"
+        if freq == "twice_daily":
+            hour, minute = (int(part) for part in time_text.split(":"))
+            second = f"{(hour + 12) % 24:02d}:{minute:02d}"
+            return t("Twice daily at {time} & {second}", time=time_text, second=second)
+        if freq == "weekly":
+            wd = status.get("weekday") or "Sun"
+            return t("Weekly ({weekday}) at {time}", weekday=t(wd), time=time_text)
+        if freq == "monthly":
+            dom = int(status.get("day") or 1)
+            return t("Monthly (day {day}) at {time}", day=dom, time=time_text)
+        return t("Daily at {time}", time=time_text)
+    if time_text:
+        return t("Schedule needs repair") + ". " + t("Save the time to register the job again.")
+    return t(fallback_off)
 
 
 class MaintenanceModelPanel:
@@ -15,7 +52,11 @@ class MaintenanceModelPanel:
         self.app = app
         self.vault = self.active = None
         self.reload = self.catalog_pending = False
+        self.sched_needs_read = False
+        self.sched_unavailable = False
+        self.sched_status: dict | None = None
         self.examples = {}
+        self.example_schedules = {}
         self.models: tuple[ModelOption, ...] = ()
         self.labels: dict[str, str] = {}
         self.native_providers: tuple[str, ...] = ()
@@ -25,7 +66,14 @@ class MaintenanceModelPanel:
         self.effort = tk.StringVar()
         self.base_url = tk.StringVar()
         self.key_env = tk.StringVar()
+        self.source_client = tk.StringVar()
         self.hermes_profile = tk.StringVar()
+        self.sched_text = tk.StringVar()
+        self.sched_last = tk.StringVar()
+        self.sched_frequency = tk.StringVar()
+        self.sched_weekday = tk.StringVar()
+        self.sched_day = tk.StringVar(value="1")
+        self.sched_time = tk.StringVar(value="22:30")
         px = app.px
         for column, weight in enumerate((2, 4, 1)):
             frame.columnconfigure(column, weight=weight)
@@ -65,17 +113,89 @@ class MaintenanceModelPanel:
         self.api_key = ttk.Entry(api, textvariable=self.key_env, style="Backup.TEntry")
         self.api_key.grid(row=1, column=1, sticky="ew", pady=(px(3), 0))
         api.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(px(4), px(7)))
-        prof = self.profile_fields = ttk.Frame(frame)
-        prof.columnconfigure(0, weight=1)
-        app.label(prof, "Maintenance report profile (all profiles are scanned)", size=9, bold=True).grid(
+
+        src = self.source_fields = ttk.Frame(frame)
+        src.columnconfigure(0, weight=1)
+        src.columnconfigure(1, weight=1)
+        app.label(src, "Conversation source", size=9, bold=True).grid(row=0, column=0, sticky="w", padx=(0, px(6)))
+        self.source_picker = ttk.Combobox(src, textvariable=self.source_client, width=1, style="Vault.TCombobox")
+        self.source_picker.grid(row=1, column=0, sticky="ew", padx=(0, px(6)), pady=(px(3), 0))
+        self.source_picker.bind("<<ComboboxSelected>>", lambda _: self.render())
+        self.profile_box = ttk.Frame(src)
+        self.profile_box.columnconfigure(0, weight=1)
+        app.label(self.profile_box, "Maintenance report profile (all profiles are scanned)", size=9, bold=True).grid(
             row=0, column=0, sticky="w")
-        self.hermes_profile_picker = ttk.Combobox(prof, textvariable=self.hermes_profile, width=1, style="Vault.TCombobox")
+        self.hermes_profile_picker = ttk.Combobox(self.profile_box, textvariable=self.hermes_profile, width=1,
+                                                  style="Vault.TCombobox")
         self.hermes_profile_picker.grid(row=1, column=0, sticky="ew", pady=(px(3), 0))
-        prof.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, px(7)))
-        self.fields = [*choices, self.api_url, self.api_key, self.hermes_profile_picker]
+        self.profile_box.grid(row=0, column=1, rowspan=2, sticky="ew")
+        src.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, px(7)))
+
         self.save_button = app.caption(ttk.Button(frame, command=self.save, style="Update.TButton"),
                                        "Save maintenance model")
         self.save_button.grid(row=7, column=0, columnspan=3, sticky="w", pady=(px(3), 0))
+
+        # Dedicated conversation archive maintenance schedule (independent from local vault backup).
+        tk.Frame(frame, background=RULE, height=1).grid(row=8, column=0, columnspan=3, sticky="ew", pady=(px(11), px(9)))
+        sched = self.schedule_frame = tk.Frame(frame, background=CARD)
+        sched.grid(row=9, column=0, columnspan=3, sticky="ew")
+        sched.columnconfigure(0, weight=1)
+        app.label(sched, "Archive maintenance schedule", size=12, bold=True).grid(row=0, column=0, sticky="w")
+        self.sched_refresh_button = app.caption(
+            ttk.Button(sched, command=self.request_schedule_reload, style="Quiet.TButton"), "Refresh"
+        )
+        self.sched_refresh_button.grid(row=0, column=1, sticky="e")
+        sched_summary = tk.Frame(sched, background=CARD)
+        sched_summary.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(5), px(7)))
+        sched_summary.columnconfigure(0, weight=1)
+        sched_summary.columnconfigure(1, weight=1)
+        app.label(sched_summary, "Schedule", size=9, bold=True).grid(row=0, column=0, sticky="w")
+        app.label(sched_summary, "Last archive run", size=9, bold=True).grid(row=0, column=1, sticky="w")
+        sl = app.label(sched_summary, variable=self.sched_text, size=10)
+        sl.grid(row=1, column=0, sticky="nw", padx=(0, px(8)), pady=(px(3), 0))
+        wrap_label(sl, 0.5, px(8))
+        lr = app.label(sched_summary, variable=self.sched_last, size=10)
+        lr.grid(row=1, column=1, sticky="nw", pady=(px(3), 0))
+        wrap_label(lr, 0.5, px(8))
+
+        controls = tk.Frame(sched, background=CARD)
+        controls.grid(row=2, column=0, columnspan=2, sticky="ew")
+        app.label(controls, "Frequency", size=9, bold=True).grid(row=0, column=0, sticky="w", padx=(0, px(6)), pady=(0, px(3)))
+        self.sched_freq_picker = ttk.Combobox(controls, textvariable=self.sched_frequency, width=13,
+                                              state="readonly", style="Vault.TCombobox")
+        self.sched_freq_picker.grid(row=1, column=0, sticky="w", padx=(0, px(6)))
+        self.sched_freq_picker.bind("<<ComboboxSelected>>", lambda _: self.render_schedule())
+
+        self.sched_extra_label = app.label(controls, "Day", size=9, bold=True)
+        self.sched_extra_label.grid(row=0, column=1, sticky="w", padx=(0, px(6)), pady=(0, px(3)))
+        self.sched_weekday_picker = ttk.Combobox(controls, textvariable=self.sched_weekday, width=6,
+                                                 state="readonly", style="Vault.TCombobox")
+        self.sched_weekday_picker.grid(row=1, column=1, sticky="w", padx=(0, px(6)))
+        self.sched_day_picker = ttk.Combobox(controls, textvariable=self.sched_day, width=4,
+                                             values=tuple(str(d) for d in range(1, 29)),
+                                             state="readonly", style="Vault.TCombobox")
+        self.sched_day_picker.grid(row=1, column=1, sticky="w", padx=(0, px(6)))
+
+        app.label(controls, "Time (HH:MM)", size=9, bold=True).grid(row=0, column=2, sticky="w", padx=(0, px(6)), pady=(0, px(3)))
+        self.sched_time_entry = ttk.Entry(controls, textvariable=self.sched_time, width=8,
+                                          style="Backup.TEntry", font=(app.family, 10))
+        self.sched_time_entry.grid(row=1, column=2, sticky="w", padx=(0, px(6)))
+        self.sched_time_entry.bind("<Return>", lambda _: self.change_archive_schedule("set"))
+
+        self.sched_save_button = ttk.Button(controls, command=lambda: self.change_archive_schedule("set"),
+                                            style="Update.TButton")
+        self.sched_save_button.grid(row=1, column=3, sticky="w", padx=(0, px(6)))
+        self.sched_off_button = app.caption(
+            ttk.Button(controls, command=lambda: self.change_archive_schedule("remove"), style="Quiet.TButton"),
+            "Turn off schedule",
+        )
+        self.sched_off_button.grid(row=1, column=4, sticky="w")
+
+        self.fields = [
+            *choices, self.api_url, self.api_key, self.source_picker, self.hermes_profile_picker,
+            self.sched_refresh_button, self.sched_freq_picker, self.sched_weekday_picker,
+            self.sched_day_picker, self.sched_time_entry, self.sched_save_button, self.sched_off_button,
+        ]
         self.render()
 
     def profile(self):
@@ -102,6 +222,16 @@ class MaintenanceModelPanel:
         value = self.effort.get().strip()
         return "" if value == self.app.t("Provider default") else value
 
+    def selected_source_client(self) -> str:
+        displayed = self.source_client.get().strip()
+        for key in SOURCE_CLIENTS:
+            if self.app.t(SOURCE_LABELS[key]) == displayed or key == displayed:
+                return key
+        return "hermes"
+
+    def _source_label(self, key: str) -> str:
+        return self.app.t(SOURCE_LABELS.get(key, SOURCE_LABELS["hermes"]))
+
     def selected_hermes_profile(self):
         value = self.hermes_profile.get().strip()
         if not value or value == self.app.t("Default profile"):
@@ -112,6 +242,20 @@ class MaintenanceModelPanel:
         if key in ("", "default", "all"):
             return self.app.t("Default profile")
         return key
+
+    def selected_sched_frequency(self) -> str:
+        displayed = self.sched_frequency.get().strip()
+        for key in FREQUENCIES:
+            if self.app.t(FREQUENCY_LABELS[key]) == displayed or key == displayed:
+                return key
+        return "daily"
+
+    def selected_sched_weekday(self) -> str:
+        displayed = self.sched_weekday.get().strip()
+        for day in WEEKDAYS:
+            if self.app.t(day) == displayed or day == displayed:
+                return day
+        return "Sun"
 
     def api_values(self):
         provider = self.provider_key()
@@ -125,18 +269,123 @@ class MaintenanceModelPanel:
             self.labels = {}
             self.model_picker.configure(values=())
             self.native_providers = ()
-            for var in (self.model, self.provider, self.effort, self.base_url, self.key_env, self.hermes_profile):
+            self.sched_status = None
+            self.sched_unavailable = False
+            self.sched_time.set("22:30")
+            self.sched_frequency.set(self.app.t(FREQUENCY_LABELS["daily"]))
+            self.sched_weekday.set(self.app.t("Sun"))
+            self.sched_day.set("1")
+            for var in (self.model, self.provider, self.effort, self.base_url, self.key_env,
+                        self.source_client, self.hermes_profile):
                 var.set("")
             self.reload = vault is not None
+            self.sched_needs_read = vault is not None
             self.catalog_pending = False
         if not self.app.busy:
             if self.reload:
                 self.reload = False
                 self.read()
+            elif self.sched_needs_read:
+                self.sched_needs_read = False
+                self.read_schedule()
             elif self.catalog_pending:
                 self.catalog_pending = False
                 self.load_catalog()
         self.render()
+
+    def request_schedule_reload(self):
+        self.sched_needs_read = self.vault is not None
+        self.sync(self.vault)
+
+    def schedule_operation(self, vault, action, time=None, *, frequency="daily", weekday="Sun", day=1):
+        if self.app.desktop.sandbox is None:
+            return archive_schedule.manage(vault, action, time, frequency=frequency, weekday=weekday, day=day)
+        if action == "set":
+            self.example_schedules[vault] = {"time": time, "frequency": frequency, "weekday": weekday, "day": day}
+        elif action == "remove":
+            self.example_schedules.pop(vault, None)
+        saved = self.example_schedules.get(vault)
+        return {
+            "registered": saved is not None,
+            "active": saved is not None,
+            "time": saved["time"] if saved else None,
+            "frequency": saved["frequency"] if saved else "daily",
+            "weekday": saved["weekday"] if saved else "Sun",
+            "day": saved["day"] if saved else 1,
+            "last_result": None,
+        }
+
+    def read_schedule(self):
+        vault = self.vault
+        if vault is None:
+            return
+
+        def work():
+            try:
+                return self.schedule_operation(vault, "status")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return None
+
+        def show(result):
+            if vault != self.vault:
+                return
+            self.sched_status = result
+            self.sched_unavailable = result is None
+            if result is not None:
+                self.sched_time.set(result.get("time") or "22:30")
+                freq = result.get("frequency") or "daily"
+                self.sched_frequency.set(self.app.t(FREQUENCY_LABELS.get(freq, "Daily")))
+                self.sched_weekday.set(self.app.t(result.get("weekday") or "Sun"))
+                self.sched_day.set(str(result.get("day") or 1))
+            self.render_schedule()
+            if self.catalog_pending and not self.app.busy:
+                self.catalog_pending = False
+                self.load_catalog()
+
+        self.app.run(work, show, "Reading archive schedule…", "Could not read the archive schedule.")
+
+    def change_archive_schedule(self, action):
+        vault = self.vault
+        if vault is None or vault != self.app.vault or self.sched_status is None or self.app.busy:
+            return
+        t = self.app.t
+        time_val = None
+        freq = self.selected_sched_frequency()
+        wd = self.selected_sched_weekday()
+        dom = parse_day(self.sched_day.get().strip() or "1")
+        if action == "remove":
+            if not self.sched_status.get("registered") or not messagebox.askyesno(
+                    t("Turn off archive maintenance schedule?"),
+                    t("Scheduled conversation archive maintenance for {vault} will stop.", vault=vault.name),
+                    parent=self.app.root):
+                return
+        else:
+            try:
+                time_val = parse_time(self.sched_time.get().strip())
+                freq = parse_frequency(freq)
+                wd = parse_weekday(wd)
+            except ValueError:
+                self.app.notice_text("Use a time such as 22:30.", error=True)
+                self.sched_time_entry.focus_set()
+                return
+
+        def show(result):
+            if vault != self.vault:
+                return
+            self.sched_status = result
+            self.sched_time.set(result.get("time") or "22:30")
+            self.sched_frequency.set(t(FREQUENCY_LABELS.get(result.get("frequency") or "daily", "Daily")))
+            self.sched_weekday.set(t(result.get("weekday") or "Sun"))
+            self.sched_day.set(str(result.get("day") or 1))
+            self.render_schedule()
+            msg = (t("Archive maintenance schedule turned off.") if action == "remove"
+                   else t("Archive maintenance schedule saved."))
+            self.app.notice_text(msg)
+
+        self.app.run(
+            lambda: self.schedule_operation(vault, action, time_val, frequency=freq, weekday=wd, day=dom),
+            show, "Saving the archive schedule…", "Could not change the archive schedule.",
+        )
 
     def refresh(self):
         if self.active is None or self.active.backend in ("none", "unsupported"):
@@ -145,6 +394,7 @@ class MaintenanceModelPanel:
             if self._is_multi_provider():
                 self.refresh_providers()
             self.catalog_pending = True
+        self.sched_needs_read = self.vault is not None
         self.sync(self.vault)
 
     def refresh_providers(self):
@@ -167,6 +417,9 @@ class MaintenanceModelPanel:
                 self.set_active(result)
                 if result.backend in ("hermes", "guarded", "cm1b"):
                     self.catalog_pending = result.provider not in ("chat-api", "go-api", "ollama")
+                if self.sched_needs_read:
+                    self.sched_needs_read = False
+                    self.read_schedule()
 
         self.app.run(work, show, "Reading the archive model…", "Could not read the archive model settings.")
 
@@ -177,6 +430,7 @@ class MaintenanceModelPanel:
         self.effort.set(active.effort)
         self.base_url.set(active.base_url or (GO_BASE if active.provider == "go-api" else ""))
         self.key_env.set(active.key_env)
+        self.source_client.set(self._source_label(active.source_client or "hermes"))
         self.hermes_profile.set(self._hermes_profile_label(active.hermes_profile or "default"))
         self.render()
 
@@ -258,6 +512,75 @@ class MaintenanceModelPanel:
             if match:
                 self.pick_model(f"{match[1]}-{self.effort.get()}")
 
+    def _last_archive_text(self) -> str:
+        t = self.app.t
+        if self.sched_status is None:
+            return t("Archive schedule unavailable.") if self.sched_unavailable else ""
+        receipt = self.sched_status.get("last_result")
+        if receipt is None:
+            return t("No archive run recorded yet.")
+        if not isinstance(receipt, dict):
+            return t("Last archive result unavailable.")
+        status_label = {
+            "completed": "Completed",
+            "completed_with_errors": "Completed with warnings",
+            "failed": "Failed",
+            "skipped_unconfigured": "Skipped (no model configured)",
+        }.get(receipt.get("status"), str(receipt.get("status") or ""))
+        output = t(status_label)
+        try:
+            when = datetime.fromisoformat(receipt.get("finished_at", "")).astimezone()
+            output += " · " + when.strftime("%d.%m.%Y %H:%M" if self.app.language == "tr" else "%Y-%m-%d %H:%M")
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+        return output
+
+    def render_schedule(self):
+        t = self.app.t
+        idle = not self.app.busy
+        freq_values = tuple(t(FREQUENCY_LABELS[f]) for f in FREQUENCIES)
+        self.sched_freq_picker.configure(values=freq_values)
+        current_freq = self.selected_sched_frequency()
+        self.sched_frequency.set(t(FREQUENCY_LABELS[current_freq]))
+        self.sched_weekday_picker.configure(values=tuple(t(d) for d in WEEKDAYS))
+        self.sched_weekday.set(t(self.selected_sched_weekday()))
+        if current_freq == "weekly":
+            self.sched_extra_label.configure(text=t("Weekday"))
+            self.sched_extra_label.grid()
+            self.sched_weekday_picker.grid()
+            self.sched_day_picker.grid_remove()
+        elif current_freq == "monthly":
+            self.sched_extra_label.configure(text=t("Day"))
+            self.sched_extra_label.grid()
+            self.sched_day_picker.grid()
+            self.sched_weekday_picker.grid_remove()
+        else:
+            self.sched_extra_label.grid_remove()
+            self.sched_weekday_picker.grid_remove()
+            self.sched_day_picker.grid_remove()
+
+        if self.vault is None:
+            self.sched_text.set(t("Choose a vault to schedule archive maintenance."))
+        elif self.sched_unavailable:
+            self.sched_text.set(t("Schedule unavailable"))
+        elif self.sched_status is None:
+            self.sched_text.set(t("Reading archive schedule…"))
+        else:
+            self.sched_text.set(format_cadence(t, self.sched_status))
+        self.sched_last.set(self._last_archive_text())
+        registered = bool(self.sched_status and self.sched_status.get("registered"))
+        editable = idle and self.sched_status is not None
+        self.sched_freq_picker.configure(state="readonly" if editable else "disabled")
+        self.sched_weekday_picker.configure(state="readonly" if editable else "disabled")
+        self.sched_day_picker.configure(state="readonly" if editable else "disabled")
+        self.sched_time_entry.configure(state="normal" if editable else "disabled")
+        self.sched_save_button.configure(
+            text=t("Save archive schedule" if registered else "Schedule archive maintenance"),
+            state="normal" if editable else "disabled",
+        )
+        self.sched_off_button.configure(state="normal" if editable and registered else "disabled")
+        self.sched_refresh_button.configure(state="normal" if idle and self.vault is not None else "disabled")
+
     def render(self):
         backend = self.active.backend if self.active else ""
         provider = self.provider_key()
@@ -294,15 +617,24 @@ class MaintenanceModelPanel:
         else:
             self.api_fields.grid_remove()
         if backend == "cm1b":
+            source_choices = tuple(self._source_label(s) for s in self.active.source_clients)
+            self.source_picker.configure(state="readonly" if editable else "disabled", values=source_choices)
+            if not self.source_client.get():
+                self.source_client.set(self._source_label(self.active.source_client or "hermes"))
             prof_choices = tuple(self._hermes_profile_label(p) for p in self.active.hermes_profiles)
             self.hermes_profile_picker.configure(state="readonly" if editable else "disabled", values=prof_choices)
-            self.profile_fields.grid()
+            self.source_fields.grid()
+            if self.selected_source_client() in ("hermes", "all"):
+                self.profile_box.grid()
+            else:
+                self.profile_box.grid_remove()
         else:
-            self.profile_fields.grid_remove()
+            self.source_fields.grid_remove()
         self.api_url.configure(state="normal" if editable and provider == "chat-api" else "readonly")
         self.api_key.configure(state="normal" if editable else "disabled")
         if editable and not self.effort_picker.cget("values"):
             self.set_efforts()
+        self.render_schedule()
 
     def save(self):
         if self.app.busy or self.active is None or self.vault != self.app.vault:
@@ -311,6 +643,7 @@ class MaintenanceModelPanel:
         model, provider, effort = self.model_id(), self.provider_key(), self.selected_effort()
         base_url, key_env = self.api_values()
         hermes_profile = self.selected_hermes_profile()
+        source_client = self.selected_source_client()
         if prior.backend in ("guarded", "cm1b") and (provider != prior.provider or base_url != prior.base_url):
             if not messagebox.askyesno(self.app.t("Change maintenance provider"), self.app.t(
                     "Allow scheduled archive maintenance to send its checked context to {provider}?",
@@ -319,12 +652,13 @@ class MaintenanceModelPanel:
 
         def work():
             if prior.backend == "example":
-                value = replace(prior, model=model, provider=provider, effort=effort)
+                value = replace(prior, model=model, provider=provider, effort=effort, source_client=source_client)
                 self.examples[vault] = value
                 return value
             if prior.backend == "cm1b":
                 return save_model_settings(vault, profile, prior, model, provider, effort,
-                                           base_url=base_url, key_env=key_env, hermes_profile=hermes_profile)
+                                           base_url=base_url, key_env=key_env,
+                                           hermes_profile=hermes_profile, source_client=source_client)
             return save_model_settings(vault, profile, prior, model, provider, effort,
                                        base_url=base_url, key_env=key_env)
 

@@ -9,3 +9,4 @@ These marks identify the supported clients in CM1B. Each asset contains a horizo
 - Hermes Agent desktop icon. [Nous Research desktop assets](https://github.com/NousResearch/hermes-agent/blob/main/apps/desktop/assets/icon.png)
 - OpenCode desktop application icon from its distributed app resources.
 - DeepSeek Harness desktop application icon from its distributed app resources.
+- OpenClaw lobster emblem inspired by the OpenClaw open-source assistant brand mark. [OpenClaw](https://github.com/openclaw/openclaw)

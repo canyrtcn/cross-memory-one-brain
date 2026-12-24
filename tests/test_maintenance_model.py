@@ -105,13 +105,16 @@ class ArchiveModelTests(unittest.TestCase):
             self.assertIn("agy", prior.providers)
             self.assertIn("brain", prior.hermes_profiles)
             saved = mm.save_model_settings(self.vault, self.profile, prior, "gemini-helium-high", "agy", "high",
-                                           hermes_profile="brain", root=self.root)
-            self.assertEqual((saved.backend, saved.provider, saved.model, saved.effort, saved.hermes_profile),
-                             ("cm1b", "agy", "gemini-helium-high", "high", "brain"))
+                                           hermes_profile="brain", source_client="openclaw", root=self.root)
+            self.assertEqual((saved.backend, saved.provider, saved.model, saved.effort,
+                              saved.hermes_profile, saved.source_client),
+                             ("cm1b", "agy", "gemini-helium-high", "high", "brain", "openclaw"))
             self.assertEqual(mm.model_settings(self.vault, self.profile, root=self.root), saved)
-            reloaded, prof_name = mm.maint.read_archive_config(self.vault, state_root=self.root / "CM1B/maintenance")
-            self.assertEqual((reloaded.provider, reloaded.model, reloaded.effort, prof_name),
-                             ("agy", "gemini-helium-high", "high", "brain"))
+            reloaded, prof_name, src_client = mm.maint.read_archive_full_config(
+                self.vault, state_root=self.root / "CM1B/maintenance"
+            )
+            self.assertEqual((reloaded.provider, reloaded.model, reloaded.effort, prof_name, src_client),
+                             ("agy", "gemini-helium-high", "high", "brain", "openclaw"))
             self.assertEqual(mm.maint.resolve_hermes_profiles("brain", self.profile),
                              [(self.profile / "profiles/brain").resolve()])
 

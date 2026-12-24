@@ -60,6 +60,11 @@ def instruction_file(desktop: Desktop, client: Client) -> Path | None:
         if client.config.parent.name == "desktop" and client.config.parent.parent.name == "profiles":
             return client.config.parents[2] / "AGENTS.md"
         return None
+    if client.kind == "openclaw":
+        workspace = client.config.parent / "workspace"
+        if workspace.is_dir():
+            return workspace / "AGENTS.md"
+        return client.config.parent / "AGENTS.md"
     return None
 
 

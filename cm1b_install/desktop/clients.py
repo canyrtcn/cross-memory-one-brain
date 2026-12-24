@@ -83,7 +83,7 @@ def windows_apps() -> tuple[set[str], list[str]]:
     query = r"""
 $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $apps = @(Get-StartApps -ErrorAction SilentlyContinue |
-    Where-Object Name -Match '^(Claude( Code| Desktop)?|Codex|ChatGPT|Hermes( Agent)?|(Google )?Antigravity( App| IDE| CLI)?)$' |
+    Where-Object Name -Match '^(Claude( Code| Desktop)?|Codex|ChatGPT|Hermes( Agent)?|(Google )?Antigravity( App| IDE| CLI)?|OpenClaw)$' |
     ForEach-Object { $_.Name })
 $claude = @(Get-AppxPackage -Name 'Claude*' -ErrorAction SilentlyContinue |
     ForEach-Object { $_.PackageFamilyName })
@@ -189,4 +189,9 @@ def find_clients(desktop: Desktop) -> list[Client]:
     dsh = (executable("DeepSeek Harness", "DeepSeek Harness") or mac_app("DeepSeek Harness")
            or "deepseek harness" in names or (profile / "cordis.yml").is_file())
     clients.append(Client("deepseek", "DeepSeek Harness", "Desktop profile", profile / "cordis.patch.yml", dsh))
+    openclaw_home = Path(env.get("OPENCLAW_HOME") or env.get("OPENCLAW_STATE_DIR") or home / ".openclaw").expanduser().absolute()
+    openclaw_cfg = openclaw_home / "openclaw.json"
+    openclaw = (executable("openclaw", "OpenClaw") or mac_app("OpenClaw") or "openclaw" in names
+                or desktop.command_exists("openclaw", openclaw_home / "bin") or openclaw_cfg.is_file())
+    clients.append(Client("openclaw", "OpenClaw", "Global settings", openclaw_cfg, openclaw))
     return clients

@@ -39,17 +39,19 @@ from uuid import uuid4
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cm1b_install.maintenance_providers import ProviderError, ProviderSelection, text_reply
+from cm1b_install.maintenance_providers import ProviderError, ProviderSelection, QuotaExhaustedError, text_reply
 from payload.mcp import vault_ops
 from payload.scripts import session_dedupe as dedupe
 from payload.scripts.osb_platform import hermes_home
-from payload.scripts.review_queue import Queue, ReviewError, SENSITIVE, clean_content, replace_private
+from payload.scripts.review_queue import Queue, ReviewError, SENSITIVE, clean_content, read_private, replace_private
 
 
 REDACTED = "[REDACTED_SECRET]"
 TOOL_REDACTED = '{"omitted":"tool_output_redacted"}'
 MAX_RESPONSE_CHARS = 32_000
 MAX_TOOL_CHARS = 4_000
+MAX_PROMPT_CHARS = 80_000
+MAX_MESSAGE_CHARS = 6_000
 
 SECRET_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -87,6 +89,8 @@ SYSTEM_PROMPT = (
     "evidence and extract ONLY durable, user-confirmed facts (decisions, work preferences, "
     "project facts, stable personal/technical context). Skip small talk, transient tasks, "
     "questions, unconfirmed hypotheses, raw transcripts, and secrets.\n\n"
+    "CRITICAL: Do NOT call any tools, shell commands, file readers, web searches, MCP tools, "
+    "or subagents. All tools are disabled. Use ONLY the JSON evidence provided below.\n\n"
     "Reply with STRICT JSON only (no markdown outside JSON) matching:\n"
     '{"proposals": [{"title": "Short readable title", "type": "note|project|decision|concept", '
     '"summary": "One short sentence", "facts": ["Concise factual bullet in the user language"]}]}\n'
@@ -425,14 +429,63 @@ def _apply_proposal(vault: Path, queue: Queue, profile: Path, oid: str, proposal
     return "skipped"
 
 
+def _prepare_llm_records(records: list[dict], *, max_chars: int = MAX_PROMPT_CHARS) -> list[dict]:
+    """Keep user/assistant dialogue only and cap oversized sessions to avoid tool mimicry and quota spikes."""
+    dialogue: list[dict] = []
+    for row in records:
+        role = row.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = str(row.get("content") or "").strip()
+        if not content:
+            continue
+        if len(content) > MAX_MESSAGE_CHARS:
+            head = content[:MAX_MESSAGE_CHARS - 800]
+            tail = content[-600:]
+            content = head + "\n[...truncated...]\n" + tail
+        dialogue.append({"role": role, "content": content})
+    if not dialogue:
+        return []
+    total = sum(len(item["content"]) + 32 for item in dialogue)
+    if total <= max_chars:
+        return dialogue
+    # Preserve the opening user context plus as many most-recent turns as fit within budget.
+    kept_tail: list[dict] = []
+    head_item = dialogue[0]
+    budget = max_chars - (len(head_item["content"]) + 32)
+    for item in reversed(dialogue[1:]):
+        cost = len(item["content"]) + 32
+        if cost > budget:
+            if not kept_tail and budget > 256:
+                kept_tail.append({"role": item["role"], "content": item["content"][-(budget - 40):]})
+            break
+        kept_tail.append(item)
+        budget -= cost
+    kept_tail.reverse()
+    return [head_item, *kept_tail]
+
+
 def _extract_with_provider(selection: ProviderSelection, records: list[dict], session_id: str) -> list[dict]:
-    payload = json.dumps(records, ensure_ascii=False)
+    compact = _prepare_llm_records(records)
+    payload = json.dumps(compact, ensure_ascii=False)
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": payload},
     ]
     stable_session = "ses_" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
-    raw = text_reply(selection, messages, stable_session)
+    try:
+        raw = text_reply(selection, messages, stable_session)
+    except QuotaExhaustedError:
+        raise
+    except ProviderError as exc:
+        if "attempted to use a tool" not in str(exc).lower():
+            raise
+        # One strict text-only retry when an agentic CLI tries to invoke a disabled workspace tool.
+        no_tool_messages = [
+            {"role": "system", "content": SYSTEM_PROMPT + "\nALL TOOLS ARE BLOCKED. DO NOT CALL ANY TOOL. REPLY WITH RAW JSON ONLY."},
+            {"role": "user", "content": payload},
+        ]
+        raw = text_reply(selection, no_tool_messages, stable_session)
     try:
         return parse_proposals(raw)
     except ValueError:
@@ -556,6 +609,10 @@ def run_archive_maintenance(
 
             try:
                 raw_proposals = _extract_with_provider(selection, safe_records, sid)
+            except QuotaExhaustedError as exc:
+                summary["errors"].append({"session": sid, "error": str(exc), "quota_exhausted": True})
+                summary["quota_exhausted"] = True
+                break
             except (ProviderError, ValueError) as exc:
                 summary["errors"].append({"session": sid, "error": str(exc)})
                 continue
@@ -730,8 +787,12 @@ def run_all_profiles_maintenance(
             runs.append(res)
             for err in res.get("errors") or []:
                 errors.append({"profile": label, **err})
+            if res.get("quota_exhausted"):
+                break
         except (OSError, RuntimeError, ValueError, ProviderError, sqlite3.Error) as exc:
             errors.append({"profile": label, "error": type(exc).__name__, "detail": str(exc)[:200]})
+            if isinstance(exc, QuotaExhaustedError):
+                break
 
     agg: dict = {
         "started_at": started,
@@ -765,11 +826,400 @@ def run_all_profiles_maintenance(
     return agg
 
 
+def _extract_text_blocks(value) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, dict):
+                kind = str(item.get("type") or "")
+                if kind in ("", "text", "input_text", "output_text"):
+                    text = item.get("text") or item.get("content") or ""
+                    if isinstance(text, str) and text.strip():
+                        parts.append(text.strip())
+        return "\n".join(parts).strip()
+    if isinstance(value, dict):
+        return _extract_text_blocks(value.get("content") or value.get("text") or "")
+    return ""
+
+
+def _read_jsonl_conversation(client_kind: str, path: Path) -> list[dict]:
+    """Parse user/assistant turns from Codex, Claude Code, Antigravity, or OpenClaw JSONL transcripts."""
+    records: list[dict] = []
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for idx, line in enumerate(raw_lines, start=1):
+        if not line.strip() or len(line) > 512_000:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        role, content = "", ""
+        if client_kind == "antigravity":
+            ev_type = str(obj.get("type") or "")
+            if ev_type == "USER_INPUT":
+                role = "user"
+                content = str(obj.get("content") or "")
+                if "You are CM1B's conversation archive extractor." in content:
+                    return []  # Never re-ingest CM1B's own extractor runs.
+            elif ev_type == "PLANNER_RESPONSE":
+                role = "assistant"
+                content = str(obj.get("content") or "")
+        elif client_kind == "codex":
+            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+            cand_role = payload.get("role") or obj.get("role") or ""
+            if cand_role in ("user", "assistant"):
+                role = cand_role
+                content = _extract_text_blocks(payload.get("content") or obj.get("content"))
+            elif obj.get("type") == "event_msg" and isinstance(payload, dict):
+                ptype = str(payload.get("type") or "")
+                if ptype == "user_message":
+                    role, content = "user", _extract_text_blocks(payload.get("message") or payload.get("text"))
+                elif ptype == "agent_message":
+                    role, content = "assistant", _extract_text_blocks(payload.get("message") or payload.get("text"))
+        elif client_kind in ("claude-code", "openclaw"):
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+            cand_role = msg.get("role") or obj.get("type") or ""
+            if cand_role in ("user", "assistant"):
+                role = cand_role
+                content = _extract_text_blocks(msg.get("content") or obj.get("content") or msg.get("text"))
+        if role in ("user", "assistant") and content.strip():
+            records.append({"id": idx, "role": role, "content": content.strip()})
+    return records
+
+
+def _discover_client_sessions(client_kind: str, *, home: Path | None = None, window_days: int = 14) -> list[tuple[str, Path]]:
+    """Locate recent conversation transcript files for non-Hermes clients."""
+    base = (home or Path.home()).expanduser().resolve()
+    cutoff = datetime.now(timezone.utc).timestamp() - window_days * 86400
+    patterns: list[tuple[Path, str]] = []
+    if client_kind == "codex":
+        codex_root = Path(os.environ.get("CODEX_HOME") or (base / ".codex")).expanduser()
+        patterns.append((codex_root / "sessions", "**/*.jsonl"))
+    elif client_kind == "claude-code":
+        claude_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (base / ".claude")).expanduser()
+        patterns.append((claude_root / "projects", "**/*.jsonl"))
+    elif client_kind == "antigravity":
+        patterns.append((base / ".gemini/antigravity-cli/brain", "*/.system_generated/logs/transcript.jsonl"))
+    elif client_kind == "openclaw":
+        claw_root = Path(
+            os.environ.get("OPENCLAW_STATE_DIR") or os.environ.get("OPENCLAW_HOME") or (base / ".openclaw")
+        ).expanduser()
+        patterns.append((claw_root / "agents", "*/sessions/*.jsonl"))
+    elif client_kind == "opencode":
+        data_roots = []
+        if os.environ.get("XDG_DATA_HOME"):
+            data_roots.append(Path(os.environ["XDG_DATA_HOME"]) / "opencode")
+        data_roots.append(base / ".local/share/opencode")
+        if os.environ.get("LOCALAPPDATA"):
+            data_roots.append(Path(os.environ["LOCALAPPDATA"]) / "opencode")
+        for dr in data_roots:
+            patterns.append((dr / "storage/message", "*/*.json"))
+    found: list[tuple[float, str, Path]] = []
+    seen_paths: set[Path] = set()
+    for root_dir, glob_pat in patterns:
+        if not root_dir.is_dir():
+            continue
+        for item in root_dir.glob(glob_pat):
+            try:
+                resolved = item.resolve()
+                if resolved in seen_paths or not resolved.is_file():
+                    continue
+                stat = resolved.stat()
+            except OSError:
+                continue
+            if stat.st_mtime < cutoff or stat.st_size == 0:
+                continue
+            seen_paths.add(resolved)
+            sid = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:24]
+            found.append((stat.st_mtime, f"{client_kind}:{sid}", resolved))
+    found.sort(key=lambda row: row[0])
+    return [(sid, path) for _, sid, path in found]
+
+
+def _client_cursor_path(vault: Path, client_kind: str, *, state_root: Path | None = None) -> Path:
+    from cm1b_install import archive_schedule
+    _, _, root = archive_schedule._scope(vault, state_root)
+    return root / "cursors" / f"{client_kind}.json"
+
+
+def _apply_client_proposal(vault: Path, queue: Queue, sid: str, proposal: dict,
+                           today: str, write_mode: str) -> str:
+    """Write or stage a validated proposal from a non-Hermes client using standard vault_ops gates."""
+    if write_mode == "review":
+        title = _sanitize_for_queue(proposal["title"])
+        body = _sanitize_for_queue(_format_bullets(proposal["facts"], today))
+        try:
+            clean_title, clean_body = clean_content(title, body)
+            staged = queue.add(clean_title, clean_body, {"kind": "archive", "session": sid})
+            return "staged" if staged else "skipped"
+        except ReviewError:
+            return "skipped"
+
+    raw_hits = vault_ops.search(proposal["title"], limit=5)
+    hits = raw_hits.get("results", []) if isinstance(raw_hits, dict) else list(raw_hits or [])
+    exact = [h for h in hits if h.get("match") == "exact" or
+             Path(str(h.get("path", ""))).stem.casefold() == proposal["title"].casefold()]
+    bullets = _format_bullets(proposal["facts"], today)
+    if len(exact) == 1:
+        target = exact[0]["path"]
+        note = vault_ops.read_note(target)
+        if note.get("error") or note.get("read_truncated") or not note.get("rev"):
+            return _apply_client_proposal(vault, queue, sid, proposal, today, "review")
+        existing_body = str(note.get("content") or "")
+        fresh_facts = [f for f in proposal["facts"] if f.rstrip(".").casefold() not in existing_body.casefold()]
+        if not fresh_facts:
+            return "noop"
+        res = vault_ops.update_note(
+            target, append="\n" + _format_bullets(fresh_facts, today), expected_rev=note["rev"]
+        )
+        return "updated" if res.get("written") else _apply_client_proposal(vault, queue, sid, proposal, today, "review")
+    if len(exact) > 1:
+        return _apply_client_proposal(vault, queue, sid, proposal, today, "review")
+    target = _safe_automatic_path(proposal["title"])
+    res = vault_ops.save_note(
+        proposal["title"], bullets, note_type=proposal["type"], path=target,
+        summary=proposal["summary"], allow_duplicate=False,
+    )
+    if res.get("written"):
+        return "created"
+    if res.get("blocked") or res.get("duplicate_candidates"):
+        return _apply_client_proposal(vault, queue, sid, proposal, today, "review")
+    return "skipped"
+
+
+def run_client_archive_maintenance(
+    vault: Path,
+    client_kind: str,
+    selection: ProviderSelection,
+    *,
+    home: Path | None = None,
+    state_root: Path | None = None,
+    window_days: int = 14,
+    limit: int = 20,
+    write_mode: str = "auto",
+    dry_run: bool = False,
+) -> dict:
+    """Scan unprocessed transcripts for a non-Hermes client (Codex, Claude Code, Antigravity, OpenCode, OpenClaw)."""
+    vault = vault.expanduser().resolve(strict=True)
+    selection.checked()
+    started = datetime.now(timezone.utc).isoformat()
+    today = datetime.now().strftime("%Y-%m-%d")
+    cursor_path = _client_cursor_path(vault, client_kind, state_root=state_root)
+    raw_cursor = read_private(cursor_path)
+    cursor: dict = {}
+    if raw_cursor:
+        try:
+            loaded = json.loads(raw_cursor)
+            if isinstance(loaded, dict):
+                cursor = loaded
+        except ValueError:
+            cursor = {}
+
+    summary: dict = {
+        "started_at": started,
+        "status": "dry_run" if dry_run else "completed",
+        "source_client": client_kind,
+        "vault": str(vault),
+        "provider": selection.provider,
+        "model": selection.model,
+        "effort": selection.effort,
+        "write_mode": write_mode,
+        "dry_run": dry_run,
+        "eligible_count": 0,
+        "scanned": 0,
+        "created": 0,
+        "updated": 0,
+        "staged": 0,
+        "opted_out": 0,
+        "noop": 0,
+        "redactions": 0,
+        "rejected_proposals": 0,
+        "errors": [],
+    }
+    sessions = _discover_client_sessions(client_kind, home=home, window_days=window_days)
+    pending: list[tuple[str, Path, int]] = []
+    for sid, path in sessions:
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        prev = cursor.get(sid)
+        if isinstance(prev, dict) and prev.get("bytes") == size:
+            continue
+        pending.append((sid, path, size))
+    summary["eligible_count"] = len(pending)
+    if not pending:
+        summary["finished_at"] = datetime.now(timezone.utc).isoformat()
+        return summary
+
+    queue = Queue(vault)
+    cursor_dirty = False
+    with _bind_vault(vault):
+        for sid, path, size in pending[:limit]:
+            records = _read_jsonl_conversation(client_kind, path)
+            safe_records, redactions = redact_records(records)
+            summary["redactions"] += redactions
+            summary["scanned"] += 1
+            if explicit_opt_out(safe_records):
+                summary["opted_out"] += 1
+                if not dry_run:
+                    cursor[sid] = {"bytes": size, "note": "SOURCE_OPTED_OUT", "at": today}
+                    cursor_dirty = True
+                continue
+            if dry_run:
+                continue
+            if not safe_records:
+                summary["noop"] += 1
+                cursor[sid] = {"bytes": size, "note": "NOOP", "at": today}
+                cursor_dirty = True
+                continue
+            try:
+                raw_proposals = _extract_with_provider(selection, safe_records, sid)
+            except QuotaExhaustedError as exc:
+                summary["errors"].append({"session": sid, "error": str(exc), "quota_exhausted": True})
+                summary["quota_exhausted"] = True
+                break
+            except (ProviderError, ValueError) as exc:
+                summary["errors"].append({"session": sid, "error": str(exc)})
+                continue
+            valid, rejected = validate_proposals(raw_proposals, safe_records)
+            summary["rejected_proposals"] += len(rejected)
+            if not valid:
+                summary["noop"] += 1
+                cursor[sid] = {"bytes": size, "note": "NOOP", "at": today}
+                cursor_dirty = True
+                continue
+            staged_any = False
+            outcomes: list[str] = []
+            for proposal in valid:
+                outcome = _apply_client_proposal(vault, queue, sid, proposal, today, write_mode)
+                outcomes.append(outcome)
+                if outcome in ("created", "updated", "staged", "noop"):
+                    summary[outcome] += 1
+                    if outcome == "staged":
+                        staged_any = True
+            if not staged_any:
+                cursor[sid] = {"bytes": size, "note": ",".join(sorted(set(outcomes))) or "NOOP", "at": today}
+                cursor_dirty = True
+
+    if cursor_dirty and not dry_run:
+        cursor_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        replace_private(cursor_path, (json.dumps(cursor, sort_keys=True, indent=2) + "\n").encode("utf-8"))
+    if summary["errors"]:
+        summary["status"] = "completed_with_errors"
+    summary["finished_at"] = datetime.now(timezone.utc).isoformat()
+    return summary
+
+
+def run_configured_maintenance(
+    vault: Path,
+    selection: ProviderSelection,
+    *,
+    source_client: str = "hermes",
+    hermes_home_dir: Path | None = None,
+    report_profile: str = "default",
+    home: Path | None = None,
+    state_root: Path | None = None,
+    window_days: int = 14,
+    limit: int = 20,
+    write_mode: str = "auto",
+    dry_run: bool = False,
+    receipt_path: Path | None = None,
+) -> dict:
+    """Dispatch archive maintenance across Hermes, another specific client, or all detected clients."""
+    from cm1b_install import maintenance
+
+    source = maintenance.normalize_source_client(source_client)
+    if source == "hermes":
+        return run_all_profiles_maintenance(
+            vault, hermes_home_dir or hermes_home(), selection,
+            report_profile=report_profile, window_days=window_days, limit=limit,
+            write_mode=write_mode, dry_run=dry_run, receipt_path=receipt_path,
+        )
+    if source != "all":
+        res = run_client_archive_maintenance(
+            vault, source, selection, home=home, state_root=state_root,
+            window_days=window_days, limit=limit, write_mode=write_mode, dry_run=dry_run,
+        )
+        if receipt_path is not None and not dry_run:
+            replace_private(receipt_path, (json.dumps(res, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        return res
+
+    # source == "all": run Hermes (if installed) plus every non-Hermes client source.
+    started = datetime.now(timezone.utc).isoformat()
+    runs: list[dict] = []
+    errors: list[dict] = []
+    sources_scanned: list[str] = []
+    hh = hermes_home_dir or hermes_home()
+    if maintenance.all_hermes_profiles(hh):
+        hres = run_all_profiles_maintenance(
+            vault, hh, selection, report_profile=report_profile, window_days=window_days,
+            limit=limit, write_mode=write_mode, dry_run=dry_run, receipt_path=None,
+        )
+        runs.append({"source_client": "hermes", **hres})
+        sources_scanned.append("hermes")
+        errors.extend(hres.get("errors") or [])
+        quota_hit = any(e.get("quota_exhausted") for e in errors)
+    else:
+        quota_hit = False
+    for client in ("codex", "claude-code", "antigravity", "opencode", "openclaw"):
+        if quota_hit:
+            break
+        cres = run_client_archive_maintenance(
+            vault, client, selection, home=home, state_root=state_root,
+            window_days=window_days, limit=limit, write_mode=write_mode, dry_run=dry_run,
+        )
+        if cres.get("eligible_count", 0) > 0 or cres.get("errors"):
+            runs.append(cres)
+            sources_scanned.append(client)
+            for err in cres.get("errors") or []:
+                errors.append({"source_client": client, **err})
+            if cres.get("quota_exhausted"):
+                quota_hit = True
+    agg = {
+        "started_at": started,
+        "status": "dry_run" if dry_run else ("completed_with_errors" if errors else "completed"),
+        "source_client": "all",
+        "sources_scanned": sources_scanned,
+        "vault": str(vault.expanduser().resolve()),
+        "provider": selection.provider,
+        "model": selection.model,
+        "effort": selection.effort,
+        "write_mode": write_mode,
+        "dry_run": dry_run,
+        "eligible_count": sum(int(r.get("eligible_count", 0)) for r in runs),
+        "scanned": sum(int(r.get("scanned", 0)) for r in runs),
+        "created": sum(int(r.get("created", 0)) for r in runs),
+        "updated": sum(int(r.get("updated", 0)) for r in runs),
+        "staged": sum(int(r.get("staged", 0)) for r in runs),
+        "opted_out": sum(int(r.get("opted_out", 0)) for r in runs),
+        "noop": sum(int(r.get("noop", 0)) for r in runs),
+        "redactions": sum(int(r.get("redactions", 0)) for r in runs),
+        "rejected_proposals": sum(int(r.get("rejected_proposals", 0)) for r in runs),
+        "errors": errors,
+        "runs": runs,
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if receipt_path is not None and not dry_run:
+        replace_private(receipt_path, (json.dumps(agg, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    return agg
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vault", type=Path, required=True)
     parser.add_argument("--profile", type=Path, default=None)
     parser.add_argument("--hermes-profile", default="")
+    parser.add_argument("--source-client", default="")
     parser.add_argument("--provider", default="")
     parser.add_argument("--model", default="")
     parser.add_argument("--effort", default="")
@@ -785,14 +1235,15 @@ def main() -> int:
 
     vault = args.vault.expanduser().resolve()
     configured_profile = "default"
+    configured_source = "hermes"
     if args.provider and args.model:
         selection = ProviderSelection(args.provider, args.model, args.effort, args.base_url, args.key_env).checked()
     else:
-        loaded = maintenance.read_archive_config(vault)
+        loaded = maintenance.read_archive_full_config(vault)
         if loaded is None:
             print("ERROR: No archive maintenance model configured for this vault.", file=sys.stderr)
             return 1
-        selection, configured_profile = loaded
+        selection, configured_profile, configured_source = loaded
     receipt = None if args.dry_run else maintenance.archive_receipt_path(vault)
     if args.profile is not None:
         output = run_archive_maintenance(
@@ -803,8 +1254,11 @@ def main() -> int:
         )
     else:
         report_target = maintenance.normalize_hermes_profile(args.hermes_profile or configured_profile)
-        output = run_all_profiles_maintenance(
-            vault, hermes_home(), selection,
+        source_target = maintenance.normalize_source_client(args.source_client or configured_source)
+        output = run_configured_maintenance(
+            vault, selection,
+            source_client=source_target,
+            hermes_home_dir=hermes_home(),
             report_profile=report_target,
             window_days=args.window_days, limit=args.limit,
             write_mode=args.write_mode, dry_run=args.dry_run,

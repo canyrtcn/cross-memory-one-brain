@@ -61,6 +61,7 @@ class DesktopIntegrations(unittest.TestCase):
             "claude-desktop", "Claude", "Desktop app", self.desktop.roaming / "Claude/config.json", True)
         originals = {
             "opencode": b'{\n  "theme": "system", "mcp": {"servers": {"other": {"type":"local","command":["example"]}}}}\n',
+            "openclaw": b'{\n  "theme": "system", "mcp": {"servers": {"other": {"command":"example","args":[]}}}}\n',
             "deepseek": (b"# Desktop profile\n- id: mcp-other\n  name: '@deepseek-ai/dsh-mcp-client'\n"
                          b"  config: {serverName: other, transport: stdio, command: example}\n"),
             "codex": b'# Project setting\nmodel = "example"\n[mcp_servers.other]\nurl = "https://example.com"\n',
@@ -94,7 +95,7 @@ class DesktopIntegrations(unittest.TestCase):
                     self.assertIn(b"# Profile setting\r\n", client.config.read_bytes())
 
     def test_capture_modes_are_per_connection_and_reset_on_vault_change(self):
-        for kind in ("codex", "claude-code", "hermes", "antigravity", "opencode", "deepseek"):
+        for kind in ("codex", "claude-code", "hermes", "antigravity", "opencode", "deepseek", "openclaw"):
             client = self.clients[kind]
             with self.subTest(kind=kind), patch(
                     "setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
@@ -412,6 +413,7 @@ class DesktopIntegrations(unittest.TestCase):
             "antigravity": self.desktop.home / ".gemini/config/GEMINI.md",
             "opencode": self.desktop.home / ".config/opencode/AGENTS.md",
             "deepseek": self.desktop.home / ".dsh/AGENTS.md",
+            "openclaw": self.desktop.home / ".openclaw/AGENTS.md",
         }
         for kind, expected_path in expected_paths.items():
             client = self.clients[kind]

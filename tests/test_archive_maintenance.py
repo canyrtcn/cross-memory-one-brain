@@ -259,6 +259,77 @@ class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
         self.assertEqual(delivered, [("brain", ["default", "brain"], 2)])
         self.assertTrue(receipt.is_file())
 
+    def test_tool_attempt_retries_once_and_quota_exhaustion_stops_early(self):
+        from cm1b_install.maintenance_providers import ProviderError, QuotaExhaustedError, _agy_text
+
+        # _agy_text preserves detail and classifies HTTP 429 / quota exhaustion distinctly.
+        with self.assertRaises(QuotaExhaustedError):
+            _agy_text([
+                json.dumps({"event": "init", "init": {"model": "gemini-fixture-high"}}),
+                json.dumps({"event": "step_update", "step_update": {
+                    "step_type": "error_message",
+                    "error": "RESOURCE_EXHAUSTED (code 429): Individual quota reached.",
+                }}),
+            ], "gemini-fixture-high")
+
+        # Oversized tool outputs are excluded before calling provider; tool-attempt retries once.
+        _init_state_db(self.profile / "state.db", [
+            ("sess-01-retry", "cli", [
+                ("user", "Relay Tracker switched to SQLite WAL mode."),
+                ("tool", "x" * 5000),
+            ]),
+            ("sess-02-after-quota", "cli", [
+                ("user", "Should remain untouched when quota is hit."),
+            ]),
+        ])
+        calls = []
+
+        def flaky_reply(selection, messages, session):
+            calls.append(messages[1]["content"])
+            self.assertNotIn("xxxx", messages[1]["content"])
+            if len(calls) == 1:
+                raise ProviderError("Antigravity CLI attempted to use a tool during archive analysis.")
+            if len(calls) == 2:
+                return json.dumps({"proposals": []})
+            raise QuotaExhaustedError("Antigravity CLI quota/rate limit reached: HTTP 429")
+
+        with patch.object(am, "text_reply", side_effect=flaky_reply), \
+                patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
+            res = am.run_archive_maintenance(self.vault, self.profile, self.selection)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(res.get("quota_exhausted"))
+        self.assertEqual(res["status"], "completed_with_errors")
+        cursor = json.loads((self.profile / "cache/obsidian_processed_sessions.json").read_text(encoding="utf-8"))
+        self.assertIn("sess-01-retry", cursor)
+        self.assertNotIn("sess-02-after-quota", cursor)
+
+    def test_non_hermes_clients_openclaw_and_codex_archive_scanning(self):
+        fake_home = self.root / "userhome"
+        claw_sess = fake_home / ".openclaw/agents/main/sessions/session-1.jsonl"
+        claw_sess.parent.mkdir(parents=True)
+        claw_sess.write_text(
+            json.dumps({"role": "user", "content": "OpenClaw gateway binds to loopback port 18789."}) + "\n"
+            + json.dumps({"role": "assistant", "content": "Confirmed loopback port 18789 binding."}) + "\n",
+            encoding="utf-8",
+        )
+        reply = json.dumps({"proposals": [{
+            "title": "OpenClaw Loopback Port",
+            "type": "note",
+            "summary": "OpenClaw loopback binding",
+            "facts": ["OpenClaw gateway binds to loopback port 18789"],
+        }]})
+        with patch.object(am, "text_reply", return_value=reply), \
+                patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
+            res = am.run_configured_maintenance(
+                self.vault, self.selection,
+                source_client="openclaw",
+                home=fake_home,
+                state_root=self.root / "state/maintenance",
+            )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["created"], 1)
+        self.assertTrue((self.vault / "Inbox/automatic-notes/OpenClaw Loopback Port.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

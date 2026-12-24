@@ -46,6 +46,16 @@ class ProviderError(ValueError):
     pass
 
 
+class QuotaExhaustedError(ProviderError):
+    """Raised when an upstream provider rejects requests due to quota or HTTP 429 rate limits."""
+
+
+_QUOTA_ERROR_RE = re.compile(
+    r"(?i)(?:resource_exhausted|individual quota|quota reached|rate[ _-]?limit|"
+    r"too many requests|\bhttp\s*429\b|\bcode\s*429\b|exhausted your capacity)"
+)
+
+
 @dataclass(frozen=True)
 class ModelOption:
     id: str
@@ -460,6 +470,19 @@ def _opencode_reply(cli: Path, selection: ProviderSelection, directory: str, pro
     return body
 
 
+def _clean_error_detail(step: dict) -> str:
+    for key in ("error", "error_message", "message", "text_delta", "content", "detail"):
+        val = step.get(key)
+        if isinstance(val, str) and val.strip():
+            cleaned = " ".join(val.split())
+            return cleaned[:200]
+        if isinstance(val, dict):
+            nested = val.get("message") or val.get("detail") or val.get("error")
+            if isinstance(nested, str) and nested.strip():
+                return " ".join(nested.split())[:200]
+    return ""
+
+
 def _agy_text(lines: list[str], expected_model: str) -> str:
     """Parse Antigravity CLI stream-json NDJSON output and enforce a single tool-free turn."""
     init_seen = False
@@ -490,7 +513,13 @@ def _agy_text(lines: list[str], expected_model: str) -> str:
                 continue
             step_type = step.get("step_type")
             if step_type == "error_message":
-                raise ProviderError("Antigravity CLI did not complete the archive request.")
+                detail = _clean_error_detail(step)
+                if detail and _QUOTA_ERROR_RE.search(detail):
+                    raise QuotaExhaustedError(f"Antigravity CLI quota/rate limit reached: {detail}")
+                raise ProviderError(
+                    f"Antigravity CLI did not complete the archive request: {detail}"
+                    if detail else "Antigravity CLI did not complete the archive request."
+                )
             if step_type == "tool" or step.get("tool_info") or step.get("subagent_info"):
                 raise ProviderError("Antigravity CLI attempted to use a tool during archive analysis.")
             if step_type == "agent_response":
@@ -506,7 +535,13 @@ def _agy_text(lines: list[str], expected_model: str) -> str:
             result = event.get("result") or {}
             status = str(result.get("status") or "").lower()
             if status not in ("ok", "success"):
-                raise ProviderError("Antigravity CLI did not return a successful archive result.")
+                detail = _clean_error_detail(result)
+                if detail and _QUOTA_ERROR_RE.search(detail):
+                    raise QuotaExhaustedError(f"Antigravity CLI quota/rate limit reached: {detail}")
+                raise ProviderError(
+                    f"Antigravity CLI did not return a successful archive result: {detail}"
+                    if detail else "Antigravity CLI did not return a successful archive result."
+                )
             resp = result.get("response")
             if isinstance(resp, str) and resp.strip():
                 final_response = resp.strip()
@@ -523,11 +558,17 @@ def _agy_reply(cli: Path, selection: ProviderSelection, directory: str, prompt: 
         "toolPermission": "strict",
         "permissions": {
             "deny": [
+                "*(*)",
                 "read_file(*)",
                 "write_file(*)",
+                "edit_file(*)",
                 "read_url(*)",
                 "execute_url(*)",
                 "command(*)",
+                "run_command(*)",
+                "search_web(*)",
+                "invoke_subagent(*)",
+                "ask_question(*)",
                 "mcp(*)",
             ],
         },
@@ -669,6 +710,10 @@ def text_reply(selection: ProviderSelection, messages: list[dict], session: str,
             except (ValueError, TypeError, KeyError, AttributeError):
                 raise ProviderError("OpenCode returned an incompatible archive receipt.") from None
         elif selection.provider == "agy":
-            return _agy_reply(cli, selection, directory, prompt)
+            strict_prompt = (
+                "STRICT MODE: Tools, shell commands, file readers, web search, MCP servers, and subagents are "
+                "all DISABLED. Do NOT call any tool. Reply directly with plain text/JSON only.\n\n" + prompt
+            )
+            return _agy_reply(cli, selection, directory, strict_prompt)
         else:
             raise ProviderError("This provider is not supported for archive analysis.")

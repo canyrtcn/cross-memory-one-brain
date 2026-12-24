@@ -80,21 +80,46 @@ def _paths(job_id):
     raise ValueError("Daily local backups need Task Scheduler, systemd or launchd")
 
 
+FREQUENCIES = ("daily", "twice_daily", "weekly", "monthly")
+WEEKDAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+
+
 def _definition(plan, job_id):
     hour, minute = map(int, plan["time"].split(":"))
-    description = f"CM1B daily backup {plan['owner']}"
+    freq = plan.get("frequency") or "daily"
+    weekday = plan.get("weekday") or "Sun"
+    day = int(plan.get("day") or 1)
+    prefix = plan.get("description") or "CM1B daily backup"
+    description = f"{prefix} {plan['owner']}"
     if sys.platform == "darwin":
+        if freq == "twice_daily":
+            calendar = [{"Hour": hour, "Minute": minute}, {"Hour": (hour + 12) % 24, "Minute": minute}]
+        elif freq == "weekly":
+            calendar = {"Weekday": WEEKDAYS.index(weekday), "Hour": hour, "Minute": minute}
+        elif freq == "monthly":
+            calendar = {"Day": day, "Hour": hour, "Minute": minute}
+        else:
+            calendar = {"Hour": hour, "Minute": minute}
         return (plistlib.dumps({
             "Label": f"io.cm1b.{job_id}", "ProgramArguments": plan["argv"],
-            "StartCalendarInterval": {"Hour": hour, "Minute": minute},
+            "StartCalendarInterval": calendar,
             "ProcessType": "Background", "Umask": 0o077,
         }),)
     exec_start = " ".join(map(_systemd_quote, plan["argv"]))
+    if freq == "twice_daily":
+        cal_lines = (f"OnCalendar=*-*-* {hour:02d}:{minute:02d}:00\n"
+                     f"OnCalendar=*-*-* {(hour + 12) % 24:02d}:{minute:02d}:00\n")
+    elif freq == "weekly":
+        cal_lines = f"OnCalendar={weekday} *-*-* {hour:02d}:{minute:02d}:00\n"
+    elif freq == "monthly":
+        cal_lines = f"OnCalendar=*-*-{day:02d} {hour:02d}:{minute:02d}:00\n"
+    else:
+        cal_lines = f"OnCalendar=*-*-* {hour:02d}:{minute:02d}:00\n"
     return (
         (f"[Unit]\nDescription={description}\n"
          f"[Service]\nType=oneshot\nExecStart={exec_start}\nUMask=0077\n").encode(),
         (f"[Unit]\nDescription={description}\n"
-         f"[Timer]\nOnCalendar=*-*-* {hour:02d}:{minute:02d}:00\n"
+         f"[Timer]\n{cal_lines}"
          "AccuracySec=1s\nPersistent=true\n"
          f"Unit={job_id}.service\n[Install]\nWantedBy=timers.target\n").encode(),
     )

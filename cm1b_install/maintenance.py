@@ -19,12 +19,57 @@ from zipfile import BadZipFile
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cm1b_install.maintenance_scheduler import owned_bytes, scheduler, write_bytes
+from cm1b_install.maintenance_scheduler import FREQUENCIES, WEEKDAYS, owned_bytes, scheduler, write_bytes
 from cm1b_install.maintenance_providers import ProviderError, ProviderSelection
 from payload.scripts import vault_backup
 from payload.scripts.osb_platform import file_lock, hermes_home
 from payload.scripts.review_queue import Queue
 from cm1b_install.guarded_review import GuardedReview
+
+SOURCE_CLIENTS = ("hermes", "codex", "claude-code", "antigravity", "opencode", "openclaw", "all")
+SOURCE_LABELS = {
+    "hermes": "Hermes",
+    "codex": "Codex",
+    "claude-code": "Claude Code",
+    "antigravity": "Antigravity",
+    "opencode": "OpenCode",
+    "openclaw": "OpenClaw",
+    "all": "All detected clients",
+}
+
+
+def parse_frequency(value: str | None) -> str:
+    text = (value or "daily").strip().lower()
+    if text not in FREQUENCIES:
+        raise ValueError(f"Choose a supported frequency: {', '.join(FREQUENCIES)}")
+    return text
+
+
+def parse_weekday(value: str | None) -> str:
+    text = (value or "Sun").strip()
+    matched = next((day for day in WEEKDAYS if day.casefold() == text.casefold()), None)
+    if matched is None:
+        raise ValueError(f"Choose a weekday: {', '.join(WEEKDAYS)}")
+    return matched
+
+
+def parse_day(value: int | str | None) -> int:
+    if value is None or value == "":
+        return 1
+    try:
+        day = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Choose a day of month between 1 and 28") from exc
+    if not 1 <= day <= 28:
+        raise ValueError("Choose a day of month between 1 and 28")
+    return day
+
+
+def normalize_source_client(value: str | None) -> str:
+    text = (value or "hermes").strip().lower()
+    if text not in SOURCE_CLIENTS:
+        raise ValueError(f"Choose a supported archive source: {', '.join(SOURCE_CLIENTS)}")
+    return text
 
 
 def _state_root() -> Path:
@@ -120,24 +165,33 @@ def resolve_hermes_profiles(selector: str | None, home: Path | None = None) -> l
     return [target]
 
 
-def read_archive_config(vault: Path, *, state_root: Path | None = None) -> tuple[ProviderSelection, str] | None:
-    """Load the saved portable archive model selection and Hermes profile selector."""
+def read_archive_full_config(
+    vault: Path, *, state_root: Path | None = None
+) -> tuple[ProviderSelection, str, str] | None:
+    """Load saved archive model selection, Hermes report profile, and conversation source client."""
     raw = owned_bytes(archive_model_path(vault, state_root=state_root))
     if not raw or len(raw) > 4096:
         return None
     try:
         data = json.loads(raw)
         allowed = {"version", "provider", "model", "effort", "base_url", "key_env"}
-        optional = {"hermes_profile"}
+        optional = {"hermes_profile", "source_client"}
         if (isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1
                 and allowed <= set(data) <= (allowed | optional)):
             selection = ProviderSelection(data["provider"], data["model"], data["effort"],
                                           data["base_url"], data["key_env"]).checked()
             profile_name = normalize_hermes_profile(data.get("hermes_profile"))
-            return selection, profile_name
+            source_client = normalize_source_client(data.get("source_client"))
+            return selection, profile_name, source_client
     except (ValueError, TypeError, ProviderError):
         return None
     return None
+
+
+def read_archive_config(vault: Path, *, state_root: Path | None = None) -> tuple[ProviderSelection, str] | None:
+    """Load the saved portable archive model selection and Hermes profile selector."""
+    loaded = read_archive_full_config(vault, state_root=state_root)
+    return (loaded[0], loaded[1]) if loaded is not None else None
 
 
 def read_archive_model(vault: Path, *, state_root: Path | None = None) -> ProviderSelection | None:
@@ -153,12 +207,20 @@ def _read_plan(path: Path, vault: Path) -> dict | None:
 def _validate_plan(plan, path: Path, vault: Path) -> dict | None:
     if plan is None:
         return None
-    if not isinstance(plan, dict) or set(plan) != {"vault", "owner", "time", "argv"}:
+    required = {"vault", "owner", "time", "argv"}
+    optional = {"frequency", "weekday", "day", "description"}
+    if not isinstance(plan, dict) or not (required <= set(plan) <= (required | optional)):
         raise ValueError("The saved daily backup configuration is invalid")
     if (plan["vault"] != str(vault) or not isinstance(plan["owner"], str)
             or re.fullmatch(r"[0-9a-f]{32}", plan["owner"]) is None):
         raise ValueError("The daily backup configuration belongs to another vault")
     parse_time(plan["time"])
+    if "frequency" in plan:
+        parse_frequency(plan["frequency"])
+    if "weekday" in plan:
+        parse_weekday(plan["weekday"])
+    if "day" in plan:
+        parse_day(plan["day"])
     args = plan["argv"]
     if (not isinstance(args, list) or len(args) != 7 or not all(isinstance(item, str) for item in args)
             or not Path(args[0]).is_absolute() or not Path(args[3]).is_absolute()
@@ -177,8 +239,14 @@ def _status(previous: dict | None, root: Path, platform_state: dict) -> dict:
         last_result = json.loads(receipt) if receipt else None
     except (OSError, ValueError):
         last_result = {"status": "unreadable"}
-    return {**platform_state, "time": previous["time"] if previous else None,
-            "last_result": last_result}
+    return {
+        **platform_state,
+        "time": previous["time"] if previous else None,
+        "frequency": (previous.get("frequency") or "daily") if previous else "daily",
+        "weekday": (previous.get("weekday") or "Sun") if previous else "Sun",
+        "day": int(previous.get("day") or 1) if previous else 1,
+        "last_result": last_result,
+    }
 
 
 def _receipt_path(config: Path) -> Path:
@@ -222,8 +290,20 @@ def _observed(config: Path, vault: Path, job_id: str, *, recover=False):
     return current, observed
 
 
-def manage(vault: Path, operation: str, time: str | None = None, *, preview: bool = False) -> dict:
+def manage(
+    vault: Path,
+    operation: str,
+    time: str | None = None,
+    *,
+    frequency: str = "daily",
+    weekday: str = "Sun",
+    day: int = 1,
+    preview: bool = False,
+) -> dict:
     vault, job_id, root = _scope(vault)
+    freq = parse_frequency(frequency)
+    wd = parse_weekday(weekday)
+    dom = parse_day(day)
     if operation == "set":
         parse_time(time)
         if not vault.is_dir() and not preview:
@@ -232,7 +312,8 @@ def manage(vault: Path, operation: str, time: str | None = None, *, preview: boo
     if preview or operation == "status":
         previous, platform_state = _observed(config, vault, job_id)
         status = _status(previous, root, platform_state)
-        return {**status, "preview": preview, "proposed_time": time}
+        return {**status, "preview": preview, "proposed_time": time,
+                "proposed_frequency": freq, "proposed_weekday": wd, "proposed_day": dom}
     if operation not in {"set", "remove"}:
         raise ValueError("Unknown daily backup operation")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -244,9 +325,19 @@ def manage(vault: Path, operation: str, time: str | None = None, *, preview: boo
             executable = Path(sys.executable).absolute()
             if sys.platform == "win32" and executable.with_name("pythonw.exe").is_file():
                 executable = executable.with_name("pythonw.exe")
-            updated = {"vault": str(vault), "time": time, "owner": owner,
-                       "argv": [str(executable), "-IB", "-Xutf8", str(Path(__file__).resolve()),
-                                "--execute", str(config), owner]}
+            updated = {
+                "vault": str(vault),
+                "time": time,
+                "owner": owner,
+                "argv": [str(executable), "-IB", "-Xutf8", str(Path(__file__).resolve()),
+                         "--execute", str(config), owner],
+            }
+            if freq != "daily":
+                updated["frequency"] = freq
+            if freq == "weekly":
+                updated["weekday"] = wd
+            if freq == "monthly":
+                updated["day"] = dom
         write_bytes(_receipt_path(config), _json({"before": previous, "after": updated}))
         status = scheduler(operation, previous, updated, job_id)
         _commit(config, updated)
@@ -296,37 +387,6 @@ def execute(config: Path, owner: str) -> int:
                 receipt["review"] = {"status": "verified", "portable": result, "guarded": guarded}
         except (OSError, RuntimeError, ValueError, BadZipFile, SQLiteError, subprocess.SubprocessError) as error:
             receipt["review"] = {"status": "failed", "error": type(error).__name__}
-        try:
-            loaded = read_archive_config(vault, state_root=root.parent)
-            if loaded is not None:
-                selection, report_profile = loaded
-                home = hermes_home()
-                if all_hermes_profiles(home):
-                    from cm1b_install.archive_maintenance import run_all_profiles_maintenance
-                    agg = run_all_profiles_maintenance(
-                        vault,
-                        home,
-                        selection,
-                        report_profile=report_profile,
-                        backup_receipt=receipt,
-                        receipt_path=root / "archive-last-run.json",
-                    )
-                    receipt["archive"] = {
-                        "status": agg["status"],
-                        "provider": selection.provider,
-                        "model": selection.model,
-                        "report_profile": report_profile,
-                        "profiles_scanned": agg["profiles_scanned"],
-                        "scanned": agg["scanned"],
-                        "created": agg["created"],
-                        "updated": agg["updated"],
-                        "staged": agg["staged"],
-                        "opted_out": agg["opted_out"],
-                        "errors": len(agg["errors"]),
-                        "report_delivery": agg.get("report_delivery"),
-                    }
-        except (OSError, RuntimeError, ValueError, ProviderError, SQLiteError) as error:
-            receipt["archive"] = {"status": "failed", "error": type(error).__name__, "detail": str(error)[:200]}
         receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
         write_bytes(root / "last-run.json", _json(receipt))
         return code
@@ -342,12 +402,24 @@ def main() -> int:
     parser.add_argument("--vault", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
     actions = parser.add_subparsers(dest="operation", required=True)
-    actions.add_parser("set").add_argument("time", type=parse_time)
+    setter = actions.add_parser("set")
+    setter.add_argument("time", type=parse_time)
+    setter.add_argument("--frequency", choices=FREQUENCIES, default="daily")
+    setter.add_argument("--weekday", default="Sun")
+    setter.add_argument("--day", type=int, default=1)
     actions.add_parser("status")
     actions.add_parser("remove")
     args = parser.parse_args()
     try:
-        result = manage(args.vault, args.operation, getattr(args, "time", None), preview=args.dry_run)
+        result = manage(
+            args.vault,
+            args.operation,
+            getattr(args, "time", None),
+            frequency=getattr(args, "frequency", "daily"),
+            weekday=getattr(args, "weekday", "Sun"),
+            day=getattr(args, "day", 1),
+            preview=args.dry_run,
+        )
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

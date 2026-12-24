@@ -41,6 +41,8 @@ class ArchiveModel:
     key_env: str = ""
     hermes_profile: str = "default"
     hermes_profiles: tuple[str, ...] = ("default", "all")
+    source_client: str = "hermes"
+    source_clients: tuple[str, ...] = maint.SOURCE_CLIENTS
 
 
 def _identifier(value: str) -> str:
@@ -135,7 +137,7 @@ def _portable_settings(vault: Path, profile: Path | None = None) -> ArchiveModel
     """Vault-scoped CM1B archive model settings available to every user without n15recur."""
     path = maint.archive_model_path(vault)
     raw = read_private(path)
-    loaded = maint.read_archive_config(vault)
+    loaded = maint.read_archive_full_config(vault)
     detected = discovered_providers()
     avail_profiles = maint.hermes_profiles(profile)
     if loaded is None:
@@ -143,8 +145,9 @@ def _portable_settings(vault: Path, profile: Path | None = None) -> ArchiveModel
         providers = detected if detected else tuple(PROVIDERS)
         rev = sha256(b"cm1b-portable:empty").hexdigest()
         return ArchiveModel("cm1b", "", default_provider, "", rev, providers=providers,
-                            hermes_profile="default", hermes_profiles=avail_profiles)
-    selection, hermes_profile = loaded
+                            hermes_profile="default", hermes_profiles=avail_profiles,
+                            source_client="hermes", source_clients=maint.SOURCE_CLIENTS)
+    selection, hermes_profile, source_client = loaded
     providers = tuple(dict.fromkeys((selection.provider, *detected)))
     profile_choices = tuple(dict.fromkeys((hermes_profile, *avail_profiles)))
     rev = sha256(b"cm1b-portable:" + (raw or b"")).hexdigest()
@@ -159,6 +162,8 @@ def _portable_settings(vault: Path, profile: Path | None = None) -> ArchiveModel
         key_env=selection.key_env,
         hermes_profile=hermes_profile,
         hermes_profiles=profile_choices,
+        source_client=source_client,
+        source_clients=maint.SOURCE_CLIENTS,
     )
 
 
@@ -209,7 +214,8 @@ def native_inference_catalog(profile: Path, provider: str):
 
 
 def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: str, provider: str, effort: str,
-                        *, base_url="", key_env="", hermes_profile: str = "default", root: Path = ROOT) -> ArchiveModel:
+                        *, base_url="", key_env="", hermes_profile: str = "default",
+                        source_client: str = "hermes", root: Path = ROOT) -> ArchiveModel:
     vault, profile = vault.resolve(strict=True), profile.resolve()
     model, provider = _identifier(model), _identifier(provider)
     if effort and effort not in setup.REASONING_EFFORTS:
@@ -219,6 +225,7 @@ def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: 
             raise ReviewError("Choose a supported maintenance provider.")
         try:
             chosen_profile = maint.normalize_hermes_profile(hermes_profile)
+            chosen_source = maint.normalize_source_client(source_client)
         except ValueError as error:
             raise ReviewError(str(error)) from None
         try:
@@ -246,6 +253,7 @@ def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: 
                 "base_url": base_url,
                 "key_env": key_env,
                 "hermes_profile": chosen_profile,
+                "source_client": chosen_source,
             }
             content = (json.dumps(value, sort_keys=True) + "\n").encode("utf-8")
             if old != content:
@@ -254,7 +262,8 @@ def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: 
                 replace_private(path, content)
             result = _portable_settings(vault, profile)
             if (result.model, result.provider, result.effort, result.base_url, result.key_env,
-                    result.hermes_profile) != (model, provider, effort, base_url, key_env, chosen_profile):
+                    result.hermes_profile, result.source_client) != (
+                    model, provider, effort, base_url, key_env, chosen_profile, chosen_source):
                 if old is None:
                     path.unlink(missing_ok=True)
                 else:

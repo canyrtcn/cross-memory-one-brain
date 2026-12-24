@@ -49,11 +49,31 @@ The installer registers the MCP server as `obsidian` and verifies the selected p
 
 If the user asks for direct tool loading, add `--hermes-direct-tools` to both commands. This gives the model the full schemas for search, read, and save without a skill on Hermes builds that support `tools.tool_search.keep`. Use `--hermes-direct-tools=all` for profile-wide direct loading when requested. [Direct tool loading](README.md#direct-tool-loading)
 
-## Daily backup
+## Local backup, Google Drive backup, and archive maintenance schedules
 
-For a new Hermes conversation archive job, use `--with-cron` and `--hermes-maintenance-time HH:MM` on both preview and apply. If the user selects a model, configured provider or reasoning effort, also pass `--hermes-maintenance-model`, `--hermes-maintenance-provider` or `--hermes-maintenance-effort` as appropriate. Omitted settings follow Hermes. For an existing job, inspect `hermes cron list` in the same profile and use the native scheduled-task editor or `hermes cron edit JOB_ID --model MODEL --provider PROVIDER --reasoning-effort high` to apply the requested changes. Preserve other jobs, the archive prompt and backup schedule. Verify the selected job's saved inference settings. Use provider identifiers already configured in Hermes.
+Keep the three schedules separate (`--frequency` accepts `daily`, `twice_daily`, `weekly`, `monthly`; add `--weekday Mon..Sun` for weekly or `--day 1..28` for monthly):
 
-Add `--daily-backup HH:MM` to both the preview and apply commands when the user requests a local backup schedule. Use the requested local time. Check the resulting registration with `uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" status`. Check the first run receipt before claiming a backup has occurred. Follow the [daily maintenance guide](docs/maintenance.md) for supported host schedulers and Hermes conversation archives.
+- **Local vault backup:**
+  ```text
+  uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" --dry-run set 23:30 --frequency daily
+  uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" set 23:30 --frequency daily
+  uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" status
+  ```
+- **Google Drive cloud backup** (requires `uv sync --locked --extra drive` + user's private Drive folder ID and OAuth token JSON):
+  ```text
+  uv run --locked python -B -m cm1b_install.drive_maintenance --vault "VAULT_PATH" config --folder-id "DRIVE_FOLDER_ID" --token-file "TOKEN_JSON" --keep 7
+  uv run --locked python -B -m cm1b_install.drive_maintenance --vault "VAULT_PATH" --dry-run run-now
+  uv run --locked python -B -m cm1b_install.drive_maintenance --vault "VAULT_PATH" set 23:45 --frequency weekly --weekday Sun
+  uv run --locked python -B -m cm1b_install.drive_maintenance --vault "VAULT_PATH" status
+  ```
+- **Conversation archive maintenance** (works for `hermes`, `codex`, `claude-code`, `antigravity`, `opencode`, `openclaw`, or `all`):
+  ```text
+  uv run --locked python -B -m cm1b_install.archive_schedule --vault "VAULT_PATH" set 22:30 --frequency daily
+  uv run --locked python -B -m cm1b_install.archive_schedule --vault "VAULT_PATH" status
+  uv run --locked python -B -m cm1b_install.archive_maintenance --vault "VAULT_PATH" --source-client hermes --dry-run
+  ```
+
+Follow the [maintenance guide](docs/maintenance.md) for host scheduler requirements and supported providers.
 
 ## Confirm the connection
 
@@ -61,6 +81,6 @@ Reload MCP or open a fresh session in the configured client and check for tools 
 
 Report the client and configuration scope, the resolved vault path, and the verification result. If you cannot access the client or its host, report which step is pending and share the generated settings if they were produced on that host.
 
-## OpenCode and DeepSeek Harness
+## OpenCode, DeepSeek Harness, and OpenClaw
 
-Use the desktop Integrations page or follow the native [profile instructions](docs/platform-support.md#opencode-and-deepseek-harness). Check the client's actual tool list after restarting it. Ask before enabling live capture; when enabled via Integrations, CM1B also adds and maintains a marker-bounded English live-capture rule in the client's local instruction file (`AGENTS.md`, `CLAUDE.md`, `SOUL.md`, or `GEMINI.md` — see [live capture rules](docs/live-capture.md)). If the user requests project guidance, bind that repository, preview the project memory guide and preserve existing instructions. Never import a checkout or copy chat history into a vault by default.
+Use the desktop Integrations page or follow the native [profile instructions](docs/platform-support.md#opencode-deepseek-harness-and-openclaw). Check the client's actual tool list after restarting it. Ask before enabling live capture; when enabled via Integrations, CM1B also adds and maintains a marker-bounded English live-capture rule in the client's local instruction file (`AGENTS.md`, `CLAUDE.md`, `SOUL.md`, or `GEMINI.md` — see [live capture rules](docs/live-capture.md)). If the user requests project guidance, bind that repository, preview the project memory guide and preserve existing instructions. Never import a checkout or copy chat history into a vault by default.

@@ -447,10 +447,20 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual((panel.active.model, panel.active.provider, panel.active.effort),
                          ("example-model", "example-provider", "medium"))
         self.assertIn("example-model", panel.status.get())
-        for name in ("opencode", "deepseek"):
+        for name in ("opencode", "deepseek", "openclaw"):
             icon = self.app.images[name, False]
             self.assertTrue(any(not icon.transparency_get(x, y) for x in range(icon.width())
                                 for y in range(icon.height())))
+        # Archive schedule and Drive backup controls operate safely in sandbox preview.
+        panel.sched_time.set("22:30")
+        self.invoke(panel.sched_save_button, "Schedule archive maintenance")
+        self.assertEqual(panel.sched_text.get(), "Daily at 22:30")
+        drive = self.app.settings.drive_backup
+        drive.folder_id.set("SampleFolder_1234")
+        drive.token_file.set("sample-token.json")
+        drive.time.set("23:45")
+        self.invoke(drive.save_button, "Schedule Drive backup")
+        self.assertIn("23:45", drive.schedule.get())
 
     def test_archive_provider_picker_refreshes_model_names_and_reasoning(self):
         from cm1b_install.maintenance_model import ArchiveModel

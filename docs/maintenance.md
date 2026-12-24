@@ -1,20 +1,42 @@
-# Daily maintenance
+# Maintenance and backups
+
+CM1B keeps three schedules separate so each job runs at the right cadence and time:
+
+1. **Local vault backup (`cm1b-vault-*`)** — LLM-free verified ZIP snapshots of the vault.
+2. **Google Drive cloud backup (`cm1b-drive-*`)** — optional verified uploads to your private Drive folder.
+3. **Conversation archive maintenance (`cm1b-archive-*`)** — AI extraction of durable facts from your chosen client's session archive.
+
+All three support **daily**, **twice daily** (`twice_daily`, 12 hours apart), **weekly** (`--weekday Mon..Sun`), and **monthly** (`--day 1..28`) cadences in local time.
 
 ## Verified local backups
 
-Choose a daily local time for a vault. The job takes a local backup, checks its file manifest and SHA-256 digests, and records a short result. It uses the same vault lock as CM1B writes and keeps the last good backup if a new archive is incomplete or suspicious. It works independently of the connected client and leaves the live notes as they are. The backup contains vault files and excludes the Hermes conversation cursor and draft state.
+Choose a local time and cadence for a vault. The job takes a local backup, checks its file manifest and SHA-256 digests, and records a short result. It uses the same vault lock as CM1B writes and keeps the last good backup if a new archive is incomplete or suspicious. It works independently of the connected client and archive maintenance, leaving live notes untouched.
 
-- **Desktop app.** Choose the target vault and open **Settings → System**, or use **Daily backup…** from the vault bar. Check the vault name, ZIP folder, and last backup before setting a local time such as `19:30`. Choose **Schedule daily backup** or **Save backup time**. **Turn off schedule** stops future runs and keeps the existing ZIP files. **Refresh backup status** reads the schedule and last result.
-- **Manual install.** Add `--daily-backup 19:30` to the usual `setup.py` preview and apply commands. Set a time only for a vault you have selected.
-- **Agent-assisted install.** Give the agent the vault and local time to use. The instructions in [AGENTS.md](../AGENTS.md) use the same preview and apply steps.
-
-To manage the schedule after setup, run from the installed checkout or extracted package.
+- **Desktop app.** Choose the target vault and open **Settings → Local vault backup**, or use **Daily backup…** from the vault bar. Select the frequency (`Daily`, `Twice daily`, `Weekly`, `Monthly`) and local time (for example `23:30`). **Turn off schedule** stops future runs and keeps existing ZIP files.
+- **Manual / terminal install.** Run from the installed checkout or extracted package:
 
 ```sh
-uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" --dry-run set 19:30
-uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" set 19:30
+uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" --dry-run set 23:30 --frequency daily
+uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" set 23:30 --frequency daily
+uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" set 23:30 --frequency weekly --weekday Sun
 uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" status
 uv run --locked python -B -m cm1b_install.maintenance --vault "VAULT_PATH" remove
+```
+
+## Google Drive backups
+
+Upload verified vault ZIP snapshots to your own private Google Drive folder on an independent schedule (`daily`, `twice_daily`, `weekly`, or `monthly`) or on demand:
+
+- **Desktop app.** Open **Settings → Google Drive backup**, enter the private Drive folder ID, choose your OAuth token JSON file, set retention (`Keep copies`) and cadence, then select **Schedule Drive backup** or **Back up to Drive now**.
+- **Terminal / AI agent CLI.** Install the optional `drive` extra (`uv sync --locked --extra drive`), then configure, preview, schedule, or trigger an immediate upload:
+
+```sh
+uv run --locked python -B -m cm1b_install.drive_maintenance --vault "VAULT_PATH" config --folder-id "DRIVE_FOLDER_ID" --token-file "TOKEN_JSON" --keep 7
+uv run --locked python -B -m cm1b_install.drive_maintenance --vault "VAULT_PATH" --dry-run run-now
+uv run --locked python -B -m cm1b_install.drive_maintenance --vault "VAULT_PATH" set 23:45 --frequency weekly --weekday Sun
+uv run --locked python -B -m cm1b_install.drive_maintenance --vault "VAULT_PATH" status
+uv run --locked python -B -m cm1b_install.drive_maintenance --vault "VAULT_PATH" run-now
+uv run --locked python -B -m cm1b_install.drive_maintenance --vault "VAULT_PATH" remove
 ```
 
 `status` displays registration and the last verified run receipt. The local result reports the archive name, status, and exit code. Check the first run after setting up or moving an installation. The schedule points to the Python interpreter and CM1B checkout used to register it. Running `set` from the replacement installation updates the owned schedule. Removing the schedule keeps the verified backups. The backup worker stores archives in the current user's CM1B application data directory, below `maintenance/<vault-job>/archives`.
@@ -31,11 +53,20 @@ The host applies its own daylight saving and missed-start rules. The job uses th
 
 Hermes has an additional opt-in agent job that reviews its own conversation archive and can update the vault. It appends verified, durable information to an unambiguous note. If one clearly grounded item belongs to a new topic, it can create a named note below `Inbox/automatic-notes/` after checking for duplicates. Eligible items that still need a decision appear in [Pending Notes](pending-notes.md). It needs a compatible Hermes CLI, a running scheduler, and an active model configuration. The job uses the model selected in Hermes when it runs.
 
-### Choose the archive model
+### Choose the archive model, source client, and schedule
 
-In the desktop application, open **Settings → Maintenance model** for the selected vault. Choose any detected local command-line client — **Antigravity CLI (`agy`)**, **Codex CLI**, **OpenCode CLI**, or **Ollama** — or configure **OpenCode Go API** or an **OpenAI-compatible API**, then select a model, reasoning effort, and **Maintenance report profile** (`Default profile` or any named profile under `profiles/`, such as `brain`). Use **Refresh model list** after adding or removing models. Every scheduled run automatically scans **all** Hermes profiles (`default` plus every named profile under `profiles/` with a `state.db`) and delivers the maintenance summary report to the chosen report profile's Hermes Bot Chat. This controls the portable conversation archive worker (`cm1b_install.archive_maintenance`), which runs automatically right after the verified daily local backup.
+In the desktop application, open **Settings → Maintenance model** for the selected vault. Choose any detected local command-line client — **Antigravity CLI (`agy`)**, **Codex CLI**, **OpenCode CLI**, or **Ollama** — or configure **OpenCode Go API** or an **OpenAI-compatible API**, then select a model, reasoning effort, **Conversation source** (`Hermes`, `Codex`, `Claude Code`, `Antigravity`, `OpenCode`, `OpenClaw`, or `All detected clients`), and (for Hermes) the **Maintenance report profile** (`Default profile` or any named profile under `profiles/`, such as `brain`). Use the **Archive maintenance schedule** controls in the same card to set its own cadence (`Daily`, `Twice daily`, `Weekly`, `Monthly`) and local time (for example `22:30`), completely independent from the local vault backup schedule.
 
-The archive worker applies three built-in safety and quality gates without fragile host/config byte seals: deterministic secret and credential redaction before analysis or storage, explicit Turkish/English user opt-out handling (`SOURCE_OPTED_OUT`), and practical schema, verbatim-echo, and source-grounding validation. All vault writes use standard `expected_rev` concurrency checks, duplicate detection, and **Pending Notes** staging for ambiguous or duplicate-blocked items.
+Terminal / agent CLI for the dedicated archive maintenance schedule:
+
+```sh
+uv run --locked python -B -m cm1b_install.archive_schedule --vault "VAULT_PATH" set 22:30 --frequency daily
+uv run --locked python -B -m cm1b_install.archive_schedule --vault "VAULT_PATH" status
+uv run --locked python -B -m cm1b_install.archive_schedule --vault "VAULT_PATH" remove
+uv run --locked python -B -m cm1b_install.archive_maintenance --vault "VAULT_PATH" --source-client hermes --dry-run
+```
+
+The archive worker filters verbose tool blobs before model calls, applies deterministic secret/credential redaction, explicit Turkish/English opt-out handling (`SOURCE_OPTED_OUT`), practical schema/echo/grounding checks, and stops cleanly on upstream HTTP 429 / quota limits without advancing unprocessed session cursors. All vault writes use standard `expected_rev` concurrency checks, duplicate detection, and **Pending Notes** staging for ambiguous or duplicate-blocked items.
 
 An existing native Hermes cron archive job continues to work with providers configured in the selected Hermes profile, and selecting a CM1B-managed provider such as Antigravity CLI switches the vault to the portable archive model automatically. [Hermes and OpenCode](https://opencode.ai/docs/console/harnesses/hermes/)
 

@@ -30,7 +30,13 @@ SERVER = setup.PAYLOAD / "mcp/server.py"
 FORMATS = {"codex": "toml", "hermes": "yaml"}
 # Claude has no user-wide on/off flag for this configuration. Keep its disabled
 # server in CM1B's local state, outside the client's active server list.
-DISABLE_FLAGS = {"opencode": ("disabled", True), "codex": ("enabled", False), "hermes": ("enabled", False), "antigravity": ("disabled", True)}
+DISABLE_FLAGS = {
+    "opencode": ("disabled", True),
+    "openclaw": ("disabled", True),
+    "codex": ("enabled", False),
+    "hermes": ("enabled", False),
+    "antigravity": ("disabled", True),
+}
 
 
 @dataclass(frozen=True)
@@ -73,6 +79,8 @@ class Configuration:
             self.namespace = "servers"
             if client.config.suffix == ".jsonc" or (client.config.parent / "opencode.jsonc").exists():
                 raise ValueError("OpenCode uses JSONC. Add the MCP entry manually to preserve comments.")
+        elif client.kind == "openclaw":
+            self.namespace = "servers"
         self.before = setup.read_existing(client.config)
         self.text = (self.before or b"").decode("utf-8-sig")
         if self.kind == "deepseek":
@@ -102,6 +110,10 @@ class Configuration:
                     isinstance(value, dict) and value.get("type") in ("local", "remote")
                     for key, value in settings.items() if key != "servers"):
                 raise ValueError("OpenCode v2 requires mcp.servers. Migrate the legacy configuration first.")
+        elif self.kind == "openclaw":
+            settings = self.value.get("mcp", {})
+            if not isinstance(settings, dict):
+                raise ValueError("OpenClaw requires an mcp object with mcp.servers.")
         self.servers = settings.get(self.namespace)
         if self.servers is None:
             self.servers = {}
@@ -133,7 +145,7 @@ class Configuration:
             expected[name] = entry
         if expected == self.servers:
             return self.before
-        section = self.document.setdefault("mcp", {}) if self.kind == "opencode" else self.document
+        section = self.document.setdefault("mcp", {}) if self.kind in ("opencode", "openclaw") else self.document
         if section.get(self.namespace) is None:
             section[self.namespace] = {}
         servers = section[self.namespace]
@@ -158,7 +170,7 @@ class Configuration:
         if "\r\n" in self.text:
             text = text.replace("\r\n", "\n").replace("\n", "\r\n")
         verified = {**self.value, self.namespace: expected}
-        if self.kind == "opencode":
+        if self.kind in ("opencode", "openclaw"):
             verified = {**self.value, "mcp": {**self.value.get("mcp", {}), self.namespace: expected}}
         if self.parse(text) != verified:
             raise ValueError("This edit would change settings outside the CM1B entry. Review the app settings.")
