@@ -7,6 +7,7 @@
   <a href="#quick-start"><img src="docs/assets/badges/python.svg" alt="Python 3.10 and later"></a>
   <a href="#connect-a-client"><img src="docs/assets/badges/mcp.svg" alt="MCP over stdio"></a>
   <a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="MIT license"></a>
+  <a href="https://mcp.liqiwa.com/s/canyrtcn--cross-memory-one-brain.html"><img src="https://mcp.liqiwa.com/badge.svg" alt="On MCP Radar"></a>
 </p>
 
 <h1 align="center">Cross Memory One Brain (CM1B)</h1>
