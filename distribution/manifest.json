@@ -33,7 +33,7 @@
     "cm1b_install/desktop/assets/providers/codex.png.b64": "429ba0a4f307ee3e1012fc218a2189293012eb844a5fcd1a82ea6f475caf3e8e",
     "cm1b_install/desktop/assets/providers/deepseek.png.b64": "600f16a36e883ffe61fba480e1cf9563592ce027b5f81fe9ef4c3c4b7e9bcbfb",
     "cm1b_install/desktop/assets/providers/hermes.png.b64": "c85d5d2bb8e6aef102f7f0ba05f46d482a850f515531a8619513f9c200ac35c5",
-    "cm1b_install/desktop/assets/providers/openclaw.png.b64": "89daa9e9adb62a6883f9caa50f908d16fce3278747b07900314ebda83411be89",
+    "cm1b_install/desktop/assets/providers/openclaw.png.b64": "ad0d25fe86e540f664b7b91534efccc11d27575a7ecd3c32686756bf2db43719",
     "cm1b_install/desktop/assets/providers/opencode.png.b64": "5239077db8732fff7712c1a4f874481d20a95ca253710e0d3f4dbc682d87ac87",
     "cm1b_install/desktop/clients.py": "2e60f4e0aa5944fbeb8ea745e2bd0790cf96df6c293beeff6a339c8ad829ba77",
     "cm1b_install/desktop/connections.py": "9a66c49d01dc0cd630b0da20c1de234bc2cfc8717da92fa572b03749ff3a1a67",
