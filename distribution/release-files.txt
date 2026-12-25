@@ -95,6 +95,7 @@ payload/mcp/embedding_client.py
 payload/mcp/live_capture.py
 payload/mcp/project_git.py
 payload/mcp/project_memory.py
+payload/mcp/search_engine.py
 payload/mcp/server.py
 payload/mcp/vault_ops.py
 payload/mcp/write_history.py

@@ -108,8 +108,9 @@ def _load_previous(target, model, style, provider):
         if len(contents) > vault_ops._SUPPLEMENTAL_INDEX_LIMIT:
             return {}
         index = json.loads(contents)
-        if ((index.get("version"), index.get("model"), index.get("format"), index.get("provider"))
-                == (1, model, style, provider)
+        if ((index.get("version"), index.get("model"), index.get("format"), index.get("provider"),
+             index.get("chunking"))
+                == (1, model, style, provider, "contextual-v2" if style == "auto" else None)
                 and isinstance(index.get("notes"), dict) and isinstance(index.get("source_sha256"), dict)):
             return index
     except (FileNotFoundError, json.JSONDecodeError, UnicodeError, AttributeError, RecursionError):
@@ -150,6 +151,9 @@ def build_index(
         metadata["provider"] = provider
     if key_env:
         metadata["key_env"] = key_env.strip()
+    use_contextual = (style == "auto" and getattr(vault_ops, "_search_engine", None) is not None)
+    if use_contextual:
+        metadata["chunking"] = "contextual-v2"
     # An explicit managed rebuild also covers a model updated under the same name.
     previous = _load_previous(target, clean_model, style, provider) if dimensions is None else {}
 
@@ -180,17 +184,35 @@ def build_index(
             reused += 1
         else:
             title = Path(path).stem
-            chunks = []
-            for offset in range(0, len(words), 144):
-                chunks.append(" ".join(words[offset:offset + 192]))
-                if offset + 192 >= len(words):
-                    break
+            spans = None
+            embed_title: str | None = title
+            if use_contextual:
+                try:
+                    aliases = vault_ops._frontmatter_aliases(entry.text)
+                except Exception:
+                    aliases = []
+                ctx_items = vault_ops._search_engine.contextual_chunks(
+                    path, entry.text,
+                    frontmatter=entry.frontmatter,
+                    body_start=vault_ops._snippet_body_start(entry),
+                    aliases=aliases,
+                )
+                chunks = [item[0] for item in ctx_items]
+                spans = [[item[1], item[2]] for item in ctx_items]
+                # Contextual header already starts with the note title; avoid duplicating title.
+                embed_title = None
+            else:
+                chunks = []
+                for offset in range(0, len(words), 144):
+                    chunks.append(" ".join(words[offset:offset + 192]))
+                    if offset + 192 >= len(words):
+                        break
             vectors = []
             for offset in range(0, len(chunks), batch_size):
                 check_cancellation()
                 batch_vecs = _embed_batch(
                     endpoint, clean_model, chunks[offset:offset + batch_size],
-                    style=style, purpose="document", title=title,
+                    style=style, purpose="document", title=embed_title,
                     provider=provider, api_key=api_key, key_env=key_env,
                     index_path=target, timeout=30.0,
                 )
@@ -201,6 +223,8 @@ def build_index(
                     else:
                         vectors.append(vec)
             vector_data = {"title": title, "vecs": vectors}
+            if spans is not None:
+                vector_data["spans"] = spans
         if dimensions is not None and any(len(vector) != dimensions for vector in vector_data["vecs"]):
             raise ValueError("The embedding model changed dimensions during indexing.")
         indexed.append(note)

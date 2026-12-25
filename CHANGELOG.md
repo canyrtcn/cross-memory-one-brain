@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.30.0
+
+- Replace the lexical and hybrid retrieval core with a pure-stdlib, cross-platform multilingual retrieval engine (`payload/mcp/search_engine.py`, integrated in `payload/mcp/vault_ops.py` and `tools/build_supplemental_index.py`):
+  - **Incremental BM25F inverted index** over title/aliases/H1, inbound `[[wikilink]]` anchor texts, and note body, combining exact and stemmed term frequencies prior to BM25 saturation.
+  - **Multilingual morphology & token fidelity:** Turkish F5 prefix truncation + agglutinative suffix stripping, consonant softening, and diacritic-free matching; isolated English Porter stemming and standard irregular verb/noun lemmatization (never applied to Turkish tokens); CJK overlapping bigrams; hyphenated compound preservation; bilingual EN/TR canonical calendar date tokens (`ym:YYYY-MM`, `ymd:YYYY-MM-DD`); retention of calendar month `May` and meaningful 2-character tokens (`AI`, `UK`, `Go`, `25`).
+  - **Pre-stemming O(L) SymSpell delete-1 typo recovery** for zero-DF query terms while strictly skipping digit-containing identifiers, ports, and version numbers.
+  - **Multi-granularity passage & graph scoring:** section-window BM25+ with Sequential Dependence Model (SDM) proximity and LogSumExp smooth-max aggregation, coverage-gated atomic paragraph/bullet micro-blocks, rank-1-frozen selective passage RM3 expansion, Diaz (2005) cluster-hypothesis score regularization, and duration-aware supersession-cluster recency for competing dated notes.
+  - **TM2C2 score-normalized hybrid fusion & aligned contextual chunking:** replace 20:1 RRF with Bruch et al. (TOIS 2023) convex score fusion, SNR+coverage query-adaptive alpha, dense spread confidence, LogSumExp chunk pooling, paragraph/heading-aligned `contextual-v2` chunks with character `spans` in `tools/build_supplemental_index.py` (fully backward-compatible with existing indexes and all local/API embedding providers), and cached chunk tokenization + single-pass `evidence` evaluation for low-latency live queries.
+- Include `search_engine.py` in `cm1b_install/setup_cli.py`, `distribution/release-files.txt`, and `distribution/manifest.json`, and add multilingual IR unit coverage (`tests/test_search_engine.py`).
+
 ## 1.29.0
 
 - Add **Maintenance History** page in the left navigation rail (`cm1b_install/maintenance_history.py` + `cm1b_install/desktop/history_panel.py`):

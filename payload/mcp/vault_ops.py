@@ -55,6 +55,15 @@ if _embed_client_path.is_file():
     _embed_client_spec.loader.exec_module(_embedding_client)
 else:
     _embedding_client = None
+_search_engine_path = Path(__file__).with_name("search_engine.py")
+if _search_engine_path.is_file():
+    _search_engine_spec = _history_importlib.spec_from_file_location(
+        "obsidian_search_engine", _search_engine_path)
+    _search_engine = _history_importlib.module_from_spec(_search_engine_spec)
+    sys.modules["obsidian_search_engine"] = _search_engine
+    _search_engine_spec.loader.exec_module(_search_engine)
+else:
+    _search_engine = None
 from typing import Any, Dict, List, NamedTuple, Optional
 
 _VAULT_ENV = "OBSIDIAN_VAULT_PATH"
@@ -120,7 +129,7 @@ _SYNONYMS = {
 _STOPWORDS = frozenset(
     "the a an and or but of to for in on at by with from as is are was were be been "
     "being do does did doing have has had this that these those it its their there here "
-    "what when where who whom which why how whose will would can could should may might "
+    "what when where who whom which why how whose will would can could should might "
     "i you he she we they me him her us them my your his our about into over under than "
     "then so if not no yes all any some more most other into out up down off again "
     # Turkish stopwords after _query_terms applies _fold.
@@ -360,7 +369,14 @@ def _query_terms(query: str, *, drop_stopwords: bool = True) -> List[str]:
             terms.extend(run[i:i + 2] for i in range(len(run) - 1))
     non_cjk = _CJK_RE.sub(" ", q)
     for t in re.split(r"[\W_]+", non_cjk):
-        if len(t) > 2 and (not drop_stopwords or t not in _STOPWORDS):
+        if not t:
+            continue
+        if len(t) > 2:
+            if not drop_stopwords or t not in _STOPWORDS:
+                terms.append(t)
+        elif len(t) == 2 and (not drop_stopwords or (_search_engine is not None and t not in _search_engine.SHORT_NOISE)):
+            terms.append(t)
+        elif len(t) == 1 and t.isdigit():
             terms.append(t)
     seen: set = set()
     out: List[str] = []
@@ -942,10 +958,12 @@ def _semantic_fuse(
     folder: Optional[Path] = None, wide_terms: Optional[List[str]] = None,
     precision_view: Optional[List[Dict[str, Any]]] = None, precision_terms: Optional[List[str]] = None,
     relevance_ranks: Optional[List[Dict[str, int]]] = None,
+    *, lex_outcome: Any = None, vidx: Any = None, evidence: bool = False,
 ) -> Optional[List[Dict[str, Any]]]:
-    """Fuse lexical results with local semantic ranking via RRF. Returns None (so the
-    caller uses pure lexical) whenever semantic is unavailable or anything fails.
-    enabled overrides the env toggle for this call (None = follow the env)."""
+    """Fuse lexical results with local semantic ranking via TM2C2 + aligned chunk fusion.
+
+    Returns None (so the caller uses pure lexical) whenever semantic is unavailable or fails.
+    """
     if not (_SEMANTIC_ENABLED if enabled is None else enabled):
         return None
     index_path = vault / _SEMANTIC_INDEX_FILE
@@ -960,24 +978,14 @@ def _semantic_fuse(
             sources = {}
         if folder is None:
             _warn_if_index_stale(vault, list(sources), notes)
-        # The query MUST be embedded with the model the index was built with -
-        # vectors from different models live in different spaces (fix 16/24).
         qvec = _embed_query(query, model=index.get("model") or _EMBED_MODEL)
         if not qvec:
             return None
-        # Normalize the query ONCE. It is invariant across the whole scoring
-        # loop, and recomputing its norm per comparison was a third of the work.
         qunit = _unit(qvec)
         if not qunit:
             return None
-        # Best-chunk scoring (fix 13/24): a note is as relevant as its most
-        # relevant section, not the average of everything it contains.
+
         def _note_score(n):
-            """A note is as relevant as its most relevant section. Pure max won
-            the measured sweep (vs multiplicative type weights on cosine - which
-            deleted log notes outright, recall halved - vs additive nudges, vs a
-            70/30 max+mean blend): fix 13/24, all variants scored on both case
-            sets before shipping."""
             units = n.get("_unit") or []
             return max((_dot(qunit, v) for v in units), default=0.0)
 
@@ -994,8 +1002,6 @@ def _semantic_fuse(
             if isinstance(fingerprints, dict):
                 recorded = fingerprints.get(rel)
                 return isinstance(recorded, str) and entry.fingerprint == recorded.lower()
-            # Old indexes do not establish byte identity. Refuse embeddings at
-            # least when the source was edited after that index was published.
             return entry.modified_ns <= index["_mtime_ns"]
 
         def eligible(rel: str) -> bool:
@@ -1006,12 +1012,10 @@ def _semantic_fuse(
             ((rel, _note_score(n)) for rel, n in notes.items() if n.get("_unit") and eligible(rel)),
             key=lambda pair: pair[1], reverse=True,
         )
-        sem = []
+        eligible_dense: Dict[str, Dict[str, Any]] = {}
         late_reads = 0
         for rel, _ in ranked_semantic:
             if rel not in sources:
-                # Preserve semantic access beyond the lexical scan limit for
-                # candidates that actually compete for a returned slot.
                 if late_reads >= 4 * _FUSE_DEPTH:
                     continue
                 late_reads += 1
@@ -1028,15 +1032,22 @@ def _semantic_fuse(
                 if entry is None or not vector_is_current(rel, entry):
                     continue
                 sources[rel] = entry
-            sem.append(rel)
-            if len(sem) == _FUSE_DEPTH:
-                break
+            eligible_dense[rel] = notes[rel]
+
+        if not eligible_dense:
+            return None
+
+        if _search_engine is not None and lex_outcome is not None:
+            fused_out = _search_engine.fuse_semantic_tm2c2(
+                query, lex_outcome, eligible_dense, qunit, sources, vidx,
+                fold_fn=_fold, tr_stem_fn=_tr_stem, limit=limit,
+                evidence=evidence, out_precise=precision_view,
+            )
+            return fused_out if fused_out else None
+
+        sem = list(eligible_dense.keys())[:_FUSE_DEPTH]
         lex_rank = {r["path"]: i for i, r in enumerate(lexical[:min(_FUSE_DEPTH, _FUSE_LEX_DEPTH)])}
         sem_rank = {rel: i for i, rel in enumerate(sem)}
-        if not sem_rank:
-            return None
-        # Agreement on both leading sources is strong enough to keep the
-        # existing context intact. Rerank only when the lanes offer a choice.
         if (relevance_ranks is not None and lex_rank.keys() & sem_rank.keys()
                 and list(lex_rank)[:2] != sem[:2]):
             relevance_ranks.extend((
@@ -1052,8 +1063,6 @@ def _semantic_fuse(
         if wide_terms and lex_rank and limit > _RELEVANCE_HEAD:
             fused = _passage_tail(fused, lex_rank, sem_rank, sources, wide_terms)
         if precision_view is not None:
-            # Evidence widens the ordinary view below. Derive the precise
-            # view from the same vector so the reader needs no second query.
             precise = fused
             if lex_rank and precision_terms and limit > _RELEVANCE_HEAD:
                 precise = _passage_tail(fused, lex_rank, sem_rank, sources, precision_terms)
@@ -1160,8 +1169,9 @@ def _managed_semantic_fuse(
     folder: Optional[Path] = None, wide_terms: Optional[List[str]] = None,
     precision_view: Optional[List[Dict[str, Any]]] = None, precision_terms: Optional[List[str]] = None,
     relevance_ranks: Optional[List[Dict[str, int]]] = None,
+    *, lex_outcome: Any = None, vidx: Any = None, evidence: bool = False,
 ) -> Optional[List[Dict[str, Any]]]:
-    """Run full RRF hybrid semantic fusion against the user's managed local or API embedding index."""
+    """Run full TM2C2 + aligned chunk hybrid fusion against the user's managed embedding index."""
     if not (_SEMANTIC_ENABLED if enabled is None else enabled):
         return None
     if os.environ.get("OBSIDIAN_SUPPLEMENTAL_EMBED_URL", ""):
@@ -1215,7 +1225,7 @@ def _managed_semantic_fuse(
             ((rel, _note_score(n)) for rel, n in notes.items() if n.get("_unit") and eligible(rel)),
             key=lambda pair: pair[1], reverse=True,
         )
-        sem = []
+        eligible_dense: Dict[str, Dict[str, Any]] = {}
         late_reads = 0
         for rel, score in ranked_semantic:
             if score <= 0.0:
@@ -1237,11 +1247,20 @@ def _managed_semantic_fuse(
                 if entry is None or not vector_is_current(rel, entry):
                     continue
                 sources[rel] = entry
-            sem.append(rel)
-            if len(sem) == _FUSE_DEPTH:
-                break
-        if not sem:
+            eligible_dense[rel] = notes[rel]
+
+        if not eligible_dense:
             return None
+
+        if _search_engine is not None and lex_outcome is not None:
+            fused_out = _search_engine.fuse_semantic_tm2c2(
+                query, lex_outcome, eligible_dense, qunit, sources, vidx,
+                fold_fn=_fold, tr_stem_fn=_tr_stem, limit=limit,
+                evidence=evidence, out_precise=precision_view,
+            )
+            return fused_out if fused_out else None
+
+        sem = list(eligible_dense.keys())[:_FUSE_DEPTH]
         lex_rank = {r["path"]: i for i, r in enumerate(lexical[:min(_FUSE_DEPTH, _FUSE_LEX_DEPTH)])}
         sem_rank = {rel: i for i, rel in enumerate(sem)}
         if (relevance_ranks is not None and lex_rank.keys() & sem_rank.keys()
@@ -1606,24 +1625,13 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
         terms = _query_terms(query, drop_stopwords=False)
     if not terms and not identifiers:
         return []
-    current_intent = bool(_CURRENT_INTENT & {_fold(t) for t in re.split(r"\W+", query) if t})
+    current_intent = (
+        _search_engine.is_current_intent(query, _fold)
+        if _search_engine is not None
+        else bool(_CURRENT_INTENT & {_fold(t) for t in re.split(r"\W+", query) if t})
+    )
     single_token_lookup = (len(terms) == 1 or q_fold in identifiers)
     limit = max(1, min(int(limit), 20))
-    exact_tr_terms: List[str] = []
-    exact_ascii_terms: List[str] = []
-    q_norm = unicodedata.normalize("NFC", query).replace("I\u0307", "İ").replace("i\u0307", "i").replace("\u0307", "")
-    for raw_tok in re.split(r"[\W_]+", _CJK_RE.sub(" ", q_norm)):
-        folded_tok = _fold(raw_tok)
-        if len(folded_tok) <= 2 or folded_tok not in terms:
-            continue
-        if raw_tok.isascii():
-            at = raw_tok.translate(_ASCII_LOWER_MAP)
-            if at not in exact_ascii_terms:
-                exact_ascii_terms.append(at)
-        else:
-            tt = _tr_lower(raw_tok)
-            if tt and tt not in exact_tr_terms:
-                exact_tr_terms.append(tt)
     scored: List[Dict[str, Any]] = []
     identifier_priority: Dict[str, int] = {}
     sources: Dict[str, _SearchEntry] = {}
@@ -1639,150 +1647,206 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
         sources[note.relative] = entry
         candidates.append((note, entry))
 
-    # Inverse document frequency gives rare terms more weight in large vaults.
-    total_docs = len(candidates) or 1
-
-    def _idf_of(hits: int) -> float:
-        return math.log(1.0 + (total_docs - hits + 0.5) / (hits + 0.5))
-
-    # Document frequency, rank and output labels reuse term counts in this query.
-    tokenize = lru_cache(maxsize=4096)(_unique_tokens)
-
-    @lru_cache(maxsize=32768)
-    def count_term(text: str, term: str) -> int:
-        return _count_term(text, term, tokenize)
-
-    idf: Dict[str, float] = {}
-    for t in terms:
-        dfc = sum(1 for _m, e in candidates if count_term(e[1], t) or count_term(e[0], t))
-        idf[t] = _idf_of(dfc)
-    _exact_idf_cache = idf.copy()
-
-    def _exact_idf(term: str) -> float:
-        key = _fold(term)
-        if key not in _exact_idf_cache:
-            _dfc = sum(1 for _m, e in candidates
-                       if count_term(e[1], key) or count_term(e[0], key))
-            _exact_idf_cache[key] = _idf_of(_dfc)
-        return _exact_idf_cache[key]
-    # Score synonyms while using original query terms for match labels and snippets.
+    vidx = None
+    lex_outcome = None
     score_terms = list(terms)
-    for _t in terms:
-        # Look up synonyms by the term or its stem.
-        for _syn in (_syn_lookup(_t) or _syn_lookup(_tr_stem(_t))):
-            if _syn not in idf:
-                # Weight each synonym by its own document frequency.
-                _dfc = sum(1 for _m, e in candidates
-                           if count_term(e[1], _syn) or count_term(e[0], _syn))
-                idf[_syn] = _idf_of(_dfc) * 0.55
-                score_terms.append(_syn)
-
-    for note, entry in candidates:
-        md = note.path
-        low, title_low, length_norm, static_weight, age_days, text = entry[:6]
-        matched_identifiers = []
-        if identifiers and any(term in low or term in title_low for term in identifiers):
-            note_identifiers = set(_IDENTIFIER_RE.findall(title_low + "\n" + low))
-            matched_identifiers = [term for term in identifiers if term in note_identifiers]
-        # Sublinear term frequency + length normalization (BM25-style): a note that
-        # repeats a term 50 times in passing should not outrank a short note that has
-        # the term in its title. log1p saturates repeated mentions; dividing the body
-        # contribution by a length factor stops long notes winning on sheer volume.
-        # Title matches stay a strong, length-independent signal.
-        title_score = 0.0
-        body_score = 0.0
-        matches = []
-        body_matches = []
-        for t in score_terms:
-            tc = count_term(title_low, t)
-            if tc:
-                title_score += 5.0 * idf[t] * (1.0 + math.log1p(tc))
-            bc = count_term(low, t)
-            if tc or bc:
-                matches.append(t)
-            if bc:
-                body_matches.append(t)
-                body_score += idf[t] * (1.0 + math.log1p(bc))
-        score = title_score + (body_score / length_norm) if _SEARCH_LENGTH_NORM else float(
-            sum(count_term(low, t) + 5 * count_term(title_low, t) for t in terms)
+    if _search_engine is not None and _SEARCH_LENGTH_NORM:
+        vidx = _search_engine.sync_index(
+            (str(vault), str(scope or "")),
+            sources,
+            fold_fn=_fold,
+            tr_stem_fn=_tr_stem,
+            body_start_fn=_snippet_body_start,
         )
-        if score or matched_identifiers:
-            if exact_tr_terms or exact_ascii_terms:
-                exact_title = 0.0
-                exact_body = 0.0
-                if exact_tr_terms:
-                    tr_title = _tr_lower(md.stem)
-                    tr_body = _tr_lower(text)
-                    for et in exact_tr_terms:
-                        tc = count_term(tr_title, et)
-                        if tc:
-                            exact_title += 5.0 * _exact_idf(et) * (1.0 + math.log1p(tc))
-                        bc = count_term(tr_body, et)
-                        if bc:
-                            exact_body += _exact_idf(et) * (1.0 + math.log1p(bc))
-                if exact_ascii_terms:
-                    asc_title = md.stem.translate(_ASCII_LOWER_MAP)
-                    asc_body = low if text.isascii() else text.translate(_ASCII_LOWER_MAP)
-                    for et in exact_ascii_terms:
-                        tc = count_term(asc_title, et)
-                        if tc:
-                            exact_title += 5.0 * _exact_idf(et) * (1.0 + math.log1p(tc))
-                        bc = count_term(asc_body, et)
-                        if bc:
-                            exact_body += _exact_idf(et) * (1.0 + math.log1p(bc))
-                exact_bonus = (
-                    exact_title + (exact_body / length_norm)
-                    if _SEARCH_LENGTH_NORM
-                    else exact_body + exact_title
-                )
-                score += exact_bonus
-            # Give exact title matches priority.
-            exact_title_match = q_fold == _fold(md.stem)
-            if q_fold:
-                if exact_title_match:
-                    score *= 3.0
-                elif len(q_fold) >= 5 and q_fold in title_low:
-                    score *= 1.5
+        # Keep pure lexical with supersession + RM3 + cluster regularization;
+        # when semantic runs below, it handles supersession on fused scores.
+        lex_outcome = _search_engine.score_lexical(
+            vidx, query, sources,
+            fold_fn=_fold,
+            tr_stem_fn=_tr_stem,
+            syn_lookup_fn=_syn_lookup,
+            freshness_fn=_freshness_weight,
+            current_intent=current_intent,
+            apply_post_stages=True,
+            apply_supersession=True,
+        )
+        score_terms = list(dict.fromkeys(
+            [ex for ex, _, _ in lex_outcome.q_specs if not ex.startswith(("ym:", "ymd:"))] or terms
+        ))
+        pure_identifier_lookup = bool(q_fold and q_fold in identifiers)
+        for note, entry in candidates:
             rel = note.relative
-            if matched_identifiers:
-                identifier_priority[rel] = len(matched_identifiers)
-            # static_weight folds the de-weight prefix, type weight and stale
-            # status; all three are query-independent and cached with the note.
-            score *= static_weight
-            score *= _freshness_weight(age_days, current_intent)
-            scored.append(
-                {
-                    "path": rel,
-                    "title": md.stem,
-                    "score": score,
-                    "_snippet_terms": matched_identifiers or body_matches or terms,
-                    "matched_terms": matched_identifiers + matches,
-                    "match_source": "title" if exact_title_match else "title_alias_or_body",
-                }
+            matched_identifiers = []
+            if identifiers and (any(term in entry.low or term in entry.title for term in identifiers)):
+                note_identifiers = set(_IDENTIFIER_RE.findall(entry.title + "\n" + entry.low))
+                matched_identifiers = [term for term in identifiers if term in note_identifiers]
+            if pure_identifier_lookup and not matched_identifiers:
+                continue
+            sc = lex_outcome.scores.get(rel, 0.0)
+            if sc > 0.0 or matched_identifiers:
+                if matched_identifiers:
+                    identifier_priority[rel] = len(matched_identifiers)
+                exact_title_match = rel in lex_outcome.exact_title
+                m_terms = lex_outcome.matched_terms.get(rel, [])
+                b_terms = lex_outcome.body_matches.get(rel, [])
+                scored.append(
+                    {
+                        "path": rel,
+                        "title": note.path.stem,
+                        "score": sc,
+                        "_date": vidx.records[rel].date_str if rel in vidx.records else "",
+                        "_snippet_terms": matched_identifiers or b_terms or terms,
+                        "matched_terms": matched_identifiers + m_terms,
+                        "match_source": "title" if exact_title_match else "title_alias_or_body",
+                    }
+                )
+    else:
+        exact_tr_terms: List[str] = []
+        exact_ascii_terms: List[str] = []
+        q_norm = unicodedata.normalize("NFC", query).replace("I\u0307", "İ").replace("i\u0307", "i").replace("\u0307", "")
+        for raw_tok in re.split(r"[\W_]+", _CJK_RE.sub(" ", q_norm)):
+            folded_tok = _fold(raw_tok)
+            if len(folded_tok) <= 2 or folded_tok not in terms:
+                continue
+            if raw_tok.isascii():
+                at = raw_tok.translate(_ASCII_LOWER_MAP)
+                if at not in exact_ascii_terms:
+                    exact_ascii_terms.append(at)
+            else:
+                tt = _tr_lower(raw_tok)
+                if tt and tt not in exact_tr_terms:
+                    exact_tr_terms.append(tt)
+        total_docs = len(candidates) or 1
+
+        def _idf_of(hits: int) -> float:
+            return math.log(1.0 + (total_docs - hits + 0.5) / (hits + 0.5))
+
+        tokenize = lru_cache(maxsize=4096)(_unique_tokens)
+
+        @lru_cache(maxsize=32768)
+        def count_term(text: str, term: str) -> int:
+            return _count_term(text, term, tokenize)
+
+        idf: Dict[str, float] = {}
+        for t in terms:
+            dfc = sum(1 for _m, e in candidates if count_term(e[1], t) or count_term(e[0], t))
+            idf[t] = _idf_of(dfc)
+        _exact_idf_cache = idf.copy()
+
+        def _exact_idf(term: str) -> float:
+            key = _fold(term)
+            if key not in _exact_idf_cache:
+                _dfc = sum(1 for _m, e in candidates
+                           if count_term(e[1], key) or count_term(e[0], key))
+                _exact_idf_cache[key] = _idf_of(_dfc)
+            return _exact_idf_cache[key]
+        for _t in terms:
+            for _syn in (_syn_lookup(_t) or _syn_lookup(_tr_stem(_t))):
+                if _syn not in idf:
+                    _dfc = sum(1 for _m, e in candidates
+                               if count_term(e[1], _syn) or count_term(e[0], _syn))
+                    idf[_syn] = _idf_of(_dfc) * 0.55
+                    score_terms.append(_syn)
+
+        for note, entry in candidates:
+            md = note.path
+            low, title_low, length_norm, static_weight, age_days, text = entry[:6]
+            matched_identifiers = []
+            if identifiers and any(term in low or term in title_low for term in identifiers):
+                note_identifiers = set(_IDENTIFIER_RE.findall(title_low + "\n" + low))
+                matched_identifiers = [term for term in identifiers if term in note_identifiers]
+            title_score = 0.0
+            body_score = 0.0
+            matches = []
+            body_matches = []
+            for t in score_terms:
+                tc = count_term(title_low, t)
+                if tc:
+                    title_score += 5.0 * idf[t] * (1.0 + math.log1p(tc))
+                bc = count_term(low, t)
+                if tc or bc:
+                    matches.append(t)
+                if bc:
+                    body_matches.append(t)
+                    body_score += idf[t] * (1.0 + math.log1p(bc))
+            score = title_score + (body_score / length_norm) if _SEARCH_LENGTH_NORM else float(
+                sum(count_term(low, t) + 5 * count_term(title_low, t) for t in terms)
             )
+            if score or matched_identifiers:
+                if exact_tr_terms or exact_ascii_terms:
+                    exact_title = 0.0
+                    exact_body = 0.0
+                    if exact_tr_terms:
+                        tr_title = _tr_lower(md.stem)
+                        tr_body = _tr_lower(text)
+                        for et in exact_tr_terms:
+                            tc = count_term(tr_title, et)
+                            if tc:
+                                exact_title += 5.0 * _exact_idf(et) * (1.0 + math.log1p(tc))
+                            bc = count_term(tr_body, et)
+                            if bc:
+                                exact_body += _exact_idf(et) * (1.0 + math.log1p(bc))
+                    if exact_ascii_terms:
+                        asc_title = md.stem.translate(_ASCII_LOWER_MAP)
+                        asc_body = low if text.isascii() else text.translate(_ASCII_LOWER_MAP)
+                        for et in exact_ascii_terms:
+                            tc = count_term(asc_title, et)
+                            if tc:
+                                exact_title += 5.0 * _exact_idf(et) * (1.0 + math.log1p(tc))
+                            bc = count_term(asc_body, et)
+                            if bc:
+                                exact_body += _exact_idf(et) * (1.0 + math.log1p(bc))
+                    exact_bonus = (
+                        exact_title + (exact_body / length_norm)
+                        if _SEARCH_LENGTH_NORM
+                        else exact_body + exact_title
+                    )
+                    score += exact_bonus
+                exact_title_match = q_fold == _fold(md.stem)
+                if q_fold:
+                    if exact_title_match:
+                        score *= 3.0
+                    elif len(q_fold) >= 5 and q_fold in title_low:
+                        score *= 1.5
+                rel = note.relative
+                if matched_identifiers:
+                    identifier_priority[rel] = len(matched_identifiers)
+                score *= static_weight
+                score *= _freshness_weight(age_days, current_intent)
+                scored.append(
+                    {
+                        "path": rel,
+                        "title": md.stem,
+                        "score": score,
+                        "_date": "",
+                        "_snippet_terms": matched_identifiers or body_matches or terms,
+                        "matched_terms": matched_identifiers + matches,
+                        "match_source": "title" if exact_title_match else "title_alias_or_body",
+                    }
+                )
     if truncated:
         print(
             f"warning: search scanned only the newest {_MAX_FILES_SCANNED} notes; "
             f"raise OBSIDIAN_SEARCH_MAX_FILES to cover the whole vault",
             file=sys.stderr,
         )
-    scored.sort(key=lambda r: (identifier_priority.get(r["path"], 0), r["score"]), reverse=True)
+    scored.sort(key=lambda r: (identifier_priority.get(r["path"], 0), r["score"], r.get("_date", ""), r["path"]), reverse=True)
     lexical_details = {r["path"]: r for r in scored}
-    # An explicit identifier match stays ahead of fuzzy candidates.
-    # Query-aware dispatch (fix 11/24): keep bare single-token lookups purely lexical when
-    # lexical found a hit ("OKF", "docker"), while still allowing semantic recall if lexical
-    # found zero matches (e.g., cross-language or synonym single-word queries).
     if semantic is None and single_token_lookup and scored:
         semantic = False
     fused = None
     used_managed_semantic = False
+    used_tm2c2 = False
     precision = [] if _answer_paths is not None and evidence else None
     relevance_ranks = [] if (limit >= _RELEVANCE_HEAD and len(terms) > 1 and not current_intent and scored
                              and scored[0]["match_source"] != "title") else None
     if not identifier_priority:
         fuse_limit = max(limit, _RELEVANCE_POOL) if relevance_ranks is not None else limit
         wide_terms = terms if not evidence and fuse_limit > _RELEVANCE_HEAD else None
-        common = {"enabled": semantic, "sources": sources, "folder": scope, "wide_terms": wide_terms}
+        common = {
+            "enabled": semantic, "sources": sources, "folder": scope, "wide_terms": wide_terms,
+            "lex_outcome": lex_outcome, "vidx": vidx, "evidence": evidence,
+        }
         if relevance_ranks is not None:
             common["relevance_ranks"] = relevance_ranks
         if precision is not None:
@@ -1791,16 +1855,17 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
         if fused is None:
             fused = _managed_semantic_fuse(query, scored, vault, fuse_limit, **common)
             used_managed_semantic = fused is not None
-        if fused is not None and scored and limit > 1:
+        used_tm2c2 = bool(fused is not None and _search_engine is not None and lex_outcome is not None)
+        if fused is not None and not used_tm2c2 and scored and limit > 1:
             if evidence:
                 fused = _blend_sources(scored[:1], fused, scored[1:fuse_limit], fuse_limit)
-    rerank = bool(fused and relevance_ranks and not any(
+    rerank = bool(fused and not used_tm2c2 and relevance_ranks and not any(
         sources[path].status or _SUPERSEDES_RE.search(sources[path].frontmatter)
         for path in relevance_ranks[0].keys() | relevance_ranks[1].keys()
     ))
     original = scored[:limit]
     selected = (fused if rerank else fused[:limit]) if fused is not None else original
-    if fused is None and not identifier_priority and not current_intent and not evidence:
+    if fused is None and _search_engine is None and not identifier_priority and not current_intent and not evidence:
         selected = _lexical_section_tail(vault, scope, scored, sources, terms, limit)
     verified = _freshness_rerank(selected, vault, current_intent, sources)
     if fused is None and selected != original and len(verified) < len(selected):
@@ -1808,8 +1873,6 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     if identifier_priority:
         verified.sort(key=lambda pair: identifier_priority.get(pair[0]["path"], 0), reverse=True)
     if _answer_paths is not None:
-        # Plan the answer from the primary views. An optional tail match is
-        # still returned in the normal results for further evidence gathering.
         paths = _reader_paths(verified[:limit], current_intent)
         if precision:
             precise = _reader_paths(_freshness_rerank(precision[:limit], vault, current_intent, sources), current_intent)
@@ -1817,7 +1880,6 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
         else:
             _answer_paths.extend(paths[:5])
     if rerank:
-        # Keep the final slot in the primary pool available to the optional model.
         width = _RELEVANCE_POOL - 1
         prefix = _rank_supported_results(verified[:width], relevance_ranks, sources, terms)
         verified = prefix + verified[width:]
@@ -1826,7 +1888,7 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     ranked = []
     for index, (result, entry) in enumerate(verified[:limit]):
         rel = result["path"]
-        item = {key: value for key, value in result.items() if key not in {"score", "_snippet_terms"}}
+        item = {key: value for key, value in result.items() if key not in {"score", "_snippet_terms", "_date"}}
         details = lexical_details.get(rel)
         item["snippet"] = _snippet(entry.text, details["_snippet_terms"] if details else terms, folded=entry.low)
         if (focus is not None and index < 5 and entry.fingerprint is not None

@@ -3,7 +3,7 @@
 ; and keeps user Obsidian vaults and %LOCALAPPDATA%\CM1B state intact across upgrades/uninstalls.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.29.0"
+  #define MyAppVersion "1.30.0"
 #endif
 #ifndef MySourceDir
   #error "Pass /DMySourceDir=<path to extracted CM1B-X.Y.Z-Windows-x64 folder>"

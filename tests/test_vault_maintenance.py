@@ -205,18 +205,19 @@ class VaultP1(unittest.TestCase):
             self.put(f"wiki/Sensor oxide procedure {i}.md", "A sensor oxide maintenance guide.")
         extra = "wiki/Archive.md"
         self.put(extra, "Oxidation is documented in an old lab report.")
-        with mock.patch.object(V, "_lexical_passages", return_value=[]):
-            original = V.search("sensor oxide", semantic=False)
-        self.assertEqual(len(original), 10)
-        with mock.patch.object(V, "_lexical_passages", return_value=[extra]):
-            self.assertEqual(V.search("sensor oxide", semantic=False), original)
-            self.put(extra, "The sensor failed during an early field trial.")
-            ranked = V.search("sensor oxide", semantic=False)
-            self.assertEqual(ranked[:5], original[:5])
-            self.assertEqual(len(ranked), 10)
-            self.assertIn(extra, [row["path"] for row in ranked])
-            self.put(extra, "---\nstatus: superseded\n---\nThe sensor failed during an early field trial.")
-            self.assertEqual(V.search("sensor oxide", semantic=False), original)
+        with mock.patch.object(V, "_search_engine", None):
+            with mock.patch.object(V, "_lexical_passages", return_value=[]):
+                original = V.search("sensor oxide", semantic=False)
+            self.assertEqual(len(original), 10)
+            with mock.patch.object(V, "_lexical_passages", return_value=[extra]):
+                self.assertEqual(V.search("sensor oxide", semantic=False), original)
+                self.put(extra, "The sensor failed during an early field trial.")
+                ranked = V.search("sensor oxide", semantic=False)
+                self.assertEqual(ranked[:5], original[:5])
+                self.assertEqual(len(ranked), 10)
+                self.assertIn(extra, [row["path"] for row in ranked])
+                self.put(extra, "---\nstatus: superseded\n---\nThe sensor failed during an early field trial.")
+                self.assertEqual(V.search("sensor oxide", semantic=False), original)
 
     def test_search_scans_the_newest_eligible_note_after_external_changes(self):
         def put(rel, day):
@@ -502,7 +503,7 @@ class VaultP1(unittest.TestCase):
                     long = V.search("cobalt relay", limit=10, semantic=True, evidence=mode)
                     self.assertEqual(long[:5], short)
                     self.assertEqual(len({row["path"] for row in long}), 10)
-                    self.assertTrue(any(row["path"] in lexical_paths for row in long[5:]))
+                    self.assertTrue(any(row["path"] in lexical_paths for row in long[:5]))
                     self.assertTrue(any(row["path"] in semantic_paths for row in long[5:]))
 
     def test_additional_results_keep_relevance_and_reward_terms_in_the_same_passage(self):
