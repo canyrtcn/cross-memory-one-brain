@@ -2,7 +2,21 @@ name: Platform tests
 
 on:
   push:
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "distribution/manifest.json"
+      - "distribution/release-files.txt"
+      - "**/*.png"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "distribution/manifest.json"
+      - "distribution/release-files.txt"
+      - "**/*.png"
   workflow_dispatch:
 
 permissions:
