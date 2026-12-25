@@ -165,6 +165,7 @@ class IntegrationWindow:
         self.window_title()
         width = min(self.px(1180), round(root.winfo_screenwidth() * 0.94))
         height = min(self.px(768), round(root.winfo_screenheight() * 0.90))
+        self.initial_size = width, height
         root.geometry(f"{width}x{height}")
         root.minsize(min(width, self.px(690)), min(height, self.px(600)))
         root.configure(background=PAPER)
@@ -484,7 +485,7 @@ class IntegrationWindow:
     def resize_workspace(self, event=None) -> None:
         if event is not None and event.widget is not self.root:
             return
-        width, height = (event.width, event.height) if event is not None else (0, 0)
+        width, height = (event.width, event.height) if event is not None else self.initial_size
         compact = width < self.px(980)
         short = height < self.px(618)
         if compact == self.compact and short == self.short_window:

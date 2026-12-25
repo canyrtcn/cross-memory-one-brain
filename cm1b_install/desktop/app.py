@@ -73,6 +73,7 @@ def main() -> int:
                       "Check the upgrade and rollback instructions before creating a release package.",
                       {"kind": "local"})
             window = IntegrationWindow(root, desktop)
+            root.update_idletasks()
             root.deiconify()
             if args.sandbox_smoke:
                 root.update_idletasks()
@@ -84,6 +85,7 @@ def main() -> int:
             root.mainloop()
     else:
         IntegrationWindow(root, Desktop.current())
+        root.update_idletasks()
         root.deiconify()
         root.mainloop()
     return 0
