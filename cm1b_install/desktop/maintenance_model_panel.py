@@ -85,7 +85,7 @@ class MaintenanceModelPanel:
         for column, weight in enumerate((2, 4, 1)):
             frame.columnconfigure(column, weight=weight)
         app.label(frame, "Maintenance model", size=19, display=True).grid(row=0, column=0, columnspan=2, sticky="w")
-        self.refresh_button = app.caption(ttk.Button(frame, command=self.refresh, style="Quiet.TButton"),
+        self.refresh_button = app.caption(ttk.Button(frame, command=self.refresh, style="CardQuiet.TButton"),
                                           "Refresh model list")
         self.refresh_button.grid(row=0, column=2, sticky="e")
         intro = app.label(frame, "The selected provider receives the approved archive context during scheduled maintenance.",
@@ -99,7 +99,7 @@ class MaintenanceModelPanel:
         for column, label, var in ((0, "Provider", self.provider), (1, "Model ID", self.model),
                                    (2, "Reasoning effort", self.effort)):
             app.label(frame, label, size=9, bold=True).grid(row=3, column=column, sticky="w", padx=(0, px(5)))
-            picker = ttk.Combobox(frame, textvariable=var, width=1, style="Vault.TCombobox")
+            picker = ttk.Combobox(frame, textvariable=var, width=1, style="Card.TCombobox")
             picker.grid(row=4, column=column, sticky="ew", padx=(0, px(5)), pady=(px(3), px(5)))
             choices.append(picker)
         self.provider_picker, self.model_picker, self.effort_picker = choices
@@ -126,12 +126,12 @@ class MaintenanceModelPanel:
         src.columnconfigure(1, weight=1)
         src.columnconfigure(2, weight=2)
         app.label(src, "Conversation source", size=9, bold=True).grid(row=0, column=0, sticky="w", padx=(0, px(6)))
-        self.source_picker = ttk.Combobox(src, textvariable=self.source_client, width=1, style="Vault.TCombobox")
+        self.source_picker = ttk.Combobox(src, textvariable=self.source_client, width=1, style="Card.TCombobox")
         self.source_picker.grid(row=1, column=0, sticky="ew", padx=(0, px(6)), pady=(px(3), 0))
         self.source_picker.bind("<<ComboboxSelected>>", lambda _: self.render())
 
         app.label(src, "Lookback window", size=9, bold=True).grid(row=0, column=1, sticky="w", padx=(0, px(6)))
-        self.window_picker = ttk.Combobox(src, textvariable=self.window_days, width=1, style="Vault.TCombobox")
+        self.window_picker = ttk.Combobox(src, textvariable=self.window_days, width=1, style="Card.TCombobox")
         self.window_picker.grid(row=1, column=1, sticky="ew", padx=(0, px(6)), pady=(px(3), 0))
 
         self.profile_box = tk.Frame(src, background=CARD)
@@ -139,7 +139,7 @@ class MaintenanceModelPanel:
         app.label(self.profile_box, "Maintenance report profile (all profiles are scanned)", size=9, bold=True).grid(
             row=0, column=0, sticky="w")
         self.hermes_profile_picker = ttk.Combobox(self.profile_box, textvariable=self.hermes_profile, width=1,
-                                                  style="Vault.TCombobox")
+                                                  style="Card.TCombobox")
         self.hermes_profile_picker.grid(row=1, column=0, sticky="ew", pady=(px(3), 0))
         self.profile_box.grid(row=0, column=2, rowspan=2, sticky="ew")
         src.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, px(7)))
@@ -155,7 +155,7 @@ class MaintenanceModelPanel:
         sched.columnconfigure(0, weight=1)
         app.label(sched, "Archive maintenance schedule", size=12, bold=True).grid(row=0, column=0, sticky="w")
         self.sched_refresh_button = app.caption(
-            ttk.Button(sched, command=self.request_schedule_reload, style="Quiet.TButton"), "Refresh"
+            ttk.Button(sched, command=self.request_schedule_reload, style="CardQuiet.TButton"), "Refresh"
         )
         self.sched_refresh_button.grid(row=0, column=1, sticky="e")
         sched_summary = tk.Frame(sched, background=CARD)
@@ -175,18 +175,18 @@ class MaintenanceModelPanel:
         controls.grid(row=2, column=0, columnspan=2, sticky="ew")
         app.label(controls, "Frequency", size=9, bold=True).grid(row=0, column=0, sticky="w", padx=(0, px(6)), pady=(0, px(3)))
         self.sched_freq_picker = ttk.Combobox(controls, textvariable=self.sched_frequency, width=13,
-                                              state="readonly", style="Vault.TCombobox")
+                                              state="readonly", style="Card.TCombobox")
         self.sched_freq_picker.grid(row=1, column=0, sticky="w", padx=(0, px(6)))
         self.sched_freq_picker.bind("<<ComboboxSelected>>", lambda _: self.render_schedule())
 
         self.sched_extra_label = app.label(controls, "Day", size=9, bold=True)
         self.sched_extra_label.grid(row=0, column=1, sticky="w", padx=(0, px(6)), pady=(0, px(3)))
         self.sched_weekday_picker = ttk.Combobox(controls, textvariable=self.sched_weekday, width=6,
-                                                 state="readonly", style="Vault.TCombobox")
+                                                 state="readonly", style="Card.TCombobox")
         self.sched_weekday_picker.grid(row=1, column=1, sticky="w", padx=(0, px(6)))
         self.sched_day_picker = ttk.Combobox(controls, textvariable=self.sched_day, width=4,
                                              values=tuple(str(d) for d in range(1, 29)),
-                                             state="readonly", style="Vault.TCombobox")
+                                             state="readonly", style="Card.TCombobox")
         self.sched_day_picker.grid(row=1, column=1, sticky="w", padx=(0, px(6)))
 
         app.label(controls, "Time (HH:MM)", size=9, bold=True).grid(row=0, column=2, sticky="w", padx=(0, px(6)), pady=(0, px(3)))
@@ -199,7 +199,7 @@ class MaintenanceModelPanel:
                                             style="Update.TButton")
         self.sched_save_button.grid(row=1, column=3, sticky="w", padx=(0, px(6)))
         self.sched_off_button = app.caption(
-            ttk.Button(controls, command=lambda: self.change_archive_schedule("remove"), style="Quiet.TButton"),
+            ttk.Button(controls, command=lambda: self.change_archive_schedule("remove"), style="CardQuiet.TButton"),
             "Turn off schedule",
         )
         self.sched_off_button.grid(row=1, column=4, sticky="w")
@@ -719,8 +719,9 @@ class MaintenanceModelPanel:
         set_widget_state(self.model_picker, "normal" if editable else "disabled")
         set_widget_state(self.effort_picker, "readonly" if editable else "disabled")
         set_visible(self.api_fields, backend in ("guarded", "cm1b") and provider in ("go-api", "chat-api"))
-        show_source = backend in ("cm1b", "example")
-        if show_source:
+        loading_source = self.active is None and self.vault is not None
+        show_source = backend in ("cm1b", "example") or loading_source
+        if backend in ("cm1b", "example"):
             source_choices = tuple(self._source_label(s) for s in self.active.source_clients)
             if tuple(self.source_picker.cget("values")) != source_choices:
                 self.source_picker.configure(values=source_choices)
@@ -737,8 +738,12 @@ class MaintenanceModelPanel:
             if tuple(self.hermes_profile_picker.cget("values")) != prof_choices:
                 self.hermes_profile_picker.configure(values=prof_choices)
             set_widget_state(self.hermes_profile_picker, "readonly" if editable else "disabled")
+        elif loading_source:
+            set_widget_state(self.source_picker, "disabled")
+            set_widget_state(self.window_picker, "disabled")
+            set_widget_state(self.hermes_profile_picker, "disabled")
         set_visible(self.source_fields, show_source)
-        set_visible(self.profile_box, show_source and self.selected_source_client() in ("hermes", "all"))
+        set_visible(self.profile_box, show_source and (loading_source or self.selected_source_client() in ("hermes", "all")))
         set_widget_state(self.api_url, "normal" if editable and provider == "chat-api" else "readonly")
         set_widget_state(self.api_key, "normal" if editable else "disabled")
         if editable and not self.effort_picker.cget("values"):

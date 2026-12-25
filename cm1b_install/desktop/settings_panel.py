@@ -49,7 +49,7 @@ class DriveBackupPanel:
         frame.columnconfigure(0, weight=1)
         app.label(frame, "Google Drive backup", size=19, display=True).grid(row=0, column=0, sticky="w")
         self.refresh_button = app.caption(
-            ttk.Button(frame, command=self.request_reload, style="Quiet.TButton"), "Refresh Drive status"
+            ttk.Button(frame, command=self.request_reload, style="CardQuiet.TButton"), "Refresh Drive status"
         )
         self.refresh_button.grid(row=0, column=1, sticky="e")
 
@@ -92,7 +92,7 @@ class DriveBackupPanel:
         self.token_entry = ttk.Entry(tok, textvariable=self.token_file, style="Backup.TEntry")
         self.token_entry.grid(row=1, column=0, sticky="ew", pady=(px(3), 0))
         self.browse_button = app.caption(
-            ttk.Button(tok, command=self.browse_token, style="Quiet.TButton"), "Browse…"
+            ttk.Button(tok, command=self.browse_token, style="CardQuiet.TButton"), "Browse…"
         )
         self.browse_button.grid(row=1, column=1, sticky="e", padx=(px(6), 0), pady=(px(3), 0))
 
@@ -100,18 +100,18 @@ class DriveBackupPanel:
         sched.grid(row=5, column=0, columnspan=2, sticky="ew")
         app.label(sched, "Frequency", size=9, bold=True).grid(row=0, column=0, sticky="w", padx=(0, px(6)), pady=(0, px(3)))
         self.freq_picker = ttk.Combobox(sched, textvariable=self.frequency, width=13,
-                                        state="readonly", style="Vault.TCombobox")
+                                        state="readonly", style="Card.TCombobox")
         self.freq_picker.grid(row=1, column=0, sticky="w", padx=(0, px(6)))
         self.freq_picker.bind("<<ComboboxSelected>>", lambda _: self.render())
 
         self.extra_label = app.label(sched, "Weekday", size=9, bold=True)
         self.extra_label.grid(row=0, column=1, sticky="w", padx=(0, px(6)), pady=(0, px(3)))
         self.weekday_picker = ttk.Combobox(sched, textvariable=self.weekday, width=6,
-                                           state="readonly", style="Vault.TCombobox")
+                                           state="readonly", style="Card.TCombobox")
         self.weekday_picker.grid(row=1, column=1, sticky="w", padx=(0, px(6)))
         self.day_picker = ttk.Combobox(sched, textvariable=self.day, width=4,
                                        values=tuple(str(d) for d in range(1, 29)),
-                                       state="readonly", style="Vault.TCombobox")
+                                       state="readonly", style="Card.TCombobox")
         self.day_picker.grid(row=1, column=1, sticky="w", padx=(0, px(6)))
 
         app.label(sched, "Time (HH:MM)", size=9, bold=True).grid(row=0, column=2, sticky="w", padx=(0, px(6)), pady=(0, px(3)))
@@ -123,11 +123,11 @@ class DriveBackupPanel:
         self.save_button = ttk.Button(btns, command=lambda: self.change_schedule("set"), style="Update.TButton")
         self.save_button.grid(row=0, column=0, sticky="w", padx=(0, px(6)))
         self.run_now_button = app.caption(
-            ttk.Button(btns, command=self.run_now, style="Quiet.TButton"), "Back up to Drive now"
+            ttk.Button(btns, command=self.run_now, style="CardQuiet.TButton"), "Back up to Drive now"
         )
         self.run_now_button.grid(row=0, column=1, sticky="w", padx=(0, px(6)))
         self.off_button = app.caption(
-            ttk.Button(btns, command=lambda: self.change_schedule("remove"), style="Quiet.TButton"),
+            ttk.Button(btns, command=lambda: self.change_schedule("remove"), style="CardQuiet.TButton"),
             "Turn off schedule",
         )
         self.off_button.grid(row=0, column=2, sticky="w")
@@ -466,8 +466,10 @@ class SettingsPanel(tk.Frame):
         self.time = tk.StringVar(value="23:30")
         self.wrapped_labels = []
         self.content_width = 0
-        self.content_height = 0
+        self._last_content_height = 0
         self._scroll_y = 0
+        self._pending_scroll_y = None
+        self._scroll_job = None
         self._wheel_accum = 0.0
         self._scrollregion_job = None
         self._pointer_focus = False
@@ -506,7 +508,7 @@ class SettingsPanel(tk.Frame):
         app.label(application, "Choose the language used in CM1B.", size=10, color=MUTED).grid(
             row=1, column=0, sticky="w", pady=(px(3), 0))
         self.language_picker = ttk.Combobox(application, textvariable=self.language, values=list(LANGUAGES.values()),
-                                            state="readonly", width=13, style="Vault.TCombobox")
+                                            state="readonly", width=13, style="Card.TCombobox")
         self.language_picker.grid(row=0, column=1, rowspan=2, sticky="e", padx=(px(10), 0))
         self.language_picker.bind("<<ComboboxSelected>>", self.change_language)
 
@@ -517,7 +519,7 @@ class SettingsPanel(tk.Frame):
         system.columnconfigure(0, weight=1)
         self.backup_title = app.label(system, "Local vault backup", size=19, display=True)
         self.backup_title.grid(row=0, column=0, sticky="ew")
-        self.reset_button = ttk.Button(system, command=self.request_reload, style="Quiet.TButton")
+        self.reset_button = ttk.Button(system, command=self.request_reload, style="CardQuiet.TButton")
         app.caption(self.reset_button, "Refresh backup status").grid(row=0, column=1, sticky="e")
 
         intro = app.label(system, "CM1B saves and verifies a ZIP of this vault on your schedule. Your notes stay in place.",
@@ -541,7 +543,7 @@ class SettingsPanel(tk.Frame):
         self.location, location = app.path_field(system)
         location.configure(readonlybackground=CARD, highlightbackground=CARD)
         location.grid(row=5, column=0, sticky="ew", pady=(px(3), 0))
-        self.open_button = ttk.Button(system, command=self.open_folder, style="Quiet.TButton")
+        self.open_button = ttk.Button(system, command=self.open_folder, style="CardQuiet.TButton")
         self.open_button.grid(row=5, column=1, sticky="e", padx=(px(8), 0))
         location_help = app.label(system, variable=self.location_hint, size=9, color=MUTED)
         location_help.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(px(2), px(8)))
@@ -551,18 +553,18 @@ class SettingsPanel(tk.Frame):
         actions.grid(row=7, column=0, columnspan=2, sticky="ew")
         app.label(actions, "Frequency", size=9, bold=True).grid(row=0, column=0, sticky="w", padx=(0, px(6)), pady=(0, px(4)))
         self.frequency_picker = ttk.Combobox(actions, textvariable=self.frequency, width=13,
-                                             state="readonly", style="Vault.TCombobox")
+                                             state="readonly", style="Card.TCombobox")
         self.frequency_picker.grid(row=1, column=0, sticky="w", padx=(0, px(6)))
         self.frequency_picker.bind("<<ComboboxSelected>>", lambda _: self.render())
 
         self.extra_label = app.label(actions, "Weekday", size=9, bold=True)
         self.extra_label.grid(row=0, column=1, sticky="w", padx=(0, px(6)), pady=(0, px(4)))
         self.weekday_picker = ttk.Combobox(actions, textvariable=self.weekday, width=6,
-                                           state="readonly", style="Vault.TCombobox")
+                                           state="readonly", style="Card.TCombobox")
         self.weekday_picker.grid(row=1, column=1, sticky="w", padx=(0, px(6)))
         self.day_picker = ttk.Combobox(actions, textvariable=self.day, width=4,
                                        values=tuple(str(d) for d in range(1, 29)),
-                                       state="readonly", style="Vault.TCombobox")
+                                       state="readonly", style="Card.TCombobox")
         self.day_picker.grid(row=1, column=1, sticky="w", padx=(0, px(6)))
 
         app.label(actions, "Time (HH:MM)", size=9, bold=True).grid(row=0, column=2, sticky="w", pady=(0, px(4)))
@@ -572,7 +574,7 @@ class SettingsPanel(tk.Frame):
         self.time_entry.bind("<Return>", lambda _: self.change_schedule("set"))
         self.save_button = ttk.Button(actions, command=lambda: self.change_schedule("set"), style="Update.TButton")
         self.save_button.grid(row=1, column=3, sticky="w", padx=px(8))
-        self.off_button = ttk.Button(actions, command=lambda: self.change_schedule("remove"), style="Quiet.TButton")
+        self.off_button = ttk.Button(actions, command=lambda: self.change_schedule("remove"), style="CardQuiet.TButton")
         app.caption(self.off_button, "Turn off schedule").grid(row=1, column=4, sticky="w")
 
         self.drive_backup = DriveBackupPanel(self.section(content, 5), app, self.wrap_label)
@@ -604,6 +606,12 @@ class SettingsPanel(tk.Frame):
         self.render()
 
     def close(self):
+        if self._scroll_job is not None:
+            try:
+                self.after_cancel(self._scroll_job)
+            except tk.TclError:
+                pass
+            self._scroll_job = None
         self.archive_model.close()
 
     def _mark_pointer_focus(self, _event=None):
@@ -636,20 +644,41 @@ class SettingsPanel(tk.Frame):
 
     def _set_scroll(self, target_y: int):
         clamped = max(0, min(self._max_scroll(), int(target_y)))
+        self._pending_scroll_y = None
         if clamped != self._scroll_y:
             self._scroll_y = clamped
             self._content_frame.place_configure(y=-clamped)
         self._sync_scrollbar()
 
+    def _queue_scroll(self, target_y: int):
+        clamped = max(0, min(self._max_scroll(), int(target_y)))
+        if self._scroll_job is None:
+            self._set_scroll(clamped)
+            self._scroll_job = self.after(16, self._flush_scroll)
+        else:
+            self._pending_scroll_y = clamped
+
+    def _flush_scroll(self):
+        self._scroll_job = None
+        if not self.winfo_exists():
+            return
+        if self._pending_scroll_y is not None:
+            target = self._pending_scroll_y
+            self._pending_scroll_y = None
+            if target != self._scroll_y:
+                self._set_scroll(target)
+                self._scroll_job = self.after(16, self._flush_scroll)
+
     def _scrollbar_yview(self, action, *args):
         if action == "moveto" and args:
             total = max(1, self._content_height())
-            self._set_scroll(round(float(args[0]) * total))
+            self._queue_scroll(round(float(args[0]) * total))
         elif action == "scroll" and len(args) >= 2:
             count = int(args[0])
             what = args[1]
             step = max(24, self.canvas.winfo_height() - self.app.px(40)) if what == "pages" else max(16, self.app.px(24))
-            self._set_scroll(self._scroll_y + count * step)
+            base = self._pending_scroll_y if self._pending_scroll_y is not None else self._scroll_y
+            self._queue_scroll(base + count * step)
 
     def _combobox_popdown_open(self, widget) -> bool:
         if not isinstance(widget, ttk.Combobox):
@@ -687,7 +716,7 @@ class SettingsPanel(tk.Frame):
     def section(self, parent, row):
         px = self.app.px
         frame = tk.Frame(parent, background=CARD, padx=px(16), pady=px(11),
-                         highlightbackground=RULE, highlightthickness=1)
+                         highlightbackground=RULE, highlightcolor=RULE, highlightthickness=1)
         frame.grid(row=row, column=0, sticky="ew", pady=(px(6), 0))
         return frame
 
@@ -713,7 +742,11 @@ class SettingsPanel(tk.Frame):
                 self.app.wrap(label, int(width * fraction) - inset)
         self.update_scroll_region()
 
-    def update_scroll_region(self, _event=None):
+    def update_scroll_region(self, event=None):
+        if event is not None and event.widget is self._content_frame:
+            if event.height == self._last_content_height:
+                return
+            self._last_content_height = event.height
         if self._scrollregion_job is not None:
             return
         self._scrollregion_job = self.after_idle(self._apply_scroll_region)
@@ -729,7 +762,8 @@ class SettingsPanel(tk.Frame):
         if max_scroll <= 0:
             return "break"
         step = max(16, self.app.px(20))
-        self._set_scroll(self._scroll_y + direction * step)
+        base = self._pending_scroll_y if self._pending_scroll_y is not None else self._scroll_y
+        self._queue_scroll(base + direction * step)
         return "break"
 
     def show_backup(self):

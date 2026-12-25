@@ -451,6 +451,13 @@ class DesktopWindowTests(unittest.TestCase):
         # Verify card sub-frames use matching CARD background (not unstyled grey ttk.Frame).
         self.assertEqual(panel.source_fields.cget("background"), self.app.settings.backup_title.cget("background"))
         self.assertEqual(panel.api_fields.cget("background"), self.app.settings.backup_title.cget("background"))
+        # Verify focused readonly combobox text stays legible (never clam's white-on-cream default).
+        from tkinter import ttk
+        style = ttk.Style(self.window)
+        for style_name, expected_fg in (("Vault.TCombobox", "#242125"), ("Card.TCombobox", "#242125"),
+                                        ("Reader.TCombobox", "#FCF1E8")):
+            self.assertEqual(style.lookup(style_name, "foreground", ("readonly", "focus")), expected_fg)
+            self.assertEqual(style.lookup(style_name, "selectforeground", ("readonly", "focus")), expected_fg)
         for name in ("opencode", "deepseek", "openclaw"):
             icon = self.app.images[name, False]
             self.assertTrue(any(not icon.transparency_get(x, y) for x in range(icon.width())

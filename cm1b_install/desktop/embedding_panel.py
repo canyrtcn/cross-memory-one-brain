@@ -40,7 +40,7 @@ class EmbeddingPanel:
             app.label(frame, label, size=10, bold=True).grid(row=row, column=0, sticky="w", padx=(0, px(10)))
             if variable is self.format:
                 control = ttk.Combobox(frame, textvariable=variable, values=FORMATS, state="readonly",
-                                       style="Vault.TCombobox")
+                                       style="Card.TCombobox")
             else:
                 control = ttk.Entry(frame, textvariable=variable, style="Backup.TEntry")
             control.grid(row=row, column=1, sticky="ew", pady=px(3))
@@ -49,10 +49,10 @@ class EmbeddingPanel:
         status.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(px(5), 0))
         wrap_label(status)
         for column, (caption, action, style) in enumerate((
-            ("Test model", self.test, "Quiet.TButton"),
+            ("Test model", self.test, "CardQuiet.TButton"),
             ("Build index and enable", self.enable, "Update.TButton"),
-            ("Turn off model", self.disable, "Quiet.TButton"),
-            ("Cancel indexing", self.cancel, "Quiet.TButton"),
+            ("Turn off model", self.disable, "CardQuiet.TButton"),
+            ("Cancel indexing", self.cancel, "CardQuiet.TButton"),
         )):
             button = app.caption(ttk.Button(frame, command=action, style=style), caption)
             setattr(self, ("test_button", "enable_button", "off_button", "stop_button")[column], button)

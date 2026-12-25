@@ -37,31 +37,42 @@ def refresh_surface(widget) -> None:
 def rgb(color):
     return bytes.fromhex(color.removeprefix("#"))
 
-def png_image(root, width, height, scanlines):
+def png_image(root, width, height, scanlines, *, alpha: bool = True):
     def chunk(tag, data):
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
 
-    data = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+    color_type = 6 if alpha else 2
+    data = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(scanlines)) + chunk(b"IEND", b""))
     return tk.PhotoImage(master=root, data=b64encode(data), format="png")
 
 
-def rounded_surface(root, radius: int, fill: str, outline: str, stroke: int) -> tk.PhotoImage:
-    """Draw a scalable button surface with a transparent, antialiased edge."""
+def rounded_surface(root, radius: int, fill: str, outline: str, stroke: int, outer: str | None = None) -> tk.PhotoImage:
+    """Draw a scalable button surface; pre-blend against outer for opaque RGB blitting when known."""
     def distance(position):
         return max(radius - position - 0.5, position + 0.5 - radius - 3, 0)
 
     size = radius * 2 + 3
     inside, edge = rgb(fill), rgb(outline)
+    backdrop = rgb(outer) if outer is not None else None
     scanlines = bytearray()
     for y in range(size):
         scanlines.append(0)
         for x in range(size):
             gap = radius - (distance(x) ** 2 + distance(y) ** 2) ** 0.5
-            opacity = round(255 * max(0, min(1, gap + 0.5)))
-            scanlines.extend(edge if gap < stroke else inside)
-            scanlines.append(opacity)
-    return png_image(root, size, size, scanlines)
+            alpha_f = max(0.0, min(1.0, gap + 0.5))
+            fg = edge if gap < stroke else inside
+            if backdrop is not None:
+                inv = 1.0 - alpha_f
+                scanlines.extend((
+                    round(fg[0] * alpha_f + backdrop[0] * inv),
+                    round(fg[1] * alpha_f + backdrop[1] * inv),
+                    round(fg[2] * alpha_f + backdrop[2] * inv),
+                ))
+            else:
+                scanlines.extend(fg)
+                scanlines.append(round(255 * alpha_f))
+    return png_image(root, size, size, scanlines, alpha=backdrop is None)
 
 
 _GLYPHS = {
@@ -76,12 +87,13 @@ _GLYPHS = {
 }
 
 
-def glyph(root, name, size, color):
+def glyph(root, name, size, color, *, background: str | None = None):
     """Rasterize a small shared set of control symbols at the current DPI."""
     paths = _GLYPHS[name]
     segments = [(sx, sy, dx - sx, dy - sy) for path in paths for (sx, sy), (dx, dy) in zip(path, path[1:])]
     zoom = size / 24
-    color = rgb(color)
+    fg = rgb(color)
+    backdrop = rgb(background) if background is not None else None
     scanlines = bytearray()
     for y in range(size):
         scanlines.append(0)
@@ -91,15 +103,24 @@ def glyph(root, name, size, color):
             for sx, sy, dx, dy in segments:
                 portion = max(0, min(1, ((px - sx) * dx + (py - sy) * dy) / (dx * dx + dy * dy)))
                 distance = min(distance, hypot(px - sx - portion * dx, py - sy - portion * dy))
-            scanlines.extend(color)
-            scanlines.append(round(255 * max(0, min(1, (.9 - distance) * zoom + .5))))
-    return png_image(root, size, size, scanlines)
+            alpha_f = max(0.0, min(1.0, (.9 - distance) * zoom + .5))
+            if backdrop is not None:
+                inv = 1.0 - alpha_f
+                scanlines.extend((
+                    round(fg[0] * alpha_f + backdrop[0] * inv),
+                    round(fg[1] * alpha_f + backdrop[1] * inv),
+                    round(fg[2] * alpha_f + backdrop[2] * inv),
+                ))
+            else:
+                scanlines.extend(fg)
+                scanlines.append(round(255 * alpha_f))
+    return png_image(root, size, size, scanlines, alpha=backdrop is None)
 
 
 def round_panel(frame, radius, outer):
     """Soften the visible exterior while leaving the interior native and focusable."""
     fill = frame.cget("background")
-    image = rounded_surface(frame, radius, fill, fill, 0)
+    image = rounded_surface(frame, radius, fill, fill, 0, outer=outer)
     side = image.width() - radius
     for ax, ay, anchor in ((0, 0, "nw"), (1, 0, "ne"), (0, 1, "sw"), (1, 1, "se")):
         corner = tk.PhotoImage(master=frame, width=radius, height=radius)
@@ -112,33 +133,42 @@ def round_panel(frame, radius, outer):
 
 def combobox_style(style, root, name, radius, font, padding, palette):
     outer, fill, ink, focus, disabled = palette
-    images = [rounded_surface(root, radius, color, border, stroke) for color, border, stroke in
+    images = [rounded_surface(root, radius, color, border, stroke, outer=outer) for color, border, stroke in
               ((fill, fill, 0), (fill, focus, 2), (disabled, disabled, 0))]
-    arrow = glyph(root, "chevron", radius * 2, ink)
+    arrow = glyph(root, "chevron", radius * 2, ink, background=fill)
+    arrow_disabled = glyph(root, "chevron", radius * 2, "#999999", background=disabled)
     field, chevron = f"{name}.field", f"{name}.downarrow"
     style.element_create(field, "image", images[0], ("disabled", images[2]), ("focus", images[1]),
                          border=radius, padding=0, sticky="nsew")
     arrow_pad = max(4, padding[0] // 2)
-    style.element_create(chevron, "image", arrow, padding=(arrow_pad, padding[1], arrow_pad, padding[1]))
+    style.element_create(chevron, "image", arrow, ("disabled", arrow_disabled),
+                         padding=(arrow_pad, padding[1], arrow_pad, padding[1]))
     style.layout(f"{name}.TCombobox", [(field, {"sticky": "nsew", "children": [
         (chevron, {"side": "right", "sticky": ""}),
         ("Combobox.padding", {"expand": True, "sticky": "nsew", "children": [
             ("Combobox.textarea", {"sticky": "nsew"})]})]})])
     style.configure(f"{name}.TCombobox", font=font, padding=padding, foreground=ink,
                     background=outer, fieldbackground=fill, insertcolor=ink)
-    style.map(f"{name}.TCombobox", selectbackground=[("readonly", fill)], selectforeground=[("readonly", ink)])
-    return [*images, arrow]
+    # Override clam's built-in {readonly focus -> white} and {!focus -> white} text maps.
+    style.map(
+        f"{name}.TCombobox",
+        foreground=[("disabled", "#999999"), ("readonly", "focus", ink), ("readonly", ink), ("focus", ink)],
+        fieldbackground=[("disabled", disabled), ("readonly", "focus", fill), ("readonly", fill), ("focus", fill)],
+        selectbackground=[("readonly", "focus", fill), ("readonly", fill), ("!focus", fill)],
+        selectforeground=[("readonly", "focus", ink), ("readonly", ink), ("!focus", ink)],
+    )
+    return [*images, arrow, arrow_disabled]
 
 
-def button_style(style, root, name, radius, padding, face, foreground, surfaces, text_states=()):
-    """Use one image element behind a normal focusable ttk button label."""
-    pictures = [rounded_surface(root, radius, fill, outline, stroke) for _, fill, outline, stroke in surfaces]
+def button_style(style, root, name, radius, padding, face, foreground, surfaces, text_states=(), *, outer: str | None = None):
+    """Use one opaque image element behind a normal focusable ttk button label."""
+    pictures = [rounded_surface(root, radius, fill, outline, stroke, outer=outer) for _, fill, outline, stroke in surfaces]
     variants = [(state, picture) for (state, *_), picture in zip(surfaces[1:], pictures[1:])]
     element = f"{name}.surface"
     style.element_create(element, "image", pictures[0], *variants, border=radius, padding=0, sticky="nsew")
     name += ".TButton"
     style.layout(name, [(element, {"sticky": "nsew", "children": [
         ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]})]})])
-    style.configure(name, font=face, padding=padding, width=0, foreground=foreground, background=surfaces[0][1])
+    style.configure(name, font=face, padding=padding, width=0, foreground=foreground, background=outer or surfaces[0][1])
     style.map(name, foreground=list(text_states))
     return pictures

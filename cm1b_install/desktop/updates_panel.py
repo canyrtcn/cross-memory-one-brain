@@ -49,7 +49,7 @@ class UpdatesPanel(tk.Frame):
         self.install_button = ttk.Button(actions, text="Download update", style="Update.TButton",
                                           command=self.install)
         self.install_button.grid(row=0, column=0, padx=(0, px(8)))
-        ttk.Button(actions, text="Release notes", style="Quiet.TButton", command=self.notes).grid(row=0, column=1)
+        ttk.Button(actions, text="Release notes", style="CardQuiet.TButton", command=self.notes).grid(row=0, column=1)
         self.auto_check = ttk.Checkbutton(self, text="Automatically check for updates", variable=self.auto,
                                          command=self.toggle, style="Updates.TCheckbutton")
         self.auto_check.grid(row=2, column=0, sticky="w", pady=(px(16), px(4)))

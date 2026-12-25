@@ -291,39 +291,36 @@ class IntegrationWindow:
         small = (self.px(9), self.px(5))
         regular = (self.px(13), self.px(8))
         disabled = ("disabled", DARK_WELL, DARK_WELL, 0)
+        quiet_surfaces = ((None, RAIL, RAIL, 0), ("disabled", PAPER, RULE, 1),
+                          ("focus", CARD, CLAY, 2), ("pressed", SELECTED, CLAY, 1),
+                          ("active", SELECTED, SELECTED, 0))
+        primary_surfaces = ((None, COPPER, COPPER, 0), disabled,
+                            ("focus", COPPER, BRIGHT, 2), ("active", "#F2BA97", "#F2BA97", 0))
         self.style_images = []
-        for name, size, padding, color, surfaces, changes in (
-            ("Quiet", 10, regular, INK, ((None, RAIL, RAIL, 0), ("disabled", PAPER, RULE, 1),
-                                         ("focus", CARD, CLAY, 2), ("pressed", SELECTED, CLAY, 1),
-                                         ("active", SELECTED, SELECTED, 0)),
-             (("disabled", MUTED),)),
-            ("Primary", 10, (self.px(16), self.px(9)), GRAPHITE, ((None, COPPER, COPPER, 0), disabled,
-                                            ("focus", COPPER, BRIGHT, 2), ("active", "#F2BA97", "#F2BA97", 0)),
-             (("disabled", ASH),)),
+        for name, size, padding, color, surfaces, changes, outer in (
+            ("Quiet", 10, regular, INK, quiet_surfaces, (("disabled", MUTED),), PAPER),
+            ("CardQuiet", 10, regular, INK, quiet_surfaces, (("disabled", MUTED),), CARD),
+            ("Primary", 10, (self.px(16), self.px(9)), GRAPHITE, primary_surfaces, (("disabled", ASH),), OBSIDIAN),
+            ("Update", 10, (self.px(16), self.px(9)), GRAPHITE, primary_surfaces, (("disabled", ASH),), CARD),
             ("Reader", 10, regular, BRIGHT, ((None, DARK_WELL, DARK_WELL, 0), disabled,
                                            ("focus", DARK_WELL, COPPER, 2), ("active", DARK_LINE, DARK_LINE, 0)),
-             (("disabled", "#9E9291"),)),
+             (("disabled", "#9E9291"),), OBSIDIAN),
             ("Profile", 9, small, MUTED, ((None, PAPER, PAPER, 0), ("focus", CARD, CLAY, 2),
-                                          ("active", SELECTED, SELECTED, 0)), (("active", INK),)),
+                                          ("active", SELECTED, SELECTED, 0)), (("active", INK),), PAPER),
             ("Navigation", 10, regular, MUTED, ((None, RAIL, RAIL, 0),
                                                 ("focus selected", CARD, CLAY, 2),
                                                 ("focus", PAPER, CLAY, 2),
                                                 ("selected", CARD, CARD, 0),
-                                                ("active", PAPER, PAPER, 0)), (("selected", INK),)),
+                                                ("active", PAPER, PAPER, 0)), (("selected", INK),), RAIL),
         ):
             self.style_images.extend(button_style(style, self.root, name, max(4, self.px(10)), padding,
-                                                   (self.family, size, "bold"), color, surfaces, changes))
-        style.configure("Primary.TButton", background=OBSIDIAN)
-        style.layout("Update.TButton", style.layout("Primary.TButton"))
-        style.configure("Update.TButton", **{**style.configure("Primary.TButton"), "background": CARD})
-        style.map("Update.TButton", **style.map("Primary.TButton"))
-        style.configure("Reader.TButton", background=OBSIDIAN)
-        style.configure("Quiet.TButton", background=PAPER)
-        for name, ground in (("Primary", OBSIDIAN), ("Reader", OBSIDIAN), ("Quiet", PAPER),
-                             ("Navigation", RAIL), ("Profile", PAPER)):
+                                                   (self.family, size, "bold"), color, surfaces, changes, outer=outer))
+        for name, ground in (("Primary", OBSIDIAN), ("Update", CARD), ("Reader", OBSIDIAN),
+                             ("Quiet", PAPER), ("CardQuiet", CARD), ("Navigation", RAIL), ("Profile", PAPER)):
             style.map(f"{name}.TButton", background=[("disabled", ground), ("!disabled", ground)])
         style.configure("Navigation.TButton", anchor="w")
         for name, palette in (("Vault", (PAPER, CARD, INK, CLAY, RAIL)),
+                              ("Card", (CARD, CARD, INK, CLAY, RAIL)),
                               ("Reader", (OBSIDIAN, DARK_WELL, BRIGHT, COPPER, DARK_WELL))):
             self.style_images.extend(combobox_style(style, self.root, name, max(4, self.px(9)),
                                                      (self.family, 10), (self.px(9), self.px(6)), palette))
@@ -352,7 +349,8 @@ class IntegrationWindow:
                         bordercolor=SELECTED, lightcolor=CLAY, darkcolor=CLAY, thickness=self.px(4))
 
     def make_images(self) -> dict[tuple[str, bool], tk.PhotoImage]:
-        images = {(name, False): glyph(self.root, name, self.px(size), CLAY if name != "expand" else INK)
+        images = {(name, False): glyph(self.root, name, self.px(size), CLAY if name != "expand" else INK,
+                                       background=PAPER if name == "vault" else None)
                   for name, size in (("vault", 21), ("notes", 18), ("link", 18), ("expand", 15))}
         note = images["notes", False]
         note_row = tk.PhotoImage(master=self.root, width=self.px(36), height=note.height())
@@ -541,6 +539,8 @@ class IntegrationWindow:
             previous.place_forget()
         selected.place(x=0, y=0, relwidth=1, relheight=1)
         selected.lift()
+        if self.views.winfo_ismapped():
+            self.views.update_idletasks()
         if previous is self.review:
             self.review.cancel_read()
         if focus is not None and (focus is previous or str(focus).startswith(str(previous) + ".")):
