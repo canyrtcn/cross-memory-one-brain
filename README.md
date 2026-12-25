@@ -16,7 +16,7 @@ CM1B is a shared **second brain** for project decisions and the plans, routines,
 
 **Fast, accurate recall is central to CM1B.** Local search caches unchanged notes between queries and prioritizes strong matches in note titles and aliases. Each result points to the source note so agents can verify what they retrieve.
 
-[Desktop downloads](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Verify the handoff](#verify-the-handoff) · [Troubleshooting](#troubleshooting) · [Data and backups](#data-and-backups)
+[Desktop downloads](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Benchmarks](#benchmarks) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Verify the handoff](#verify-the-handoff) · [Troubleshooting](#troubleshooting) · [Data and backups](#data-and-backups)
 
 ## Install with an agent
 
@@ -45,6 +45,32 @@ Each dot represents a fictional note. Wikilinks connect setup guides, client han
 - **Weekly planning.** Review unfinished tasks, plan recurring errands, and save your priorities for the week.
 - **Appointments and follow-ups.** Save prep notes and questions with Hermes, then find them in Codex before the appointment. Record follow-up actions in the same note afterward.
 - **Trip planning.** Keep itinerary ideas, booking details, and open tasks together so you can pick up where you left off.
+
+## Benchmarks
+
+All **CM1B v1.30.0** results below are measured live over MCP stdio (retrieval only — no answer-generation LLM) across three configurations: with the local **Qwen3-Embedding-0.6B** embedding model, with the local **BGE-small-en-v1.5** embedding model, and with **no embedding model** (pure stdlib lexical search). Every scorecard explicitly discloses each system's embedding mode and model, including systems with **no embedding support**.
+
+### LoCoMo (1,533 questions · 10 conversations)
+
+CM1B v1.30.0 sweeps the top five ranks on LoCoMo — reaching **84.21% All@5 / 77.82% Hit@1 / 42.30% Multi-source All@5** with the **Qwen3-Embedding-0.6B** embedding model, **82.39% All@5 / 75.47% Hit@1** with the **BGE-small** embedding model, and **81.21% All@5 / 74.95% Hit@1** at **16.8 ms** median latency with **no embedding model at all**.
+
+[![LoCoMo retrieval results for CM1B v1.30.0 (Qwen3-0.6B embedding model, BGE-small embedding model, and pure lexical with no embedding model) vs comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.30.0/locomo.png)](docs/assets/benchmarks/v1.30.0/locomo.png)
+
+### MemoryAgentBench (275 questions · Conflict Resolution & 197K Accurate Retrieval)
+
+CM1B v1.30.0 leads every configuration at **98.55% All@5** and **81.82%–87.27% Hit@1** (up to **88.02% Hit@1 / 99.48% All@5** on Conflict Resolution and **87.95% Hit@1 / 97.59% All@5** on 197K Accurate Retrieval), both with embedding models and with pure lexical search.
+
+[![MemoryAgentBench retrieval results for CM1B v1.30.0 (no embedding model, Qwen3-0.6B embedding model, and BGE-small embedding model) vs comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.30.0/memoryagentbench.png)](docs/assets/benchmarks/v1.30.0/memoryagentbench.png)
+
+### LongMemEval-S (30 questions · 6 memory categories)
+
+CM1B v1.30.0 reaches **100.00% All@5** (**30/30**) with both the **BGE-small** (**93.33% Hit@1**) and **Qwen3-Embedding-0.6B** (**90.00% Hit@1**) embedding models, and **96.67% All@5 / 90.00% Hit@1 / 100.00% All@10** at **21.8 ms** median latency with **no embedding model**.
+
+[![LongMemEval-S retrieval results for CM1B v1.30.0 (BGE-small embedding model, Qwen3-0.6B embedding model, and pure lexical with no embedding model) vs comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.30.0/longmemeval-s.png)](docs/assets/benchmarks/v1.30.0/longmemeval-s.png)
+
+*Development is ongoing. Results may change as the software and evaluation methods improve.*
+
+[See the full tables, metric definitions, and evaluation setup](docs/benchmarks.md).
 
 ## Quick start
 
@@ -270,25 +296,6 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 - MCP transport is local stdio. A cloud-backed client can send note content or maintenance context to its model provider. A configured external embedding endpoint can receive search queries when semantic search is active.
 - Create a local backup with `uv run --no-sync python -B payload/scripts/vault_backup.py --vault "VAULT_PATH"`. Repeat with `--verify` to check the latest archive. The default destination is a vault-specific folder under `Backups/auto/` alongside the vault. On Linux and macOS, each backup run restricts this directory to its owner and creates archives with mode `0600`. On Windows, keep the unencrypted ZIPs in a folder protected by your account's filesystem permissions.
 - Drive backup is optional. Install its dependencies with `uv sync --locked --extra drive`. Use `uv run --no-sync python -B payload/scripts/vault_drive_backup.py --vault "VAULT_PATH" --dry-run` to review the archive before supplying a private Drive folder and an authorized-user OAuth file. The script checks access before and after sending the ZIP. A failed new upload is permanently deleted. Exit code `3` reports the Drive file ID when deletion could not be confirmed.
-
-## Benchmark snapshot
-
-### LoCoMo
-
-In a local evaluation of **CM1B v1.29.0** on 1,533 labeled questions, CM1B retrieved all required sources in the first five results for **1,252 questions** in Evidence mode with the managed **Qwen3-Embedding-0.6B** embedder (**1,248** with BGE-small), and **1,242 questions** in Default mode with **Qwen3-Embedding-0.6B** (**1,234** with BGE-small).
-
-| Rank | Profile | Hit@1 | All@5 | All@10 | Multi-source All@5 |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | CM1B Evidence (Qwen3-0.6B embedder) | 70.58% | 81.67% | 88.06% | 35.95% |
-| 2 | CM1B Evidence (BGE-small) | 68.82% | 81.41% | 88.13% | 37.46% |
-| 3 | CM1B Default (Qwen3-0.6B embedder) | 70.45% | 81.02% | 88.78% | 38.07% |
-| 4 | CM1B Default (BGE-small) | 68.69% | 80.50% | 88.13% | 35.65% |
-
-[![LoCoMo retrieval results for CM1B v1.29.0 (Qwen3-0.6B embedder and BGE-small) and six comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.29.0/locomo.png)](docs/assets/benchmarks/v1.29.0/locomo.png)
-
-*Development is ongoing. Results may change as the software and evaluation methods improve.*
-
-[See the full ranking, metric definitions and evaluation setup](docs/benchmarks.md#locomo).
 
 ## Further reading
 
