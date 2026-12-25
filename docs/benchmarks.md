@@ -4,26 +4,28 @@
 
 The two tests answer different questions. LoCoMo checks whether search finds the supporting notes. LongMemEval-S checks whether a reader can use the retrieved material to answer a question or recognize that the evidence is insufficient.
 
-Both CM1B modes used the same local BGE small English v1.5 index. The optional second embedding model was off. Six comparison profiles use previously recorded retrieval results for the same inputs. The tables show the tested versions and configurations. Equal scores share a rank.
+For LoCoMo on **CM1B v1.29.0**, we measured both retrieval modes in two local configurations on the same 1,533 frozen inputs: CM1B's managed **Qwen3-Embedding-0.6B** embedder pipeline and the local **BGE small English v1.5** baseline. Six comparison profiles use previously recorded retrieval results for the same inputs. The tables show the tested versions and configurations, ranked best to worst by All@5. Equal scores share a rank.
 
 ### LoCoMo
 
-[LoCoMo](https://snap-research.github.io/locomo/) covers long conversations. We reran both retrieval modes using **CM1B v1.27.5** on the same 1,533 labeled questions across ten conversations and ranked the profiles by All@5. CM1B Default retrieved every required source in the first five results for 1,234 questions. Evidence did so for 1,248.
+[LoCoMo](https://snap-research.github.io/locomo/) covers long conversations. We evaluated **CM1B v1.29.0** on all 1,533 labeled questions across ten conversations and ranked the ten profiles from best to worst by All@5. With CM1B's managed **Qwen3-Embedding-0.6B** embedder, Evidence retrieved every required source in the first five results for **1,252** questions and Default for **1,242** questions (with **70.58%** Hit@1 and **38.07%** multi-source All@5). With the local **BGE-small** baseline, Evidence retrieved all required sources for **1,248** questions and Default for **1,234** questions.
 
-[![LoCoMo retrieval ranking with Hit@1, Hit@10, All@5, All@10, multi-source All@5, Recall@5 and Recall@10.](assets/benchmarks/v1.27.5/locomo.png)](assets/benchmarks/v1.27.5/locomo.png)
+[![LoCoMo retrieval ranking for CM1B v1.29.0 (Qwen3-0.6B embedder and BGE-small) with Hit@1, Hit@10, All@5, All@10, multi-source All@5, Recall@5 and Recall@10.](assets/benchmarks/v1.29.0/locomo.png)](assets/benchmarks/v1.29.0/locomo.png)
 
 *Development is ongoing. Results may change as the software and evaluation methods improve.*
 
 | Rank | Profile | Hit@1 | All@5 | All@10 | Multi-source All@5 |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 1 | CM1B Evidence (v1.27.5 · BGE) | 68.82% | 81.41% | 88.13% | 37.46% |
-| 2 | CM1B Default (v1.27.5 · BGE) | 68.69% | 80.50% | 88.13% | 35.65% |
-| 3 | AVENOX (3.20.0) | 66.47% | 77.43% | 85.32% | 25.38% |
-| 4 | MemPalace (3.12.0) | 62.75% | 75.86% | 86.30% | 25.68% |
-| 5 | Basic Memory (1.0.0) | 62.69% | 75.73% | 85.84% | 31.12% |
-| 6 | MCPVault (0.18.9) | 56.16% | 71.89% | 81.21% | 21.75% |
-| 7 | Mem0 (Raw · 2.2.1) | 33.27% | 50.36% | 67.19% | 19.03% |
-| 8 | QMD (Hybrid · 2.9.0) | 39.27% | 50.03% | 60.86% | 14.20% |
+| 1 | CM1B Evidence (v1.29.0 · Qwen3-0.6B embedder) | 70.58% | 81.67% | 88.06% | 35.95% |
+| 2 | CM1B Evidence (v1.29.0 · BGE-small) | 68.82% | 81.41% | 88.13% | 37.46% |
+| 3 | CM1B Default (v1.29.0 · Qwen3-0.6B embedder) | 70.45% | 81.02% | 88.78% | 38.07% |
+| 4 | CM1B Default (v1.29.0 · BGE-small) | 68.69% | 80.50% | 88.13% | 35.65% |
+| 5 | AVENOX (3.20.0) | 66.47% | 77.43% | 85.32% | 25.38% |
+| 6 | MemPalace (3.12.0) | 62.75% | 75.86% | 86.30% | 25.68% |
+| 7 | Basic Memory (1.0.0) | 62.69% | 75.73% | 85.84% | 31.12% |
+| 8 | MCPVault (0.18.9) | 56.16% | 71.89% | 81.21% | 21.75% |
+| 9 | Mem0 (Raw · 2.2.1) | 33.27% | 50.36% | 67.19% | 19.03% |
+| 10 | QMD (Hybrid · 2.9.0) | 39.27% | 50.03% | 60.86% | 14.20% |
 
 - **Hit@1** counts questions where the first result is a labeled source.
 - **Hit@10** counts questions with at least one labeled source among the first ten results.

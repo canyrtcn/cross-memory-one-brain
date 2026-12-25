@@ -275,14 +275,16 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 
 ### LoCoMo
 
-In a local evaluation of **CM1B v1.27.5** on 1,533 labeled questions, CM1B retrieved all required sources in the first five results for **1,248 questions in Evidence mode** and **1,234 in Default mode**. Both modes used the same local BGE model.
+In a local evaluation of **CM1B v1.29.0** on 1,533 labeled questions, CM1B retrieved all required sources in the first five results for **1,252 questions** in Evidence mode with the managed **Qwen3-Embedding-0.6B** embedder (**1,248** with BGE-small), and **1,242 questions** in Default mode with **Qwen3-Embedding-0.6B** (**1,234** with BGE-small).
 
-| Profile | Hit@1 | All@5 | All@10 | Multi-source All@5 |
-| --- | ---: | ---: | ---: | ---: |
-| CM1B Evidence | 68.82% | 81.41% | 88.13% | 37.46% |
-| CM1B Default | 68.69% | 80.50% | 88.13% | 35.65% |
+| Rank | Profile | Hit@1 | All@5 | All@10 | Multi-source All@5 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | CM1B Evidence (Qwen3-0.6B embedder) | 70.58% | 81.67% | 88.06% | 35.95% |
+| 2 | CM1B Evidence (BGE-small) | 68.82% | 81.41% | 88.13% | 37.46% |
+| 3 | CM1B Default (Qwen3-0.6B embedder) | 70.45% | 81.02% | 88.78% | 38.07% |
+| 4 | CM1B Default (BGE-small) | 68.69% | 80.50% | 88.13% | 35.65% |
 
-[![LoCoMo retrieval results for CM1B v1.27.5 and six comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.27.5/locomo.png)](docs/assets/benchmarks/v1.27.5/locomo.png)
+[![LoCoMo retrieval results for CM1B v1.29.0 (Qwen3-0.6B embedder and BGE-small) and six comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.29.0/locomo.png)](docs/assets/benchmarks/v1.29.0/locomo.png)
 
 *Development is ongoing. Results may change as the software and evaluation methods improve.*
 
