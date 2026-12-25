@@ -8,11 +8,12 @@ from tkinter import messagebox, ttk
 import webbrowser
 
 from payload.scripts.review_queue import ReviewError
-from .updates import LINUX, MACOS_ARM64, MACOS_X64, ONE_DAY, RELEASES, WINDOWS, UpdateError, Updater
+from .updates import LINUX, MACOS_ARM64, MACOS_X64, ONE_DAY, RELEASES, WINDOWS, WINDOWS_SETUP, UpdateError, Updater
 from .window import CARD, INK, MUTED, PAPER, RULE
 
 
 ASSET_LABELS = {
+    WINDOWS_SETUP: "Windows x64 installer",
     WINDOWS: "Windows x64",
     LINUX: "Linux x64",
     MACOS_ARM64: "macOS Apple Silicon",
@@ -102,10 +103,16 @@ class UpdatesPanel(tk.Frame):
         elif release and release.asset:
             size = release.asset.size / (1024 * 1024)
             package = t(ASSET_LABELS.get(release.asset.name, "Source package"))
-            message = t(
-                "{package} · {size:.1f} MiB. Open the new app and update your connections from Integrations.",
-                package=package, size=size,
-            )
+            if release.asset.name == WINDOWS_SETUP:
+                message = t(
+                    "{package} · {size:.1f} MiB. Run the verified installer to upgrade CM1B in place and keep your shortcuts.",
+                    package=package, size=size,
+                )
+            else:
+                message = t(
+                    "{package} · {size:.1f} MiB. Open the new app and update your connections from Integrations.",
+                    package=package, size=size,
+                )
         elif release:
             message = t("The release page is available. A verified package for this computer is pending.")
         elif checked:
@@ -172,16 +179,23 @@ class UpdatesPanel(tk.Frame):
         release = self.release
         ready = self.prepared
         opened = ready is not None
-        if not opened and not messagebox.askokcancel(
-                t("Prepare CM1B update"),
+        if not opened:
+            confirm_body = (
                 t(
+                    "Download and verify the CM1B {version} installer?\n\n"
+                    "The installer upgrades this installation in place while keeping your Obsidian vaults, settings, and shortcuts intact.",
+                    version=release.version,
+                )
+                if release.asset.name == WINDOWS_SETUP
+                else t(
                     "Download and verify CM1B {version}?\n\n"
                     "The new version opens from a separate folder. Your current app remains available for rollback. "
                     "Update each connection from Integrations in the new app.",
                     version=release.version,
-                ),
-                parent=self.root):
-            return
+                )
+            )
+            if not messagebox.askokcancel(t("Prepare CM1B update"), confirm_body, parent=self.root):
+                return
 
         def work():
             try:

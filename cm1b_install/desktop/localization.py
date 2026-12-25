@@ -158,6 +158,10 @@ TURKISH = {
     "Archive": "Arşiv",
     "Local ZIP": "Yerel ZIP",
     "Drive": "Drive",
+    "Archive Maintenance": "Arşiv Bakımı",
+    "Local Vault Backup": "Yerel Kasa Yedeği",
+    "Google Drive Backup": "Google Drive Yedeği",
+    "No matching runs.": "Eşleşen bakım kaydı yok.",
     "Time & Type": "Tarih ve Tür",
     "Trigger": "Tetikleyici",
     "Status": "Durum",
@@ -181,6 +185,15 @@ TURKISH = {
     "Manual archive maintenance completed with warnings.": "Manuel arşiv bakımı uyarılarla tamamlandı.",
     "Manual archive maintenance finished.": "Manuel arşiv bakımı tamamlandı.",
     "Configure a maintenance model in Settings first.": "Önce Ayarlar bölümünden bir bakım modeli seçin.",
+    "Windows x64 installer": "Windows x64 kurulum paketi",
+    "{package} · {size:.1f} MiB. Run the verified installer to upgrade CM1B in place and keep your shortcuts.":
+        "{package} · {size:.1f} MiB. Mevcut kurulumu ve kısayolları koruyarak yerinde yükseltmek için doğrulanmış kurulum dosyasını çalıştırın.",
+    "Download and verify the CM1B {version} installer?\n\n"
+    "The installer upgrades this installation in place while keeping your Obsidian vaults, settings, and shortcuts intact.":
+        "CM1B {version} kurulum dosyası indirilip doğrulansın mı?\n\n"
+        "Kurulum sihirbazı mevcut kurulumu yerinde yükseltir; Obsidian kasalarınız, ayarlarınız ve kısayollarınız korunur.",
+    "The downloaded installer is not a valid Windows executable.": "İndirilen kurulum dosyası geçerli bir Windows çalıştırılabilir dosyası değil.",
+    "The prepared installer is missing. Check the release again.": "Hazırlanan kurulum dosyası eksik. Sürümü yeniden denetleyin.",
     "Integrations": "Bağlantılar",
     "Updates": "Güncellemeler",
     "Check now": "Şimdi denetle",

@@ -305,3 +305,46 @@ class ReleaseUpdates(unittest.TestCase):
         updates.unpack(mac_zip, mac_out, mac_rel)
         self.assertTrue((mac_out / "Contents/MacOS/CM1B").is_file())
         self.assertTrue(updates.verify_tree(mac_out, mac_rel))
+
+    def test_windows_setup_install_prefers_verified_installer_and_blocks_tampering(self):
+        # Portable install (no unins000.exe) picks portable ZIP even if Setup EXE exists.
+        portable_root = self.root / "portable"
+        portable_app = portable_root / "app"
+        source(portable_app, "1.8.0")
+        (portable_root / "CM1B.exe").write_bytes(b"MZportable")
+        self.assertFalse(updates.is_windows_setup_install(portable_app))
+
+        # Setup install (has CM1B.exe + unins000.exe) prefers CM1B-Setup-x64.exe when published.
+        setup_root = self.root / "setup_install"
+        setup_app = setup_root / "app"
+        source(setup_app, "1.8.0")
+        (setup_root / "CM1B.exe").write_bytes(b"MZsetup")
+        (setup_root / "unins000.exe").write_bytes(b"MZunins")
+        self.assertTrue(updates.is_windows_setup_install(setup_app))
+
+        setup_bytes = b"MZfake-inno-setup-payload-123456"
+        full = release_info(updates.WINDOWS, b"zip-placeholder")
+        full["assets"] += release_info(updates.WINDOWS_SETUP, setup_bytes)["assets"]
+
+        portable_upd = updates.Updater(self.root / "st-port", "win32", machine="AMD64", running=portable_app)
+        self.assertEqual(portable_upd.release(full).asset.name, updates.WINDOWS)
+
+        setup_upd = updates.Updater(self.root / "st-setup", "win32", machine="AMD64", running=setup_app)
+        offered = setup_upd.release(full)
+        self.assertEqual(offered.asset.name, updates.WINDOWS_SETUP)
+
+        # Fallback cleanly to portable ZIP when release doesn't publish Setup EXE.
+        zip_only = release_info(updates.WINDOWS, b"zip-only")
+        self.assertEqual(setup_upd.release(zip_only).asset.name, updates.WINDOWS)
+
+        with patch.object(updates, "latest", return_value=full), patch.object(updates, "download") as dl:
+            dl.side_effect = lambda _rel, path: path.write_bytes(setup_bytes)
+            ready = setup_upd.prepare(offered)
+            self.assertEqual(ready.launch.name, updates.WINDOWS_SETUP)
+            with patch.object(updates.subprocess, "Popen") as popen:
+                setup_upd.open(ready)
+                popen.assert_called_once()
+                # Tampering blocks launch!
+                ready.launch.write_bytes(b"MZtampered")
+                with self.assertRaises(updates.UpdateError):
+                    setup_upd.open(ready)

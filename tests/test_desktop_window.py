@@ -523,10 +523,19 @@ class DesktopWindowTests(unittest.TestCase):
         hist = self.app.history
         self.app.open_view(hist)
         self.wait()
-        self.assertGreaterEqual(len(hist.tree.get_children()), 2)
+        self.assertGreaterEqual(len(hist.row_order), 2)
+        hist.select_row(hist.row_order[1])
+        self.assertIn("Yerel Kasa Yedeği", hist.detail.get("1.0", "end"))
         self.invoke(hist.run_now_button, "Şimdi bakım çalıştır")
         self.assertIn("Manual Run Preview.md", hist.detail.get("1.0", "end"))
         self.assertIn("Manuel çalıştırma", hist.detail.get("1.0", "end"))
+        # Filter picker narrows visible cards cleanly.
+        hist.filter_var.set("Yerel yedekler")
+        hist.render_rows()
+        self.assertEqual(len(hist.row_order), 1)
+        self.assertEqual(hist.rows[hist.row_order[0]]["kind"], "local_backup")
+        hist.filter_var.set("Tüm koşular")
+        hist.render_rows()
         # Updates panel also localizes in Turkish.
         self.assertIn("Kurulu sürüm", self.app.updates.installed_var.get())
 

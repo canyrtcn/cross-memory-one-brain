@@ -293,12 +293,6 @@ class IntegrationWindow:
                   background=[("active", PAPER), ("disabled", PAPER), ("!disabled", PAPER)],
                   foreground=[("disabled", MUTED), ("!disabled", INK)],
                   indicatorcolor=[("selected", CLAY), ("pressed", CLAY_DEEP), ("!selected", CARD)])
-        style.configure("History.Treeview", background=CARD, fieldbackground=CARD, foreground=INK,
-                        borderwidth=0, relief="flat", rowheight=self.px(32), font=(self.family, 9))
-        style.map("History.Treeview", background=[("selected", SELECTED)], foreground=[("selected", INK)])
-        style.configure("History.Treeview.Heading", background=PAPER, foreground=MUTED,
-                        relief="flat", borderwidth=0, font=(self.family, 9, "bold"), padding=(self.px(6), self.px(5)))
-        style.map("History.Treeview.Heading", background=[("active", RAIL), ("!active", PAPER)])
         style.configure("Card.TCheckbutton", background=CARD, foreground=INK, font=(self.family, 10),
                         indicatorcolor=PAPER, indicatorrelief="flat")
         style.map("Card.TCheckbutton",

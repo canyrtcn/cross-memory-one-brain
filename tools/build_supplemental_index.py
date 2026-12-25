@@ -181,26 +181,33 @@ def build_index(
         else:
             title = Path(path).stem
             chunks = []
-            for offset in range(0, len(words), 195):
-                chunks.append(" ".join(words[offset:offset + 260]))
-                if offset + 260 >= len(words):
+            for offset in range(0, len(words), 144):
+                chunks.append(" ".join(words[offset:offset + 192]))
+                if offset + 192 >= len(words):
                     break
             vectors = []
             for offset in range(0, len(chunks), batch_size):
                 check_cancellation()
-                vectors.extend(_embed_batch(
+                batch_vecs = _embed_batch(
                     endpoint, clean_model, chunks[offset:offset + batch_size],
                     style=style, purpose="document", title=title,
                     provider=provider, api_key=api_key, key_env=key_env,
                     index_path=target, timeout=30.0,
-                ))
+                )
+                for vec in batch_vecs:
+                    if len(vec) >= 64:
+                        unit = vault_ops._unit(vec)
+                        vectors.append([round(x, 5) for x in unit] if unit else vec)
+                    else:
+                        vectors.append(vec)
             vector_data = {"title": title, "vecs": vectors}
         if dimensions is not None and any(len(vector) != dimensions for vector in vector_data["vecs"]):
             raise ValueError("The embedding model changed dimensions during indexing.")
         indexed.append(note)
         size += len(_encode({path: vector_data})) + len(_encode({path: fingerprint}))
         if size > vault_ops._SUPPLEMENTAL_INDEX_LIMIT:
-            raise ValueError("The supplemental index would exceed 32 MiB")
+            limit_mib = vault_ops._SUPPLEMENTAL_INDEX_LIMIT // (1024 * 1024)
+            raise ValueError(f"The supplemental index would exceed {limit_mib} MiB")
         result["source_sha256"][path] = fingerprint
         result["notes"][path] = vector_data
 

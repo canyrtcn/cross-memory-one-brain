@@ -30,7 +30,7 @@ PROVIDERS: dict[str, dict[str, object]] = {
         "default_endpoint": "http://127.0.0.1:1234",
         "default_model": "text-embedding-nomic-embed-text-v1.5",
         "default_key_env": "",
-        "curated": ("embeddinggemma", "nomic-embed-text", "bge-m3"),
+        "curated": ("qwen3-embedding", "embeddinggemma", "nomic-embed-text", "bge-m3"),
     },
     "gemini": {
         "label": "Google AI Studio (Gemini)",
@@ -69,7 +69,7 @@ PROVIDERS: dict[str, dict[str, object]] = {
         "default_endpoint": "https://api.voyageai.com/v1",
         "default_model": "voyage-3.5",
         "default_key_env": "VOYAGE_API_KEY",
-        "curated": ("voyage-3.5", "voyage-3.5-lite", "voyage-3-large", "voyage-code-3", "voyage-multilingual-2"),
+        "curated": ("voyage-4", "voyage-4-lite", "voyage-3.5", "voyage-3.5-lite", "voyage-3-large", "voyage-code-3", "voyage-multilingual-2"),
     },
     "cohere": {
         "label": "Cohere",
@@ -298,17 +298,51 @@ def _openai_base(scheme: str, host: str, port: int | None, path: str) -> str:
     return base
 
 
+_E5_MODEL_RE = re.compile(r"(?:^|[/:-])(?:multilingual-)?e5(?:[-_]|$)", re.I)
+_BGE_EN_MODEL_RE = re.compile(r"bge-(?:small|base|large)-en", re.I)
+_QWEN3_QUERY_INSTRUCT = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
+_BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+
+def _with_title(text: str, title: str | None) -> str:
+    clean_title = (title or "").strip()
+    return f"{clean_title}\n{text}" if clean_title else text
+
+
 def _format_text(text: str, style: str, model: str, *, purpose: str, title: str | None = None) -> str:
-    effective = style
-    if effective == "auto":
-        effective = "embeddinggemma" if "embeddinggemma" in model.lower() else "plain"
-    if effective == "plain":
+    if style == "plain":
         return text
-    if effective != "embeddinggemma":
+    if style == "embeddinggemma":
+        if purpose == "query" or title is None:
+            return f"task: search result | query: {text}"
+        return f"title: {title} | text: {text}"
+    if style != "auto":
         raise ValueError("Unsupported supplemental embedding format")
-    if purpose == "query" or title is None:
-        return f"task: search result | query: {text}"
-    return f"title: {title} | text: {text}"
+
+    low = model.lower()
+    if "embeddinggemma" in low:
+        if purpose == "query" or title is None:
+            return f"task: search result | query: {text}"
+        return f"title: {title} | text: {text}"
+    if "qwen3-embedding" in low or "qwen3_embedding" in low:
+        if purpose == "query":
+            return f"{_QWEN3_QUERY_INSTRUCT}{text}"
+        return _with_title(text, title)
+    if "nomic-embed" in low:
+        if purpose == "query":
+            return f"search_query: {text}"
+        return f"search_document: {_with_title(text, title)}"
+    if _E5_MODEL_RE.search(low):
+        if purpose == "query":
+            return f"query: {text}"
+        return f"passage: {_with_title(text, title)}"
+    if "mxbai-embed" in low or _BGE_EN_MODEL_RE.search(low):
+        if purpose == "query":
+            return f"{_BGE_QUERY_PREFIX}{text}"
+        return _with_title(text, title)
+    if purpose == "document":
+        return _with_title(text, title)
+    return text
 
 
 def _validate_vectors(vectors: list, expected_count: int) -> list[list[float]]:
@@ -480,13 +514,17 @@ def embed_texts(
     if prov == "cohere":
         if not token:
             raise ValueError("Enter a Cohere API key or set COHERE_API_KEY.")
+        cohere_texts = [
+            _with_title(t, title) if (purpose == "document" and style == "auto") else t
+            for t in texts
+        ]
         data = _http_json(
             "POST",
             f"{origin}/v2/embed",
             headers={"Authorization": f"Bearer {token}"},
             body={
                 "model": model_id,
-                "texts": list(texts),
+                "texts": cohere_texts,
                 "input_type": "search_query" if purpose == "query" else "search_document",
                 "embedding_types": ["float"],
             },

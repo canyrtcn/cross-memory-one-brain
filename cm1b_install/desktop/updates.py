@@ -31,11 +31,12 @@ RELEASES = f"https://github.com/{REPO}/releases"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
 SOURCE = "CM1B-Source.zip"
 WINDOWS = "CM1B-Windows-x64.zip"
+WINDOWS_SETUP = "CM1B-Setup-x64.exe"
 LINUX = "CM1B-Linux-x64.tar.gz"
 MACOS_ARM64 = "CM1B-macOS-arm64.zip"
 MACOS_X64 = "CM1B-macOS-x64.zip"
 PORTABLE_ASSETS = (WINDOWS, LINUX, MACOS_ARM64, MACOS_X64)
-ALL_ASSETS = (*PORTABLE_ASSETS, SOURCE)
+ALL_ASSETS = (WINDOWS_SETUP, *PORTABLE_ASSETS, SOURCE)
 ASSET_HOSTS = {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 ONE_DAY = 24 * 60 * 60
 MAX_METADATA = 1024 * 1024
@@ -95,7 +96,20 @@ class Prepared:
     runtime_hash: str
 
 
-def select_release(data: dict, current: str, platform_name: str, machine: str) -> Release | None:
+def is_windows_setup_install(running: Path) -> bool:
+    """Detect whether CM1B is running from an Inno Setup installation folder."""
+    root = running.parent
+    return (root / "CM1B.exe").is_file() and (root / "unins000.exe").is_file()
+
+
+def select_release(
+    data: dict,
+    current: str,
+    platform_name: str,
+    machine: str,
+    *,
+    windows_setup: bool = False,
+) -> Release | None:
     tag = data.get("tag_name")
     if data.get("draft") is not False or data.get("prerelease") is not False or not isinstance(tag, str):
         return None
@@ -106,7 +120,7 @@ def select_release(data: dict, current: str, platform_name: str, machine: str) -
         return None
     arch = machine.lower()
     if platform_name == "win32" and arch in ("amd64", "x86_64"):
-        names = (WINDOWS, SOURCE)
+        names = (WINDOWS_SETUP, WINDOWS, SOURCE) if windows_setup else (WINDOWS, SOURCE)
     elif platform_name.startswith("linux") and arch in ("amd64", "x86_64"):
         names = (LINUX, SOURCE)
     elif platform_name == "darwin" and arch in ("arm64", "aarch64"):
@@ -470,6 +484,7 @@ class Updater:
         self.current = project_data(running)[1]
         self.platform = platform_name
         self.machine = machine or platform.machine()
+        self.windows_setup = platform_name == "win32" and is_windows_setup_install(running)
 
     def settings(self) -> dict:
         try:
@@ -519,7 +534,7 @@ class Updater:
             return self.release(data), now
 
     def release(self, data: dict) -> Release | None:
-        return select_release(data, self.current, self.platform, self.machine)
+        return select_release(data, self.current, self.platform, self.machine, windows_setup=self.windows_setup)
 
     def prepare(self, offered: Release) -> Prepared:
         try:
@@ -557,13 +572,27 @@ class Updater:
             try:
                 with TemporaryDirectory(prefix=".cm1b-", dir=root) as work:
                     slot = Path(work)
-                    archive_name = "update.tar.gz" if offered.asset.name == LINUX else "update.zip"
-                    download(offered, slot / archive_name)
-                    unpack(slot / archive_name, slot / "package", offered)
-                    source_hash = verify_tree(slot / "package", offered)
-                    (slot / "package").rename(folder)
-                    installed = True
-                prepare_runtime(folder, offered, self.platform, self.machine)
+                    if offered.asset.name == WINDOWS_SETUP:
+                        installer = slot / WINDOWS_SETUP
+                        download(offered, installer)
+                        with installer.open("rb") as stream:
+                            if stream.read(2) != b"MZ":
+                                raise UpdateError("The downloaded installer is not a valid Windows executable.")
+                        package = slot / "package"
+                        package.mkdir()
+                        installer.rename(package / WINDOWS_SETUP)
+                        source_hash = offered.asset.digest
+                        package.rename(folder)
+                        installed = True
+                    else:
+                        archive_name = "update.tar.gz" if offered.asset.name == LINUX else "update.zip"
+                        download(offered, slot / archive_name)
+                        unpack(slot / archive_name, slot / "package", offered)
+                        source_hash = verify_tree(slot / "package", offered)
+                        (slot / "package").rename(folder)
+                        installed = True
+                if offered.asset.name != WINDOWS_SETUP:
+                    prepare_runtime(folder, offered, self.platform, self.machine)
                 prepared = self.prepared(offered, folder, source_hash)
                 record = {"folder": folder.name, "asset_sha256": offered.asset.digest, "source_hash": source_hash,
                           "launch_hash": prepared.launch_hash, "runtime_hash": prepared.runtime_hash}
@@ -575,6 +604,14 @@ class Updater:
                 raise
 
     def prepared(self, release: Release, folder: Path, source_hash: str) -> Prepared:
+        if release.asset.name == WINDOWS_SETUP:
+            installer = filesafe(folder / WINDOWS_SETUP)
+            if not installer.is_file():
+                raise UpdateError("The prepared installer is missing. Check the release again.")
+            digest = file_hash(installer.resolve(strict=True))
+            if digest != release.asset.digest or digest != source_hash:
+                raise UpdateError("The prepared update changed. Check the release again.")
+            return Prepared(release, folder, installer, (str(installer),), digest, source_hash, "")
         if verify_tree(folder, release) != source_hash:
             raise UpdateError("The prepared update changed. Check the release again.")
         python, launch = launch_paths(folder, release, self.platform)
@@ -590,7 +627,8 @@ class Updater:
             if (filesafe(prepared.folder).parent != filesafe(self.state / "releases")
                     or self.prepared(prepared.release, prepared.folder, prepared.source_hash) != prepared):
                 raise UpdateError("The prepared update changed. Check the release again.")
-            subprocess.Popen(prepared.command, cwd=source_root(prepared.folder, prepared.release),
+            cwd = prepared.folder if prepared.release.asset.name == WINDOWS_SETUP else source_root(prepared.folder, prepared.release)
+            subprocess.Popen(prepared.command, cwd=cwd,
                              env=runtime_environment(prepared.folder), stdin=subprocess.DEVNULL)
         except (OSError, ValueError, LookupError, ReviewError):
             raise UpdateError("The prepared update could not open.") from None

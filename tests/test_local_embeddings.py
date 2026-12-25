@@ -255,3 +255,53 @@ class LocalEmbeddingTests(TestCase):
             self.assertEqual(captured[-1][3]["input_type"], "search_query")
             self.assertEqual(ec.embed_texts("voyage", "", "voyage-3.5", ["doc"], purpose="document", api_key="k-vo"), [[0.4, 0.6]])
             self.assertEqual(captured[-1][3]["input_type"], "document")
+
+    def test_auto_format_applies_model_query_instructions_title_context_and_health_coverage(self):
+        from payload.mcp import embedding_client as ec
+
+        # Qwen3-Embedding gets official retrieval instruction on queries and note title on documents.
+        self.assertTrue(
+            ec._format_text("where is my key", "auto", "Qwen/Qwen3-Embedding-0.6B", purpose="query").startswith(
+                "Instruct: Given a web search query"
+            )
+        )
+        self.assertEqual(
+            ec._format_text("body text", "auto", "Qwen/Qwen3-Embedding-0.6B", purpose="document", title="Home Note"),
+            "Home Note\nbody text",
+        )
+        # Nomic, E5, BGE-en, MxBAI get family-specific prefixes; BGE-M3 gets clean query + titled document.
+        self.assertEqual(ec._format_text("q", "auto", "nomic-embed-text", purpose="query"), "search_query: q")
+        self.assertEqual(
+            ec._format_text("doc", "auto", "nomic-embed-text", purpose="document", title="T"),
+            "search_document: T\ndoc",
+        )
+        self.assertEqual(ec._format_text("q", "auto", "intfloat/multilingual-e5-large", purpose="query"), "query: q")
+        self.assertEqual(
+            ec._format_text("doc", "auto", "intfloat/multilingual-e5-large", purpose="document", title="T"),
+            "passage: T\ndoc",
+        )
+        self.assertTrue(
+            ec._format_text("q", "auto", "BAAI/bge-small-en-v1.5", purpose="query").startswith(
+                "Represent this sentence for searching relevant passages:"
+            )
+        )
+        self.assertEqual(ec._format_text("q", "auto", "BAAI/bge-m3", purpose="query"), "q")
+        self.assertEqual(ec._format_text("doc", "auto", "BAAI/bge-m3", purpose="document", title="T"), "T\ndoc")
+        # Explicit plain passes verbatim without prefix or title.
+        self.assertEqual(ec._format_text("raw", "plain", "Qwen/Qwen3-Embedding-0.6B", purpose="document", title="T"), "raw")
+
+        # High-dimensional (>64d) vectors are stored unit-normalized and compactly rounded, and index_coverage sees them!
+        raw_128 = [float(i + 1) / 100.0 for i in range(128)]
+        with mock.patch.object(ec, "embed_texts", return_value=[raw_128]), \
+                mock.patch.object(V, "cm1b_state_root", return_value=self.state):
+            res = configure_model(self.vault, self.state, self.endpoint, "Qwen/Qwen3-Embedding-0.6B", "auto", provider="local-openai")
+            self.assertEqual(res["dimensions"], 128)
+            idx_path = V.managed_embedding_index(self.vault, self.state)
+            stored = json.loads(idx_path.read_text(encoding="utf-8"))
+            vec = stored["notes"]["wiki/Relay.md"]["vecs"][0]
+            self.assertAlmostEqual(sum(x * x for x in vec), 1.0, places=3)
+            self.assertLessEqual(max(len(str(x)) for x in vec), 10)
+            cov = V.index_coverage(self.vault)
+            self.assertTrue(cov["index"])
+            self.assertTrue(cov["managed"])
+            self.assertEqual(cov["indexed"], 1)

@@ -543,7 +543,7 @@ _SEARCH_LENGTH_NORM = os.environ.get("OBSIDIAN_SEARCH_LENGTHNORM", "1") != "0"
 # silently falls back to pure lexical, so search never breaks or hangs.
 _SEMANTIC_INDEX_FILE = ".obsidian-semantic-index.json"
 _SUPPLEMENTAL_INDEX_FILE = ".obsidian-supplemental-index.json"
-_SUPPLEMENTAL_INDEX_LIMIT = 32 * 1024 * 1024
+_SUPPLEMENTAL_INDEX_LIMIT = 64 * 1024 * 1024
 _SUPPLEMENTAL_MIN_RESULTS = 10
 _OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 _EMBED_MODEL = os.environ.get("OBSIDIAN_EMBED_MODEL", "bge-m3")
@@ -888,8 +888,14 @@ def index_coverage(vault: Path) -> Dict[str, Any]:
     can never disagree about whether an index is current.
     """
     index_path = vault / _SEMANTIC_INDEX_FILE
+    managed = False
     if not index_path.exists():
-        return {"index": False, "scanned": 0, "indexed": 0, "missing": 0, "pct_missing": 0.0}
+        candidate = managed_embedding_index(vault)
+        if candidate.is_file():
+            index_path = candidate
+            managed = True
+        else:
+            return {"index": False, "scanned": 0, "indexed": 0, "missing": 0, "pct_missing": 0.0}
     try:
         notes = (_load_index_cached(index_path).get("notes") or {})
     except Exception:
@@ -898,6 +904,7 @@ def index_coverage(vault: Path) -> Dict[str, Any]:
     missing = len(scanned - set(notes))
     return {
         "index": True,
+        "managed": managed,
         "scanned": len(scanned),
         "indexed": len(notes),
         "missing": missing,
@@ -1142,7 +1149,7 @@ def _managed_embed_query(index: dict, index_path: Path, query: str) -> Optional[
     embedded, = _embedding_client.embed_texts(
         provider, endpoint, model, [query[:1200]],
         purpose="query", style=style, key_env=key_env,
-        index_path=index_path, timeout=2.5 if local else 5.0,
+        index_path=index_path, timeout=4.0 if local else 6.0,
     )
     return embedded
 

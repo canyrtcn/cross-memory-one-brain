@@ -261,6 +261,14 @@ def status_category(status: str) -> str:
     return "err"
 
 
+def _trim_summary(text: str, limit: int = 110) -> str:
+    clean = " ".join(str(text or "").split())
+    if len(clean) <= limit:
+        return clean
+    cut = clean[:limit - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return f"{cut or clean[:limit - 1]}…"
+
+
 def short_summary(entry: dict, language: str = "en") -> str:
     tr = language == "tr"
     kind = entry.get("kind", "archive")
@@ -269,7 +277,7 @@ def short_summary(entry: dict, language: str = "en") -> str:
         if status == "failed":
             errs = entry.get("errors") or []
             if errs:
-                return str(errs[0].get("error") or errs[0].get("detail") or ("Hata" if tr else "Error"))[:60]
+                return _trim_summary(errs[0].get("error") or errs[0].get("detail") or ("Hata" if tr else "Error"))
             return "Hata oluştu" if tr else "Failed"
         if status == "skipped_unconfigured":
             return "Model ayarlanmadı" if tr else "No model configured"
@@ -297,13 +305,13 @@ def short_summary(entry: dict, language: str = "en") -> str:
     if kind == "local_backup":
         if status == "verified":
             return entry.get("archive") or ("Doğrulandı" if tr else "Verified ZIP")
-        return str(entry.get("error") or status)[:60]
+        return _trim_summary(entry.get("error") or status)
     if kind == "drive_backup":
         if status == "verified":
             if entry.get("reused_existing"):
                 return "Zaten güncel (Drive)" if tr else "Already up to date"
             return entry.get("archive") or ("Drive'a yüklendi" if tr else "Uploaded to Drive")
-        return str(entry.get("detail") or entry.get("error") or status)[:60]
+        return _trim_summary(entry.get("detail") or entry.get("error") or status)
     return status
 
 
