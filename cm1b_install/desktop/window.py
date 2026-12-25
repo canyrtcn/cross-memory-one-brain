@@ -285,6 +285,12 @@ class IntegrationWindow:
             except tk.TclError:
                 pass
         style.configure("Updates.TCheckbutton", background=PAPER, foreground=INK, font=(self.family, 10))
+        style.configure("Card.TCheckbutton", background=CARD, foreground=INK, font=(self.family, 10),
+                        indicatorcolor=PAPER, indicatorrelief="flat")
+        style.map("Card.TCheckbutton",
+                  background=[("active", CARD), ("disabled", CARD), ("!disabled", CARD)],
+                  foreground=[("disabled", MUTED), ("!disabled", INK)],
+                  indicatorcolor=[("selected", CLAY), ("pressed", CLAY_DEEP), ("!selected", PAPER)])
         style.configure("Backup.TEntry", padding=self.px(6), fieldbackground=PAPER, foreground=INK,
                         bordercolor=RULE, lightcolor=RULE, darkcolor=RULE)
         style.map("Backup.TEntry", bordercolor=[("focus", CLAY)])

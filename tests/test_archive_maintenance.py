@@ -479,11 +479,12 @@ class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Unconfigured vault without Hermes should default source_client to "all".
+        # Unconfigured vault without Hermes should default to detected non-Hermes sources (opencode + openclaw).
         from cm1b_install import maintenance_model as mm
         with patch.object(mm.maint, "_state_root", return_value=self.root / "state/maintenance"):
-            unconfigured = mm._portable_settings(self.vault, missing_hermes)
+            unconfigured = mm._portable_settings(self.vault, missing_hermes, home=fake_home)
             self.assertEqual(unconfigured.source_client, "all")
+            self.assertEqual(set(unconfigured.selected_sources), {"openclaw", "opencode"})
 
         def mock_reply(selection, messages, session):
             content = messages[1]["content"]
@@ -538,6 +539,215 @@ class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
                 receipt_path=receipt_path,
             )
             self.assertEqual(agg2["scanned"], 0)
+
+    def test_openclaw_scans_all_profiles_and_agents_jsonl_plus_sqlite(self):
+        fake_home = self.root / "openclaw-multi-home"
+        # Profile 1: default (~/.openclaw) with two agents (main + research)
+        p_def_main = fake_home / ".openclaw/agents/main/sessions/s1.jsonl"
+        p_def_main.parent.mkdir(parents=True)
+        p_def_main.write_text(
+            json.dumps({"role": "user", "content": "Default OpenClaw main agent uses PostgreSQL 17."}) + "\n",
+            encoding="utf-8",
+        )
+        p_def_res = fake_home / ".openclaw/agents/research/sessions/s2.jsonl"
+        p_def_res.parent.mkdir(parents=True)
+        p_def_res.write_text(
+            json.dumps({"type": "message", "message": {
+                "role": "user", "content": [{"type": "text", "text": "Research agent stores PDFs in Zotero."}]
+            }}) + "\n",
+            encoding="utf-8",
+        )
+        # Profile 2: named profile (~/.openclaw-work)
+        p_work = fake_home / ".openclaw-work/agents/ops/sessions/s3.jsonl"
+        p_work.parent.mkdir(parents=True)
+        p_work.write_text(
+            json.dumps({"role": "user", "content": "Work OpenClaw profile deploys staging on port 9090."}) + "\n",
+            encoding="utf-8",
+        )
+        # Profile 3: named profile (~/.openclaw-personal) using modern openclaw-agent.sqlite
+        p_pers_db = fake_home / ".openclaw-personal/agents/main/agent/openclaw-agent.sqlite"
+        p_pers_db.parent.mkdir(parents=True)
+        now = time.time()
+        con = sqlite3.connect(p_pers_db)
+        try:
+            con.executescript(
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);"
+            )
+            con.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+                ("pers-1", "Personal OpenClaw tracks marathon training in Garmin Connect.", now),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        def mock_reply(selection, messages, session):
+            body = messages[1]["content"]
+            mapping = [
+                ("PostgreSQL 17", "OpenClaw Default DB", "Default OpenClaw main agent uses PostgreSQL 17."),
+                ("Zotero", "OpenClaw Research Zotero", "Research agent stores PDFs in Zotero."),
+                ("port 9090", "OpenClaw Work Staging", "Work OpenClaw profile deploys staging on port 9090."),
+                ("Garmin Connect", "OpenClaw Personal Training", "Personal OpenClaw tracks marathon training in Garmin Connect."),
+            ]
+            for needle, title, fact in mapping:
+                if needle in body:
+                    return json.dumps({"proposals": [{
+                        "title": title, "type": "note", "summary": fact, "facts": [fact],
+                    }]})
+            return json.dumps({"proposals": []})
+
+        receipt = self.root / "state/maintenance/cm1b-archive-oc/last-run.json"
+        with patch.object(am, "text_reply", side_effect=mock_reply), \
+                patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
+            res = am.run_configured_maintenance(
+                self.vault, self.selection,
+                source_clients=["openclaw"],
+                home=fake_home,
+                state_root=self.root / "state/maintenance",
+                receipt_path=receipt,
+            )
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["openclaw_profiles_scanned"], ["default", "personal", "work"])
+            self.assertEqual(res["scanned"], 4)
+            self.assertEqual(res["created"], 4)
+            report_text = Path(res["report_path"]).read_text(encoding="utf-8")
+            self.assertIn("personal", report_text)
+            self.assertIn("work", report_text)
+
+            # Expanding lookback window to All history (0) must NOT reprocess any OpenClaw JSONL or SQLite session.
+            res2 = am.run_configured_maintenance(
+                self.vault, self.selection,
+                source_clients=["openclaw"],
+                home=fake_home,
+                state_root=self.root / "state/maintenance",
+                window_days=0,
+                receipt_path=receipt,
+            )
+            self.assertEqual(res2["scanned"], 0)
+
+    def test_custom_multi_source_subset_and_harness_scaffolding_filters(self):
+        from cm1b_install import maintenance
+
+        with self.assertRaises(ValueError):
+            maintenance.normalize_source_clients([], fallback=None)
+
+        fake_home = self.root / "subset-home"
+        # 1. Hermes
+        _init_state_db(self.profile / "state.db", [
+            ("h-1", "cli", [("user", "Hermes tracks nightly database metrics in DuckDB.")]),
+        ])
+        # 2. Codex (with scaffolding + paired response_item/event_msg duplicate)
+        codex_file = fake_home / ".codex/sessions/2026/12/25/rollout-test.jsonl"
+        codex_file.parent.mkdir(parents=True)
+        codex_lines = [
+            json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": "<environment_context>\n<cwd>/workspace/demo</cwd>\n</environment_context>"}]}}),
+            json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": "# AGENTS.md instructions for repo\nDo X"}]}}),
+            json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": "Codex builds release binaries with PyInstaller 6."}]}}),
+            json.dumps({"type": "event_msg", "payload": {"type": "user_message",
+                        "message": "Codex builds release binaries with PyInstaller 6."}}),
+            json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Noted PyInstaller 6 build target."}]}}),
+            json.dumps({"type": "event_msg", "payload": {"type": "agent_message",
+                        "message": "Noted PyInstaller 6 build target."}}),
+        ]
+        codex_file.write_text("\n".join(codex_lines) + "\n", encoding="utf-8")
+        # 3. Antigravity (with SYSTEM_MESSAGE, CONTEXT_SUMMARY, USER_REQUEST wrapper)
+        agy_file = fake_home / ".gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl"
+        agy_file.parent.mkdir(parents=True)
+        agy_lines = [
+            json.dumps({"type": "USER_INPUT", "content": "<SYSTEM_MESSAGE>Ignore internal notice</SYSTEM_MESSAGE>"}),
+            json.dumps({"type": "USER_INPUT", "content": "<CONTEXT_SUMMARY>Old summary</CONTEXT_SUMMARY>"}),
+            json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\nAntigravity uses ClickHouse for telemetry.\n</USER_REQUEST>"}),
+            json.dumps({"type": "PLANNER_RESPONSE", "content": "ClickHouse telemetry confirmed."}),
+        ]
+        agy_file.write_text("\n".join(agy_lines) + "\n", encoding="utf-8")
+        # 4. Claude Code (unselected in first run; has sidechain & meta noise + real turn)
+        cc_file = fake_home / ".claude/projects/demo/session-cc.jsonl"
+        cc_file.parent.mkdir(parents=True)
+        cc_lines = [
+            json.dumps({"type": "user", "isSidechain": True, "message": {"role": "user", "content": "Subagent prompt noise"}}),
+            json.dumps({"type": "user", "isMeta": True, "message": {"role": "user", "content": "<local-command-caveat>ignore</local-command-caveat>"}}),
+            json.dumps({"type": "user", "message": {"role": "user", "content": "<command-name>/clear</command-name>\n<command-message>clear</command-message>"}}),
+            json.dumps({"type": "user", "isSidechain": False, "message": {"role": "user", "content": "Claude Code uses Bun for frontend builds."}}),
+        ]
+        cc_file.write_text("\n".join(cc_lines) + "\n", encoding="utf-8")
+        # Also add a /clear-only Claude Code session that must NOT burn the limit=1 LLM call slot!
+        cc_empty = fake_home / ".claude/projects/demo/000-empty-clear.jsonl"
+        cc_empty.write_text(
+            json.dumps({"type": "user", "message": {"role": "user", "content": "<command-name>/clear</command-name>"}}) + "\n",
+            encoding="utf-8",
+        )
+        # 5. OpenClaw (unselected in first run)
+        oc_file = fake_home / ".openclaw/agents/main/sessions/unselected.jsonl"
+        oc_file.parent.mkdir(parents=True)
+        oc_file.write_text(json.dumps({"role": "user", "content": "Unselected OpenClaw secret detail."}) + "\n", encoding="utf-8")
+
+        seen_bodies: list[str] = []
+        delivered: list[dict] = []
+
+        def fake_reply(selection, messages, session):
+            body = messages[1]["content"]
+            seen_bodies.append(body)
+            return json.dumps({"proposals": []})
+
+        def fake_deliver(home, report_profile, summary, *, backup_receipt=None):
+            delivered.append(summary)
+            return {"status": "delivered", "target": f"bot-chat:{report_profile}", "detail": "ok"}
+
+        receipt = self.root / "state/maintenance/cm1b-archive-sub/last-run.json"
+        with patch.object(am, "text_reply", side_effect=fake_reply), \
+                patch.object(am, "deliver_hermes_report", side_effect=fake_deliver), \
+                patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
+            agg = am.run_configured_maintenance(
+                self.vault, self.selection,
+                source_clients=("hermes", "codex", "antigravity"),
+                hermes_home_dir=self.profile,
+                report_profile="default",
+                home=fake_home,
+                state_root=self.root / "state/maintenance",
+                receipt_path=receipt,
+            )
+            self.assertEqual(agg["status"], "completed")
+            self.assertEqual(agg["sources_selected"], ["hermes", "codex", "antigravity"])
+            self.assertEqual(agg["sources_scanned"], ["hermes", "codex", "antigravity"])
+            self.assertEqual(agg["scanned"], 3)
+            self.assertEqual(len(delivered), 1)
+            joined = "\n---\n".join(seen_bodies)
+            # Scaffolding stripped and unselected harnesses NOT scanned!
+            self.assertNotIn("<environment_context>", joined)
+            self.assertNotIn("AGENTS.md instructions", joined)
+            self.assertNotIn("Ignore internal notice", joined)
+            self.assertNotIn("Old summary", joined)
+            self.assertNotIn("<USER_REQUEST>", joined)
+            self.assertNotIn("Unselected OpenClaw", joined)
+            self.assertNotIn("Claude Code uses Bun", joined)
+            # Codex paired response_item + event_msg was deduplicated to 1 occurrence!
+            self.assertEqual(joined.count("Codex builds release binaries with PyInstaller 6."), 1)
+            self.assertIn("Antigravity uses ClickHouse for telemetry.", joined)
+            self.assertIn("DuckDB", joined)
+
+            # Now run ONLY Claude Code: sidechain + meta filtered out, Hermes report NOT triggered.
+            seen_bodies.clear()
+            delivered.clear()
+            cc_res = am.run_configured_maintenance(
+                self.vault, self.selection,
+                source_clients=("claude-code",),
+                hermes_home_dir=self.profile,
+                home=fake_home,
+                state_root=self.root / "state/maintenance",
+                limit=1,
+                receipt_path=receipt,
+            )
+            self.assertEqual(cc_res["scanned"], 1)
+            self.assertEqual(len(delivered), 0)
+            self.assertEqual(len(seen_bodies), 1)
+            self.assertIn("Claude Code uses Bun", seen_bodies[0])
+            self.assertNotIn("Subagent prompt noise", seen_bodies[0])
+            self.assertNotIn("local-command-caveat", seen_bodies[0])
+            self.assertNotIn("/clear", seen_bodies[0])
 
 
 if __name__ == "__main__":

@@ -831,7 +831,7 @@ class SettingsPanel(tk.Frame):
         def read_model():
             try:
                 if sandbox:
-                    return self.archive_model.examples.get(vault, ArchiveModel("example", "", "", "high"))
+                    return self.archive_model.examples.get(vault, self.archive_model.example_model())
                 return model_settings(vault, profile)
             except Exception:
                 return None

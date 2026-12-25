@@ -368,6 +368,21 @@ TURKISH = {
     "Schedule backup": "Yedeklemeyi planla",
     "Conversation source": "Sohbet kaynağı",
     "All detected clients": "Algılanan tüm istemciler",
+    "Conversations included in maintenance": "Bakıma dahil edilecek sohbetler",
+    "Select detected": "Bulunanları seç",
+    "Choose which AI apps CM1B reads during scheduled maintenance. All profiles are scanned automatically for Hermes and OpenClaw.":
+        "Planlı bakımda CM1B'nin hangi yapay zeka uygulamalarının sohbetlerini okuyacağını seçin. Hermes ve OpenClaw için tüm profiller otomatik taranır.",
+    "Hermes report profile (all profiles are scanned)": "Hermes rapor profili (tüm profiller taranır)",
+    "{name} ({count} profiles)": "{name} ({count} profil)",
+    "{name} (1 profile)": "{name} (1 profil)",
+    "{name} (detected)": "{name} (bulundu)",
+    "{name} (not found)": "{name} (bulunamadı)",
+    "Select at least one conversation source to include in maintenance.":
+        "Bakıma dahil edilecek en az bir sohbet kaynağı seçin.",
+    "No detected conversation sources found on this computer.":
+        "Bu bilgisayarda algılanan sohbet kaynağı bulunamadı.",
+    "Selected {count} detected conversation sources.":
+        "Algılanan {count} sohbet kaynağı seçildi.",
     "Archive maintenance schedule": "Sohbet arşivi bakım zamanlaması",
     "Last archive run": "Son bakım koşusu",
     "Choose a vault to schedule archive maintenance.": "Bakım zamanlamak için yukarıdan bir kasa seçin.",

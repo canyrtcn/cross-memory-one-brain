@@ -715,6 +715,7 @@ def format_maintenance_report(
         [summary["source_client"]] if summary.get("source_client") else []
     )
     profiles = summary.get("profiles_scanned") or []
+    oc_profiles = summary.get("openclaw_profiles_scanned") or []
     errs = summary.get("errors") or []
 
     if lang == "tr":
@@ -730,6 +731,8 @@ def format_maintenance_report(
             lines.append(f"- Taranan kaynaklar ({len(sources)}): {', '.join(sources)}")
         if profiles:
             lines.append(f"- Hermes profilleri ({len(profiles)}): {', '.join(profiles)}")
+        if oc_profiles:
+            lines.append(f"- OpenClaw profilleri ({len(oc_profiles)}): {', '.join(oc_profiles)}")
         lines.append(
             f"- Oturum: {summary.get('scanned', 0)}/{summary.get('eligible_count', 0)} | "
             f"Yeni not: {summary.get('created', 0)} | Güncellenen: {summary.get('updated', 0)} | "
@@ -754,6 +757,8 @@ def format_maintenance_report(
         lines.append(f"- Sources scanned ({len(sources)}): {', '.join(sources)}")
     if profiles:
         lines.append(f"- Hermes profiles ({len(profiles)}): {', '.join(profiles)}")
+    if oc_profiles:
+        lines.append(f"- OpenClaw profiles ({len(oc_profiles)}): {', '.join(oc_profiles)}")
     lines.append(
         f"- Sessions: {summary.get('scanned', 0)}/{summary.get('eligible_count', 0)} | "
         f"Created: {summary.get('created', 0)} | Updated: {summary.get('updated', 0)} | "
@@ -938,64 +943,193 @@ def _extract_text_blocks(value) -> str:
     return ""
 
 
-def _read_jsonl_conversation(client_kind: str, path: Path) -> list[dict]:
-    """Parse user/assistant turns from Codex, Claude Code, Antigravity, or OpenClaw JSONL transcripts."""
-    records: list[dict] = []
-    try:
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
-    for idx, line in enumerate(raw_lines, start=1):
-        if not line.strip() or len(line) > 512_000:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        role, content = "", ""
-        if client_kind == "antigravity":
-            ev_type = str(obj.get("type") or "")
-            if ev_type == "USER_INPUT":
-                role = "user"
-                content = str(obj.get("content") or "")
-                if "You are CM1B's conversation archive extractor." in content:
-                    return []  # Never re-ingest CM1B's own extractor runs.
-            elif ev_type == "PLANNER_RESPONSE":
-                role = "assistant"
-                content = str(obj.get("content") or "")
-        elif client_kind == "codex":
-            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
-            cand_role = payload.get("role") or obj.get("role") or ""
-            if cand_role in ("user", "assistant"):
-                role = cand_role
-                content = _extract_text_blocks(payload.get("content") or obj.get("content"))
-            elif obj.get("type") == "event_msg" and isinstance(payload, dict):
-                ptype = str(payload.get("type") or "")
-                if ptype == "user_message":
-                    role, content = "user", _extract_text_blocks(payload.get("message") or payload.get("text"))
-                elif ptype == "agent_message":
-                    role, content = "assistant", _extract_text_blocks(payload.get("message") or payload.get("text"))
-        elif client_kind in ("claude-code", "openclaw"):
-            msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
-            cand_role = msg.get("role") or obj.get("type") or ""
-            if cand_role in ("user", "assistant"):
-                role = cand_role
-                content = _extract_text_blocks(msg.get("content") or obj.get("content") or msg.get("text"))
-        if role == "user" and _SELF_EXTRACTOR_MARKER in content:
-            return []  # Never re-ingest CM1B's own extractor runs from any client.
-        if role in ("user", "assistant") and content.strip():
-            records.append({"id": idx, "role": role, "content": content.strip()})
+_CODEX_SCAFFOLD_PREFIXES = (
+    "<environment_context>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+    "<INSTRUCTIONS>",
+    "<turn_aborted>",
+    "# AGENTS.md instructions",
+)
+_CLAUDE_SCAFFOLD_PREFIXES = (
+    "<command-name>",
+    "<local-command-stdout>",
+    "<local-command-caveat>",
+    "<task-notification>",
+)
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", re.IGNORECASE)
+
+
+def _clean_antigravity_user(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith(("<SYSTEM_MESSAGE>", "<CONTEXT_SUMMARY>")):
+        return ""
+    match = _USER_REQ_RE.search(stripped)
+    return match.group(1).strip() if match else stripped
+
+
+def _read_jsonl_conversation(
+    client_kind: str, path: Path, *, after_line: int = 0
+) -> list[dict]:
+    """Stream user/assistant turns from Codex, Claude Code, Antigravity, or OpenClaw JSONL files."""
+    records, _ = _stream_jsonl_conversation(client_kind, path, after_line=after_line)
     return records
 
 
-def _opencode_data_roots(base: Path) -> list[Path]:
+def _stream_jsonl_conversation(
+    client_kind: str, path: Path, *, after_line: int = 0
+) -> tuple[list[dict], int]:
+    """O(1)-memory streaming JSONL reader skipping already-processed lines and harness scaffolding."""
+    records: list[dict] = []
+    last_by_role: dict[str, str] = {}
+    max_line = after_line
+    try:
+        fh = path.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return [], max_line
+    with fh:
+        for idx, line in enumerate(fh, start=1):
+            if idx > max_line:
+                max_line = idx
+            if idx <= after_line:
+                continue
+            if not line.strip() or len(line) > 512_000:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            role, content = "", ""
+            if client_kind == "antigravity":
+                ev_type = str(obj.get("type") or "")
+                if ev_type == "USER_INPUT":
+                    role = "user"
+                    raw_content = str(obj.get("content") or "")
+                    if _SELF_EXTRACTOR_MARKER in raw_content:
+                        return [], max_line
+                    content = _clean_antigravity_user(raw_content)
+                elif ev_type == "PLANNER_RESPONSE":
+                    role = "assistant"
+                    content = str(obj.get("content") or "")
+            elif client_kind == "codex":
+                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+                cand_role = payload.get("role") or obj.get("role") or ""
+                if cand_role in ("user", "assistant"):
+                    role = cand_role
+                    content = _extract_text_blocks(payload.get("content") or obj.get("content"))
+                elif obj.get("type") == "event_msg" and isinstance(payload, dict):
+                    ptype = str(payload.get("type") or "")
+                    if ptype == "user_message":
+                        role, content = "user", _extract_text_blocks(payload.get("message") or payload.get("text"))
+                    elif ptype == "agent_message":
+                        role, content = "assistant", _extract_text_blocks(payload.get("message") or payload.get("text"))
+                if role == "user" and content.lstrip().startswith(_CODEX_SCAFFOLD_PREFIXES):
+                    continue
+            elif client_kind == "claude-code":
+                if obj.get("isSidechain") is True or obj.get("isMeta") is True:
+                    continue
+                msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+                cand_role = msg.get("role") or obj.get("type") or ""
+                if cand_role in ("user", "assistant"):
+                    role = cand_role
+                    content = _extract_text_blocks(msg.get("content") or obj.get("content") or msg.get("text"))
+                    if role == "user" and content.lstrip().startswith(_CLAUDE_SCAFFOLD_PREFIXES):
+                        continue
+            elif client_kind == "openclaw":
+                msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+                cand_role = msg.get("role") or obj.get("type") or ""
+                if cand_role in ("user", "assistant"):
+                    role = cand_role
+                    content = _extract_text_blocks(msg.get("content") or obj.get("content") or msg.get("text"))
+            if role == "user" and _SELF_EXTRACTOR_MARKER in content:
+                return [], max_line
+            cleaned = content.strip()
+            if role in ("user", "assistant") and cleaned:
+                # Codex rollouts emit both response_item and event_msg for the same turn; skip exact duplicates.
+                if client_kind == "codex" and last_by_role.get(role) == cleaned:
+                    continue
+                last_by_role[role] = cleaned
+                records.append({"id": idx, "role": role, "content": cleaned})
+    return records, max_line
+
+
+def _read_openclaw_sqlite_sessions(
+    db_path: Path, *, window_days: int = 14
+) -> list[tuple[str, int, list[dict]]]:
+    """Read optional modern OpenClaw SQLite store (openclaw-agent.sqlite) if present and readable."""
+    cutoff = float("-inf") if window_days == 0 else (datetime.now(timezone.utc).timestamp() - window_days * 86400)
+    out: list[tuple[str, int, list[dict]]] = []
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        con.row_factory = sqlite3.Row
+        tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'").fetchall()}
+        msg_table = next((t for t in ("messages", "message", "turns") if t in tables), None)
+        if msg_table is None:
+            return []
+        cols = {r[1] for r in con.execute(f'pragma table_info("{msg_table}")').fetchall()}
+        role_col = next((c for c in ("role", "sender") if c in cols), None)
+        content_col = next((c for c in ("content", "text", "body") if c in cols), None)
+        sid_col = next((c for c in ("session_id", "sessionId", "conversation_id") if c in cols), None)
+        ts_col = next((c for c in ("timestamp", "created_at", "time_created") if c in cols), None)
+        id_col = "id" if "id" in cols else "rowid"
+        if not (role_col and content_col and sid_col):
+            return []
+        order = f'"{ts_col}", "{id_col}"' if ts_col else f'"{id_col}"'
+        sel_ts = f'"{ts_col}" as _ts' if ts_col else "0 as _ts"
+        rows = con.execute(
+            f'select "{sid_col}" as _sid, "{role_col}" as _role, "{content_col}" as _content, {sel_ts} '
+            f'from "{msg_table}" order by "{sid_col}", {order}'
+        ).fetchall()
+        grouped: dict[str, list[tuple[float, str, str]]] = {}
+        for r in rows:
+            role = str(r["_role"] or "").lower()
+            if role not in ("user", "assistant"):
+                continue
+            raw_c = r["_content"]
+            if isinstance(raw_c, str) and raw_c.lstrip().startswith(("[", "{")):
+                try:
+                    content = _extract_text_blocks(json.loads(raw_c))
+                except ValueError:
+                    content = raw_c.strip()
+            else:
+                content = _extract_text_blocks(raw_c)
+            if not content:
+                continue
+            try:
+                ts_val = float(r["_ts"] or 0)
+                if ts_val > 1e12:
+                    ts_val /= 1000.0
+            except (TypeError, ValueError):
+                ts_val = 0.0
+            grouped.setdefault(str(r["_sid"]), []).append((ts_val, role, content))
+        for raw_sid, items in grouped.items():
+            max_ts = max((t for t, _, _ in items), default=0.0)
+            if cutoff != float("-inf") and max_ts > 0 and max_ts < cutoff:
+                continue
+            if any(role == "user" and _SELF_EXTRACTOR_MARKER in txt for _, role, txt in items):
+                continue
+            recs = [{"id": i, "role": role, "content": txt, "timestamp": ts}
+                    for i, (ts, role, txt) in enumerate(items, start=1)]
+            sid_hash = hashlib.sha256(f"{db_path.resolve()}::{raw_sid}".encode("utf-8")).hexdigest()[:24]
+            out.append((f"openclaw:{sid_hash}", int(max_ts * 1000) or len(recs), recs))
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+    return out
+
+
+def _opencode_data_roots(base: Path, *, allow_env: bool = True) -> list[Path]:
     roots: list[Path] = []
-    if os.environ.get("XDG_DATA_HOME"):
+    if allow_env and os.environ.get("XDG_DATA_HOME"):
         roots.append(Path(os.environ["XDG_DATA_HOME"]) / "opencode")
     roots.append(base / ".local/share/opencode")
-    if os.environ.get("LOCALAPPDATA"):
+    if allow_env and os.environ.get("LOCALAPPDATA"):
         roots.append(Path(os.environ["LOCALAPPDATA"]) / "opencode")
     seen: set[Path] = set()
     out: list[Path] = []
@@ -1127,26 +1261,26 @@ def _read_opencode_db_sessions(
 
 def _discover_client_sessions(client_kind: str, *, home: Path | None = None, window_days: int = 14) -> list[tuple[str, Path]]:
     """Locate recent conversation transcript files for non-Hermes clients."""
+    allow_env = home is None
     base = (home or Path.home()).expanduser().resolve()
     cutoff = float("-inf") if window_days == 0 else (datetime.now(timezone.utc).timestamp() - window_days * 86400)
     patterns: list[tuple[Path, str]] = []
     if client_kind == "codex":
-        codex_root = Path(os.environ.get("CODEX_HOME") or (base / ".codex")).expanduser()
+        codex_root = (Path(os.environ["CODEX_HOME"]) if (allow_env and os.environ.get("CODEX_HOME")) else (base / ".codex")).expanduser()
         patterns.append((codex_root / "sessions", "**/*.jsonl"))
     elif client_kind == "claude-code":
-        claude_root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (base / ".claude")).expanduser()
+        claude_root = (Path(os.environ["CLAUDE_CONFIG_DIR"]) if (allow_env and os.environ.get("CLAUDE_CONFIG_DIR")) else (base / ".claude")).expanduser()
         patterns.append((claude_root / "projects", "**/*.jsonl"))
     elif client_kind == "antigravity":
         patterns.append((base / ".gemini/antigravity-cli/brain", "*/.system_generated/logs/transcript.jsonl"))
     elif client_kind == "openclaw":
-        claw_root = Path(
-            os.environ.get("OPENCLAW_STATE_DIR") or os.environ.get("OPENCLAW_HOME") or (base / ".openclaw")
-        ).expanduser()
-        patterns.append((claw_root / "agents", "*/sessions/*.jsonl"))
+        from cm1b_install import maintenance
+        for _, profile_dir in maintenance.openclaw_profiles(home):
+            patterns.append((profile_dir / "agents", "*/sessions/*.jsonl"))
     elif client_kind == "opencode":
         # Legacy JSON layout fallback (modern SQLite opencode.db is handled directly in run_client_archive_maintenance).
         legacy_found: list[tuple[float, str, Path]] = []
-        for dr in _opencode_data_roots(base):
+        for dr in _opencode_data_roots(base, allow_env=allow_env):
             msg_root = dr / "storage/message"
             if not msg_root.is_dir():
                 continue
@@ -1287,9 +1421,41 @@ def run_client_archive_maintenance(
     }
     base = (home or Path.home()).expanduser().resolve()
     pending_items: list[tuple[str, int, int, list[dict] | None, Path | None]] = []
-    if client_kind == "opencode":
+    if client_kind == "openclaw":
+        from cm1b_install import maintenance
+        oc_profs = maintenance.openclaw_profiles(home)
+        summary["openclaw_profiles_scanned"] = [label for label, _ in oc_profs]
         seen_sids: set[str] = set()
-        for dr in _opencode_data_roots(base):
+        for sid, path in _discover_client_sessions("openclaw", home=home, window_days=window_days):
+            seen_sids.add(sid)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            prev = cursor.get(sid)
+            prev_bytes = int(prev.get("bytes", 0)) if isinstance(prev, dict) else 0
+            prev_line = int(prev.get("last_line", 0)) if isinstance(prev, dict) else 0
+            if isinstance(prev, dict) and size <= prev_bytes:
+                continue
+            pending_items.append((sid, size, prev_line, None, path))
+        for _, pdir in oc_profs:
+            agents_dir = pdir / "agents"
+            if not agents_dir.is_dir():
+                continue
+            for db_path in sorted(agents_dir.glob("*/agent/openclaw-agent.sqlite")):
+                for sid, stamp, all_recs in _read_openclaw_sqlite_sessions(db_path, window_days=window_days):
+                    if sid in seen_sids:
+                        continue
+                    seen_sids.add(sid)
+                    prev = cursor.get(sid)
+                    prev_bytes = int(prev.get("bytes", 0)) if isinstance(prev, dict) else 0
+                    prev_line = int(prev.get("last_line", 0)) if isinstance(prev, dict) else 0
+                    if isinstance(prev, dict) and stamp <= prev_bytes and len(all_recs) <= prev_line:
+                        continue
+                    pending_items.append((sid, stamp, prev_line, all_recs, None))
+    elif client_kind == "opencode":
+        seen_sids: set[str] = set()
+        for dr in _opencode_data_roots(base, allow_env=(home is None)):
             db_path = dr / "opencode.db"
             if db_path.is_file():
                 for sid, updated_ms, all_recs in _read_opencode_db_sessions(db_path, window_days=window_days):
@@ -1334,19 +1500,31 @@ def run_client_archive_maintenance(
 
     queue = Queue(vault)
     cursor_dirty = False
+    processed_budget = 0
+    max_inspect = max(limit * 20, 200)
     with _bind_vault(vault):
-        for sid, size, prev_line, preloaded, path in pending_items[:limit]:
+        for sid, size, prev_line, preloaded, path in pending_items[:max_inspect]:
+            if processed_budget >= limit:
+                break
             if preloaded is not None:
-                all_records = preloaded
+                max_line = max((int(r.get("id") or 0) for r in preloaded), default=prev_line)
+                records = [r for r in preloaded if int(r.get("id") or 0) > prev_line]
             elif client_kind == "opencode" and path is not None:
                 all_records = _read_opencode_legacy_session(path.parent.parent, path)
+                max_line = max((int(r.get("id") or 0) for r in all_records), default=prev_line)
+                records = [r for r in all_records if int(r.get("id") or 0) > prev_line]
             else:
-                all_records = _read_jsonl_conversation(client_kind, path)
-            max_line = max((int(r.get("id") or 0) for r in all_records), default=prev_line)
-            # Only process genuinely unseen turns beyond the stored watermark line.
-            records = [r for r in all_records if int(r.get("id") or 0) > prev_line]
+                records, max_line = _stream_jsonl_conversation(client_kind, path, after_line=prev_line)
             safe_records, redactions = redact_records(records)
             summary["redactions"] += redactions
+            if not safe_records:
+                # Skip empty/self-extractor/scaffolding-only files without burning the LLM call budget.
+                if not dry_run:
+                    summary["noop"] += 1
+                    cursor[sid] = {"bytes": size, "last_line": max_line, "note": "NOOP", "at": today}
+                    cursor_dirty = True
+                continue
+            processed_budget += 1
             summary["scanned"] += 1
             if explicit_opt_out(safe_records):
                 summary["opted_out"] += 1
@@ -1355,11 +1533,6 @@ def run_client_archive_maintenance(
                     cursor_dirty = True
                 continue
             if dry_run:
-                continue
-            if not safe_records:
-                summary["noop"] += 1
-                cursor[sid] = {"bytes": size, "last_line": max_line, "note": "NOOP", "at": today}
-                cursor_dirty = True
                 continue
             try:
                 raw_proposals = _extract_with_provider(selection, safe_records, sid)
@@ -1409,6 +1582,7 @@ def run_configured_maintenance(
     selection: ProviderSelection,
     *,
     source_client: str = "hermes",
+    source_clients: tuple[str, ...] | list[str] | None = None,
     hermes_home_dir: Path | None = None,
     report_profile: str = "default",
     home: Path | None = None,
@@ -1419,34 +1593,42 @@ def run_configured_maintenance(
     dry_run: bool = False,
     receipt_path: Path | None = None,
 ) -> dict:
-    """Dispatch archive maintenance across Hermes, another specific client, or all detected clients."""
+    """Dispatch archive maintenance across any user-selected combination of harnesses."""
     from cm1b_install import maintenance
 
-    source = maintenance.normalize_source_client(source_client)
-    if source == "hermes":
+    selected = maintenance.normalize_source_clients(
+        source_clients if source_clients is not None else source_client
+    )
+    if selected == ("hermes",):
         return run_all_profiles_maintenance(
             vault, hermes_home_dir or hermes_home(), selection,
             report_profile=report_profile, window_days=window_days, limit=limit,
             write_mode=write_mode, dry_run=dry_run, receipt_path=receipt_path,
         )
-    if source != "all":
+    if len(selected) == 1:
         res = run_client_archive_maintenance(
-            vault, source, selection, home=home, state_root=state_root,
+            vault, selected[0], selection, home=home, state_root=state_root,
             window_days=window_days, limit=limit, write_mode=write_mode, dry_run=dry_run,
         )
+        res["sources_selected"] = list(selected)
+        res["sources_scanned"] = [selected[0]] if (res.get("eligible_count", 0) > 0 or res.get("errors")) else []
         if receipt_path is not None and not dry_run:
             _write_receipt_and_report(receipt_path, res)
         return res
 
-    # source == "all": run Hermes (if installed) plus every non-Hermes client source,
-    # then write one unified report (and send to Hermes Bot Chat only if Hermes is installed).
+    # Multi-source selection (custom subset like ["hermes", "codex", "antigravity"] or all 6 harnesses):
+    # scan ONLY the chosen harnesses, then produce one unified receipt + Markdown report
+    # (and send unified Hermes Bot Chat report if Hermes was selected & installed).
     started = datetime.now(timezone.utc).isoformat()
     runs: list[dict] = []
     errors: list[dict] = []
     sources_scanned: list[str] = []
     hermes_profiles_scanned: list[str] = []
+    openclaw_profiles_scanned: list[str] = []
     hh = hermes_home_dir or hermes_home()
-    has_hermes = bool(maintenance.all_hermes_profiles(hh))
+    include_hermes = "hermes" in selected
+    has_hermes = include_hermes and bool(maintenance.all_hermes_profiles(hh))
+    quota_hit = False
     if has_hermes:
         hres = run_all_profiles_maintenance(
             vault, hh, selection, report_profile=report_profile, window_days=window_days,
@@ -1458,15 +1640,17 @@ def run_configured_maintenance(
         hermes_profiles_scanned = list(hres.get("profiles_scanned") or [])
         errors.extend(hres.get("errors") or [])
         quota_hit = any(e.get("quota_exhausted") for e in errors)
-    else:
-        quota_hit = False
-    for client in ("codex", "claude-code", "antigravity", "opencode", "openclaw"):
+    for client in selected:
+        if client == "hermes":
+            continue
         if quota_hit:
             break
         cres = run_client_archive_maintenance(
             vault, client, selection, home=home, state_root=state_root,
             window_days=window_days, limit=limit, write_mode=write_mode, dry_run=dry_run,
         )
+        if client == "openclaw":
+            openclaw_profiles_scanned = list(cres.get("openclaw_profiles_scanned") or [])
         if cres.get("eligible_count", 0) > 0 or cres.get("errors"):
             runs.append(cres)
             sources_scanned.append(client)
@@ -1477,9 +1661,11 @@ def run_configured_maintenance(
     agg = {
         "started_at": started,
         "status": "dry_run" if dry_run else ("completed_with_errors" if errors else "completed"),
-        "source_client": "all",
+        "source_client": maintenance.legacy_source_client(selected),
+        "sources_selected": list(selected),
         "sources_scanned": sources_scanned,
         "profiles_scanned": hermes_profiles_scanned,
+        "openclaw_profiles_scanned": openclaw_profiles_scanned,
         "vault": str(vault.expanduser().resolve()),
         "provider": selection.provider,
         "model": selection.model,
@@ -1512,6 +1698,7 @@ def main() -> int:
     parser.add_argument("--profile", type=Path, default=None)
     parser.add_argument("--hermes-profile", default="")
     parser.add_argument("--source-client", default="")
+    parser.add_argument("--source-clients", default="", help="Comma-separated harness list, e.g. hermes,codex,antigravity")
     parser.add_argument("--provider", default="")
     parser.add_argument("--model", default="")
     parser.add_argument("--effort", default="")
@@ -1527,7 +1714,7 @@ def main() -> int:
 
     vault = args.vault.expanduser().resolve()
     configured_profile = "default"
-    configured_source = "hermes"
+    configured_sources = maintenance.read_archive_source_clients(vault)
     configured_window = maintenance.read_archive_window_days(vault)
     window_days = maintenance.parse_window_days(configured_window if args.window_days is None else args.window_days)
     if args.provider and args.model:
@@ -1537,7 +1724,7 @@ def main() -> int:
         if loaded is None:
             print("ERROR: No archive maintenance model configured for this vault.", file=sys.stderr)
             return 1
-        selection, configured_profile, configured_source = loaded
+        selection, configured_profile, _ = loaded
     receipt = None if args.dry_run else maintenance.archive_receipt_path(vault)
     if args.profile is not None:
         output = run_archive_maintenance(
@@ -1548,10 +1735,15 @@ def main() -> int:
         )
     else:
         report_target = maintenance.normalize_hermes_profile(args.hermes_profile or configured_profile)
-        source_target = maintenance.normalize_source_client(args.source_client or configured_source)
+        if args.source_clients:
+            selected_targets = maintenance.normalize_source_clients(args.source_clients, fallback=None)
+        elif args.source_client:
+            selected_targets = maintenance.normalize_source_clients(args.source_client, fallback=None)
+        else:
+            selected_targets = configured_sources
         output = run_configured_maintenance(
             vault, selection,
-            source_client=source_target,
+            source_clients=selected_targets,
             hermes_home_dir=hermes_home(),
             report_profile=report_target,
             window_days=window_days, limit=args.limit,

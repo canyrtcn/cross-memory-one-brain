@@ -11,8 +11,9 @@ from tkinter import messagebox, ttk
 
 from payload.scripts.osb_platform import hermes_home
 from .. import archive_schedule
-from ..maintenance import (DEFAULT_WINDOW_DAYS, SOURCE_CLIENTS, SOURCE_LABELS, WINDOW_DAY_CHOICES,
-                           parse_day, parse_frequency, parse_time, parse_weekday, parse_window_days)
+from ..maintenance import (DEFAULT_WINDOW_DAYS, INDIVIDUAL_SOURCE_CLIENTS, SOURCE_CLIENTS, SOURCE_LABELS,
+                           WINDOW_DAY_CHOICES, legacy_source_client, parse_day, parse_frequency, parse_time,
+                           parse_weekday, parse_window_days)
 from ..maintenance_model import ArchiveModel, model_settings, native_inference_catalog, save_model_settings
 from ..maintenance_providers import (AGY_VARIANT, API_PROVIDERS, EFFORTS, GO_BASE, PROVIDERS,
                                      ModelOption, model_catalog)
@@ -76,6 +77,9 @@ class MaintenanceModelPanel:
         self.base_url = tk.StringVar()
         self.key_env = tk.StringVar()
         self.source_client = tk.StringVar()
+        self.source_vars: dict[str, tk.BooleanVar] = {
+            key: tk.BooleanVar(value=(key == "hermes")) for key in INDIVIDUAL_SOURCE_CLIENTS
+        }
         self.window_days = tk.StringVar()
         self.hermes_profile = tk.StringVar()
         self.sched_text = tk.StringVar()
@@ -125,26 +129,61 @@ class MaintenanceModelPanel:
         api.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(px(4), px(7)))
 
         src = self.source_fields = tk.Frame(frame, background=CARD)
-        src.columnconfigure(0, weight=2)
-        src.columnconfigure(1, weight=1)
-        src.columnconfigure(2, weight=2)
-        app.label(src, "Conversation source", size=9, bold=True).grid(row=0, column=0, sticky="w", padx=(0, px(6)))
-        self.source_picker = ttk.Combobox(src, textvariable=self.source_client, width=1, style="Card.TCombobox")
-        self.source_picker.grid(row=1, column=0, sticky="ew", padx=(0, px(6)), pady=(px(3), 0))
-        self.source_picker.bind("<<ComboboxSelected>>", lambda _: self.render())
+        src.columnconfigure(0, weight=1)
+        src.columnconfigure(1, weight=2)
 
-        app.label(src, "Lookback window", size=9, bold=True).grid(row=0, column=1, sticky="w", padx=(0, px(6)))
+        self.sources_box = tk.Frame(src, background=CARD)
+        self.sources_box.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, px(8)))
+        self.sources_box.columnconfigure(0, weight=1)
+        sources_head = tk.Frame(self.sources_box, background=CARD)
+        sources_head.grid(row=0, column=0, sticky="ew")
+        sources_head.columnconfigure(0, weight=1)
+        app.label(sources_head, "Conversations included in maintenance", size=9, bold=True).grid(
+            row=0, column=0, sticky="w"
+        )
+        self.select_detected_button = app.caption(
+            ttk.Button(sources_head, command=self.select_detected_sources, style="CardQuiet.TButton"),
+            "Select detected",
+        )
+        self.select_detected_button.grid(row=0, column=1, sticky="e")
+        sources_hint = app.label(
+            self.sources_box,
+            "Choose which AI apps CM1B reads during scheduled maintenance. "
+            "All profiles are scanned automatically for Hermes and OpenClaw.",
+            size=9, color=MUTED,
+        )
+        sources_hint.grid(row=1, column=0, sticky="ew", pady=(px(3), px(5)))
+        wrap_label(sources_hint)
+
+        sources_grid = tk.Frame(self.sources_box, background=CARD)
+        sources_grid.grid(row=2, column=0, sticky="ew")
+        for col in range(3):
+            sources_grid.columnconfigure(col, weight=1, uniform="src")
+        self.source_checks: dict[str, ttk.Checkbutton] = {}
+        for idx, key in enumerate(INDIVIDUAL_SOURCE_CLIENTS):
+            chk = ttk.Checkbutton(
+                sources_grid,
+                text=SOURCE_LABELS[key],
+                variable=self.source_vars[key],
+                command=self.source_toggled,
+                style="Card.TCheckbutton",
+                takefocus=True,
+            )
+            chk.grid(row=idx // 3, column=idx % 3, sticky="w", padx=(0, px(8)), pady=(0, px(4)))
+            self.source_checks[key] = chk
+
+        app.label(src, "Lookback window", size=9, bold=True).grid(row=1, column=0, sticky="w", padx=(0, px(6)))
         self.window_picker = ttk.Combobox(src, textvariable=self.window_days, width=1, style="Card.TCombobox")
-        self.window_picker.grid(row=1, column=1, sticky="ew", padx=(0, px(6)), pady=(px(3), 0))
+        self.window_picker.grid(row=2, column=0, sticky="ew", padx=(0, px(6)), pady=(px(3), 0))
 
         self.profile_box = tk.Frame(src, background=CARD)
         self.profile_box.columnconfigure(0, weight=1)
-        app.label(self.profile_box, "Maintenance report profile (all profiles are scanned)", size=9, bold=True).grid(
+        app.label(self.profile_box, "Hermes report profile (all profiles are scanned)", size=9, bold=True).grid(
             row=0, column=0, sticky="w")
         self.hermes_profile_picker = ttk.Combobox(self.profile_box, textvariable=self.hermes_profile, width=1,
                                                   style="Card.TCombobox")
         self.hermes_profile_picker.grid(row=1, column=0, sticky="ew", pady=(px(3), 0))
-        self.profile_box.grid(row=0, column=2, rowspan=2, sticky="ew")
+        self.profile_box.grid(row=1, column=1, rowspan=2, sticky="ew")
         src.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, px(7)))
 
         self.save_button = app.caption(ttk.Button(frame, command=self.save, style="Update.TButton"),
@@ -214,9 +253,9 @@ class MaintenanceModelPanel:
         self.sched_off_button.grid(row=1, column=4, sticky="w")
 
         self.fields = [
-            *choices, self.api_url, self.api_key, self.source_picker, self.window_picker,
-            self.hermes_profile_picker, self.report_button, self.sched_refresh_button, self.sched_freq_picker,
-            self.sched_weekday_picker, self.sched_day_picker, self.sched_time_entry,
+            *choices, self.api_url, self.api_key, self.select_detected_button, *self.source_checks.values(),
+            self.window_picker, self.hermes_profile_picker, self.report_button, self.sched_refresh_button,
+            self.sched_freq_picker, self.sched_weekday_picker, self.sched_day_picker, self.sched_time_entry,
             self.sched_save_button, self.sched_off_button,
         ]
         self.render()
@@ -256,15 +295,51 @@ class MaintenanceModelPanel:
         value = self.effort.get().strip()
         return "" if value == self.app.t("Provider default") else value
 
+    def selected_source_clients(self) -> tuple[str, ...]:
+        return tuple(key for key in INDIVIDUAL_SOURCE_CLIENTS if self.source_vars[key].get())
+
     def selected_source_client(self) -> str:
-        displayed = self.source_client.get().strip()
-        for key in SOURCE_CLIENTS:
-            if self.app.t(SOURCE_LABELS[key]) == displayed or key == displayed:
-                return key
-        return "hermes"
+        chosen = self.selected_source_clients()
+        return legacy_source_client(chosen) if chosen else ""
 
     def _source_label(self, key: str) -> str:
         return self.app.t(SOURCE_LABELS.get(key, SOURCE_LABELS["hermes"]))
+
+    def _source_badge_text(self, key: str) -> str:
+        t = self.app.t
+        name = t(SOURCE_LABELS[key])
+        if self.active is None or not self.active.detected_sources:
+            return name
+        info = next(((det, count) for k, det, count in self.active.detected_sources if k == key), None)
+        if info is None:
+            return name
+        detected, count = info
+        if not detected:
+            return t("{name} (not found)", name=name)
+        if key in ("hermes", "openclaw"):
+            if count > 1:
+                return t("{name} ({count} profiles)", name=name, count=count)
+            if count == 1:
+                return t("{name} (1 profile)", name=name)
+        return t("{name} (detected)", name=name)
+
+    def source_toggled(self):
+        chosen = self.selected_source_clients()
+        self.source_client.set(legacy_source_client(chosen) if chosen else "")
+        self.render()
+
+    def select_detected_sources(self):
+        if self.app.busy or self.active is None:
+            return
+        detected_keys = tuple(key for key, det, _ in self.active.detected_sources if det)
+        if not detected_keys:
+            self.app.notice_text("No detected conversation sources found on this computer.", error=True)
+            return
+        for key in INDIVIDUAL_SOURCE_CLIENTS:
+            self.source_vars[key].set(key in detected_keys)
+        self.source_client.set(legacy_source_client(detected_keys))
+        self.render()
+        self.app.notice_text(self.app.t("Selected {count} detected conversation sources.", count=len(detected_keys)))
 
     def selected_hermes_profile(self):
         value = self.hermes_profile.get().strip()
@@ -311,6 +386,8 @@ class MaintenanceModelPanel:
         for var in (self.model, self.provider, self.effort, self.base_url, self.key_env,
                     self.source_client, self.window_days, self.hermes_profile):
             var.set("")
+        for key, var in self.source_vars.items():
+            var.set(key == "hermes")
         self.reload = False
         self.sched_needs_read = False
         self.catalog_pending = False
@@ -517,12 +594,27 @@ class MaintenanceModelPanel:
             providers = (*self.active.providers, *discovered_providers())
             self.active = replace(self.active, providers=tuple(dict.fromkeys(providers)))
 
+    @staticmethod
+    def example_model() -> ArchiveModel:
+        return ArchiveModel(
+            "example", "", "", "high",
+            selected_sources=("hermes", "codex", "antigravity"),
+            detected_sources=(
+                ("hermes", True, 2),
+                ("openclaw", False, 0),
+                ("codex", True, 1),
+                ("claude-code", False, 0),
+                ("antigravity", True, 1),
+                ("opencode", False, 0),
+            ),
+        )
+
     def read(self):
         vault, profile = self.vault, self.profile()
 
         def work():
             if self.app.desktop.sandbox is not None:
-                return self.examples.get(vault, ArchiveModel("example", "", "", "high"))
+                return self.examples.get(vault, self.example_model())
             return model_settings(vault, profile)
 
         def show(result):
@@ -543,7 +635,10 @@ class MaintenanceModelPanel:
         self.effort.set(active.effort)
         self.base_url.set(active.base_url or (GO_BASE if active.provider == "go-api" else ""))
         self.key_env.set(active.key_env)
-        self.source_client.set(self._source_label(active.source_client or "hermes"))
+        chosen = active.selected_sources or ((active.source_client,) if active.source_client in INDIVIDUAL_SOURCE_CLIENTS else INDIVIDUAL_SOURCE_CLIENTS)
+        for key in INDIVIDUAL_SOURCE_CLIENTS:
+            self.source_vars[key].set(key in chosen)
+        self.source_client.set(legacy_source_client(chosen))
         self.window_days.set(self._window_label(active.window_days))
         self.hermes_profile.set(self._hermes_profile_label(active.hermes_profile or "default"))
         self.render()
@@ -776,12 +871,13 @@ class MaintenanceModelPanel:
         loading_source = self.active is None and self.vault is not None
         show_source = backend in ("cm1b", "example") or loading_source
         if backend in ("cm1b", "example"):
-            source_choices = tuple(self._source_label(s) for s in self.active.source_clients)
-            if tuple(self.source_picker.cget("values")) != source_choices:
-                self.source_picker.configure(values=source_choices)
-            set_widget_state(self.source_picker, "readonly" if editable else "disabled")
-            if not self.source_client.get():
-                self.source_client.set(self._source_label(self.active.source_client or "hermes"))
+            for key, chk in self.source_checks.items():
+                badge = self._source_badge_text(key)
+                if chk.cget("text") != badge:
+                    chk.configure(text=badge)
+                set_widget_state(chk, "normal" if editable else "disabled")
+            has_detected = any(det for _, det, _ in self.active.detected_sources)
+            set_widget_state(self.select_detected_button, "normal" if editable and has_detected else "disabled")
             win_choices = tuple(self._window_label(d) for d in WINDOW_DAY_CHOICES)
             if tuple(self.window_picker.cget("values")) != win_choices:
                 self.window_picker.configure(values=win_choices)
@@ -793,16 +889,21 @@ class MaintenanceModelPanel:
                 self.hermes_profile_picker.configure(values=prof_choices)
             set_widget_state(self.hermes_profile_picker, "readonly" if editable else "disabled")
         elif loading_source:
-            set_widget_state(self.source_picker, "disabled")
+            for key, chk in self.source_checks.items():
+                name = t(SOURCE_LABELS[key])
+                if chk.cget("text") != name:
+                    chk.configure(text=name)
+                set_widget_state(chk, "disabled")
+            set_widget_state(self.select_detected_button, "disabled")
             set_widget_state(self.window_picker, "disabled")
             set_widget_state(self.hermes_profile_picker, "disabled")
         set_visible(self.source_fields, show_source)
-        src_key = self.selected_source_client()
+        chosen_sources = self.selected_source_clients()
         has_hermes = any(client.kind == "hermes" and client.installed for client, _ in self.app.rows.values()) or (
             self.profile() / "state.db"
         ).is_file()
         show_hermes_profile = show_source and (
-            loading_source or src_key == "hermes" or (src_key == "all" and has_hermes)
+            (loading_source and has_hermes) or ("hermes" in chosen_sources and (backend == "example" or has_hermes))
         )
         set_visible(self.profile_box, show_hermes_profile)
         set_widget_state(self.api_url, "normal" if editable and provider == "chat-api" else "readonly")
@@ -818,7 +919,11 @@ class MaintenanceModelPanel:
         model, provider, effort = self.model_id(), self.provider_key(), self.selected_effort()
         base_url, key_env = self.api_values()
         hermes_profile = self.selected_hermes_profile()
-        source_client = self.selected_source_client()
+        selected_sources = self.selected_source_clients()
+        if prior.backend in ("cm1b", "example") and not selected_sources:
+            self.app.notice_text("Select at least one conversation source to include in maintenance.", error=True)
+            return
+        source_client = legacy_source_client(selected_sources) if selected_sources else "hermes"
         try:
             window_days = self.selected_window_days()
         except ValueError as err:
@@ -834,14 +939,15 @@ class MaintenanceModelPanel:
         def work():
             if prior.backend == "example":
                 value = replace(prior, model=model, provider=provider, effort=effort,
-                                source_client=source_client, window_days=window_days)
+                                source_client=source_client, selected_sources=selected_sources,
+                                window_days=window_days)
                 self.examples[vault] = value
                 return value
             if prior.backend == "cm1b":
                 return save_model_settings(vault, profile, prior, model, provider, effort,
                                            base_url=base_url, key_env=key_env,
                                            hermes_profile=hermes_profile, source_client=source_client,
-                                           window_days=window_days)
+                                           source_clients=selected_sources, window_days=window_days)
             return save_model_settings(vault, profile, prior, model, provider, effort,
                                        base_url=base_url, key_env=key_env)
 

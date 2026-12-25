@@ -1,7 +1,12 @@
 # Changelog
 
-## 1.28.1
+## 1.29.0
 
+- Add **dynamic multi-source conversation archive maintenance**:
+  - Choose any combination of supported AI apps to include in scheduled maintenance directly in **Settings → Maintenance model** (**Conversations included in maintenance** checkboxes for `Hermes`, `OpenClaw`, `Codex`, `Claude Code`, `Antigravity`, and `OpenCode`), complete with live detection & profile-count badges, a plain-language explanation, a one-click **Select detected** button, and empty-selection protection.
+  - Persist explicit `source_clients` lists in `archive-model.json` (with full backward compatibility for existing `source_client` configs) and support comma-separated `--source-clients` in `cm1b_install.archive_maintenance`.
+  - Scan **all OpenClaw profiles and agents** automatically (`~/.openclaw`, all `~/.openclaw-*` named profiles, `$OPENCLAW_STATE_DIR` / `$OPENCLAW_HOME`, every `agents/*/sessions/*.jsonl`, plus optional read-only `agents/*/agent/openclaw-agent.sqlite`), matching Hermes multi-profile scanning and reporting scanned OpenClaw profile names in the receipt and `last-report.md`.
+  - Stream JSONL transcripts in O(1) memory (`_stream_jsonl_conversation`) so very large real-world Codex rollouts (300 MB+) scan cleanly without excessive memory use, and filter harness-injected scaffolding noise across **Codex** (`<environment_context>`, `<permissions instructions>`, `<collaboration_mode>`, `<INSTRUCTIONS>`, `<turn_aborted>`, `# AGENTS.md instructions`), **Claude Code** (`isSidechain`, `isMeta`), **Antigravity** (`<USER_REQUEST>` unwrapping, `<SYSTEM_MESSAGE>`, `<CONTEXT_SUMMARY>`), and CM1B's own extractor prompts.
 - Eliminate desktop Settings rendering glitches, blank/ghosted widgets during scrolling, grey sub-frame artifacts, and sluggish or ignored combobox clicks across Windows, Linux, and macOS:
   - Replace unstyled `ttk.Frame` containers inside `MaintenanceModelPanel` with matching card-colored `tk.Frame` panels and set a card-consistent `TFrame` style.
   - Consolidate Settings vault loading into a single concurrent background snapshot (`SettingsPanel.load_all`) with passive model-catalog caching and avoid unnecessary reloads when revisiting Settings for the same vault.

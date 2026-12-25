@@ -26,17 +26,18 @@ from payload.scripts.osb_platform import file_lock, hermes_home
 from payload.scripts.review_queue import Queue
 from cm1b_install.guarded_review import GuardedReview
 
-SOURCE_CLIENTS = ("hermes", "codex", "claude-code", "antigravity", "opencode", "openclaw", "all")
+INDIVIDUAL_SOURCE_CLIENTS = ("hermes", "openclaw", "codex", "claude-code", "antigravity", "opencode")
+SOURCE_CLIENTS = (*INDIVIDUAL_SOURCE_CLIENTS, "all")
 DEFAULT_WINDOW_DAYS = 14
 MAX_WINDOW_DAYS = 3650
 WINDOW_DAY_CHOICES = (7, 14, 30, 60, 90, 180, 365, 0)
 SOURCE_LABELS = {
     "hermes": "Hermes",
+    "openclaw": "OpenClaw",
     "codex": "Codex",
     "claude-code": "Claude Code",
     "antigravity": "Antigravity",
     "opencode": "OpenCode",
-    "openclaw": "OpenClaw",
     "all": "All detected clients",
 }
 
@@ -73,6 +74,122 @@ def normalize_source_client(value: str | None) -> str:
     if text not in SOURCE_CLIENTS:
         raise ValueError(f"Choose a supported archive source: {', '.join(SOURCE_CLIENTS)}")
     return text
+
+
+def normalize_source_clients(
+    value: str | list[str] | tuple[str, ...] | None,
+    *,
+    fallback: str | None = "hermes",
+) -> tuple[str, ...]:
+    """Normalize a single source, 'all', comma-separated string, or iterable into individual harness keys."""
+    if value is None:
+        if fallback is None:
+            raise ValueError("Select at least one conversation source to include in maintenance.")
+        value = fallback
+    if isinstance(value, str):
+        raw_items = [part.strip().lower() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = [str(part).strip().lower() for part in value if str(part).strip()]
+    else:
+        raise ValueError("Select at least one conversation source to include in maintenance.")
+    if not raw_items:
+        raise ValueError("Select at least one conversation source to include in maintenance.")
+    expanded: list[str] = []
+    for item in raw_items:
+        if item == "all":
+            expanded.extend(INDIVIDUAL_SOURCE_CLIENTS)
+        elif item in INDIVIDUAL_SOURCE_CLIENTS:
+            expanded.append(item)
+        else:
+            raise ValueError(f"Choose supported archive sources: {', '.join(SOURCE_CLIENTS)}")
+    ordered = tuple(key for key in INDIVIDUAL_SOURCE_CLIENTS if key in set(expanded))
+    if not ordered:
+        raise ValueError("Select at least one conversation source to include in maintenance.")
+    return ordered
+
+
+def legacy_source_client(sources: tuple[str, ...] | list[str]) -> str:
+    """Derive backward-compatible single source_client string from an explicit source list."""
+    normalized = normalize_source_clients(tuple(sources), fallback=None)
+    return normalized[0] if len(normalized) == 1 else "all"
+
+
+def openclaw_profiles(home: Path | None = None) -> list[tuple[str, Path]]:
+    """Discover all OpenClaw profile state directories (~/.openclaw, ~/.openclaw-*, OPENCLAW_STATE_DIR/HOME)."""
+    allow_env = home is None
+    base = (home or Path.home()).expanduser().resolve()
+    candidates: list[tuple[str, Path]] = []
+    scan_homes: list[Path] = []
+    if allow_env:
+        raw_state = os.environ.get("OPENCLAW_STATE_DIR", "").strip()
+        if raw_state:
+            p = Path(raw_state).expanduser()
+            label = p.name.removeprefix(".openclaw-") if p.name.startswith(".openclaw-") else "default"
+            candidates.append((label or "default", p))
+        raw_home = os.environ.get("OPENCLAW_HOME", "").strip()
+        if raw_home:
+            p = Path(raw_home).expanduser()
+            if (p / "agents").is_dir() or (p / "openclaw.json").is_file():
+                label = p.name.removeprefix(".openclaw-") if p.name.startswith(".openclaw-") else "default"
+                candidates.append((label or "default", p))
+            scan_homes.append(p)
+    scan_homes.append(base)
+    for root_home in scan_homes:
+        candidates.append(("default", root_home / ".openclaw"))
+        try:
+            for child in sorted(root_home.iterdir(), key=lambda p: p.name.casefold()):
+                if child.is_dir() and child.name.startswith(".openclaw-"):
+                    suffix = child.name[len(".openclaw-"):]
+                    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", suffix):
+                        candidates.append((suffix, child))
+        except OSError:
+            pass
+    seen: set[Path] = set()
+    found: list[tuple[str, Path]] = []
+    for label, path in candidates:
+        try:
+            resolved = path.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        found.append((label, resolved))
+    return found
+
+
+def detect_archive_sources(
+    *, home: Path | None = None, hermes_home_dir: Path | None = None
+) -> dict[str, dict]:
+    """Fast read-only detection of readable conversation stores for every supported harness."""
+    allow_env = home is None
+    base = (home or Path.home()).expanduser().resolve()
+    hh = (hermes_home_dir or hermes_home()).expanduser().resolve()
+    h_profiles = all_hermes_profiles(hh)
+    oc_profiles = [
+        (lbl, p) for lbl, p in openclaw_profiles(home)
+        if (p / "agents").is_dir() or (p / "openclaw.json").is_file()
+    ]
+    codex_root = (Path(os.environ["CODEX_HOME"]) if (allow_env and os.environ.get("CODEX_HOME")) else (base / ".codex")).expanduser()
+    claude_root = (Path(os.environ["CLAUDE_CONFIG_DIR"]) if (allow_env and os.environ.get("CLAUDE_CONFIG_DIR")) else (base / ".claude")).expanduser()
+    agy_root = base / ".gemini/antigravity-cli/brain"
+    opencode_roots = [base / ".local/share/opencode"]
+    if allow_env and os.environ.get("XDG_DATA_HOME"):
+        opencode_roots.insert(0, Path(os.environ["XDG_DATA_HOME"]) / "opencode")
+    if allow_env and os.environ.get("LOCALAPPDATA"):
+        opencode_roots.append(Path(os.environ["LOCALAPPDATA"]) / "opencode")
+    opencode_found = any(
+        (dr.expanduser() / "opencode.db").is_file() or (dr.expanduser() / "storage/message").is_dir()
+        for dr in opencode_roots
+    )
+    return {
+        "hermes": {"detected": bool(h_profiles), "profiles": len(h_profiles)},
+        "openclaw": {"detected": bool(oc_profiles), "profiles": len(oc_profiles)},
+        "codex": {"detected": (codex_root / "sessions").is_dir(), "profiles": 0},
+        "claude-code": {"detected": (claude_root / "projects").is_dir(), "profiles": 0},
+        "antigravity": {"detected": agy_root.is_dir(), "profiles": 0},
+        "opencode": {"detected": opencode_found, "profiles": 0},
+    }
 
 
 def parse_window_days(value: int | str | None) -> int:
@@ -203,19 +320,40 @@ def read_archive_full_config(
     try:
         data = json.loads(raw)
         allowed = {"version", "provider", "model", "effort", "base_url", "key_env"}
-        optional = {"hermes_profile", "source_client", "window_days"}
+        optional = {"hermes_profile", "source_client", "source_clients", "window_days"}
         if (isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1
                 and allowed <= set(data) <= (allowed | optional)):
             selection = ProviderSelection(data["provider"], data["model"], data["effort"],
                                           data["base_url"], data["key_env"]).checked()
             profile_name = normalize_hermes_profile(data.get("hermes_profile"))
-            source_client = normalize_source_client(data.get("source_client"))
+            if "source_clients" in data:
+                chosen = normalize_source_clients(data.get("source_clients"), fallback=None)
+                source_client = legacy_source_client(chosen)
+            else:
+                source_client = normalize_source_client(data.get("source_client"))
             if "window_days" in data:
                 parse_window_days(data.get("window_days"))
             return selection, profile_name, source_client
     except (ValueError, TypeError, ProviderError):
         return None
     return None
+
+
+def read_archive_source_clients(vault: Path, *, state_root: Path | None = None) -> tuple[str, ...]:
+    """Return the exact ordered tuple of selected conversation sources for this vault."""
+    raw = owned_bytes(archive_model_path(vault, state_root=state_root))
+    if not raw or len(raw) > 4096:
+        return ("hermes",)
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            if "source_clients" in data:
+                return normalize_source_clients(data.get("source_clients"), fallback=None)
+            if "source_client" in data:
+                return normalize_source_clients(data.get("source_client"))
+    except (ValueError, TypeError):
+        return ("hermes",)
+    return ("hermes",)
 
 
 def read_archive_window_days(vault: Path, *, state_root: Path | None = None) -> int:

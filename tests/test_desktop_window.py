@@ -473,6 +473,38 @@ class DesktopWindowTests(unittest.TestCase):
         self.invoke(drive.save_button, "Schedule Drive backup")
         self.assertIn("23:45", drive.schedule.get())
 
+        # Dynamic multi-source checkboxes, detection badges, Hermes profile box visibility & validation.
+        self.assertEqual(panel.source_checks["hermes"].cget("style"), "Card.TCheckbutton")
+        self.assertIn("2 profiles", panel.source_checks["hermes"].cget("text"))
+        self.assertIn("not found", panel.source_checks["openclaw"].cget("text"))
+        self.assertIn("detected", panel.source_checks["codex"].cget("text"))
+        self.assertTrue(bool(panel.profile_box.winfo_manager()))
+        # Uncheck Hermes -> Hermes report profile box hides; check OpenClaw + Codex and save.
+        for key in panel.source_vars:
+            panel.source_vars[key].set(key in ("openclaw", "codex"))
+        panel.source_toggled()
+        self.assertEqual(panel.profile_box.winfo_manager(), "")
+        self.invoke(panel.save_button, "Save maintenance model")
+        self.assertEqual(panel.active.selected_sources, ("openclaw", "codex"))
+        self.assertEqual(panel.active.source_client, "all")
+        # Empty source selection is blocked with a clear error message.
+        for key in panel.source_vars:
+            panel.source_vars[key].set(False)
+        panel.source_toggled()
+        self.invoke(panel.save_button, "Save maintenance model")
+        self.assertIn("at least one", self.app.feedback.get().casefold())
+        self.assertEqual(panel.active.selected_sources, ("openclaw", "codex"))
+        # Select detected restores detected harnesses and re-shows Hermes profile box.
+        self.invoke(panel.select_detected_button, "Select detected")
+        self.assertEqual(panel.selected_source_clients(), ("hermes", "codex", "antigravity"))
+        self.assertTrue(bool(panel.profile_box.winfo_manager()))
+        # Switching to Turkish updates source badges cleanly.
+        self.app.change_language("tr")
+        self.wait()
+        self.assertIn("2 profil", panel.source_checks["hermes"].cget("text"))
+        self.assertIn("bulunamadı", panel.source_checks["openclaw"].cget("text"))
+        self.assertIn("bulundu", panel.source_checks["codex"].cget("text"))
+
     def test_archive_provider_picker_refreshes_model_names_and_reasoning(self):
         from cm1b_install.maintenance_model import ArchiveModel
         from cm1b_install.maintenance_providers import ModelOption

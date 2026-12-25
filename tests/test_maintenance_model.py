@@ -122,6 +122,57 @@ class ArchiveModelTests(unittest.TestCase):
             self.assertEqual(mm.maint.resolve_hermes_profiles("brain", self.profile),
                              [(self.profile / "profiles/brain").resolve()])
 
+    def test_multi_source_selection_persistence_and_legacy_compatibility(self):
+        fake_home = self.root / "multi-home"
+        (fake_home / ".openclaw/agents/main/sessions").mkdir(parents=True)
+        (fake_home / ".openclaw-work/agents/ops/sessions").mkdir(parents=True)
+        (fake_home / ".codex/sessions").mkdir(parents=True)
+        (fake_home / ".gemini/antigravity-cli/brain").mkdir(parents=True)
+        state_root = self.root / "CM1B/maintenance"
+        catalog = (ModelOption("gemini-helium-high", "Gemini Helium (High)", ("high",)),)
+
+        with patch.object(mm.maint, "_state_root", return_value=state_root), \
+                patch.object(mm, "discovered_providers", return_value=("agy",)), \
+                patch.object(mm, "model_catalog", return_value=catalog), \
+                patch.object(mm, "_native_job", return_value=None), \
+                patch.object(GuardedReview, "binding", return_value=None):
+            # Unconfigured vault without Hermes picks detected non-Hermes sources automatically.
+            unconf = mm._portable_settings(self.vault, self.profile, home=fake_home)
+            self.assertEqual(unconf.selected_sources, ("openclaw", "codex", "antigravity"))
+            det = dict((k, (d, c)) for k, d, c in unconf.detected_sources)
+            self.assertEqual(det["openclaw"], (True, 2))
+            self.assertEqual(det["codex"], (True, 0))
+            self.assertEqual(det["antigravity"], (True, 0))
+            self.assertEqual(det["hermes"], (False, 0))
+
+            # Save custom subset: Hermes + Codex + Antigravity
+            saved = mm.save_model_settings(
+                self.vault, self.profile, unconf, "gemini-helium-high", "agy", "high",
+                source_clients=("hermes", "codex", "antigravity"), window_days=30, root=self.root,
+            )
+            self.assertEqual(saved.selected_sources, ("hermes", "codex", "antigravity"))
+            self.assertEqual(saved.source_client, "all")
+            self.assertEqual(mm.maint.read_archive_source_clients(self.vault, state_root=state_root),
+                             ("hermes", "codex", "antigravity"))
+
+            # Empty source list is rejected cleanly.
+            with self.assertRaisesRegex(ReviewError, "at least one"):
+                mm.save_model_settings(
+                    self.vault, self.profile, saved, "gemini-helium-high", "agy", "high",
+                    source_clients=(), root=self.root,
+                )
+
+            # Legacy archive-model.json (without source_clients key) remains 100% backward-compatible.
+            cfg_path = mm.maint.archive_model_path(self.vault, state_root=state_root)
+            legacy_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            legacy_data.pop("source_clients", None)
+            legacy_data["source_client"] = "hermes"
+            cfg_path.write_text(json.dumps(legacy_data), encoding="utf-8")
+            self.assertEqual(mm.maint.read_archive_source_clients(self.vault, state_root=state_root), ("hermes",))
+            reloaded = mm.model_settings(self.vault, self.profile, root=self.root)
+            self.assertEqual(reloaded.selected_sources, ("hermes",))
+            self.assertEqual(reloaded.source_client, "hermes")
+
 
 if __name__ == "__main__":
     unittest.main()
