@@ -172,6 +172,84 @@ class SearchEngineMultilingualAndIRTests(unittest.TestCase):
             tr_hits = V.search("kuantum kalibrasyon", limit=5, semantic=True)
             self.assertEqual(tr_hits[0]["path"], "wiki/Target Note.md")
 
+    def test_daily_log_atomic_precision_and_supersession_permutation_under_dense_bias(self):
+        # Distractor multi-bullet note splits query terms across two unrelated bullets in one chunk
+        self.put(
+            "wiki/Log 2025-01-05.md",
+            "---\ndate: 2025-01-05\n---\n\n# Daily Log 2025-01-05\n\n"
+            "- The primary editor for backend work is VS Code.\n"
+            "- The lead engineer of Orion platform is Deniz.\n"
+            "- Ordered replacement keyboard switches.\n"
+            "- Checked quarterly cloud bill.\n"
+            "- Booked dentist appointment.\n"
+            "- Watered balcony plants.\n",
+        )
+        # Split-term false co-occurrence note (terms scattered across unrelated bullets)
+        self.put(
+            "wiki/Log 2025-01-08.md",
+            "---\ndate: 2025-01-08\n---\n\n# Daily Log 2025-01-08\n\n"
+            "- The primary editor for frontend work is Zed.\n"
+            "- Migrated backend staging queue to Redis.\n"
+            "- Reviewed Orion release checklist.\n"
+            "- Cleaned local Docker cache.\n"
+            "- Fixed printer paper jam.\n"
+            "- Updated calendar reminders.\n",
+        )
+        # Newer competing dated fact update (same fact slot, different value)
+        self.put(
+            "wiki/Log 2025-01-12.md",
+            "---\ndate: 2025-01-12\n---\n\n# Daily Log 2025-01-12\n\n"
+            "- The primary editor for backend work is Helix.\n"
+            "- Added dark mode toggle to settings.\n"
+            "- Tested backup archive verification.\n"
+            "- Packed travel adapter.\n"
+            "- Read database indexing paper.\n"
+            "- Synced audio notes.\n",
+        )
+        # Add 6 neutral notes so dense TM2C2 SNR/normalization activates realistically
+        for i in range(6):
+            self.put(
+                f"wiki/Misc {i}.md",
+                f"---\ndate: 2025-01-0{min(9, i+1)}\n---\n\nGeneral unrelated memo #{i} about coffee beans and hiking trails.\n",
+            )
+
+        # Simulate strong dense parametric bias favoring the OLDER note ("VS Code") by +0.25 cosine!
+        def biased_embed(provider, endpoint, model, texts, *, purpose="document", **kwargs):
+            out = []
+            for t in texts:
+                low = t.casefold()
+                if purpose == "query":
+                    out.append([1.0, 0.0, 0.0])
+                elif "vs code" in low:
+                    out.append([0.99, 0.14, 0.0])  # strong parametric bias toward stale fact
+                elif "zed" in low:
+                    out.append([0.85, 0.52, 0.0])  # split-bullet distractor
+                elif "helix" in low:
+                    out.append([0.74, 0.67, 0.0])  # lower cosine for newer niche fact
+                else:
+                    out.append([0.10, 0.20, 0.97])
+            return out
+
+        with mock.patch.object(ec, "embed_texts", side_effect=biased_embed), \
+                mock.patch.object(V._embedding_client, "embed_texts", side_effect=biased_embed), \
+                mock.patch.dict(os.environ, {"OBSIDIAN_SUPPLEMENTAL_EMBED_URL": ""}):
+            configure_model(
+                self.vault, self.state, "http://127.0.0.1:1234",
+                "BAAI/bge-small-en-v1.5", "auto", provider="local-openai",
+            )
+            # Present-tense query -> Fix B permutes competing dated slot so newer (2025-01-12) takes #1, older stays #2!
+            hits = V.search("What is the primary editor for backend work?", limit=5, semantic=True)
+            self.assertEqual(hits[0]["path"], "wiki/Log 2025-01-12.md")
+            self.assertEqual(hits[1]["path"], "wiki/Log 2025-01-05.md")
+
+            # Pure lexical ALSO ranks the newer competing dated fact #1!
+            lex_hits = V.search("What is the primary editor for backend work?", limit=5, semantic=False)
+            self.assertEqual(lex_hits[0]["path"], "wiki/Log 2025-01-12.md")
+
+            # Origin-intent query ("originally") must NOT permute newest above older!
+            orig_hits = V.search("What was the primary editor for backend work originally?", limit=5, semantic=True)
+            self.assertEqual(orig_hits[0]["path"], "wiki/Log 2025-01-05.md")
+
 
 if __name__ == "__main__":
     unittest.main()

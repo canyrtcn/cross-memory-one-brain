@@ -1048,6 +1048,109 @@ class LexicalOutcome:
     cov_top1: float
     has_rare_hit: bool
     snr_l: float
+    best_mic_cov: Dict[str, float] = field(default_factory=dict)
+    best_mic_tokset: Dict[str, Set[str]] = field(default_factory=dict)
+    n_blocks: Dict[str, int] = field(default_factory=dict)
+
+
+_YEAR_OR_DATE_QUERY_RE = re.compile(r"\b(?:19|20)\d{2}\b|\b\d{4}-\d{2}-\d{2}\b")
+
+
+def _split_chunk_atomic_blocks(
+    raw_chunk: str, *, fold_fn: Callable[[str], str], tr_stem_fn: Callable[[str], str], is_tr: bool
+) -> List[Tuple[Counter, Counter]]:
+    """Split a chunk into atomic blocks (paragraphs or top-level bullets + indented children)."""
+    blocks_txt: List[str] = []
+    cur: List[str] = []
+    for line in raw_chunk.splitlines():
+        s = line.strip()
+        if not s:
+            if cur:
+                blocks_txt.append("\n".join(cur))
+                cur = []
+            continue
+        is_top_bullet = (line.startswith(("- ", "* ", "• ")) or bool(re.match(r"^\d+[.)]\s", line)))
+        is_indented = line.startswith(("  ", "\t"))
+        if is_top_bullet and not is_indented:
+            if cur:
+                blocks_txt.append("\n".join(cur))
+                cur = []
+            cur.append(s)
+        else:
+            cur.append(s)
+    if cur:
+        blocks_txt.append("\n".join(cur))
+    out: List[Tuple[Counter, Counter]] = []
+    for bt in blocks_txt:
+        ex, st = tokenize_dual(bt, fold_fn=fold_fn, tr_stem_fn=tr_stem_fn, is_turkish=is_tr)
+        if ex:
+            out.append((Counter(ex), Counter(st)))
+    return out
+
+
+def _permute_supersession_slots(
+    ordered_paths: List[str],
+    query: str,
+    *,
+    fold_fn: Callable[[str], str],
+    date_fn: Callable[[str], str],
+    lex_norm: Dict[str, float],
+    best_mic_cov: Dict[str, float],
+    best_mic_tokset: Dict[str, Set[str]],
+    tau_c: float = 0.75,
+    rho_l: float = 0.85,
+    jac_lo: float = 0.45,
+    jac_hi: float = 0.96,
+    max_cluster: int = 3,
+) -> List[str]:
+    """Permute ONLY the existing rank slots of competing dated versions of the same fact slot.
+
+    - Fires strictly for positive present/current intent, never for origin/historical intent
+      or queries with an explicit year/calendar date anchor.
+    - Membership is gated by atomic micro-block coverage + lexical near-tie + best-block
+      token Jaccard in [jac_lo, jac_hi), proving the notes address the same fact slot with
+      different values (immune to dense parametric bias and multi-bullet daily-note noise).
+    - Reassigns ONLY the slots already occupied by the cluster (newest first), so outside
+      documents are never displaced and multi-source All@5 is mathematically preserved.
+    """
+    if len(ordered_paths) < 2:
+        return ordered_paths
+    intent = temporal_intent(query, fold_fn)
+    if intent <= 0.0 or _YEAR_OR_DATE_QUERY_RE.search(query):
+        return ordered_paths
+    top_cand = ordered_paths[:10]
+    dated_high = [
+        p for p in top_cand
+        if date_fn(p) and best_mic_cov.get(p, 0.0) >= tau_c and lex_norm.get(p, 0.0) > 0.0
+    ]
+    if len(dated_high) < 2:
+        return ordered_paths
+    lead = max(dated_high, key=lambda p: (lex_norm.get(p, 0.0), best_mic_cov.get(p, 0.0)))
+    l_lead = lex_norm.get(lead, 0.0)
+    t_lead = best_mic_tokset.get(lead, set())
+    if not t_lead:
+        return ordered_paths
+    cluster = [lead]
+    for p in dated_high:
+        if p == lead or lex_norm.get(p, 0.0) < rho_l * l_lead:
+            continue
+        tp = best_mic_tokset.get(p, set())
+        union = len(t_lead | tp)
+        jac = (len(t_lead & tp) / union) if union else 0.0
+        if jac_lo <= jac < jac_hi:
+            cluster.append(p)
+    if len(cluster) < 2:
+        return ordered_paths
+    cluster.sort(key=lambda p: ordered_paths.index(p))
+    cluster = cluster[:max_cluster]
+    if len({date_fn(p) for p in cluster}) < 2:
+        return ordered_paths
+    slots = sorted(ordered_paths.index(p) for p in cluster)
+    reordered = sorted(cluster, key=lambda p: (date_fn(p), lex_norm.get(p, 0.0), p), reverse=True)
+    out = list(ordered_paths)
+    for slot_i, p in zip(slots, reordered):
+        out[slot_i] = p
+    return out
 
 
 def score_lexical(
@@ -1228,8 +1331,10 @@ def score_lexical(
         m0 = top_norm[0]
         doc_sec_agg[di] = m0 + lse_tau * math.log(sum(math.exp((x - m0) / lse_tau) for x in top_norm))
 
-    # 3. Coverage-gated micro-block MaxP
+    # 3. Coverage-gated micro-block MaxP (also records shared best atomic block b*_d for Fixes A/B/C!)
     best_mic: Dict[int, float] = {}
+    best_mic_cov_di: Dict[int, float] = {}
+    best_mic_idx_di: Dict[int, int] = {}
     if lam_mic > 0 and vidx.mic_doc:
         cand_mics: Set[int] = set()
         for ex, sts, _ in q_specs:
@@ -1254,6 +1359,8 @@ def score_lexical(
                 di = vidx.mic_doc[mi]
                 if gated > best_mic.get(di, 0.0):
                     best_mic[di] = gated
+                    best_mic_cov_di[di] = cr
+                    best_mic_idx_di[di] = mi
 
     max_d = max(doc_scores.values()) or 1.0
     max_sa = max(doc_sec_agg.values(), default=1.0) or 1.0
@@ -1472,8 +1579,44 @@ def score_lexical(
     scores_by_path = {vidx.docs[di]: sc for di, sc in combined.items()}
     hybrid_by_path = (
         {vidx.docs[di]: max(0.0, sc - sup_deltas.get(di, 0.0)) for di, sc in combined.items()}
-        if sup_deltas else scores_by_path
+        if sup_deltas else dict(scores_by_path)
     )
+    best_mic_cov: Dict[str, float] = {}
+    best_mic_tokset: Dict[str, Set[str]] = {}
+    n_blocks: Dict[str, int] = {}
+    for di in combined:
+        rel = vidx.docs[di]
+        n_blocks[rel] = len(vidx.records[rel].micro_blocks)
+        if di in best_mic_cov_di:
+            best_mic_cov[rel] = best_mic_cov_di[di]
+            mi = best_mic_idx_di[di]
+            best_mic_tokset[rel] = {
+                w for w in vidx.mic_exact[mi]
+                if w not in STOPWORDS and w not in SHORT_NOISE and not w.startswith(("ym:", "ymd:"))
+            }
+
+    # Slot-preserving supersession permutation on pure lexical ranking (keeps hybrid_by_path unperturbed!)
+    if apply_supersession and len(scores_by_path) >= 2:
+        lex_ord = sorted(
+            scores_by_path.keys(),
+            key=lambda p: (scores_by_path[p], vidx.records[p].date_str, p),
+            reverse=True,
+        )
+        lmax_h = max(hybrid_by_path.values(), default=0.0) or 1.0
+        lnorm = {p: hybrid_by_path.get(p, 0.0) / lmax_h for p in lex_ord[:12]}
+        perm = _permute_supersession_slots(
+            lex_ord, query,
+            fold_fn=fold_fn,
+            date_fn=lambda p: vidx.records[p].date_str if p in vidx.records else "",
+            lex_norm=lnorm,
+            best_mic_cov=best_mic_cov,
+            best_mic_tokset=best_mic_tokset,
+        )
+        if perm != lex_ord:
+            slot_scores = [scores_by_path[p] for p in lex_ord]
+            for idx_s, p in enumerate(perm):
+                scores_by_path[p] = slot_scores[idx_s]
+
     return LexicalOutcome(
         scores=scores_by_path,
         hybrid_scores=hybrid_by_path,
@@ -1485,6 +1628,9 @@ def score_lexical(
         cov_top1=cov_top1,
         has_rare_hit=has_rare_hit,
         snr_l=snr_l,
+        best_mic_cov=best_mic_cov,
+        best_mic_tokset=best_mic_tokset,
+        n_blocks=n_blocks,
     )
 
 
@@ -1614,8 +1760,8 @@ def fuse_semantic_tm2c2(
         cand_pool.update(p for p, _ in sorted(L_doc.items(), key=lambda x: x[1], reverse=True)[:15] if L_doc[p] > 0)
         cand_pool.update(p for p, _ in sorted(D_doc.items(), key=lambda x: x[1], reverse=True)[:15] if D_doc[p] > 0)
 
-        # Tokenize chunks of pool docs ONCE per unchanged note (cached on note_rec["_tok_chunks"]).
-        pool_chunks: Dict[str, List[Tuple[Counter, Counter, int]]] = {}
+        # Tokenize chunks AND their intra-chunk atomic blocks ONCE per unchanged note (cached on note_rec["_tok_chunks"]).
+        pool_chunks: Dict[str, List[Tuple[Counter, Counter, int, List[Tuple[Counter, Counter]]]]] = {}
         lens_all: List[int] = []
         for p in cand_pool:
             note_rec = dense_notes.get(p)
@@ -1626,11 +1772,11 @@ def fuse_semantic_tm2c2(
             sims = d_chunk_sims.get(p)
             if not isinstance(spans, list) or not sims or len(spans) != len(sims):
                 continue
-            cache_key = (entry.fingerprint or entry.modified_ns, len(spans))
+            cache_key = ("v2", entry.fingerprint or entry.modified_ns, len(spans))
             cached = note_rec.get("_tok_chunks")
             if cached is not None and cached[0] == cache_key:
                 c_list = cached[1]
-                for _, _, cl in c_list:
+                for _, _, cl, _ in c_list:
                     lens_all.append(cl)
                 pool_chunks[p] = c_list
                 continue
@@ -1643,20 +1789,25 @@ def fuse_semantic_tm2c2(
             c_list = []
             for sp in spans:
                 if not isinstance(sp, (list, tuple)) or len(sp) != 2:
-                    c_list.append((Counter(), Counter(), 1))
+                    c_list.append((Counter(), Counter(), 1, []))
                     lens_all.append(1)
                     continue
                 s0, e0 = int(sp[0]), int(sp[1])
-                ctext = hdr + text[max(0, s0) : max(0, e0)]
+                raw_c = text[max(0, s0) : max(0, e0)]
+                ctext = hdr + raw_c
                 ex, st = tokenize_dual(ctext, fold_fn=fold_fn, tr_stem_fn=tr_stem_fn, is_turkish=is_tr)
                 cl = len(ex) or 1
-                c_list.append((Counter(ex), Counter(st), cl))
+                sub_b = _split_chunk_atomic_blocks(raw_c, fold_fn=fold_fn, tr_stem_fn=tr_stem_fn, is_tr=is_tr)
+                c_list.append((Counter(ex), Counter(st), cl, sub_b))
                 lens_all.append(cl)
             note_rec["_tok_chunks"] = (cache_key, c_list)
             pool_chunks[p] = c_list
 
         if pool_chunks and lens_all:
             avgcl = sum(lens_all) / len(lens_all)
+            total_q_idf = sum(w for _, _, w in lex.q_specs) or 1.0
+            upper_bound = sum(w * 2.32 for _, _, w in lex.q_specs) or 1.0
+            multi_q = sum(1 for ex, _, _ in lex.q_specs if not ex.startswith(("ym:", "ymd:"))) >= 2
             c_lex_scores: Dict[str, List[float]] = {}
             doc_best_lex_ci: Dict[str, int] = {}
             max_c_lex = 0.0
@@ -1664,15 +1815,37 @@ def fuse_semantic_tm2c2(
                 scores_p: List[float] = []
                 best_l = -1.0
                 best_l_i = -1
-                for ci, (ce_c, cs_c, cl) in enumerate(c_list):
+                for ci, (ce_c, cs_c, cl, sub_b) in enumerate(c_list):
                     pnorm = 1.2 * (0.55 + 0.45 * (cl / avgcl))
-                    sc = 0.0
+                    sc_flat = 0.0
                     for ex, sts, w_idf in lex.q_specs:
                         tf_ex = ce_c.get(ex, 0)
                         tf_st = max((cs_c.get(s, 0) for s in sts), default=0)
                         eff = tf_ex + 0.78 * max(0.0, tf_st - tf_ex)
                         if eff > 0.0:
-                            sc += w_idf * ((eff * 2.2) / (eff + pnorm) + 0.12)
+                            sc_flat += w_idf * ((eff * 2.2) / (eff + pnorm) + 0.12)
+                    # Intra-chunk atomic micro-block lift using chunk-length norm (protects multi-hop & daily logs)
+                    if multi_q and sc_flat > 0.0 and len(sub_b) >= 2:
+                        b_flat_hat = sc_flat / upper_bound
+                        best_blk_val = 0.0
+                        for be, bs in sub_b:
+                            sc_b = 0.0
+                            cov_b = 0.0
+                            for ex, sts, w_idf in lex.q_specs:
+                                tf_ex = be.get(ex, 0)
+                                tf_st = max((bs.get(s, 0) for s in sts), default=0)
+                                eff = tf_ex + 0.78 * max(0.0, tf_st - tf_ex)
+                                if eff > 0.0:
+                                    sc_b += w_idf * ((eff * 2.2) / (eff + pnorm) + 0.12)
+                                    cov_b += w_idf
+                            if sc_b > 0.0:
+                                cr = cov_b / total_q_idf
+                                val = (cr * cr) * (sc_b / upper_bound)
+                                if val > best_blk_val:
+                                    best_blk_val = val
+                        sc = (b_flat_hat + 0.40 * best_blk_val) * upper_bound
+                    else:
+                        sc = sc_flat
                     scores_p.append(sc)
                     if sc > best_l:
                         best_l = sc
@@ -1712,44 +1885,22 @@ def fuse_semantic_tm2c2(
                     for p, csc in chunk_doc_sc.items():
                         fused[p] = (1.0 - passage_fuse_w) * fused[p] + passage_fuse_w * (csc / max_cd)
 
-    # 4. Supersession-Cluster Recency in hybrid mode (duration-aware, competing dated notes only)
-    if sup_rho > 0 and len(fused) >= 2:
-        intent = temporal_intent(query, fold_fn)
-        if intent != 0.0:
-            ord_pre = sorted(fused.items(), key=lambda x: x[1], reverse=True)[:12]
-            s1 = ord_pre[0][1]
-            if s1 > 0:
-                def _date_of(rel: str) -> str:
-                    if vidx is not None and rel in vidx.records:
-                        return vidx.records[rel].date_str
-                    ent = sources.get(rel)
-                    if ent is not None and ent.frontmatter:
-                        dm = _DATE_FM_RE.findall(ent.frontmatter)
-                        return max(dm) if dm else ""
-                    return ""
-
-                cluster = [p for p, sc in ord_pre if sc >= 0.86 * s1 and _date_of(p)]
-                if len(cluster) >= 2:
-                    c0_vec = d_best_vec.get(cluster[0])
-                    competing = [cluster[0]]
-                    for p in cluster[1:]:
-                        pv = d_best_vec.get(p)
-                        sim_0 = _dot(c0_vec, pv) if (c0_vec and pv) else 0.0
-                        if sim_0 >= 0.50 or (L_doc.get(p, 0.0) >= 0.85 and L_doc.get(cluster[0], 0.0) >= 0.85):
-                            competing.append(p)
-                    if len(competing) >= 2:
-                        uniq_dates = sorted({_date_of(p) for p in competing})
-                        if len(uniq_dates) >= 2:
-                            drank = {d: i / (len(uniq_dates) - 1) for i, d in enumerate(uniq_dates)}
-                            for p in competing:
-                                t_val = drank[_date_of(p)]
-                                if intent < 0:
-                                    t_val = 1.0 - t_val
-                                fused[p] += sup_rho * abs(intent) * s1 * t_val
+    # 3b. Noisy-OR dilution protection for multi-block notes with exact high-coverage atomic block matches
+    if lex_max > 0 and lex.best_mic_cov:
+        for p in all_paths:
+            cov_p = lex.best_mic_cov.get(p, 0.0)
+            if cov_p >= 0.85 and lex.n_blocks.get(p, 0) >= 6 and L_doc[p] >= 0.65:
+                f_clamped = min(0.999, max(0.0, fused[p]))
+                p_a = (cov_p * cov_p) * L_doc[p]
+                fused[p] = 1.0 - (1.0 - f_clamped) * (1.0 - 0.35 * p_a)
 
     def _sort_date(rel: str) -> str:
         if vidx is not None and rel in vidx.records:
             return vidx.records[rel].date_str
+        ent = sources.get(rel)
+        if ent is not None and ent.frontmatter:
+            dm = _DATE_FM_RE.findall(ent.frontmatter)
+            return max(dm) if dm else ""
         return ""
 
     ordered_paths = sorted(
@@ -1757,6 +1908,17 @@ def fuse_semantic_tm2c2(
         key=lambda p: (fused[p], _sort_date(p), p),
         reverse=True,
     )
+
+    # 4. Slot-preserving supersession permutation (runs LAST after fusion & dilution protection!)
+    if sup_rho > 0 and lex_max > 0 and len(ordered_paths) >= 2:
+        ordered_paths = _permute_supersession_slots(
+            ordered_paths, query,
+            fold_fn=fold_fn,
+            date_fn=_sort_date,
+            lex_norm=L_doc,
+            best_mic_cov=lex.best_mic_cov,
+            best_mic_tokset=lex.best_mic_tokset,
+        )
 
     if out_precise is not None:
         out_precise.extend(
