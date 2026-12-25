@@ -14,7 +14,7 @@
 
 CM1B is a shared **second brain** for project decisions and the plans, routines, and commitments of everyday life. Hermes, Codex, Google Antigravity, Claude Code, Claude Desktop, OpenCode, DeepSeek Harness, and OpenClaw connect to one Obsidian vault. Save a note in one client, find it in another, and edit the same Markdown file in Obsidian.
 
-**Fast, accurate recall is central to CM1B.** Local search caches unchanged notes between queries and prioritizes strong matches in note titles and aliases. Each result points to the source note so agents can verify what they retrieve.
+**Fast, accurate recall is central to CM1B.** Its pure-stdlib multilingual retrieval engine combines incremental BM25F indexing (titles, aliases, incoming `[[wikilink]]` anchors, and body), Turkish/English/CJK morphology, typo recovery, atomic micro-block proximity, and optional **TM2C2 aligned-chunk hybrid fusion** across local or API embedding models. Each result points directly to the source note so agents can verify what they retrieve.
 
 [Desktop downloads](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Benchmarks](#benchmarks) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Verify the handoff](#verify-the-handoff) · [Troubleshooting](#troubleshooting) · [Data and backups](#data-and-backups)
 
@@ -92,9 +92,9 @@ uv run --locked python -B -m cm1b_install.desktop
 
 The window manages local MCP settings for Codex, Claude Desktop, Claude Code, Hermes, Antigravity, OpenCode, DeepSeek Harness, and OpenClaw. It uses user settings for Codex, Claude Code, Antigravity, and OpenClaw, and the initialized profile selected by `HERMES_HOME` or the platform default for Hermes. Use a separate Hermes profile when connecting another vault alongside a managed profile with backup settings. Use the [client instructions](#connect-a-client) for project-specific settings or optional Hermes maintenance and direct tool loading.
 
-Open **Pending Notes** in the same window to review a maintenance draft, choose its destination, and track whether it has been saved. The [review guide](docs/pending-notes.md) covers the terminal menu, notifications, window controls, and backup recovery.
+Open **Pending Notes** in the same window to review a maintenance draft, choose its destination, and track whether it has been saved, and open **Maintenance History** to inspect scheduled and manual backup/archive runs, created or updated notes, and structured error details. The [review guide](docs/pending-notes.md) covers the terminal menu, notifications, window controls, and backup recovery.
 
-Open **Settings** for language, backups, and the model used by an installed conversation archive. Use **Updates** to check for a stable release and prepare it alongside the installed version. [Maintenance model guide](docs/maintenance.md#choose-the-archive-model) · [Upgrade and rollback guide](docs/upgrading.md)
+Open **Settings** for language, independent **Local vault backup** and **Google Drive backup** schedules, **Maintenance model** (with configurable lookback window and multi-source conversation selection across Hermes, OpenClaw, Codex, Claude Code, Antigravity, and OpenCode), and **Additional embedding model** (local or API). Use **Updates** to check for a stable release and upgrade cleanly in place. [Maintenance model guide](docs/maintenance.md#choose-the-archive-model) · [Upgrade and rollback guide](docs/upgrading.md)
 
 To try the app with disposable vaults, draft notes, and settings, run `CM1B.exe --sandbox` from the Windows x64 package, `CM1B.cmd --sandbox` from the source ZIP, or this command from a source checkout.
 
@@ -148,7 +148,7 @@ uv run --no-sync python -B setup.py --vault "../CM1B Example Vault" --print-mcp-
 
 ## Platform support
 
-[![Supported platforms and MCP clients for CM1B v1.28.0. Windows, Linux, and macOS; Claude Code, Codex, Hermes, Antigravity, Claude Desktop, OpenCode, DeepSeek Harness, and OpenClaw.](docs/assets/platform-support.png)](docs/platform-support.md)
+[![Supported platforms and MCP clients for CM1B. Windows, Linux, and macOS; Claude Code, Codex, Hermes, Antigravity, Claude Desktop, OpenCode, DeepSeek Harness, and OpenClaw.](docs/assets/platform-support.png)](docs/platform-support.md)
 
 | Operating system | Terminal for setup | Default Hermes profile | File locking |
 | --- | --- | --- | --- |
@@ -240,13 +240,13 @@ Ask one client to save a test note to `Inbox/cm1b-test.md` using its MCP tools. 
 
 For a question whose answer spans several notes, call `obsidian_search` with `"evidence": true`. Read the `answer_sources` paths first, then use other ranked results to fill gaps. Check the person, event and time in the source before making a claim. Use the default ranking for a single note or a direct lookup. Text search remains available when the semantic provider is unavailable.
 
-With semantic search set up, open **Settings → Search** to add a local embedding model for the selected vault. Enter an Ollama or compatible local endpoint and model name. Use **Test model** to check it with example text, then **Build index and enable** to index the vault. You can turn it off from the same screen. See [local embedding models](docs/local-embeddings.md) for compatibility and the command-line workflow.
+For hybrid semantic + lexical search, open **Settings → Additional embedding model** to configure either a **local embedding server** (`Ollama`, `Local OpenAI-compatible` such as LM Studio, llama.cpp, or vLLM) or a **remote API provider** (`Google AI Studio / Gemini`, `OpenAI`, `OpenRouter`, `Voyage AI`, `Cohere`, `Mistral AI`, or `Custom OpenAI-compatible API`). Use **List models** to discover available models, **Test model** to probe embeddings, and **Build index and enable** to create a managed `contextual-v2` index stored outside the vault (API keys stay in owner-only storage outside the vault and index). Search automatically uses full TM2C2 aligned-chunk hybrid fusion when enabled and falls back cleanly to pure lexical search if the endpoint is unavailable. See [local embedding models](docs/local-embeddings.md) for compatibility and the command-line workflow.
 
-With an existing semantic search setup, a second local embedding model can complete larger result lists. Build the supplemental index with `uv run --locked python -B -m tools.build_supplemental_index --vault "VAULT_PATH" --endpoint http://127.0.0.1:PORT --model MODEL_NAME`. Use `--format plain` for a model that expects unprefixed text. The endpoint receives eligible note text during that explicit build and search queries at runtime. Configure `OBSIDIAN_SUPPLEMENTAL_EMBED_URL` with the same loopback origin in the MCP server environment. The index is bounded to 32 MiB, skips draft and superseded statuses, and reuses unchanged entries on a rebuild. The supplemental model can replace the last match when at least ten results are available. Search keeps the primary results if the optional index or endpoint is unavailable.
+For CLI-driven index builds or supplemental loopback indexes, use `uv run --locked python -B -m tools.build_supplemental_index --vault "VAULT_PATH" --endpoint http://127.0.0.1:PORT --model MODEL_NAME`. The index is bounded to 32 MiB, skips draft and superseded statuses, stores paragraph/heading-aligned `contextual-v2` chunks with character spans under `--format auto`, and reuses unchanged entries on rebuild.
 
 For a specific claim, request a focused excerpt with `"passage": {"person": "Riley", "event": "pilot review", "time": "2026-06-12"}`. Include at least one literal anchor from the question or a source. The tool looks for them in one sentence on a source line and returns the intact paragraph when it fits. A returned `passage` gives verbatim text and a character range `[start, end)` in the revision `rev`, using the same offsets as `obsidian_read_note`. Read the surrounding note if the quote is missing or leaves attribution, event status, or timing unclear.
 
-In **v1.27.1**, open Integrations and select **OpenCode** (v2) or **DeepSeek Harness** (desktop profile). Install the connection, choose whether to allow confirmed takeaways, then restart that client. [Setup and rollback](docs/platform-support.md#opencode-and-deepseek-harness)
+Open **Integrations** to connect **Codex**, **Claude Code**, **Claude Desktop**, **Hermes**, **Antigravity**, **OpenCode** (v2), **DeepSeek Harness** (desktop profile), or **OpenClaw**, choose whether to allow confirmed takeaways, then restart that client. [Platform setup and rollback](docs/platform-support.md#opencode-deepseek-harness-and-openclaw)
 
 In **Integrations**, select a connected client and open **Chat capture**. Choose **Automatic** to let the agent save confirmed takeaways, **Decisions and projects only** for a narrower scope, or **Manual** to pause it. CM1B also manages a matching marker-bounded English live-capture rule block in each supported client's local instruction file (`AGENTS.md`, `CLAUDE.md`, `SOUL.md`, or `GEMINI.md`) and removes only that block when capture is paused or disabled. Restart the client. Ambiguous matches appear in **Pending Notes**. [Live capture and corrections](docs/live-capture.md).
 
@@ -264,7 +264,7 @@ Use the optional Git project memory command to bind a checkout, record a verifie
 
 ## Daily maintenance
 
-Schedule a verified local vault backup from the desktop app, from setup, or with an agent. The [daily maintenance guide](docs/maintenance.md) covers the host scheduler, the last-run receipt, and choosing a separate model for Hermes conversation archive scheduling. For a one-off backup and archive verification, see [Data and backups](#data-and-backups).
+Schedule independent **Local vault backup**, **Google Drive backup**, and **Conversation archive maintenance** jobs (Daily, Twice daily, Weekly, or Monthly) directly from the desktop **Settings** screen, from setup, or with an agent CLI, and review every scheduled or manual run in **Maintenance History**. The [daily maintenance guide](docs/maintenance.md) covers host schedulers across Windows/macOS/Linux, lookback windows, multi-source conversation scanning, and choosing a maintenance model. For a one-off backup and archive verification, see [Data and backups](#data-and-backups).
 
 ## Disable or uninstall
 

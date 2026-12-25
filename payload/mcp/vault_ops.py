@@ -57,11 +57,15 @@ else:
     _embedding_client = None
 _search_engine_path = Path(__file__).with_name("search_engine.py")
 if _search_engine_path.is_file():
-    _search_engine_spec = _history_importlib.spec_from_file_location(
-        "obsidian_search_engine", _search_engine_path)
-    _search_engine = _history_importlib.module_from_spec(_search_engine_spec)
-    sys.modules["obsidian_search_engine"] = _search_engine
-    _search_engine_spec.loader.exec_module(_search_engine)
+    try:
+        _search_engine_spec = _history_importlib.spec_from_file_location(
+            "obsidian_search_engine", _search_engine_path)
+        _search_engine = _history_importlib.module_from_spec(_search_engine_spec)
+        sys.modules["obsidian_search_engine"] = _search_engine
+        _search_engine_spec.loader.exec_module(_search_engine)
+    except Exception:
+        sys.modules.pop("obsidian_search_engine", None)
+        _search_engine = None
 else:
     _search_engine = None
 from typing import Any, Dict, List, NamedTuple, Optional

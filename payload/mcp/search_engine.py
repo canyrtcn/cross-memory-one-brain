@@ -21,7 +21,7 @@ Implements:
 from __future__ import annotations
 
 from collections import Counter, OrderedDict, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import math
 from pathlib import PurePosixPath
@@ -676,7 +676,7 @@ def _build_doc_record(
     body_start = body_start_fn(entry)
     body = text[body_start:]
 
-    title_text = entry.title + ((" " + date_str) if date_str else "")
+    title_text = (entry.title or "") + ((" " + date_str) if date_str else "")
     te, ts = tokenize_dual(title_text, fold_fn=fold_fn, tr_stem_fn=tr_stem_fn, is_turkish=is_tr, include_both_stems=True)
     be, bs = tokenize_dual(body, fold_fn=fold_fn, tr_stem_fn=tr_stem_fn, is_turkish=is_tr, include_both_stems=False)
     outgoing = [(t.strip().replace("\\", "/"), (a or "").strip()) for t, a in _WIKILINK_RE.findall(text)]
@@ -783,11 +783,10 @@ def _rebuild_postings(
                 " ".join(inbound[di]), fold_fn=fold_fn, tr_stem_fn=tr_stem_fn,
                 is_turkish=rec.is_tr, include_both_stems=True,
             )
-            rec.anchor_exact = Counter(ae)
-            rec.anchor_stem = Counter(as_)
-        else:
-            rec.anchor_exact = Counter()
-            rec.anchor_stem = Counter()
+            rec = replace(rec, anchor_exact=Counter(ae), anchor_stem=Counter(as_))
+        elif rec.anchor_exact or rec.anchor_stem:
+            rec = replace(rec, anchor_exact=Counter(), anchor_stem=Counter())
+        vidx.records[rel] = rec
 
         for tok in set(rec.title_exact) | set(rec.anchor_exact) | set(rec.body_exact):
             exact_postings[tok].append(di)
@@ -902,14 +901,15 @@ def sync_index(
         ]
 
         if removed or changed:
-            for rel in removed:
-                vidx.records.pop(rel, None)
+            next_records = {rel: rec for rel, rec in vidx.records.items() if rel in sources}
             for rel in changed:
-                vidx.records[rel] = _build_doc_record(
+                next_records[rel] = _build_doc_record(
                     rel, sources[rel],
                     fold_fn=fold_fn, tr_stem_fn=tr_stem_fn, body_start_fn=body_start_fn,
                 )
-            _rebuild_postings(vidx, fold_fn=fold_fn, tr_stem_fn=tr_stem_fn)
+            next_vidx = _VaultIndex(records=next_records)
+            _rebuild_postings(next_vidx, fold_fn=fold_fn, tr_stem_fn=tr_stem_fn)
+            vidx = next_vidx
 
         _VAULT_INDEXES[scope_key] = vidx
         _VAULT_INDEXES.move_to_end(scope_key)
