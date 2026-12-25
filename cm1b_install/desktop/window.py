@@ -536,11 +536,10 @@ class IntegrationWindow:
             return
         focus = self.root.focus_get() if previous is not None else None
         self.active_view = selected
-        selected.place(x=0, y=0, relwidth=1, relheight=1)
-        selected.lift()
-        selected.update_idletasks()
         if previous is not None:
             previous.place_forget()
+        selected.place(x=0, y=0, relwidth=1, relheight=1)
+        selected.lift()
         if previous is self.review:
             self.review.cancel_read()
         if focus is not None and (focus is previous or str(focus).startswith(str(previous) + ".")):

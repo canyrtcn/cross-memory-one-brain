@@ -1,10 +1,8 @@
 """Small, DPI-aware flat controls for the native desktop workspace."""
 
 from base64 import b64encode
-import ctypes
 from math import hypot
 import struct
-import sys
 import tkinter as tk
 import zlib
 
@@ -28,17 +26,11 @@ def set_widget_state(widget, state: str) -> None:
 
 
 def refresh_surface(widget) -> None:
-    """Force a clean child repaint on Windows where Tk Canvas/place can leave stale GDI regions."""
-    if sys.platform != "win32":
-        return
+    """Flush pending Tk geometry and paint events cleanly across Windows, macOS, and Linux."""
     try:
-        if not widget.winfo_exists() or not widget.winfo_ismapped():
-            return
-        hwnd = widget.winfo_id()
-        if hwnd:
-            # RDW_INVALIDATE (0x0001) | RDW_ERASE (0x0004) | RDW_ALLCHILDREN (0x0080)
-            ctypes.windll.user32.RedrawWindow(hwnd, None, None, 0x0085)
-    except (AttributeError, OSError, tk.TclError, ValueError):
+        if widget.winfo_exists() and widget.winfo_ismapped():
+            widget.update_idletasks()
+    except tk.TclError:
         pass
 
 

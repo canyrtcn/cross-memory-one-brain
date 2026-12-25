@@ -466,9 +466,9 @@ class SettingsPanel(tk.Frame):
         self.time = tk.StringVar(value="23:30")
         self.wrapped_labels = []
         self.content_width = 0
-        self.content_bounds = None
+        self.content_height = 0
+        self._scroll_y = 0
         self._wheel_accum = 0.0
-        self._repaint_job = None
         self._scrollregion_job = None
         self._pointer_focus = False
         self._windowing = str(app.root.tk.call("tk", "windowingsystem"))
@@ -480,16 +480,18 @@ class SettingsPanel(tk.Frame):
         app.label(self.heading, "Manage the app, maintenance, backups, and local search.", size=11, color=MUTED, background=PAPER).grid(
             row=1, column=0, sticky="w", pady=(px(5), 0))
 
-        self.canvas = tk.Canvas(self, highlightthickness=0, background=PAPER, borderwidth=0,
-                                yscrollincrement=max(8, px(16)))
+        self.canvas = tk.Canvas(self, highlightthickness=0, background=PAPER, borderwidth=0)
         self.canvas.grid(row=1, column=0, sticky="nsew")
-        scrollbar = ttk.Scrollbar(self, orient="vertical", command=self._scrollbar_yview, style="Apps.Vertical.TScrollbar")
+        self.scrollbar = scrollbar = ttk.Scrollbar(
+            self, orient="vertical", command=self._scrollbar_yview, style="Apps.Vertical.TScrollbar"
+        )
         # Auto-hiding the scrollbar must leave wrapped settings at the same width.
         self.columnconfigure(1, minsize=scrollbar.winfo_reqwidth() + px(6))
         scrollbar.grid(row=1, column=1, sticky="ns", padx=(px(6), 0))
-        self.canvas.configure(yscrollcommand=lambda start, end: app.show_scrollbar(scrollbar, start, end))
-        content = tk.Frame(self.canvas, background=PAPER)
-        self.content = self.canvas.create_window(0, 0, window=content, anchor="nw")
+        # Keep yscrollcommand truthy (cleared in tests) without letting the empty canvas hide the scrollbar.
+        self.canvas.configure(yscrollcommand=lambda _start, _end: None)
+        self._content_frame = content = tk.Frame(self.canvas, background=PAPER)
+        content.place(x=0, y=0, relwidth=1)
         content.columnconfigure(0, weight=1)
         content.bind("<Configure>", self.update_scroll_region)
         self.canvas.bind("<Configure>", self.resize_content)
@@ -611,18 +613,43 @@ class SettingsPanel(tk.Frame):
     def _clear_pointer_focus(self):
         self._pointer_focus = False
 
-    def _schedule_repaint(self):
-        if self._repaint_job is not None:
+    def _content_height(self) -> int:
+        req = self._content_frame.winfo_reqheight()
+        return req if req > 1 else self._content_frame.winfo_height()
+
+    def _max_scroll(self) -> int:
+        total = self._content_height()
+        visible = self.canvas.winfo_height()
+        return max(0, total - visible) if visible > 1 else 0
+
+    def _sync_scrollbar(self):
+        if not self.canvas.cget("yscrollcommand"):
             return
-        self._repaint_job = self.after_idle(self._do_repaint)
+        total = max(1, self._content_height())
+        visible = max(1, self.canvas.winfo_height())
+        if visible >= total:
+            self.app.show_scrollbar(self.scrollbar, "0.0", "1.0")
+            return
+        start = max(0.0, min(1.0, self._scroll_y / total))
+        end = max(start, min(1.0, (self._scroll_y + visible) / total))
+        self.app.show_scrollbar(self.scrollbar, str(start), str(end))
 
-    def _do_repaint(self):
-        self._repaint_job = None
-        refresh_surface(self.canvas)
+    def _set_scroll(self, target_y: int):
+        clamped = max(0, min(self._max_scroll(), int(target_y)))
+        if clamped != self._scroll_y:
+            self._scroll_y = clamped
+            self._content_frame.place_configure(y=-clamped)
+        self._sync_scrollbar()
 
-    def _scrollbar_yview(self, *args):
-        self.canvas.yview(*args)
-        self._schedule_repaint()
+    def _scrollbar_yview(self, action, *args):
+        if action == "moveto" and args:
+            total = max(1, self._content_height())
+            self._set_scroll(round(float(args[0]) * total))
+        elif action == "scroll" and len(args) >= 2:
+            count = int(args[0])
+            what = args[1]
+            step = max(24, self.canvas.winfo_height() - self.app.px(40)) if what == "pages" else max(16, self.app.px(24))
+            self._set_scroll(self._scroll_y + count * step)
 
     def _combobox_popdown_open(self, widget) -> bool:
         if not isinstance(widget, ttk.Combobox):
@@ -675,16 +702,16 @@ class SettingsPanel(tk.Frame):
         self.wrapped_labels.append((label, fraction, inset))
 
     def resize_content(self, event):
-        if event.width <= 1 or event.width == self.content_width:
+        if event.width <= 1:
             return
-        self.content_width = event.width
-        self.canvas.itemconfigure(self.content, width=self.content_width)
-        # Use the viewport width as input. A label's own requested width changes
-        # when it wraps and can feed back into Tk's grid on X11.
-        width = self.content_width - 2 * (self.app.px(16) + 1)
-        for label, fraction, inset in self.wrapped_labels:
-            self.app.wrap(label, int(width * fraction) - inset)
-        self._schedule_repaint()
+        if event.width != self.content_width:
+            self.content_width = event.width
+            # Use the viewport width as input. A label's own requested width changes
+            # when it wraps and can feed back into Tk's grid on X11.
+            width = self.content_width - 2 * (self.app.px(16) + 1)
+            for label, fraction, inset in self.wrapped_labels:
+                self.app.wrap(label, int(width * fraction) - inset)
+        self.update_scroll_region()
 
     def update_scroll_region(self, _event=None):
         if self._scrollregion_job is not None:
@@ -693,51 +720,43 @@ class SettingsPanel(tk.Frame):
 
     def _apply_scroll_region(self):
         self._scrollregion_job = None
-        bounds = self.canvas.bbox(self.content)
-        if bounds and bounds != self.content_bounds:
-            self.content_bounds = bounds
-            self.canvas.configure(scrollregion=bounds)
-            self._schedule_repaint()
+        if not self.winfo_exists():
+            return
+        self._set_scroll(self._scroll_y)
 
     def scroll(self, direction):
-        bounds = self.canvas.bbox(self.content)
-        if not bounds or bounds[3] <= self.canvas.winfo_height():
+        max_scroll = self._max_scroll()
+        if max_scroll <= 0:
             return "break"
-        first, last = self.canvas.yview()
-        if (direction < 0 and first <= 0.0) or (direction > 0 and last >= 1.0):
-            return "break"
-        self.canvas.yview_scroll(direction, "units")
-        self._schedule_repaint()
+        step = max(16, self.app.px(20))
+        self._set_scroll(self._scroll_y + direction * step)
         return "break"
 
     def show_backup(self):
         if self.app.active_view is self and self.canvas.winfo_ismapped():
-            canvas = self.canvas
-            bounds = canvas.bbox("all")
-            visible = canvas.winfo_height()
-            if bounds and bounds[3] > visible:
-                actions_bottom = (canvas.canvasy(0) + self.save_button.winfo_rooty() - canvas.winfo_rooty()
-                                  + self.save_button.winfo_height() + self.app.px(8))
-                title_top = canvas.canvasy(0) + self.backup_title.winfo_rooty() - canvas.winfo_rooty()
+            self.update_idletasks()
+            visible = self.canvas.winfo_height()
+            if self._max_scroll() > 0 and visible > 1:
+                origin = self._content_frame.winfo_rooty()
+                actions_bottom = self.save_button.winfo_rooty() - origin + self.save_button.winfo_height() + self.app.px(8)
+                title_top = self.backup_title.winfo_rooty() - origin
                 top = max(title_top - self.app.px(6), actions_bottom - visible)
-                canvas.yview_moveto(top / bounds[3])
-                self._schedule_repaint()
+                self._set_scroll(top)
 
     def show_control(self, event):
         if self._pointer_focus:
             return
-        canvas, control = self.canvas, event.widget
-        bounds = canvas.bbox("all")
-        if not bounds or bounds[3] <= canvas.winfo_height():
+        visible = self.canvas.winfo_height()
+        if self._max_scroll() <= 0 or visible <= 1:
             return
-        top = control.winfo_rooty() - canvas.winfo_rooty() + canvas.canvasy(0)
+        control = event.widget
+        origin = self._content_frame.winfo_rooty()
+        top = control.winfo_rooty() - origin
         bottom = top + control.winfo_height()
-        if top < canvas.canvasy(0):
-            canvas.yview_moveto(max(0, top - 8) / bounds[3])
-            self._schedule_repaint()
-        elif bottom > canvas.canvasy(canvas.winfo_height()):
-            canvas.yview_moveto((bottom - canvas.winfo_height() + 8) / bounds[3])
-            self._schedule_repaint()
+        if top < self._scroll_y:
+            self._set_scroll(max(0, top - 8))
+        elif bottom > self._scroll_y + visible:
+            self._set_scroll(bottom - visible + 8)
 
     def request_reload(self):
         self.needs_read = True
@@ -858,7 +877,7 @@ class SettingsPanel(tk.Frame):
             self.embedding.apply_snapshot(vault, embed_val)
             self.app.notice_text("")
             self.render()
-            self._schedule_repaint()
+            self.update_scroll_region()
 
         self.app.run(work, show, "Reading backup settings…", "Could not read the backup settings.")
 
