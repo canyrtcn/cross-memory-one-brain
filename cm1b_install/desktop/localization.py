@@ -393,6 +393,20 @@ TURKISH = {
     "Refresh Drive status": "Drive durumunu yenile",
     "Upload verified vault ZIP snapshots to your own private Google Drive folder on a separate schedule.":
         "Doğrulanmış kasa ZIP yedeklerini kendi özel Google Drive klasörünüze ayrı bir zamanlamayla yükleyin.",
+    "Upload verified vault ZIP snapshots to your own private Google Drive folder on a separate schedule. "
+    "Paste a folder URL or ID and choose your authorized OAuth token JSON.":
+        "Doğrulanmış kasa ZIP yedeklerini kendi özel Google Drive klasörünüze ayrı bir zamanlamayla yükleyin. "
+        "Klasör URL'sini veya kimliğini yapıştırıp yetkili OAuth token JSON dosyanızı seçin.",
+    "View report": "Raporu aç",
+    "No maintenance report saved yet.": "Henüz kayıtlı bir bakım raporu yok.",
+    "Could not open the maintenance report.": "Bakım raporu açılamadı.",
+    "Skipped (no conversations found)": "Atlandı (sohbet bulunamadı)",
+    "{count} scanned": "{count} tarandı",
+    "{count} new": "{count} yeni",
+    "{count} updated": "{count} güncellendi",
+    "{count} pending": "{count} onayda",
+    "Enter a valid Google Drive folder ID or Drive folder URL.":
+        "Geçerli bir Google Drive klasör kimliği veya Drive klasör URL'si girin.",
     "Drive schedule": "Drive zamanlaması",
     "Last Drive backup": "Son Drive yedeği",
     "Drive folder ID": "Drive klasör kimliği",

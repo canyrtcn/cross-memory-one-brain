@@ -144,10 +144,11 @@ def _portable_settings(vault: Path, profile: Path | None = None) -> ArchiveModel
     if loaded is None:
         default_provider = detected[0] if detected else "go-api"
         providers = detected if detected else tuple(PROVIDERS)
+        default_source = "hermes" if maint.all_hermes_profiles(profile) else "all"
         rev = sha256(b"cm1b-portable:empty").hexdigest()
         return ArchiveModel("cm1b", "", default_provider, "", rev, providers=providers,
                             hermes_profile="default", hermes_profiles=avail_profiles,
-                            source_client="hermes", source_clients=maint.SOURCE_CLIENTS,
+                            source_client=default_source, source_clients=maint.SOURCE_CLIENTS,
                             window_days=maint.DEFAULT_WINDOW_DAYS)
     selection, hermes_profile, source_client = loaded
     window_days = maint.read_archive_window_days(vault)

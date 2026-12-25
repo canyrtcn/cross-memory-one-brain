@@ -87,6 +87,31 @@ class MultiCadenceAndDriveTests(unittest.TestCase):
             receipt = json.loads((self.state / job_id / "last-run.json").read_text(encoding="utf-8"))
             self.assertEqual(receipt["status"], "skipped_unconfigured")
 
+    def test_drive_folder_url_extraction_and_client_secret_validation(self):
+        from payload.scripts import vault_drive_backup
+
+        self.assertEqual(
+            drive_maintenance.normalize_folder_id("https://drive.google.com/drive/u/0/folders/1AbCdEfGh_98765?usp=sharing"),
+            "1AbCdEfGh_98765",
+        )
+        self.assertEqual(
+            drive_maintenance.normalize_folder_id("https://drive.google.com/drive/folders/FolderId_12345678"),
+            "FolderId_12345678",
+        )
+        cfg = drive_maintenance.save_drive_config(
+            self.vault,
+            "https://drive.google.com/drive/folders/FolderId_12345678?usp=drive_link",
+            self.token,
+            keep=7,
+            state_root=self.state,
+        )
+        self.assertEqual(cfg["folder_id"], "FolderId_12345678")
+
+        secret_file = self.root / "client_secret.json"
+        secret_file.write_text('{"installed": {"client_id": "abc", "client_secret": "xyz"}}\n', encoding="utf-8")
+        with self.assertRaisesRegex(vault_drive_backup.VerificationError, "client secret"):
+            vault_drive_backup.drive(secret_file)
+
 
 if __name__ == "__main__":
     unittest.main()

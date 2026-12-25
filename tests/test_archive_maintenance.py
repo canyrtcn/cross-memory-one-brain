@@ -438,6 +438,107 @@ class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
             self.assertIn("Valkey", claw_payloads[1])
             self.assertNotIn("Redis cache", claw_payloads[1])
 
+    def test_opencode_sqlite_all_clients_without_hermes_and_local_report_file(self):
+        # Simulate a non-Hermes user who only uses OpenCode (SQLite) + OpenClaw (JSONL).
+        fake_home = self.root / "non-hermes-home"
+        missing_hermes = self.root / "no-hermes"
+        oc_db = fake_home / ".local/share/opencode/opencode.db"
+        oc_db.parent.mkdir(parents=True)
+        now_ms = int(time.time() * 1000)
+        con = sqlite3.connect(oc_db)
+        try:
+            con.executescript(
+                """
+                CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, time_created INTEGER, time_updated INTEGER);
+                CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                """
+            )
+            con.execute("INSERT INTO session VALUES ('ses_main', NULL, ?, ?)", (now_ms, now_ms))
+            con.execute("INSERT INTO session VALUES ('ses_sub', 'ses_main', ?, ?)", (now_ms, now_ms))
+            con.execute("INSERT INTO message VALUES ('m1', 'ses_main', ?, ?)",
+                        (now_ms, json.dumps({"role": "user"})))
+            con.execute("INSERT INTO part VALUES ('p1', 'm1', 'ses_main', ?, ?)",
+                        (now_ms, json.dumps({"type": "text", "text": "Project uses SQLite WAL mode in production."})))
+            # Self-extractor prompt session must be ignored!
+            con.execute("INSERT INTO session VALUES ('ses_self', NULL, ?, ?)", (now_ms, now_ms))
+            con.execute("INSERT INTO message VALUES ('m2', 'ses_self', ?, ?)",
+                        (now_ms, json.dumps({"role": "user"})))
+            con.execute("INSERT INTO part VALUES ('p2', 'm2', 'ses_self', ?, ?)",
+                        (now_ms, json.dumps({"type": "text", "text": am._SELF_EXTRACTOR_MARKER + " test"})))
+            con.commit()
+        finally:
+            con.close()
+
+        claw_sess = fake_home / ".openclaw/agents/main/sessions/claw.jsonl"
+        claw_sess.parent.mkdir(parents=True)
+        claw_sess.write_text(
+            json.dumps({"type": "message", "message": {
+                "role": "user", "content": [{"type": "text", "text": "OpenClaw alerts go to Slack channel ops."}]
+            }}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Unconfigured vault without Hermes should default source_client to "all".
+        from cm1b_install import maintenance_model as mm
+        with patch.object(mm.maint, "_state_root", return_value=self.root / "state/maintenance"):
+            unconfigured = mm._portable_settings(self.vault, missing_hermes)
+            self.assertEqual(unconfigured.source_client, "all")
+
+        def mock_reply(selection, messages, session):
+            content = messages[1]["content"]
+            if "SQLite WAL" in content:
+                return json.dumps({"proposals": [{
+                    "title": "OpenCode WAL Mode",
+                    "type": "decision",
+                    "summary": "Production uses SQLite WAL mode.",
+                    "facts": ["Project uses SQLite WAL mode in production."],
+                }]})
+            if "Slack channel ops" in content:
+                return json.dumps({"proposals": [{
+                    "title": "OpenClaw Ops Alerts",
+                    "type": "decision",
+                    "summary": "OpenClaw alerts go to Slack.",
+                    "facts": ["OpenClaw alerts go to Slack channel ops."],
+                }]})
+            return json.dumps({"proposals": []})
+
+        receipt_path = self.root / "state/maintenance/cm1b-archive-test/last-run.json"
+        with patch.object(am, "text_reply", side_effect=mock_reply), \
+                patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"), \
+                patch.dict("os.environ", {"LOCALAPPDATA": str(self.root / "empty-local")}, clear=False):
+            agg = am.run_configured_maintenance(
+                self.vault, self.selection,
+                source_client="all",
+                hermes_home_dir=missing_hermes,
+                home=fake_home,
+                state_root=self.root / "state/maintenance",
+                receipt_path=receipt_path,
+            )
+            self.assertEqual(agg["status"], "completed")
+            self.assertEqual(set(agg["sources_scanned"]), {"opencode", "openclaw"})
+            self.assertEqual(agg["scanned"], 2)
+            self.assertEqual(agg["created"], 2)
+            self.assertNotIn("report_delivery", agg)
+            # Human-readable Markdown report is written locally for non-Hermes users too.
+            report_file = Path(agg["report_path"])
+            self.assertTrue(report_file.is_file())
+            report_text = report_file.read_text(encoding="utf-8")
+            self.assertIn("opencode", report_text)
+            self.assertIn("openclaw", report_text)
+
+            # Second run with expanded window_days=0 must NOT reprocess OpenCode SQLite or OpenClaw JSONL.
+            agg2 = am.run_configured_maintenance(
+                self.vault, self.selection,
+                source_client="all",
+                hermes_home_dir=missing_hermes,
+                home=fake_home,
+                state_root=self.root / "state/maintenance",
+                window_days=0,
+                receipt_path=receipt_path,
+            )
+            self.assertEqual(agg2["scanned"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

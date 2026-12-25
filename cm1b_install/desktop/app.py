@@ -53,7 +53,7 @@ def main() -> int:
         print("Install Python with Tk support to open CM1B.", file=sys.stderr)
         return 1
     try:
-        root = tk.Tk()
+        root = tk.Tk(className="CM1B")
     except tk.TclError as error:
         print(f"CM1B could not open its window. Start it in a graphical session with working Tk support. {error}",
               file=sys.stderr)

@@ -921,6 +921,8 @@ class IntegrationWindow:
             self.notice_text("Choose a target vault to install or switch a connection." if self.vault is None else "")
             if self.active_view is self.review:
                 self.review.refresh()
+            elif self.vault is not None and self.desktop.sandbox is None and self.active_view is not self.settings:
+                self.root.after(250, self.settings.prewarm)
 
         self.run(lambda: scan(self.desktop, previous), show, "Scanning for apps and Obsidian vaults…",
                  "Could not refresh apps.")

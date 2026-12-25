@@ -28,7 +28,17 @@ from payload.scripts.osb_platform import file_lock
 
 
 FOLDER_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,128}")
+FOLDER_URL_RE = re.compile(r"(?:https?://)?drive\.google\.com/drive/(?:u/\d+/)?folders/([A-Za-z0-9_-]{8,128})(?:[/?#].*)?$", re.IGNORECASE)
 DESCRIPTION_PREFIX = "CM1B Google Drive backup"
+
+
+def normalize_folder_id(value: str | None) -> str:
+    """Accept either a raw Google Drive folder ID or a pasted Drive folder URL."""
+    text = (value or "").strip()
+    match = FOLDER_URL_RE.match(text)
+    if match:
+        return match.group(1)
+    return text
 
 
 def _scope(vault: Path, state_root: Path | None = None) -> tuple[Path, str, Path]:
@@ -75,9 +85,9 @@ def save_drive_config(
     state_root: Path | None = None,
     preview: bool = False,
 ) -> dict:
-    folder_id = (folder_id or "").strip()
+    folder_id = normalize_folder_id(folder_id)
     if not FOLDER_ID_RE.fullmatch(folder_id):
-        raise ValueError("Enter a valid Google Drive folder ID (letters, numbers, - or _).")
+        raise ValueError("Enter a valid Google Drive folder ID or Drive folder URL.")
     token_text = str(token_file or "").strip()
     if not token_text:
         raise ValueError("Choose the Google Drive OAuth token JSON file.")
@@ -292,9 +302,24 @@ def run_now(vault: Path, *, dry_run: bool = False, state_root: Path | None = Non
                     or folder.get("ownedByMe") is not True):
                 raise vault_drive_backup.VerificationError("Choose a valid Drive folder you own")
             vault_drive_backup.check_private(svc, cfg["folder_id"], "Folder")
-            file_id = vault_drive_backup.upload(svc, cfg["folder_id"], identity, archive, size, checksum)
+            escaped = archive.name.replace("\\", "\\\\").replace("'", "\\'")
+            existing_q = f"{vault_drive_backup.backup_query(cfg['folder_id'], identity)} and name = '{escaped}'"
+            matches = svc.files().list(q=existing_q, fields="incompleteSearch,files(id)").execute()
+            if matches.get("incompleteSearch"):
+                raise vault_drive_backup.VerificationError("The Drive backup list is incomplete")
+            existing = matches.get("files", [])
+            if existing:
+                file_id = existing[0]["id"]
+                vault_drive_backup.verify_remote(svc, file_id, cfg["folder_id"], size, checksum)
+                already_uploaded = True
+            else:
+                file_id = vault_drive_backup.upload(svc, cfg["folder_id"], identity, archive, size, checksum)
+                already_uploaded = False
             rotated = vault_drive_backup.rotate(svc, cfg["folder_id"], identity, int(cfg["keep"]))
-            receipt.update(status="verified", file_id=file_id, rotated=rotated, exit_code=0)
+            receipt.update(
+                status="verified", file_id=file_id, rotated=rotated,
+                reused_existing=already_uploaded, exit_code=0,
+            )
     except (OSError, RuntimeError, ValueError, BadZipFile, SystemExit,
             vault_drive_backup.VerificationError, vault_drive_backup.CleanupError) as error:
         receipt.update(status="failed", error=type(error).__name__, detail=str(error)[:240], exit_code=1)

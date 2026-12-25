@@ -113,12 +113,19 @@ def _observed(config: Path, vault: Path, job_id: str, *, recover=False):
     return current, observed
 
 
+def report_path(vault: Path, *, state_root: Path | None = None) -> Path:
+    """Return the human-readable last maintenance report path for this vault."""
+    _, _, root = _scope(vault, state_root)
+    return root / "last-report.md"
+
+
 def _status(previous: dict | None, root: Path, platform_state: dict) -> dict:
     try:
         receipt = owned_bytes(root / "last-run.json")
         last_result = json.loads(receipt) if receipt else None
     except (OSError, ValueError):
         last_result = {"status": "unreadable"}
+    report_file = root / "last-report.md"
     return {
         **platform_state,
         "time": previous["time"] if previous else None,
@@ -126,6 +133,7 @@ def _status(previous: dict | None, root: Path, platform_state: dict) -> dict:
         "weekday": (previous.get("weekday") or "Sun") if previous else "Sun",
         "day": int(previous.get("day") or 1) if previous else 1,
         "last_result": last_result,
+        "report_path": str(report_file) if report_file.is_file() else None,
     }
 
 

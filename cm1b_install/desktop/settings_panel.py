@@ -55,7 +55,8 @@ class DriveBackupPanel:
 
         intro = app.label(
             frame,
-            "Upload verified vault ZIP snapshots to your own private Google Drive folder on a separate schedule.",
+            "Upload verified vault ZIP snapshots to your own private Google Drive folder on a separate schedule. "
+            "Paste a folder URL or ID and choose your authorized OAuth token JSON.",
             size=10, color=MUTED,
         )
         intro.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(5), px(8)))
@@ -301,7 +302,9 @@ class DriveBackupPanel:
         except ValueError as err:
             self.app.notice_text(str(err), error=True)
             return
-        folder = self.folder_id.get().strip()
+        folder = drive_maintenance.normalize_folder_id(self.folder_id.get())
+        if folder != self.folder_id.get().strip():
+            self.folder_id.set(folder)
         token = self.token_file.get().strip()
         if not folder or not token:
             self.app.notice_text("Enter the Drive folder ID and OAuth token JSON file first.", error=True)
@@ -331,13 +334,17 @@ class DriveBackupPanel:
         vault = self.vault
         if vault is None or vault != self.app.vault or self.app.busy:
             return
-        folder = self.folder_id.get().strip()
+        folder = drive_maintenance.normalize_folder_id(self.folder_id.get())
+        if folder != self.folder_id.get().strip():
+            self.folder_id.set(folder)
         token = self.token_file.get().strip()
         if not folder or not token:
             self.app.notice_text("Enter the Drive folder ID and OAuth token JSON file first.", error=True)
             return
         try:
             keep_int = int(self.keep.get().strip() or "7")
+            if not 1 <= keep_int <= 100:
+                raise ValueError
         except ValueError:
             self.app.notice_text("Keep copies must be a number between 1 and 100.", error=True)
             return
@@ -472,6 +479,9 @@ class SettingsPanel(tk.Frame):
         self._scroll_job = None
         self._wheel_accum = 0.0
         self._scrollregion_job = None
+        self._prewarm_worker = ThreadPoolExecutor(max_workers=1)
+        self._prewarm_cache: dict[Path, tuple] = {}
+        self._prewarm_inflight: Path | None = None
         self._pointer_focus = False
         self._windowing = str(app.root.tk.call("tk", "windowingsystem"))
         self.columnconfigure(0, weight=1)
@@ -612,6 +622,7 @@ class SettingsPanel(tk.Frame):
             except tk.TclError:
                 pass
             self._scroll_job = None
+        self._prewarm_worker.shutdown(wait=False, cancel_futures=True)
         self.archive_model.close()
 
     def _mark_pointer_focus(self, _event=None):
@@ -810,33 +821,8 @@ class SettingsPanel(tk.Frame):
                 return day
         return "Sun"
 
-    def sync(self):
-        if self.app.active_view is not self:
-            return
-        if self.vault != self.app.vault:
-            self.vault = self.app.vault
-            self.status = self.folder = None
-            self.folder_available = self.unavailable = False
-            self.needs_read = self.vault is not None
-            self.time.set("23:30")
-            self.frequency.set(self.app.t(FREQUENCY_LABELS["daily"]))
-            self.weekday.set(self.app.t("Sun"))
-            self.day.set("1")
-            self.archive_model.reset_for_vault(self.vault)
-            self.drive_backup.reset_for_vault(self.vault)
-            self.embedding.reset_for_vault(self.vault)
-        if self.needs_read and self.vault is not None and not self.app.busy:
-            self.needs_read = False
-            self.load_all()
-        else:
-            self.archive_model.sync(self.vault)
-            self.drive_backup.sync(self.vault)
-            self.embedding.sync(self.vault)
-        self.render()
-
-    def load_all(self):
-        """Read all Settings cards concurrently in one single background pass."""
-        vault = self.vault
+    def _read_snapshot(self, vault: Path):
+        """Read all 5 Settings cards concurrently without blocking the UI thread."""
         profile = self.archive_model.profile()
         sandbox = self.app.desktop.sandbox is not None
         state_dir = self.app.desktop.state_dir
@@ -880,40 +866,113 @@ class SettingsPanel(tk.Frame):
             except (OSError, ReviewError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 return None
 
+        if sandbox:
+            return (read_model(), read_archive_sched(), read_local_backup(), read_drive(), read_embedding())
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            f_model = pool.submit(read_model)
+            f_arch = pool.submit(read_archive_sched)
+            f_local = pool.submit(read_local_backup)
+            f_drive = pool.submit(read_drive)
+            f_embed = pool.submit(read_embedding)
+            return (f_model.result(), f_arch.result(), f_local.result(), f_drive.result(), f_embed.result())
+
+    def _apply_snapshot(self, vault: Path, result: tuple) -> None:
+        if vault != self.vault:
+            return
+        active, arch_sched, (folder, exists, status), drive_st, embed_val = result
+        old_time = (self.status or {}).get("time") or "23:30"
+        keep_edit = self.time.get() != old_time
+        self.folder, self.folder_available, self.status = folder, exists, status
+        self.unavailable = self.status is None
+        if self.status is not None:
+            if not keep_edit:
+                self.time.set(self.status.get("time") or "23:30")
+            freq = self.status.get("frequency") or "daily"
+            self.frequency.set(self.app.t(FREQUENCY_LABELS.get(freq, "Daily")))
+            self.weekday.set(self.app.t(self.status.get("weekday") or "Sun"))
+            self.day.set(str(self.status.get("day") or 1))
+        self.archive_model.apply_snapshot(vault, active, arch_sched)
+        self.drive_backup.apply_snapshot(vault, drive_st)
+        self.embedding.apply_snapshot(vault, embed_val)
+        self.app.notice_text("")
+        self.render()
+        self.update_scroll_region()
+
+    def prewarm(self):
+        """Quietly prefetch Settings status on real desktops so opening Settings feels instant."""
+        vault = self.app.vault
+        if (vault is None or self.app.desktop.sandbox is not None
+                or self.app.active_view is self or vault in self._prewarm_cache
+                or self._prewarm_inflight == vault):
+            return
+        self._prewarm_inflight = vault
+
         def work():
-            if sandbox:
-                return (read_model(), read_archive_sched(), read_local_backup(), read_drive(), read_embedding())
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                f_model = pool.submit(read_model)
-                f_arch = pool.submit(read_archive_sched)
-                f_local = pool.submit(read_local_backup)
-                f_drive = pool.submit(read_drive)
-                f_embed = pool.submit(read_embedding)
-                return (f_model.result(), f_arch.result(), f_local.result(), f_drive.result(), f_embed.result())
+            try:
+                return self._read_snapshot(vault)
+            except Exception:
+                return None
 
-        def show(result):
-            if vault != self.vault:
+        future = self._prewarm_worker.submit(work)
+
+        def poll():
+            if not self.winfo_exists():
                 return
-            active, arch_sched, (folder, exists, status), drive_st, embed_val = result
-            old_time = (self.status or {}).get("time") or "23:30"
-            keep_edit = self.time.get() != old_time
-            self.folder, self.folder_available, self.status = folder, exists, status
-            self.unavailable = self.status is None
-            if self.status is not None:
-                if not keep_edit:
-                    self.time.set(self.status.get("time") or "23:30")
-                freq = self.status.get("frequency") or "daily"
-                self.frequency.set(self.app.t(FREQUENCY_LABELS.get(freq, "Daily")))
-                self.weekday.set(self.app.t(self.status.get("weekday") or "Sun"))
-                self.day.set(str(self.status.get("day") or 1))
-            self.archive_model.apply_snapshot(vault, active, arch_sched)
-            self.drive_backup.apply_snapshot(vault, drive_st)
-            self.embedding.apply_snapshot(vault, embed_val)
-            self.app.notice_text("")
-            self.render()
-            self.update_scroll_region()
+            if not future.done():
+                self.after(120, poll)
+                return
+            if self._prewarm_inflight == vault:
+                self._prewarm_inflight = None
+            try:
+                result = future.result()
+            except Exception:
+                result = None
+            if result is not None:
+                self._prewarm_cache[vault] = result
 
-        self.app.run(work, show, "Reading backup settings…", "Could not read the backup settings.")
+        self.after(120, poll)
+
+    def sync(self):
+        if self.app.active_view is not self:
+            return
+        if self.vault != self.app.vault:
+            self.vault = self.app.vault
+            self.status = self.folder = None
+            self.folder_available = self.unavailable = False
+            self.needs_read = self.vault is not None
+            self.time.set("23:30")
+            self.frequency.set(self.app.t(FREQUENCY_LABELS["daily"]))
+            self.weekday.set(self.app.t("Sun"))
+            self.day.set("1")
+            self.archive_model.reset_for_vault(self.vault)
+            self.drive_backup.reset_for_vault(self.vault)
+            self.embedding.reset_for_vault(self.vault)
+        if self.needs_read and self.vault is not None and not self.app.busy:
+            cached = self._prewarm_cache.pop(self.vault, None)
+            if cached is not None:
+                self.needs_read = False
+                self._apply_snapshot(self.vault, cached)
+                return
+            self.needs_read = False
+            self.load_all()
+        else:
+            self.archive_model.sync(self.vault)
+            self.drive_backup.sync(self.vault)
+            self.embedding.sync(self.vault)
+        self.render()
+
+    def load_all(self):
+        """Read all Settings cards concurrently in one single background pass."""
+        vault = self.vault
+        if vault is None:
+            return
+        self._prewarm_cache.pop(vault, None)
+        self.app.run(
+            lambda: self._read_snapshot(vault),
+            lambda result: self._apply_snapshot(vault, result),
+            "Reading backup settings…",
+            "Could not read the backup settings.",
+        )
 
     def operation(self, vault, action, time=None, *, frequency="daily", weekday="Sun", day=1):
         if self.app.desktop.sandbox is None:

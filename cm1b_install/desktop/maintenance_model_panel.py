@@ -2,7 +2,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
+import os
+from pathlib import Path
 import subprocess
+import sys
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -154,10 +157,16 @@ class MaintenanceModelPanel:
         sched.grid(row=9, column=0, columnspan=3, sticky="ew")
         sched.columnconfigure(0, weight=1)
         app.label(sched, "Archive maintenance schedule", size=12, bold=True).grid(row=0, column=0, sticky="w")
-        self.sched_refresh_button = app.caption(
-            ttk.Button(sched, command=self.request_schedule_reload, style="CardQuiet.TButton"), "Refresh"
+        sched_head_btns = tk.Frame(sched, background=CARD)
+        sched_head_btns.grid(row=0, column=1, sticky="e")
+        self.report_button = app.caption(
+            ttk.Button(sched_head_btns, command=self.open_report, style="CardQuiet.TButton"), "View report"
         )
-        self.sched_refresh_button.grid(row=0, column=1, sticky="e")
+        self.report_button.grid(row=0, column=0, padx=(0, px(6)))
+        self.sched_refresh_button = app.caption(
+            ttk.Button(sched_head_btns, command=self.request_schedule_reload, style="CardQuiet.TButton"), "Refresh"
+        )
+        self.sched_refresh_button.grid(row=0, column=1)
         sched_summary = tk.Frame(sched, background=CARD)
         sched_summary.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(5), px(7)))
         sched_summary.columnconfigure(0, weight=1)
@@ -206,7 +215,7 @@ class MaintenanceModelPanel:
 
         self.fields = [
             *choices, self.api_url, self.api_key, self.source_picker, self.window_picker,
-            self.hermes_profile_picker, self.sched_refresh_button, self.sched_freq_picker,
+            self.hermes_profile_picker, self.report_button, self.sched_refresh_button, self.sched_freq_picker,
             self.sched_weekday_picker, self.sched_day_picker, self.sched_time_entry,
             self.sched_save_button, self.sched_off_button,
         ]
@@ -607,6 +616,37 @@ class MaintenanceModelPanel:
             if match:
                 self.pick_model(f"{match[1]}-{self.effort.get()}")
 
+    def _report_file(self) -> Path | None:
+        if self.vault is None or self.app.desktop.sandbox is not None:
+            return None
+        from_status = (self.sched_status or {}).get("report_path") if isinstance(self.sched_status, dict) else None
+        if isinstance(from_status, str) and Path(from_status).is_file():
+            return Path(from_status)
+        cand = archive_schedule.report_path(self.vault)
+        if cand.is_file():
+            return cand
+        from ..maintenance import archive_receipt_path
+        from ..archive_maintenance import report_path_for
+        alt = report_path_for(archive_receipt_path(self.vault))
+        return alt if alt.is_file() else None
+
+    def open_report(self):
+        if self.app.busy or self.vault is None:
+            return
+        target = self._report_file()
+        if target is None:
+            self.app.notice_text("No maintenance report saved yet.")
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(target))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            self.app.notice_text("Could not open the maintenance report.", error=True)
+
     def _last_archive_text(self) -> str:
         t = self.app.t
         if self.sched_status is None:
@@ -621,6 +661,7 @@ class MaintenanceModelPanel:
             "completed_with_errors": "Completed with warnings",
             "failed": "Failed",
             "skipped_unconfigured": "Skipped (no model configured)",
+            "skipped_no_state_db": "Skipped (no conversations found)",
         }.get(receipt.get("status"), str(receipt.get("status") or ""))
         output = t(status_label)
         try:
@@ -628,6 +669,15 @@ class MaintenanceModelPanel:
             output += " · " + when.strftime("%d.%m.%Y %H:%M" if self.app.language == "tr" else "%Y-%m-%d %H:%M")
         except (ValueError, TypeError, OverflowError, OSError):
             pass
+        if isinstance(receipt.get("scanned"), int):
+            parts = [t("{count} scanned", count=receipt["scanned"])]
+            if receipt.get("created"):
+                parts.append(t("{count} new", count=receipt["created"]))
+            if receipt.get("updated"):
+                parts.append(t("{count} updated", count=receipt["updated"]))
+            if receipt.get("staged"):
+                parts.append(t("{count} pending", count=receipt["staged"]))
+            output += " · " + ", ".join(parts)
         return output
 
     def render_schedule(self):
@@ -684,6 +734,10 @@ class MaintenanceModelPanel:
         set_widget_state(self.sched_save_button, "normal" if editable else "disabled")
         set_widget_state(self.sched_off_button, "normal" if editable and registered else "disabled")
         set_widget_state(self.sched_refresh_button, "normal" if idle and self.vault is not None else "disabled")
+        has_report = self._report_file() is not None
+        set_visible(self.report_button, has_report)
+        if has_report:
+            set_widget_state(self.report_button, "normal" if idle else "disabled")
 
     def render(self):
         backend = self.active.backend if self.active else ""
@@ -743,7 +797,14 @@ class MaintenanceModelPanel:
             set_widget_state(self.window_picker, "disabled")
             set_widget_state(self.hermes_profile_picker, "disabled")
         set_visible(self.source_fields, show_source)
-        set_visible(self.profile_box, show_source and (loading_source or self.selected_source_client() in ("hermes", "all")))
+        src_key = self.selected_source_client()
+        has_hermes = any(client.kind == "hermes" and client.installed for client, _ in self.app.rows.values()) or (
+            self.profile() / "state.db"
+        ).is_file()
+        show_hermes_profile = show_source and (
+            loading_source or src_key == "hermes" or (src_key == "all" and has_hermes)
+        )
+        set_visible(self.profile_box, show_hermes_profile)
         set_widget_state(self.api_url, "normal" if editable and provider == "chat-api" else "readonly")
         set_widget_state(self.api_key, "normal" if editable else "disabled")
         if editable and not self.effort_picker.cget("values"):

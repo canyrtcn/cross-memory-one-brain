@@ -84,8 +84,10 @@ _EMAIL_OR_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SELF_EXTRACTOR_MARKER = "You are CM1B's conversation archive extractor."
+
 SYSTEM_PROMPT = (
-    "You are CM1B's conversation archive extractor. Analyze the JSON conversation "
+    f"{_SELF_EXTRACTOR_MARKER} Analyze the JSON conversation "
     "evidence and extract ONLY durable, user-confirmed facts (decisions, work preferences, "
     "project facts, stable personal/technical context). Skip small talk, transient tasks, "
     "questions, unconfirmed hypotheses, raw transcripts, and secrets.\n\n"
@@ -141,6 +143,8 @@ def redact_records(records: list[dict]) -> tuple[list[dict], int]:
     for row in records:
         role = str(row.get("role") or "")
         content = str(row.get("content") or "")
+        if role == "user" and _SELF_EXTRACTOR_MARKER in content:
+            return [], 0
         if role in ("user", "assistant") and _is_cron_echo(content):
             continue
         redacted, count = redact_text(content)
@@ -669,29 +673,114 @@ def _hermes_python(home: Path) -> Path | None:
     return next((path for path in candidates if path.is_file()), None)
 
 
-def format_maintenance_report(summary: dict, *, backup_receipt: dict | None = None) -> str:
-    """Render a short, secret-free maintenance summary for Hermes Bot Chat delivery."""
+def _detect_report_language() -> str:
+    """Read CM1B desktop display language safely without importing Tk."""
+    try:
+        from cm1b_install import maintenance
+        prefs = maintenance._state_root().parent / "desktop/preferences.json"
+        raw = read_private(prefs)
+        if raw:
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get("language") in ("en", "tr"):
+                return str(data["language"])
+    except (OSError, ValueError, ReviewError):
+        pass
+    return "en"
+
+
+def report_path_for(receipt_path: Path) -> Path:
+    """Return the companion human-readable Markdown report path for a JSON receipt."""
+    name = receipt_path.name
+    if name.endswith(".json"):
+        base = name[:-5]
+        if base.endswith("-run"):
+            return receipt_path.with_name(base[:-4] + "-report.md")
+        return receipt_path.with_name(base + "-report.md")
+    return receipt_path.with_name("last-report.md")
+
+
+def format_maintenance_report(
+    summary: dict,
+    *,
+    backup_receipt: dict | None = None,
+    language: str | None = None,
+) -> str:
+    """Render a concise, secret-free maintenance summary in the active UI language."""
+    lang = language if language in ("en", "tr") else _detect_report_language()
+    status = summary.get("status", "completed")
+    model_line = f"{summary.get('provider', '')} / {summary.get('model', '')}"
+    if summary.get("effort"):
+        model_line += f" ({summary['effort']})"
+    sources = summary.get("sources_scanned") or (
+        [summary["source_client"]] if summary.get("source_client") else []
+    )
+    profiles = summary.get("profiles_scanned") or []
+    errs = summary.get("errors") or []
+
+    if lang == "tr":
+        lines = [
+            f"# CM1B Sohbet Arşivi Bakım Raporu ({status})",
+            f"- Model: {model_line}",
+        ]
+        if backup_receipt:
+            b_status = backup_receipt.get("status", "unknown")
+            b_archive = backup_receipt.get("archive", "")
+            lines.append(f"- Kasa yedeği: {b_status}" + (f" ({b_archive})" if b_archive else ""))
+        if sources:
+            lines.append(f"- Taranan kaynaklar ({len(sources)}): {', '.join(sources)}")
+        if profiles:
+            lines.append(f"- Hermes profilleri ({len(profiles)}): {', '.join(profiles)}")
+        lines.append(
+            f"- Oturum: {summary.get('scanned', 0)}/{summary.get('eligible_count', 0)} | "
+            f"Yeni not: {summary.get('created', 0)} | Güncellenen: {summary.get('updated', 0)} | "
+            f"Onay bekleyen: {summary.get('staged', 0)} | Opt-out: {summary.get('opted_out', 0)} | "
+            f"NOOP: {summary.get('noop', 0)} | Maskelenen gizli veri: {summary.get('redactions', 0)}"
+        )
+        if errs:
+            lines.append(f"- Hata sayısı: {len(errs)}")
+        if summary.get("finished_at"):
+            lines.append(f"- Bitiş: {summary['finished_at']}")
+        return "\n".join(lines)
+
     lines = [
-        f"CM1B Günlük Hafıza Bakımı ({summary.get('status', 'completed')})",
-        f"Model: {summary.get('provider', '')} / {summary.get('model', '')}"
-        + (f" ({summary['effort']})" if summary.get("effort") else ""),
+        f"# CM1B Archive Maintenance Report ({status})",
+        f"- Model: {model_line}",
     ]
     if backup_receipt:
         b_status = backup_receipt.get("status", "unknown")
         b_archive = backup_receipt.get("archive", "")
-        lines.append(f"Kasa yedeği: {b_status}" + (f" ({b_archive})" if b_archive else ""))
-    profiles = summary.get("profiles_scanned") or []
-    lines.append(f"Taranan profiller ({len(profiles)}): {', '.join(profiles) if profiles else '-'}")
+        lines.append(f"- Vault backup: {b_status}" + (f" ({b_archive})" if b_archive else ""))
+    if sources:
+        lines.append(f"- Sources scanned ({len(sources)}): {', '.join(sources)}")
+    if profiles:
+        lines.append(f"- Hermes profiles ({len(profiles)}): {', '.join(profiles)}")
     lines.append(
-        f"Oturum: {summary.get('scanned', 0)}/{summary.get('eligible_count', 0)} | "
-        f"Yeni not: {summary.get('created', 0)} | Güncellenen: {summary.get('updated', 0)} | "
-        f"Onay bekleyen: {summary.get('staged', 0)} | Opt-out: {summary.get('opted_out', 0)} | "
-        f"NOOP: {summary.get('noop', 0)} | Maskelenen gizli veri: {summary.get('redactions', 0)}"
+        f"- Sessions: {summary.get('scanned', 0)}/{summary.get('eligible_count', 0)} | "
+        f"Created: {summary.get('created', 0)} | Updated: {summary.get('updated', 0)} | "
+        f"Pending review: {summary.get('staged', 0)} | Opt-out: {summary.get('opted_out', 0)} | "
+        f"NOOP: {summary.get('noop', 0)} | Redacted secrets: {summary.get('redactions', 0)}"
     )
-    errs = summary.get("errors") or []
     if errs:
-        lines.append(f"Hata sayısı: {len(errs)}")
+        lines.append(f"- Errors: {len(errs)}")
+    if summary.get("finished_at"):
+        lines.append(f"- Finished: {summary['finished_at']}")
     return "\n".join(lines)
+
+
+def _write_receipt_and_report(
+    receipt_path: Path | None,
+    summary: dict,
+    *,
+    backup_receipt: dict | None = None,
+) -> None:
+    if receipt_path is None:
+        return
+    receipt_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    report_path = report_path_for(receipt_path)
+    summary["report_path"] = str(report_path)
+    report_text = format_maintenance_report(summary, backup_receipt=backup_receipt)
+    replace_private(report_path, (report_text + "\n").encode("utf-8"))
+    replace_private(receipt_path, (json.dumps(summary, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
 
 def deliver_hermes_report(
@@ -761,6 +850,7 @@ def run_all_profiles_maintenance(
     write_mode: str = "auto",
     dry_run: bool = False,
     receipt_path: Path | None = None,
+    deliver_report: bool = True,
 ) -> dict:
     """Always scan every Hermes profile (default + profiles/*) and deliver report to report_profile."""
     from cm1b_install import maintenance
@@ -820,11 +910,11 @@ def run_all_profiles_maintenance(
         "errors": errors,
         "runs": runs,
     }
-    if not dry_run:
+    if not dry_run and deliver_report and targets:
         agg["report_delivery"] = deliver_hermes_report(home, report_target, agg, backup_receipt=backup_receipt)
     agg["finished_at"] = datetime.now(timezone.utc).isoformat()
-    if receipt_path is not None:
-        replace_private(receipt_path, (json.dumps(agg, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    if receipt_path is not None and not dry_run:
+        _write_receipt_and_report(receipt_path, agg, backup_receipt=backup_receipt)
     return agg
 
 
@@ -893,9 +983,146 @@ def _read_jsonl_conversation(client_kind: str, path: Path) -> list[dict]:
             if cand_role in ("user", "assistant"):
                 role = cand_role
                 content = _extract_text_blocks(msg.get("content") or obj.get("content") or msg.get("text"))
+        if role == "user" and _SELF_EXTRACTOR_MARKER in content:
+            return []  # Never re-ingest CM1B's own extractor runs from any client.
         if role in ("user", "assistant") and content.strip():
             records.append({"id": idx, "role": role, "content": content.strip()})
     return records
+
+
+def _opencode_data_roots(base: Path) -> list[Path]:
+    roots: list[Path] = []
+    if os.environ.get("XDG_DATA_HOME"):
+        roots.append(Path(os.environ["XDG_DATA_HOME"]) / "opencode")
+    roots.append(base / ".local/share/opencode")
+    if os.environ.get("LOCALAPPDATA"):
+        roots.append(Path(os.environ["LOCALAPPDATA"]) / "opencode")
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for root in roots:
+        try:
+            resolved = root.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved not in seen and resolved.is_dir():
+            seen.add(resolved)
+            out.append(resolved)
+    return out
+
+
+def _read_opencode_legacy_session(storage_dir: Path, session_dir: Path) -> list[dict]:
+    """Read legacy OpenCode JSON storage (storage/message/<sid>/msg_*.json + storage/part/<mid>/prt_*.json)."""
+    parts_root = storage_dir / "part"
+    items: list[tuple[int, str, str, str]] = []
+    for msg_file in sorted(session_dir.glob("*.json")):
+        try:
+            msg = json.loads(msg_file.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "")
+        if role not in ("user", "assistant"):
+            continue
+        mid = str(msg.get("id") or msg_file.stem)
+        created = int(((msg.get("time") or {}).get("created") if isinstance(msg.get("time"), dict) else 0) or 0)
+        texts: list[str] = []
+        pdir = parts_root / mid
+        if pdir.is_dir():
+            for pf in sorted(pdir.glob("*.json")):
+                try:
+                    part = json.loads(pf.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(part, dict) and part.get("type") == "text":
+                    t = str(part.get("text") or "").strip()
+                    if t:
+                        texts.append(t)
+        content = "\n".join(texts).strip()
+        if role == "user" and _SELF_EXTRACTOR_MARKER in content:
+            return []
+        if content:
+            items.append((created, mid, role, content))
+    items.sort(key=lambda r: (r[0], r[1]))
+    return [{"id": idx, "role": role, "content": content, "timestamp": created}
+            for idx, (created, _, role, content) in enumerate(items, start=1)]
+
+
+def _read_opencode_db_sessions(
+    db_path: Path, *, window_days: int = 14
+) -> list[tuple[str, int, list[dict]]]:
+    """Read modern OpenCode SQLite sessions (opencode.db: session + message + part)."""
+    cutoff_ms = float("-inf") if window_days == 0 else (datetime.now(timezone.utc).timestamp() - window_days * 86400) * 1000.0
+    out: list[tuple[str, int, list[dict]]] = []
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        con.row_factory = sqlite3.Row
+        tables = {r[0] for r in con.execute("select name from sqlite_master where type='table'").fetchall()}
+        if not {"session", "message", "part"} <= tables:
+            return []
+        sessions = con.execute(
+            "select id, time_updated from session where parent_id is null "
+            "and coalesce(time_updated, time_created, 0) >= ? "
+            "order by coalesce(time_updated, time_created, 0), id",
+            (cutoff_ms if cutoff_ms != float("-inf") else -1,),
+        ).fetchall()
+        for srow in sessions:
+            sid_raw = str(srow["id"])
+            updated_ms = int(srow["time_updated"] or 0)
+            msg_rows = con.execute(
+                "select id, time_created, data from message where session_id=? order by time_created, id",
+                (sid_raw,),
+            ).fetchall()
+            if not msg_rows:
+                continue
+            part_rows = con.execute(
+                "select message_id, data from part where session_id=? order by time_created, id",
+                (sid_raw,),
+            ).fetchall()
+            parts_by_msg: dict[str, list[str]] = {}
+            for prow in part_rows:
+                try:
+                    pdata = json.loads(prow["data"])
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(pdata, dict) and pdata.get("type") == "text":
+                    t = str(pdata.get("text") or "").strip()
+                    if t:
+                        parts_by_msg.setdefault(str(prow["message_id"]), []).append(t)
+            records: list[dict] = []
+            self_run = False
+            for idx, mrow in enumerate(msg_rows, start=1):
+                try:
+                    mdata = json.loads(mrow["data"])
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(mdata, dict):
+                    continue
+                role = str(mdata.get("role") or "")
+                if role not in ("user", "assistant"):
+                    continue
+                content = "\n".join(parts_by_msg.get(str(mrow["id"]), ())).strip()
+                if role == "user" and _SELF_EXTRACTOR_MARKER in content:
+                    self_run = True
+                    break
+                if content:
+                    records.append({
+                        "id": idx,
+                        "role": role,
+                        "content": content,
+                        "timestamp": int(mrow["time_created"] or 0),
+                    })
+            if not self_run and records:
+                sid_hash = hashlib.sha256(f"{db_path.resolve()}::{sid_raw}".encode("utf-8")).hexdigest()[:24]
+                out.append((f"opencode:{sid_hash}", updated_ms, records))
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+    return out
 
 
 def _discover_client_sessions(client_kind: str, *, home: Path | None = None, window_days: int = 14) -> list[tuple[str, Path]]:
@@ -917,14 +1144,25 @@ def _discover_client_sessions(client_kind: str, *, home: Path | None = None, win
         ).expanduser()
         patterns.append((claw_root / "agents", "*/sessions/*.jsonl"))
     elif client_kind == "opencode":
-        data_roots = []
-        if os.environ.get("XDG_DATA_HOME"):
-            data_roots.append(Path(os.environ["XDG_DATA_HOME"]) / "opencode")
-        data_roots.append(base / ".local/share/opencode")
-        if os.environ.get("LOCALAPPDATA"):
-            data_roots.append(Path(os.environ["LOCALAPPDATA"]) / "opencode")
-        for dr in data_roots:
-            patterns.append((dr / "storage/message", "*/*.json"))
+        # Legacy JSON layout fallback (modern SQLite opencode.db is handled directly in run_client_archive_maintenance).
+        legacy_found: list[tuple[float, str, Path]] = []
+        for dr in _opencode_data_roots(base):
+            msg_root = dr / "storage/message"
+            if not msg_root.is_dir():
+                continue
+            for ses_dir in sorted(msg_root.iterdir()):
+                if not ses_dir.is_dir():
+                    continue
+                try:
+                    stat = ses_dir.stat()
+                except OSError:
+                    continue
+                if stat.st_mtime < cutoff:
+                    continue
+                sid = hashlib.sha256(str(ses_dir.resolve()).encode("utf-8")).hexdigest()[:24]
+                legacy_found.append((stat.st_mtime, f"opencode:{sid}", ses_dir.resolve()))
+        legacy_found.sort(key=lambda row: row[0])
+        return [(sid, path) for _, sid, path in legacy_found]
     found: list[tuple[float, str, Path]] = []
     seen_paths: set[Path] = set()
     for root_dir, glob_pat in patterns:
@@ -1047,30 +1285,63 @@ def run_client_archive_maintenance(
         "rejected_proposals": 0,
         "errors": [],
     }
-    sessions = _discover_client_sessions(client_kind, home=home, window_days=window_days)
-    pending: list[tuple[str, Path, int, int]] = []
-    for sid, path in sessions:
-        try:
-            size = path.stat().st_size
-        except OSError:
-            continue
-        prev = cursor.get(sid)
-        prev_bytes = int(prev.get("bytes", 0)) if isinstance(prev, dict) else 0
-        prev_line = int(prev.get("last_line", 0)) if isinstance(prev, dict) else 0
-        # Never reprocess already-processed sessions when lookback window expands.
-        if isinstance(prev, dict) and size <= prev_bytes:
-            continue
-        pending.append((sid, path, size, prev_line))
-    summary["eligible_count"] = len(pending)
-    if not pending:
+    base = (home or Path.home()).expanduser().resolve()
+    pending_items: list[tuple[str, int, int, list[dict] | None, Path | None]] = []
+    if client_kind == "opencode":
+        seen_sids: set[str] = set()
+        for dr in _opencode_data_roots(base):
+            db_path = dr / "opencode.db"
+            if db_path.is_file():
+                for sid, updated_ms, all_recs in _read_opencode_db_sessions(db_path, window_days=window_days):
+                    seen_sids.add(sid)
+                    prev = cursor.get(sid)
+                    prev_bytes = int(prev.get("bytes", 0)) if isinstance(prev, dict) else 0
+                    prev_line = int(prev.get("last_line", 0)) if isinstance(prev, dict) else 0
+                    if isinstance(prev, dict) and updated_ms <= prev_bytes and len(all_recs) <= prev_line:
+                        continue
+                    pending_items.append((sid, updated_ms, prev_line, all_recs, None))
+        for sid, ses_dir in _discover_client_sessions("opencode", home=home, window_days=window_days):
+            if sid in seen_sids:
+                continue
+            try:
+                size = sum(f.stat().st_size for f in ses_dir.glob("*.json"))
+            except OSError:
+                continue
+            prev = cursor.get(sid)
+            prev_bytes = int(prev.get("bytes", 0)) if isinstance(prev, dict) else 0
+            prev_line = int(prev.get("last_line", 0)) if isinstance(prev, dict) else 0
+            if isinstance(prev, dict) and size <= prev_bytes:
+                continue
+            pending_items.append((sid, size, prev_line, None, ses_dir))
+    else:
+        sessions = _discover_client_sessions(client_kind, home=home, window_days=window_days)
+        for sid, path in sessions:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            prev = cursor.get(sid)
+            prev_bytes = int(prev.get("bytes", 0)) if isinstance(prev, dict) else 0
+            prev_line = int(prev.get("last_line", 0)) if isinstance(prev, dict) else 0
+            # Never reprocess already-processed sessions when lookback window expands.
+            if isinstance(prev, dict) and size <= prev_bytes:
+                continue
+            pending_items.append((sid, size, prev_line, None, path))
+    summary["eligible_count"] = len(pending_items)
+    if not pending_items:
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
         return summary
 
     queue = Queue(vault)
     cursor_dirty = False
     with _bind_vault(vault):
-        for sid, path, size, prev_line in pending[:limit]:
-            all_records = _read_jsonl_conversation(client_kind, path)
+        for sid, size, prev_line, preloaded, path in pending_items[:limit]:
+            if preloaded is not None:
+                all_records = preloaded
+            elif client_kind == "opencode" and path is not None:
+                all_records = _read_opencode_legacy_session(path.parent.parent, path)
+            else:
+                all_records = _read_jsonl_conversation(client_kind, path)
             max_line = max((int(r.get("id") or 0) for r in all_records), default=prev_line)
             # Only process genuinely unseen turns beyond the stored watermark line.
             records = [r for r in all_records if int(r.get("id") or 0) > prev_line]
@@ -1164,22 +1435,27 @@ def run_configured_maintenance(
             window_days=window_days, limit=limit, write_mode=write_mode, dry_run=dry_run,
         )
         if receipt_path is not None and not dry_run:
-            replace_private(receipt_path, (json.dumps(res, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            _write_receipt_and_report(receipt_path, res)
         return res
 
-    # source == "all": run Hermes (if installed) plus every non-Hermes client source.
+    # source == "all": run Hermes (if installed) plus every non-Hermes client source,
+    # then write one unified report (and send to Hermes Bot Chat only if Hermes is installed).
     started = datetime.now(timezone.utc).isoformat()
     runs: list[dict] = []
     errors: list[dict] = []
     sources_scanned: list[str] = []
+    hermes_profiles_scanned: list[str] = []
     hh = hermes_home_dir or hermes_home()
-    if maintenance.all_hermes_profiles(hh):
+    has_hermes = bool(maintenance.all_hermes_profiles(hh))
+    if has_hermes:
         hres = run_all_profiles_maintenance(
             vault, hh, selection, report_profile=report_profile, window_days=window_days,
             limit=limit, write_mode=write_mode, dry_run=dry_run, receipt_path=None,
+            deliver_report=False,
         )
         runs.append({"source_client": "hermes", **hres})
         sources_scanned.append("hermes")
+        hermes_profiles_scanned = list(hres.get("profiles_scanned") or [])
         errors.extend(hres.get("errors") or [])
         quota_hit = any(e.get("quota_exhausted") for e in errors)
     else:
@@ -1203,6 +1479,7 @@ def run_configured_maintenance(
         "status": "dry_run" if dry_run else ("completed_with_errors" if errors else "completed"),
         "source_client": "all",
         "sources_scanned": sources_scanned,
+        "profiles_scanned": hermes_profiles_scanned,
         "vault": str(vault.expanduser().resolve()),
         "provider": selection.provider,
         "model": selection.model,
@@ -1222,8 +1499,10 @@ def run_configured_maintenance(
         "runs": runs,
         "finished_at": datetime.now(timezone.utc).isoformat(),
     }
+    if not dry_run and has_hermes:
+        agg["report_delivery"] = deliver_hermes_report(hh, report_profile, agg)
     if receipt_path is not None and not dry_run:
-        replace_private(receipt_path, (json.dumps(agg, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        _write_receipt_and_report(receipt_path, agg)
     return agg
 
 

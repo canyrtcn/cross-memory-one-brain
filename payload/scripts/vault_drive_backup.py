@@ -1,6 +1,7 @@
 """Upload a verified local backup to an explicitly selected private Drive folder."""
 import argparse
 import hashlib
+import json
 import re
 from pathlib import Path
 import sys
@@ -87,16 +88,45 @@ def md5(p: Path) -> str:
 
 
 def drive(token_file: Path):
-    from google.oauth2.credentials import Credentials
-    from google.auth.transport.requests import Request
-    from googleapiclient.discovery import build
+    try:
+        from google.oauth2.credentials import Credentials
+        from google.auth.transport.requests import Request
+        from googleapiclient.discovery import build
+    except ImportError as exc:
+        raise VerificationError(
+            "Google Drive libraries are not installed. Install with: uv sync --extra drive"
+        ) from exc
 
-    creds = Credentials.from_authorized_user_file(str(token_file))
+    try:
+        raw = token_file.read_text(encoding="utf-8-sig")
+        info = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        raise VerificationError(f"Could not read OAuth token JSON file: {type(exc).__name__}") from exc
+    if not isinstance(info, dict):
+        raise VerificationError("OAuth token file must contain a JSON object.")
+    if ("installed" in info or "web" in info) and "refresh_token" not in info:
+        raise VerificationError(
+            "This file is a Google OAuth client secret, not an authorized token JSON with a refresh_token."
+        )
+    try:
+        creds = Credentials.from_authorized_user_info(info)
+    except ValueError as exc:
+        raise VerificationError(f"Invalid OAuth token JSON: {exc}") from exc
     if not creds.valid:
         if creds.expired and creds.refresh_token:
-            creds.refresh(Request())
+            try:
+                creds.refresh(Request())
+            except Exception as exc:
+                raise VerificationError(
+                    f"Google authorization refresh failed ({type(exc).__name__}). Reauthorize Drive access."
+                ) from exc
+            try:
+                from .review_queue import replace_private
+                replace_private(token_file, (creds.to_json() + "\n").encode("utf-8"))
+            except Exception:
+                pass
         else:
-            raise SystemExit("ERROR: Google authorization expired. Reauthorize Drive access")
+            raise VerificationError("Google authorization expired. Reauthorize Drive access.")
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
