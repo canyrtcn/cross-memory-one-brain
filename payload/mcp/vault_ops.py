@@ -47,6 +47,14 @@ _history_spec = _history_importlib.spec_from_file_location(
     "obsidian_write_history", Path(__file__).with_name("write_history.py"))
 _write_history = _history_importlib.module_from_spec(_history_spec)
 _history_spec.loader.exec_module(_write_history)
+_embed_client_path = Path(__file__).with_name("embedding_client.py")
+if _embed_client_path.is_file():
+    _embed_client_spec = _history_importlib.spec_from_file_location(
+        "obsidian_embedding_client", _embed_client_path)
+    _embedding_client = _history_importlib.module_from_spec(_embed_client_spec)
+    _embed_client_spec.loader.exec_module(_embedding_client)
+else:
+    _embedding_client = None
 from typing import Any, Dict, List, NamedTuple, Optional
 
 _VAULT_ENV = "OBSIDIAN_VAULT_PATH"
@@ -1109,13 +1117,152 @@ def _local_embeddings(endpoint: str, model: str, inputs: List[str], *, timeout: 
 
 
 def _supplemental_input(text: str, style: str, *, title: Optional[str] = None) -> str:
-    if style == "plain":
+    if style in ("plain", "auto"):
         return text
     if style != "embeddinggemma":
         raise ValueError("Unsupported supplemental embedding format")
     if title is None:
         return f"task: search result | query: {text}"
     return f"title: {title} | text: {text}"
+
+
+def _managed_embed_query(index: dict, index_path: Path, query: str) -> Optional[List[float]]:
+    provider = index.get("provider")
+    endpoint = index.get("endpoint") or ""
+    model = index.get("model") or ""
+    style = index.get("format") or "auto"
+    key_env = str(index.get("key_env") or "")
+    if not provider:
+        prompt = _supplemental_input(query[:1200], style)
+        embedded, = _local_embeddings(endpoint, model, [prompt], timeout=2.5)
+        return embedded
+    if _embedding_client is None:
+        return None
+    local = provider in _embedding_client.LOCAL_PROVIDERS
+    embedded, = _embedding_client.embed_texts(
+        provider, endpoint, model, [query[:1200]],
+        purpose="query", style=style, key_env=key_env,
+        index_path=index_path, timeout=2.5 if local else 5.0,
+    )
+    return embedded
+
+
+def _managed_semantic_fuse(
+    query: str, lexical: List[Dict[str, Any]], vault: Path, limit: int,
+    enabled: Optional[bool] = None, sources: Optional[Dict[str, _SearchEntry]] = None,
+    folder: Optional[Path] = None, wide_terms: Optional[List[str]] = None,
+    precision_view: Optional[List[Dict[str, Any]]] = None, precision_terms: Optional[List[str]] = None,
+    relevance_ranks: Optional[List[Dict[str, int]]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Run full RRF hybrid semantic fusion against the user's managed local or API embedding index."""
+    if not (_SEMANTIC_ENABLED if enabled is None else enabled):
+        return None
+    if os.environ.get("OBSIDIAN_SUPPLEMENTAL_EMBED_URL", ""):
+        return None
+    index_path = managed_embedding_index(vault)
+    try:
+        info = index_path.lstat()
+        if (_linked(info) or not stat.S_ISREG(info.st_mode)
+                or info.st_size > _SUPPLEMENTAL_INDEX_LIMIT
+                or index_path.resolve(strict=True) != index_path):
+            return None
+        index = _load_index_cached(index_path)
+        dims = index.get("dimensions")
+        if type(dims) is not int or not 1 <= dims <= 4096:
+            return None
+        notes = index.get("notes") or {}
+        fingerprints = index.get("source_sha256")
+        if not notes or not isinstance(fingerprints, dict):
+            return None
+        if sources is None:
+            sources = {}
+        qvec = _managed_embed_query(index, index_path, query)
+        if not qvec or len(qvec) != dims:
+            return None
+        qunit = _unit(qvec)
+        if not qunit:
+            return None
+
+        relative_folder = folder.relative_to(vault) if folder is not None else None
+
+        def belongs_to_scope(rel: str) -> bool:
+            relative = Path(rel)
+            return (not relative.anchor and relative.as_posix() == rel and ".." not in relative.parts
+                    and not _excluded_note(relative)
+                    and (relative_folder is None or relative.is_relative_to(relative_folder)))
+
+        def vector_is_current(rel: str, entry: _SearchEntry) -> bool:
+            recorded = fingerprints.get(rel)
+            return (isinstance(recorded, str) and entry.fingerprint == recorded.lower()
+                    and not entry.text.read_truncated
+                    and _fold(entry.status) not in _STALE_STATUSES | _UNCONFIRMED_STATUSES)
+
+        def eligible(rel: str) -> bool:
+            entry = sources.get(rel)
+            return vector_is_current(rel, entry) if entry is not None else belongs_to_scope(rel)
+
+        def _note_score(n):
+            return max((_dot(qunit, v) for v in (n.get("_unit") or [])), default=0.0)
+
+        ranked_semantic = sorted(
+            ((rel, _note_score(n)) for rel, n in notes.items() if n.get("_unit") and eligible(rel)),
+            key=lambda pair: pair[1], reverse=True,
+        )
+        sem = []
+        late_reads = 0
+        for rel, score in ranked_semantic:
+            if score <= 0.0:
+                continue
+            if rel not in sources:
+                if late_reads >= 4 * _FUSE_DEPTH:
+                    continue
+                late_reads += 1
+                path = _resolve_in_vault(vault, rel)
+                if path is None or (folder is not None and not path.is_relative_to(folder)):
+                    continue
+                try:
+                    ninfo = path.lstat()
+                except OSError:
+                    continue
+                if _linked(ninfo) or not stat.S_ISREG(ninfo.st_mode):
+                    continue
+                entry = _scan_entry(_NoteFile(path, rel, ninfo), vault)
+                if entry is None or not vector_is_current(rel, entry):
+                    continue
+                sources[rel] = entry
+            sem.append(rel)
+            if len(sem) == _FUSE_DEPTH:
+                break
+        if not sem:
+            return None
+        lex_rank = {r["path"]: i for i, r in enumerate(lexical[:min(_FUSE_DEPTH, _FUSE_LEX_DEPTH)])}
+        sem_rank = {rel: i for i, rel in enumerate(sem)}
+        if (relevance_ranks is not None and lex_rank.keys() & sem_rank.keys()
+                and list(lex_rank)[:2] != sem[:2]):
+            relevance_ranks.extend((
+                {row["path"]: i for i, row in enumerate(lexical[:_FUSE_DEPTH + _RELEVANCE_POOL])},
+                sem_rank,
+            ))
+        fused = []
+        for p in set(lex_rank) | set(sem_rank):
+            s = (1.0 / (_RRF_K + lex_rank[p]) if p in lex_rank else 0.0) \
+                + (_RRF_SEMANTIC_WEIGHT / (_RRF_K + sem_rank[p]) if p in sem_rank else 0.0)
+            fused.append({"path": p, "title": PurePosixPath(p).stem, "score": s})
+        fused.sort(key=lambda r: (-r["score"], r["path"]))
+        if wide_terms and lex_rank and limit > _RELEVANCE_HEAD:
+            fused = _passage_tail(fused, lex_rank, sem_rank, sources, wide_terms)
+        if precision_view is not None:
+            precise = fused
+            if lex_rank and precision_terms and limit > _RELEVANCE_HEAD:
+                precise = _passage_tail(fused, lex_rank, sem_rank, sources, precision_terms)
+            precision_view.extend(dict(row) for row in precise[:limit])
+        out = fused[:limit]
+        for r in out:
+            r.pop("score", None)
+        return out
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError,
+            http.client.HTTPException):
+        return None
 
 
 def _complete_search_list(query, vault, verified, sources, current_intent):
@@ -1151,7 +1298,12 @@ def _complete_search_list(query, vault, verified, sources, current_intent):
         if not candidates:
             return verified
         prompt = _supplemental_input(query[:1200], index["format"])
-        embedded, = _local_embeddings(endpoint, index["model"], [prompt], timeout=0.4)
+        if index.get("provider"):
+            embedded = _managed_embed_query(index, index_path, query)
+            if not embedded:
+                return verified
+        else:
+            embedded, = _local_embeddings(endpoint, index["model"], [prompt], timeout=0.4)
         query_unit = _unit(embedded)
         if not query_unit or (managed and len(query_unit) != index["dimensions"]):
             return verified
@@ -1448,12 +1600,7 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     if not terms and not identifiers:
         return []
     current_intent = bool(_CURRENT_INTENT & {_fold(t) for t in re.split(r"\W+", query) if t})
-    # Query-aware dispatch (fix 11/24): a single exact token ("OKF", "docker") is
-    # a lookup, not a question - bare tokens embed near-meaninglessly, and fusing
-    # semantic noise into an exact hit demoted it (OKF: lexical rank 2 -> fused
-    # rank 5 in the audit). Multi-word queries keep the semantic-weighted fusion.
-    if semantic is None and (len(terms) == 1 or q_fold in identifiers):
-        semantic = False
+    single_token_lookup = (len(terms) == 1 or q_fold in identifiers)
     limit = max(1, min(int(limit), 20))
     exact_tr_terms: List[str] = []
     exact_ascii_terms: List[str] = []
@@ -1615,7 +1762,13 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     scored.sort(key=lambda r: (identifier_priority.get(r["path"], 0), r["score"]), reverse=True)
     lexical_details = {r["path"]: r for r in scored}
     # An explicit identifier match stays ahead of fuzzy candidates.
+    # Query-aware dispatch (fix 11/24): keep bare single-token lookups purely lexical when
+    # lexical found a hit ("OKF", "docker"), while still allowing semantic recall if lexical
+    # found zero matches (e.g., cross-language or synonym single-word queries).
+    if semantic is None and single_token_lookup and scored:
+        semantic = False
     fused = None
+    used_managed_semantic = False
     precision = [] if _answer_paths is not None and evidence else None
     relevance_ranks = [] if (limit >= _RELEVANCE_HEAD and len(terms) > 1 and not current_intent and scored
                              and scored[0]["match_source"] != "title") else None
@@ -1628,6 +1781,9 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
         if precision is not None:
             common.update(precision_view=precision, precision_terms=terms)
         fused = _semantic_fuse(query, scored, vault, fuse_limit, **common)
+        if fused is None:
+            fused = _managed_semantic_fuse(query, scored, vault, fuse_limit, **common)
+            used_managed_semantic = fused is not None
         if fused is not None and scored and limit > 1:
             if evidence:
                 fused = _blend_sources(scored[:1], fused, scored[1:fuse_limit], fuse_limit)
@@ -1658,7 +1814,7 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
         width = _RELEVANCE_POOL - 1
         prefix = _rank_supported_results(verified[:width], relevance_ranks, sources, terms)
         verified = prefix + verified[width:]
-    if fused is not None and limit >= _SUPPLEMENTAL_MIN_RESULTS and len(verified) == limit:
+    if fused is not None and not used_managed_semantic and limit >= _SUPPLEMENTAL_MIN_RESULTS and len(verified) == limit:
         verified = _complete_search_list(query, vault, verified, sources, current_intent)
     ranked = []
     for index, (result, entry) in enumerate(verified[:limit]):
@@ -3538,6 +3694,10 @@ def _write_atomic(path: Path, text: str, *, create_only: bool = False) -> bool:
     if actual_hash != expected_hash:
         # The write has committed. Report the verification failure without replaying it.
         return False
+    global _scan_cache_chars
+    cached = _SCAN_CACHE.pop(str(path), None)
+    if cached is not None:
+        _scan_cache_chars = max(0, _scan_cache_chars - len(cached[1].low))
     return True
 
 
@@ -3787,7 +3947,7 @@ def _link_inventory(vault: Path, *, with_links=False):
     for i, md in enumerate(_iter_notes(vault)):
         if i >= _MAX_FILES_SCANNED:
             break
-        rel = str(md.relative_to(vault))
+        rel = md.relative_to(vault).as_posix()
         text = _read_safe(md, limit=_MAX_FILE_BYTES if with_links else 8_000) or ""
         _index_link_note(rel, paths, names, _frontmatter_aliases(text[:8_000]))
         if with_links:

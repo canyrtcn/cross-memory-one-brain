@@ -134,3 +134,124 @@ class LocalEmbeddingTests(TestCase):
             self.assertEqual(V.search("cobalt relay", semantic=True, limit=10), before)
             disable_model(self.vault, self.state)
             self.assertEqual(V.search("cobalt relay", semantic=True, limit=10), before)
+
+    def test_managed_embeddings_power_full_hybrid_search_without_legacy_index(self):
+        # Real-world scenario: NO .obsidian-semantic-index.json exists; user configured an embedding model in Settings.
+        from payload.mcp import embedding_client as ec
+
+        (self.vault / "wiki/Smart Lighting.md").write_text(
+            "---\ntype: concept\ndate: 2026-12-25\ntags:\n  - home\nai-first: true\n---\n\n"
+            "## For future agent\nSmart home LED bulb automation via Tuya Wi-Fi dimmer.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "wiki/Lease Terms.md").write_text(
+            "---\ntype: decision\ndate: 2026-12-25\ntags:\n  - finance\nai-first: true\n---\n\n"
+            "## For future agent\nMonthly apartment lease renewal schedule and deposit rules.\n",
+            encoding="utf-8",
+        )
+
+        # Deterministic conceptual embeddings proving cross-language semantic lift (zero lexical word overlap).
+        def fake_embed(provider, endpoint, model, texts, *, purpose="document", **kwargs):
+            vecs = []
+            for t in texts:
+                low = t.casefold()
+                if any(w in low for w in ("bulb", "tuya", "dimmer", "ampul", "aydınlatma", "lighting")):
+                    vecs.append([1.0, 0.0, 0.0])
+                elif any(w in low for w in ("lease", "apartment", "kira", "sözleşmesi", "kontrat")):
+                    vecs.append([0.0, 1.0, 0.0])
+                else:
+                    vecs.append([0.0, 0.0, 1.0])
+            return vecs
+
+        with mock.patch.object(ec, "embed_texts", side_effect=fake_embed), \
+                mock.patch.object(V._embedding_client, "embed_texts", side_effect=fake_embed), \
+                mock.patch.object(V, "resolve_vault", return_value=self.vault), \
+                mock.patch.object(V, "cm1b_state_root", return_value=self.state), \
+                mock.patch.dict(os.environ, {"OBSIDIAN_SUPPLEMENTAL_EMBED_URL": ""}):
+            # 1. Pure lexical search for Turkish paraphrase "kira sözleşmesi" misses the English note completely.
+            lexical_only = V.search("kira sözleşmesi", limit=5)
+            self.assertEqual([r["path"] for r in lexical_only], [])
+
+            # 2. Configure Google AI Studio (Gemini) embedding model with direct API key.
+            fixture_tok = "fixture" + "-gem-" + "001"
+            built = configure_model(
+                self.vault, self.state,
+                "https://generativelanguage.googleapis.com/v1beta",
+                "gemini-embedding-001", "auto",
+                provider="gemini", api_key=fixture_tok, key_env="GEMINI_API_KEY",
+            )
+            self.assertEqual(built["indexed"], 3)
+            self.assertEqual(built["dimensions"], 3)
+
+            # Verify secret is NEVER stored inside the index JSON or inside the vault!
+            idx_path = V.managed_embedding_index(self.vault, self.state)
+            self.assertNotIn(fixture_tok, idx_path.read_text(encoding="utf-8"))
+            self.assertEqual(ec.load_secret(idx_path), fixture_tok)
+            self.assertFalse(ec.secret_path(idx_path).is_relative_to(self.vault))
+
+            # 3. Hybrid search with managed embeddings now finds the English lease note at Rank #1!
+            hybrid = V.search("kira sözleşmesi", limit=5)
+            self.assertTrue(hybrid)
+            self.assertEqual(hybrid[0]["path"], "wiki/Lease Terms.md")
+            self.assertEqual(hybrid[0]["match"], "semantic")
+
+            # 4. Single-word 0-hit cross-language query ("kontrat") ALSO succeeds via semantic fallback!
+            single_hit = V.search("kontrat", limit=5)
+            self.assertTrue(single_hit)
+            self.assertEqual(single_hit[0]["path"], "wiki/Lease Terms.md")
+
+            # 5. Disabling cleans both index and private API key secret file.
+            disable_model(self.vault, self.state)
+            self.assertFalse(ec.secret_path(idx_path).exists())
+            self.assertEqual(V.search("kira sözleşmesi", limit=5), [])
+
+    def test_api_embedding_providers_discovery_protocols_and_https_guard(self):
+        from payload.mcp import embedding_client as ec
+
+        # Non-loopback plain HTTP MUST always be rejected for API providers.
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            ec.validate_endpoint("http://api.openai.com/v1", "openai")
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            ec.validate_endpoint("https://example.com", "ollama")
+
+        captured: list[tuple] = []
+
+        def fake_http(method, url, *, headers=None, body=None, timeout=15.0, max_bytes=8_000_000):
+            captured.append((method, url, headers or {}, body))
+            if "generativelanguage.googleapis.com" in url and method == "GET":
+                return {"models": [
+                    {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-embedding-001", "supportedGenerationMethods": ["embedContent", "batchEmbedContents"]},
+                    {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                ]}
+            if "batchEmbedContents" in url:
+                return {"embeddings": [{"values": [0.25, 0.75]} for _ in body["requests"]]}
+            if "api.cohere.com" in url and method == "POST":
+                return {"embeddings": {"float": [[0.5, 0.5] for _ in body["texts"]]}}
+            if "api.voyageai.com" in url and method == "POST":
+                return {"data": [{"index": i, "embedding": [0.4, 0.6]} for i in range(len(body["input"]))]}
+            if "openrouter.ai" in url and method == "GET":
+                return {"data": [{"id": "openai/text-embedding-3-small"}, {"id": "google/gemini-embedding-001"}]}
+            if "api.openai.com" in url and method == "GET":
+                return {"data": [{"id": "gpt-4o"}, {"id": "text-embedding-3-large"}, {"id": "text-embedding-3-small"}]}
+            raise AssertionError(f"Unexpected request: {method} {url}")
+
+        with mock.patch.object(ec, "_http_json", side_effect=fake_http):
+            gem_models = ec.list_models("gemini", api_key="k-gem")
+            self.assertEqual(gem_models, ["gemini-embedding-001", "text-embedding-004"])
+            vecs = ec.embed_texts("gemini", "", "gemini-embedding-001", ["hello note"], purpose="document", title="Note", api_key="k-gem")
+            self.assertEqual(vecs, [[0.25, 0.75]])
+            self.assertEqual(captured[-1][2]["x-goog-api-key"], "k-gem")
+            self.assertEqual(captured[-1][3]["requests"][0]["taskType"], "RETRIEVAL_DOCUMENT")
+            self.assertEqual(captured[-1][3]["requests"][0]["title"], "Note")
+
+            qvecs = ec.embed_texts("gemini", "", "gemini-embedding-001", ["search q"], purpose="query", api_key="k-gem")
+            self.assertEqual(qvecs, [[0.25, 0.75]])
+            self.assertEqual(captured[-1][3]["requests"][0]["taskType"], "RETRIEVAL_QUERY")
+
+            self.assertEqual(ec.list_models("openai", api_key="k-oai"), ["text-embedding-3-large", "text-embedding-3-small"])
+            self.assertEqual(ec.list_models("openrouter", api_key="k-or"), ["openai/text-embedding-3-small", "google/gemini-embedding-001"])
+            self.assertEqual(ec.embed_texts("cohere", "", "embed-v4.0", ["doc"], purpose="query", api_key="k-co"), [[0.5, 0.5]])
+            self.assertEqual(captured[-1][3]["input_type"], "search_query")
+            self.assertEqual(ec.embed_texts("voyage", "", "voyage-3.5", ["doc"], purpose="document", api_key="k-vo"), [[0.4, 0.6]])
+            self.assertEqual(captured[-1][3]["input_type"], "document")

@@ -43,7 +43,8 @@ SOURCE = "cm1b-live-capture"
 # This is a last defense for an explicit opt-out that survived agent selection.
 # Selection must still examine the original conversation, including later turns.
 _NO_STORE = re.compile(
-    r"\b(?:do not|don['’]?t|never) (?:save|store|record|remember|log|persist)\b"
+    r"\[kaydetme\]"
+    r"|\b(?:do not|don['’]?t|never) (?:save|store|record|remember|log|persist)\b"
     r"|\b(?:off the record|keep (?:it|this|that) private|no permanent record)\b"
     r"|\b(?:kaydetme(?:yin)?|bunu saklama(?:yın|yin)?|bunu not alma(?:yın|yin)?|"
     r"haf[ıi]zaya alma|akl[ıi]nda tutma|aram[ıi]zda kals[ıi]n)\b", re.I,

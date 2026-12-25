@@ -34,6 +34,7 @@ cm1b_install/desktop/assets/providers/opencode.png.b64
 cm1b_install/desktop/clients.py
 cm1b_install/desktop/connections.py
 cm1b_install/desktop/embedding_panel.py
+cm1b_install/desktop/history_panel.py
 cm1b_install/desktop/live_instructions.py
 cm1b_install/desktop/localization.py
 cm1b_install/desktop/maintenance_model_panel.py
@@ -46,6 +47,7 @@ cm1b_install/desktop/window.py
 cm1b_install/drive_maintenance.py
 cm1b_install/guarded_review.py
 cm1b_install/maintenance.py
+cm1b_install/maintenance_history.py
 cm1b_install/maintenance_model.py
 cm1b_install/maintenance_providers.py
 cm1b_install/maintenance_scheduler.py
@@ -89,6 +91,7 @@ licenses/windows/zlib-ng.txt
 licenses/windows/zlib.txt
 licenses/windows/zstd.txt
 payload/cron/maintenance_prompt.txt
+payload/mcp/embedding_client.py
 payload/mcp/live_capture.py
 payload/mcp/project_git.py
 payload/mcp/project_memory.py
@@ -116,6 +119,7 @@ tests/test_desktop_window.py
 tests/test_drive_maintenance.py
 tests/test_live_capture.py
 tests/test_local_embeddings.py
+tests/test_maintenance_history.py
 tests/test_maintenance_model.py
 tests/test_maintenance_providers.py
 tests/test_maintenance_schedule.py
@@ -133,6 +137,7 @@ tools/build_windows.py
 tools/privacy_check.py
 tools/release_manifest.py
 tools/unix_launcher.c
+tools/windows_installer.iss
 tools/windows_launcher.cs
 try_setup.py
 uv.lock

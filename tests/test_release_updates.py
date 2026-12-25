@@ -246,3 +246,62 @@ class ReleaseUpdates(unittest.TestCase):
             retry = updater.prepare(offered)
             self.assertNotEqual(ready.folder, retry.folder)
             self.assertEqual((self.running / "pyproject.toml").read_bytes(), before)
+
+    def test_selects_and_safely_unpacks_linux_tar_and_macos_app_bundles(self):
+        import tarfile
+
+        # When standalone Linux & macOS bundles exist in a release, prefer them over Source.zip.
+        full = release_info(updates.SOURCE)
+        for asset_name in (updates.WINDOWS, updates.LINUX, updates.MACOS_ARM64, updates.MACOS_X64):
+            full["assets"] += release_info(asset_name)["assets"]
+        for plat, arch, expected in (
+            ("win32", "AMD64", updates.WINDOWS),
+            ("linux", "x86_64", updates.LINUX),
+            ("darwin", "arm64", updates.MACOS_ARM64),
+            ("darwin", "x86_64", updates.MACOS_X64),
+        ):
+            with self.subTest(plat=plat, arch=arch):
+                rel = updates.select_release(full, "1.8.0", plat, arch)
+                self.assertEqual(rel.asset.name, expected)
+
+        # Build a valid Linux .tar.gz bundle and unpack + verify its manifest tree.
+        src_dir = self.root / "linux-src"
+        source(src_dir, VERSION)
+        tar_path = self.root / updates.LINUX
+        prefix = f"CM1B-{VERSION}-Linux-x64"
+        with tarfile.open(tar_path, "w:gz") as tf:
+            for item in sorted(src_dir.rglob("*")):
+                if item.is_file():
+                    tf.add(item, arcname=f"{prefix}/app/{item.relative_to(src_dir).as_posix()}")
+            launcher_info = tarfile.TarInfo(f"{prefix}/CM1B")
+            launcher_bytes = b"#!/bin/sh\n"
+            launcher_info.size = len(launcher_bytes)
+            launcher_info.mode = 0o755
+            tf.addfile(launcher_info, BytesIO(launcher_bytes))
+        linux_rel = updates.select_release(release_info(updates.LINUX, tar_path.read_bytes()), "1.8.0", "linux", "x86_64")
+        unpacked = self.root / "linux-unpacked"
+        updates.unpack(tar_path, unpacked, linux_rel)
+        self.assertTrue((unpacked / "CM1B").is_file())
+        self.assertTrue(updates.verify_tree(unpacked, linux_rel))
+
+        # Reject path traversal inside a malicious Linux .tar.gz.
+        evil_tar = self.root / "evil.tar.gz"
+        with tarfile.open(evil_tar, "w:gz") as tf:
+            bad = tarfile.TarInfo(f"{prefix}/../escape.txt")
+            bad.size = 1
+            tf.addfile(bad, BytesIO(b"x"))
+        with self.assertRaises(updates.UpdateError):
+            updates.unpack(evil_tar, self.root / "evil-out", linux_rel)
+
+        # Build a valid macOS CM1B.app .zip bundle and unpack + verify its manifest tree.
+        mac_zip = self.root / updates.MACOS_ARM64
+        with ZipFile(mac_zip, "w") as zf:
+            for item in sorted(src_dir.rglob("*")):
+                if item.is_file():
+                    zf.writestr(f"CM1B.app/Contents/Resources/app/{item.relative_to(src_dir).as_posix()}", item.read_bytes())
+            zf.writestr("CM1B.app/Contents/MacOS/CM1B", b"mac-launcher")
+        mac_rel = updates.select_release(release_info(updates.MACOS_ARM64, mac_zip.read_bytes()), "1.8.0", "darwin", "arm64")
+        mac_out = self.root / "mac-unpacked"
+        updates.unpack(mac_zip, mac_out, mac_rel)
+        self.assertTrue((mac_out / "Contents/MacOS/CM1B").is_file())
+        self.assertTrue(updates.verify_tree(mac_out, mac_rel))

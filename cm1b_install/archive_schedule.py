@@ -217,9 +217,12 @@ def execute(config: Path, owner: str) -> int:
                 "started_at": started,
                 "finished_at": datetime.now(timezone.utc).isoformat(),
                 "status": "skipped_unconfigured",
+                "trigger": "scheduled",
                 "exit_code": 0,
             }
             write_bytes(root / "last-run.json", _json(receipt))
+            from cm1b_install.maintenance_history import record_run
+            record_run(vault, "archive", receipt, trigger="scheduled", state_root=root.parent)
             return 0
         selection, report_profile, source_client = loaded
         source_clients = maintenance.read_archive_source_clients(vault, state_root=root.parent)
@@ -236,6 +239,7 @@ def execute(config: Path, owner: str) -> int:
                 state_root=root.parent,
                 window_days=window_days,
                 receipt_path=root / "last-run.json",
+                trigger="scheduled",
             )
             return 0 if result.get("status") in ("completed", "dry_run", "skipped_no_state_db", "skipped_no_sources") else 1
         except (OSError, RuntimeError, ValueError, ProviderError, SQLiteError) as error:
@@ -243,11 +247,14 @@ def execute(config: Path, owner: str) -> int:
                 "started_at": started,
                 "finished_at": datetime.now(timezone.utc).isoformat(),
                 "status": "failed",
+                "trigger": "scheduled",
                 "error": type(error).__name__,
                 "detail": str(error)[:240],
                 "exit_code": 1,
             }
             write_bytes(root / "last-run.json", _json(receipt))
+            from cm1b_install.maintenance_history import record_run
+            record_run(vault, "archive", receipt, trigger="scheduled", state_root=root.parent)
             return 1
 
 

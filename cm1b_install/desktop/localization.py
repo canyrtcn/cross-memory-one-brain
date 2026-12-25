@@ -89,6 +89,29 @@ TURKISH = {
     "Manage the app, vault backups, and local search.": "Uygulamayı, kasa yedeklerini ve yerel aramayı yönetin.",
     "Search": "Arama",
     "Additional local embedding model": "Ek yerel arama modeli",
+    "Additional embedding model": "Ek arama (embedding) modeli",
+    "Choose a local server (Ollama, LM Studio) or an API provider (Google AI Studio, OpenAI, OpenRouter, Voyage, Cohere, Mistral). Enabling it powers hybrid semantic search for this vault.":
+        "Yerel bir sunucu (Ollama, LM Studio) veya API sağlayıcısı (Google AI Studio, OpenAI, OpenRouter, Voyage, Cohere, Mistral) seçin. Etkinleştirme bu kasa için hibrit anlamsal aramayı açar.",
+    "Endpoint URL": "Uç nokta (Endpoint) adresi",
+    "API key (stored privately)": "API anahtarı (gizli saklanır)",
+    "or environment variable": "veya ortam değişkeni",
+    "List models": "Modelleri listele",
+    "Listing embedding models…": "Embedding modelleri listeleniyor…",
+    "Could not list embedding models.": "Embedding modelleri listelenemedi.",
+    "No embedding models returned by this provider.": "Bu sağlayıcıdan embedding modeli dönmedi.",
+    "{count} embedding models found.": "{count} embedding modeli bulundu.",
+    "Active: {provider} · {model} · {count} notes indexed": "Etkin: {provider} · {model} · {count} not indekslendi",
+    "API key saved": "API anahtarı kayıtlı",
+    "Reading the embedding settings…": "Embedding ayarları okunuyor…",
+    "Could not read the embedding settings.": "Embedding ayarları okunamadı.",
+    "Building the embedding index…": "Embedding indeksi oluşturuluyor…",
+    "The embedding model is enabled.": "Embedding modeli etkinleştirildi.",
+    "Could not enable the embedding model.": "Embedding modeli etkinleştirilemedi.",
+    "Could not turn off the embedding model.": "Embedding modeli kapatılamadı.",
+    "Ollama (Local)": "Ollama (Yerel)",
+    "Local OpenAI-compatible": "Yerel OpenAI uyumlu",
+    "Google AI Studio (Gemini)": "Google AI Studio (Gemini)",
+    "Custom OpenAI-compatible API": "Özel OpenAI uyumlu API",
     "Use a model from Ollama or a compatible local server. Enabling it indexes eligible notes for this vault.": "Ollama veya uyumlu bir yerel sunucudaki modeli kullanın. Etkinleştirme seçili kasanın uygun notlarını indeksler.",
     "Local endpoint": "Yerel adres",
     "Model name": "Model adı",
@@ -123,8 +146,79 @@ TURKISH = {
     "Saving your language preference…": "Dil tercihi kaydediliyor…",
     "Display language changed.": "Arayüz dili değiştirildi.",
     "Pending Notes": "Bekleyen Notlar",
+    "Maintenance History": "Bakım Geçmişi",
+    "Review every scheduled and manual archive run, backup result, changed note, and error.":
+        "Planlı ve manuel tüm arşiv bakımlarını, yedek sonuçlarını, değişen notları ve hataları inceleyin.",
+    "Run maintenance now": "Şimdi bakım çalıştır",
+    "Filter": "Filtre",
+    "All runs": "Tüm koşular",
+    "Archive maintenance": "Arşiv bakımları",
+    "Local backups": "Yerel yedekler",
+    "Google Drive backups": "Google Drive yedekleri",
+    "Archive": "Arşiv",
+    "Local ZIP": "Yerel ZIP",
+    "Drive": "Drive",
+    "Time & Type": "Tarih ve Tür",
+    "Trigger": "Tetikleyici",
+    "Status": "Durum",
+    "Outcome": "Sonuç",
+    "Scheduled": "Planlı",
+    "Warnings": "Uyarılar",
+    "Verified": "Doğrulandı",
+    "Held": "Durduruldu",
+    "Dry run": "Önizleme",
+    "{count} runs": "{count} kayıt",
+    "Reading maintenance history…": "Bakım geçmişi okunuyor…",
+    "Could not read maintenance history.": "Bakım geçmişi okunamadı.",
+    "Choose a vault to view its maintenance history.": "Bakım geçmişini görmek için yukarıdan bir kasa seçin.",
+    "No maintenance runs recorded for this vault yet.": "Bu kasa için henüz kayıtlı bakım koşusu yok.",
+    "Run archive maintenance now?": "Arşiv bakımı şimdi çalıştırılsın mı?",
+    "CM1B will scan unprocessed conversations from your selected sources and update {vault}.":
+        "CM1B seçili kaynaklardaki işlenmemiş sohbetleri tarayıp {vault} kasasını güncelleyecek.",
+    "Running archive maintenance…": "Arşiv bakımı çalıştırılıyor…",
+    "Manual archive maintenance failed.": "Manuel arşiv bakımı başarısız oldu.",
+    "Manual archive maintenance completed.": "Manuel arşiv bakımı tamamlandı.",
+    "Manual archive maintenance completed with warnings.": "Manuel arşiv bakımı uyarılarla tamamlandı.",
+    "Manual archive maintenance finished.": "Manuel arşiv bakımı tamamlandı.",
+    "Configure a maintenance model in Settings first.": "Önce Ayarlar bölümünden bir bakım modeli seçin.",
     "Integrations": "Bağlantılar",
     "Updates": "Güncellemeler",
+    "Check now": "Şimdi denetle",
+    "Installed version {version}": "Kurulu sürüm {version}",
+    "Stable releases": "Kararlı sürümler",
+    "CM1B {version} is available": "CM1B {version} sürümü hazır",
+    "Download update": "Güncellemeyi indir",
+    "Open updated app": "Güncel uygulamayı aç",
+    "Release notes": "Sürüm notları",
+    "Automatically check for updates": "Güncellemeleri otomatik denetle",
+    "Update checks are paused in the sandbox.": "Deneme modunda güncelleme denetimi kapalıdır.",
+    "Source package": "Kaynak paketi",
+    "{package} · {size:.1f} MiB. Open the new app and update your connections from Integrations.":
+        "{package} · {size:.1f} MiB. Yeni uygulamayı açıp Bağlantılar sekmesinden bağlantılarınızı güncelleyin.",
+    "The release page is available. A verified package for this computer is pending.":
+        "Sürüm sayfası açık. Bu bilgisayar için doğrulanmış paket bekleniyor.",
+    "You have the latest stable release.": "En güncel kararlı sürümü kullanıyorsunuz.",
+    "Check for the latest stable release.": "En son kararlı sürümü denetleyin.",
+    "Last checked {stamp}": "Son denetim: {stamp}",
+    "Checking GitHub for updates…": "GitHub üzerinde güncellemeler denetleniyor…",
+    "Could not check for updates. Select Check now to retry.":
+        "Güncellemeler denetlenemedi. Tekrar denemek için Şimdi denetle'ye basın.",
+    "Could not save the update preference. Try again.": "Güncelleme tercihi kaydedilemedi. Tekrar deneyin.",
+    "Could not open the release page in your browser.": "Sürüm sayfası tarayıcıda açılamadı.",
+    "Prepare CM1B update": "CM1B güncellemesini hazırla",
+    "Download and verify CM1B {version}?\n\n"
+    "The new version opens from a separate folder. Your current app remains available for rollback. "
+    "Update each connection from Integrations in the new app.":
+        "CM1B {version} indirilip doğrulansın mı?\n\n"
+        "Yeni sürüm ayrı bir klasörde açılır. Mevcut uygulamanız geri dönüş için korunur. "
+        "Yeni uygulamada Bağlantılar sekmesinden bağlantılarınızı güncelleyin.",
+    "The new app was launched. Review your connections from Integrations.":
+        "Yeni uygulama açıldı. Bağlantılar sekmesinden bağlantılarınızı kontrol edin.",
+    "The package is ready. Open the updated app to review your connections.":
+        "Paket hazır. Bağlantılarınızı kontrol etmek için güncel uygulamayı açın.",
+    "Opening the verified update…": "Doğrulanmış güncelleme açılıyor…",
+    "Downloading and verifying the update…": "Güncelleme indiriliyor ve doğrulanıyor…",
+    "The update could not complete.": "Güncelleme tamamlanamadı.",
     "Sandbox preview": "Deneme modu",
     "View": "Görünüm",
     "Full Screen": "Tam ekran",
@@ -489,7 +583,7 @@ def save_language(state: Path, language: str) -> None:
     replace_private(root / "preferences.json", (json.dumps({"language": language}) + "\n").encode("utf-8"))
 
 
-STARTUP_VIEWS = frozenset({"integrations", "pending-notes", "updates", "settings"})
+STARTUP_VIEWS = frozenset({"integrations", "pending-notes", "history", "updates", "settings"})
 
 
 def read_startup_view(state: Path) -> str:

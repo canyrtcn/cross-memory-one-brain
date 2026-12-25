@@ -1,4 +1,5 @@
-"""Build the optional supplemental search index with a local embedding model."""
+"""Build the optional supplemental search index with a local or API embedding model."""
+from __future__ import annotations
 
 from argparse import ArgumentParser
 from concurrent.futures import CancelledError
@@ -6,25 +7,88 @@ import http.client
 import json
 import os
 from pathlib import Path
-import re
 import stat
 import tempfile
 
+from payload.mcp import embedding_client as ec
 from payload.mcp import vault_ops
 from payload.scripts.osb_platform import file_lock
 from payload.scripts.review_queue import filesafe, private_directory
 
+FORMATS = ec.FORMATS
+MODEL_NAME = ec.MODEL_NAME
+PROVIDERS = ec.PROVIDERS
+PROVIDER_ORDER = ec.PROVIDER_ORDER
 
-FORMATS = ("plain", "embeddinggemma")
-MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
+
+def list_available_models(
+    provider: str,
+    endpoint: str = "",
+    *,
+    api_key: str = "",
+    key_env: str = "",
+    vault: Path | None = None,
+    state: Path | None = None,
+) -> list[str]:
+    index_path = filesafe(vault_ops.managed_embedding_index(vault, state)) if (vault and state) else None
+    return ec.list_models(provider, endpoint, api_key=api_key, key_env=key_env, index_path=index_path)
 
 
-def probe_model(endpoint: str, model: str, style: str) -> int:
+def _embed_batch(
+    endpoint: str,
+    model: str,
+    texts: list[str],
+    *,
+    style: str,
+    purpose: str,
+    title: str | None = None,
+    provider: str | None = None,
+    api_key: str = "",
+    key_env: str = "",
+    index_path: Path | None = None,
+    timeout: float = 30.0,
+) -> list[list[float]]:
+    if provider is None:
+        # Legacy local loopback path (preserves strict loopback-origin checks & test hooks).
+        formatted = [
+            vault_ops._supplemental_input(t, "plain" if style == "auto" else style,
+                                          title=None if purpose == "query" else title)
+            for t in texts
+        ]
+        return vault_ops._local_embeddings(endpoint, model, formatted, timeout=timeout)
+    return ec.embed_texts(
+        provider, endpoint, model, texts,
+        purpose=purpose, style=style, title=title,
+        api_key=api_key, key_env=key_env, index_path=index_path, timeout=timeout,
+    )
+
+
+def probe_model(
+    endpoint: str,
+    model: str,
+    style: str = "auto",
+    *,
+    provider: str | None = None,
+    api_key: str = "",
+    key_env: str = "",
+    vault: Path | None = None,
+    state: Path | None = None,
+) -> int:
     """Confirm the API and model with example text before indexing any notes."""
-    if not MODEL_NAME.fullmatch(model):
-        raise ValueError("Enter a valid model name from your local server.")
-    prompt = vault_ops._supplemental_input("CM1B connection test", style)
-    vector, = vault_ops._local_embeddings(endpoint, model, [prompt], timeout=5)
+    clean_model = (model or "").strip().removeprefix("models/")
+    if not MODEL_NAME.fullmatch(clean_model):
+        raise ValueError("Enter a valid embedding model name.")
+    if provider is None:
+        vault_ops._loopback_embedding_origin(endpoint)
+    else:
+        ec.validate_endpoint(endpoint, provider)
+    index_path = filesafe(vault_ops.managed_embedding_index(vault, state)) if (vault and state) else None
+    vector, = _embed_batch(
+        endpoint, clean_model, ["CM1B connection test"],
+        style=style, purpose="query", provider=provider,
+        api_key=api_key, key_env=key_env, index_path=index_path,
+        timeout=15.0 if provider and provider not in ec.LOCAL_PROVIDERS else 8.0,
+    )
     if not vault_ops._unit(vector):
         raise ValueError("The model returned an empty embedding.")
     return len(vector)
@@ -34,7 +98,7 @@ def _encode(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def _load_previous(target, model, style):
+def _load_previous(target, model, style, provider):
     try:
         info = target.lstat()
         if vault_ops._linked(info) or not stat.S_ISREG(info.st_mode):
@@ -44,7 +108,8 @@ def _load_previous(target, model, style):
         if len(contents) > vault_ops._SUPPLEMENTAL_INDEX_LIMIT:
             return {}
         index = json.loads(contents)
-        if ((index.get("version"), index.get("model"), index.get("format")) == (1, model, style)
+        if ((index.get("version"), index.get("model"), index.get("format"), index.get("provider"))
+                == (1, model, style, provider)
                 and isinstance(index.get("notes"), dict) and isinstance(index.get("source_sha256"), dict)):
             return index
     except (FileNotFoundError, json.JSONDecodeError, UnicodeError, AttributeError, RecursionError):
@@ -52,25 +117,51 @@ def _load_previous(target, model, style):
     return {}
 
 
-def build_index(vault: Path, endpoint: str, model: str, style: str, *,
-                target: Path | None = None, dimensions: int | None = None, cancelled=None) -> dict:
+def build_index(
+    vault: Path,
+    endpoint: str,
+    model: str,
+    style: str = "auto",
+    *,
+    target: Path | None = None,
+    dimensions: int | None = None,
+    cancelled=None,
+    provider: str | None = None,
+    api_key: str = "",
+    key_env: str = "",
+) -> dict:
     """Replace the index only after all selected note revisions are verified."""
-    vault_ops._loopback_embedding_origin(endpoint)
-    if not MODEL_NAME.fullmatch(model) or style not in FORMATS:
+    clean_model = (model or "").strip().removeprefix("models/")
+    if provider is None:
+        vault_ops._loopback_embedding_origin(endpoint)
+    else:
+        provider = ec.normalize_provider(provider)
+        ec.validate_endpoint(endpoint, provider)
+        if not endpoint:
+            endpoint = str(ec.PROVIDERS[provider]["default_endpoint"])
+    if not MODEL_NAME.fullmatch(clean_model) or style not in FORMATS:
         raise ValueError("Unsupported embedding model name or input format")
     target = target or vault / vault_ops._SUPPLEMENTAL_INDEX_FILE
-    metadata = {"endpoint": endpoint, "dimensions": dimensions} if dimensions is not None else {}
+    metadata: dict = {}
+    if dimensions is not None:
+        metadata["endpoint"] = endpoint
+        metadata["dimensions"] = dimensions
+    if provider is not None:
+        metadata["provider"] = provider
+    if key_env:
+        metadata["key_env"] = key_env.strip()
     # An explicit managed rebuild also covers a model updated under the same name.
-    previous = _load_previous(target, model, style) if dimensions is None else {}
+    previous = _load_previous(target, clean_model, style, provider) if dimensions is None else {}
 
     def check_cancellation():
         if cancelled is not None and cancelled():
             raise CancelledError
 
-    result = {"version": 1, "format": style, "model": model, **metadata, "source_sha256": {}, "notes": {}}
+    result = {"version": 1, "format": style, "model": clean_model, **metadata, "source_sha256": {}, "notes": {}}
     indexed = []
     reused = 0
     size = len(_encode(result))
+    batch_size = 16 if (provider and provider not in ec.LOCAL_PROVIDERS) else 8
     for note in sorted(vault_ops._scan_notes(vault, strict=True), key=lambda item: item.relative):
         check_cancellation()
         entry = vault_ops._scan_entry(note, vault, verify_bytes=True)
@@ -89,19 +180,23 @@ def build_index(vault: Path, endpoint: str, model: str, style: str, *,
             reused += 1
         else:
             title = Path(path).stem
-            prompts = []
+            chunks = []
             for offset in range(0, len(words), 195):
-                chunk = " ".join(words[offset:offset + 260])
-                prompts.append(vault_ops._supplemental_input(chunk, style, title=title))
+                chunks.append(" ".join(words[offset:offset + 260]))
                 if offset + 260 >= len(words):
                     break
             vectors = []
-            for offset in range(0, len(prompts), 8):
+            for offset in range(0, len(chunks), batch_size):
                 check_cancellation()
-                vectors.extend(vault_ops._local_embeddings(endpoint, model, prompts[offset:offset + 8], timeout=30))
+                vectors.extend(_embed_batch(
+                    endpoint, clean_model, chunks[offset:offset + batch_size],
+                    style=style, purpose="document", title=title,
+                    provider=provider, api_key=api_key, key_env=key_env,
+                    index_path=target, timeout=30.0,
+                ))
             vector_data = {"title": title, "vecs": vectors}
         if dimensions is not None and any(len(vector) != dimensions for vector in vector_data["vecs"]):
-            raise ValueError("The local embedding model changed dimensions during indexing.")
+            raise ValueError("The embedding model changed dimensions during indexing.")
         indexed.append(note)
         size += len(_encode({path: vector_data})) + len(_encode({path: fingerprint}))
         if size > vault_ops._SUPPLEMENTAL_INDEX_LIMIT:
@@ -129,7 +224,7 @@ def build_index(vault: Path, endpoint: str, model: str, style: str, *,
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
-    return {"indexed": len(result["notes"]), "reused": reused, "bytes": len(data)}
+    return {"indexed": len(result["notes"]), "reused": reused, "bytes": len(data), "dimensions": dimensions}
 
 
 def active_model(vault: Path, state: Path) -> dict | None:
@@ -137,43 +232,88 @@ def active_model(vault: Path, state: Path) -> dict | None:
     if not target.is_file():
         return None
     index = vault_ops._load_index_cached(target)
-    vault_ops._loopback_embedding_origin(index["endpoint"])
+    prov = index.get("provider")
+    if prov:
+        prov = ec.normalize_provider(prov)
+        ec.validate_endpoint(index["endpoint"], prov)
+    else:
+        vault_ops._loopback_embedding_origin(index["endpoint"])
     if (not MODEL_NAME.fullmatch(index["model"]) or index["format"] not in FORMATS
             or type(index.get("dimensions")) is not int or not 1 <= index["dimensions"] <= 4096):
         raise ValueError("The saved embedding index needs to be rebuilt.")
-    return {"model": index["model"], "endpoint": index["endpoint"], "format": index["format"],
-            "indexed": len(index["notes"])}
+    return {
+        "provider": prov or "local-openai",
+        "model": index["model"],
+        "endpoint": index["endpoint"],
+        "format": index["format"],
+        "key_env": str(index.get("key_env") or ""),
+        "has_saved_key": bool(ec.load_secret(target)),
+        "dimensions": index["dimensions"],
+        "indexed": len(index["notes"]),
+    }
 
 
-def configure_model(vault: Path, state: Path, endpoint: str, model: str, style: str, *,
-                    cancelled=None) -> dict | None:
-    dimensions = probe_model(endpoint, model, style)
+def configure_model(
+    vault: Path,
+    state: Path,
+    endpoint: str,
+    model: str,
+    style: str = "auto",
+    *,
+    cancelled=None,
+    provider: str | None = None,
+    api_key: str = "",
+    key_env: str = "",
+) -> dict | None:
+    clean_model = (model or "").strip().removeprefix("models/")
     target = filesafe(vault_ops.managed_embedding_index(vault, state))
+    dimensions = probe_model(
+        endpoint, clean_model, style,
+        provider=provider, api_key=api_key, key_env=key_env,
+        vault=vault, state=state,
+    )
     private_directory(target.parent)
     with file_lock(filesafe(target.with_suffix(".lock"))):
         try:
-            return build_index(vault, endpoint, model, style, target=target, dimensions=dimensions, cancelled=cancelled)
+            res = build_index(
+                vault, endpoint, clean_model, style,
+                target=target, dimensions=dimensions, cancelled=cancelled,
+                provider=provider, api_key=api_key, key_env=key_env,
+            )
+            if provider and provider not in ec.LOCAL_PROVIDERS:
+                if api_key.strip():
+                    ec.save_secret(target, provider, api_key.strip())
+            else:
+                ec.clear_secret(target)
+            return res
         except CancelledError:
             return None
 
 
 def disable_model(vault: Path, state: Path) -> None:
     target = filesafe(vault_ops.managed_embedding_index(vault, state))
-    if target.is_file():
+    if target.is_file() or ec.secret_path(target).is_file():
+        private_directory(target.parent)
         with file_lock(filesafe(target.with_suffix(".lock"))):
             target.unlink(missing_ok=True)
+            ec.clear_secret(target)
 
 
 def main() -> int:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--vault", required=True, type=Path)
-    parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--provider", choices=PROVIDER_ORDER, default=None)
+    parser.add_argument("--endpoint", default="")
     parser.add_argument("--model", required=True)
-    parser.add_argument("--format", choices=FORMATS, default="embeddinggemma")
+    parser.add_argument("--format", choices=FORMATS, default="auto")
+    parser.add_argument("--key-env", default="")
     args = parser.parse_args()
     try:
         vault = args.vault.expanduser().resolve(strict=True)
-        print(json.dumps(build_index(vault, args.endpoint, args.model, args.format)))
+        print(json.dumps(build_index(
+            vault, args.endpoint, args.model, args.format,
+            provider=args.provider, key_env=args.key_env,
+        )))
     except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException) as error:
         parser.exit(1, f"Supplemental index: {error}\n")
     return 0

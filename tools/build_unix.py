@@ -94,10 +94,34 @@ def build(output: Path, python_home: Path, uv: str) -> None:
                 "CFBundleName": "CM1B", "CFBundleDisplayName": "CM1B",
                 "CFBundlePackageType": "APPL", "CFBundleIconFile": "CM1B.icns",
                 "CFBundleShortVersionString": version, "CFBundleVersion": version,
+                "NSHumanReadableCopyright": "Copyright (c) canyrtcn",
                 "NSHighResolutionCapable": True,
             }))
         else:
             (bundle / "CM1B.png").write_bytes(icon)
+            install_sh = bundle / "install-desktop.sh"
+            install_sh.write_text(
+                "#!/usr/bin/env sh\nset -eu\n"
+                'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\n'
+                'APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"\n'
+                'mkdir -p "$APPS"\n'
+                'cat > "$APPS/cm1b.desktop" <<EOF\n'
+                "[Desktop Entry]\nType=Application\nName=CM1B\n"
+                "Comment=Cross Memory One Brain — Local Obsidian second brain for AI agents\n"
+                'Exec="$DIR/CM1B"\nIcon=$DIR/CM1B.png\nTerminal=false\n'
+                "Categories=Utility;Office;\nStartupWMClass=CM1B\nX-Vendor=canyrtcn\nEOF\n"
+                'echo "Installed launcher to $APPS/cm1b.desktop"\n',
+                encoding="utf-8",
+            )
+            install_sh.chmod(0o755)
+            uninstall_sh = bundle / "uninstall-desktop.sh"
+            uninstall_sh.write_text(
+                "#!/usr/bin/env sh\nset -eu\n"
+                'rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/cm1b.desktop"\n'
+                'echo "Removed CM1B desktop launcher."\n',
+                encoding="utf-8",
+            )
+            uninstall_sh.chmod(0o755)
         shutil.copyfile(app / "docs/launchers.md", resources / "START-HERE.md")
         subprocess.run([str(launcher), "--sandbox-smoke"], cwd=stage, env=env, timeout=45, check=True)
         archive = stage / asset.name

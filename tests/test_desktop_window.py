@@ -119,9 +119,10 @@ class DesktopWindowTests(unittest.TestCase):
         panel.format.set("plain")
         with patch("cm1b_install.desktop.embedding_panel.probe_model", return_value=128) as probe:
             self.invoke(panel.test_button, "Test model")
-        probe.assert_called_once_with("http://127.0.0.1:11434", "local-test", "plain")
+        self.assertEqual(probe.call_args.args, ("http://127.0.0.1:11434", "local-test", "plain"))
+        self.assertEqual(probe.call_args.kwargs["provider"], "ollama")
         with patch("cm1b_install.desktop.embedding_panel.configure_model",
-                   return_value={"indexed": 3}) as configure:
+                   return_value={"indexed": 3, "dimensions": 128}) as configure:
             self.invoke(panel.enable_button, "Build index and enable")
         self.assertEqual(configure.call_args.args[:2], (self.personal, self.desktop.state_dir))
         self.assertIn("local-test", panel.status.get())
@@ -129,6 +130,19 @@ class DesktopWindowTests(unittest.TestCase):
             self.invoke(panel.off_button, "Turn off model")
         disable.assert_called_once_with(self.personal, self.desktop.state_dir)
         self.assertEqual(panel.status.get(), "Additional model is off.")
+
+        # Switch to Google AI Studio (Gemini): API credentials row appears, List models fills dropdown.
+        self.assertEqual(panel.api_row.winfo_manager(), "")
+        panel.provider.set("Google AI Studio (Gemini)")
+        panel.provider_changed()
+        self.assertTrue(bool(panel.api_row.winfo_manager()))
+        self.assertEqual(panel.key_env.get(), "GEMINI_API_KEY")
+        with patch("cm1b_install.desktop.embedding_panel.list_available_models",
+                   return_value=["gemini-embedding-001", "text-embedding-004"]) as listing:
+            self.invoke(panel.list_button, "List models")
+        listing.assert_called_once()
+        self.assertEqual(tuple(panel.model_picker.cget("values")), ("gemini-embedding-001", "text-embedding-004"))
+        self.assertEqual(panel.model.get(), "gemini-embedding-001")
 
 
     def test_styled_vault_picker_opens_the_native_choices(self):
@@ -504,6 +518,17 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertIn("2 profil", panel.source_checks["hermes"].cget("text"))
         self.assertIn("bulunamadı", panel.source_checks["openclaw"].cget("text"))
         self.assertIn("bulundu", panel.source_checks["codex"].cget("text"))
+
+        # Maintenance History tab shows scheduled + manual runs, filters cleanly, and localizes in TR.
+        hist = self.app.history
+        self.app.open_view(hist)
+        self.wait()
+        self.assertGreaterEqual(len(hist.tree.get_children()), 2)
+        self.invoke(hist.run_now_button, "Şimdi bakım çalıştır")
+        self.assertIn("Manual Run Preview.md", hist.detail.get("1.0", "end"))
+        self.assertIn("Manuel çalıştırma", hist.detail.get("1.0", "end"))
+        # Updates panel also localizes in Turkish.
+        self.assertIn("Kurulu sürüm", self.app.updates.installed_var.get())
 
     def test_archive_provider_picker_refreshes_model_names_and_reasoning(self):
         from cm1b_install.maintenance_model import ArchiveModel

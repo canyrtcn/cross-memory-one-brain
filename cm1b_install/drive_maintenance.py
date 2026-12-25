@@ -269,14 +269,15 @@ def manage(
         return _status(updated, vault, root, status)
 
 
-def run_now(vault: Path, *, dry_run: bool = False, state_root: Path | None = None) -> dict:
+def run_now(vault: Path, *, dry_run: bool = False, state_root: Path | None = None,
+            trigger: str = "manual") -> dict:
     """Verify a local vault archive and upload it to the configured private Google Drive folder."""
     vault, _, root = _scope(vault, state_root)
     cfg = read_drive_config(vault, state_root=state_root)
     if cfg is None:
         raise ValueError("Google Drive backup is not configured for this vault.")
     started = datetime.now(timezone.utc).isoformat()
-    receipt: dict = {"started_at": started, "folder_id": cfg["folder_id"], "dry_run": dry_run}
+    receipt: dict = {"started_at": started, "folder_id": cfg["folder_id"], "dry_run": dry_run, "trigger": trigger}
     try:
         vault_backup.VAULT = vault
         vault_backup.DEST = maintenance.backup_folder(vault, state_root=state_root)
@@ -329,6 +330,8 @@ def run_now(vault: Path, *, dry_run: bool = False, state_root: Path | None = Non
     if not dry_run:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_bytes(root / "last-run.json", _json(receipt))
+        from cm1b_install.maintenance_history import record_run
+        record_run(vault, "drive_backup", receipt, trigger=trigger, state_root=root.parent)
     return receipt
 
 
@@ -350,7 +353,7 @@ def execute(config: Path, owner: str) -> int:
         plan = _validate_plan(raw, config, vault)
         if plan["owner"] != owner:
             raise ValueError("The Drive backup request has no active vault binding")
-        receipt = run_now(vault, state_root=root.parent)
+        receipt = run_now(vault, state_root=root.parent, trigger="scheduled")
         return int(receipt.get("exit_code", 1))
 
 

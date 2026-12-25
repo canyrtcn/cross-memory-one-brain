@@ -54,7 +54,10 @@ def compile_launcher(target: Path, staging: Path, version: str, python: Path) ->
     metadata = staging / "Version.cs"
     metadata.write_text(
         'using System.Reflection;\n[assembly: AssemblyTitle("Cross Memory One Brain")]\n'
+        '[assembly: AssemblyDescription("Cross Memory One Brain — Local Obsidian second brain for AI agents")]\n'
+        '[assembly: AssemblyCompany("canyrtcn")]\n'
         '[assembly: AssemblyProduct("CM1B")]\n'
+        '[assembly: AssemblyCopyright("Copyright (c) canyrtcn")]\n'
         f'[assembly: AssemblyVersion("{version}.0")]\n'
         f'[assembly: AssemblyFileVersion("{version}.0")]\n'
         f'[assembly: AssemblyInformationalVersion("{version}")]\n', encoding="utf-8",
@@ -64,7 +67,36 @@ def compile_launcher(target: Path, staging: Path, version: str, python: Path) ->
                     str(ROOT / "tools/windows_launcher.cs"), str(metadata)], check=True)
 
 
-def build(output: Path, python_home: Path, uv: str) -> None:
+def build_installer(folder: Path, output: Path, version: str) -> dict | None:
+    """Build CM1B-Setup-x64.exe via Inno Setup 6 (ISCC.exe) if installed."""
+    candidates = [
+        shutil.which("ISCC") or "",
+        shutil.which("iscc") or "",
+        str(Path(os.environ.get("ProgramFiles(x86)", "")) / "Inno Setup 6/ISCC.exe") if os.environ.get("ProgramFiles(x86)") else "",
+        str(Path(os.environ.get("ProgramFiles", "")) / "Inno Setup 6/ISCC.exe") if os.environ.get("ProgramFiles") else "",
+    ]
+    iscc = next((Path(p) for p in candidates if p and Path(p).is_file()), None)
+    if iscc is None:
+        raise ValueError("Inno Setup 6 (ISCC.exe) is required for --installer.")
+    iss = ROOT / "tools/windows_installer.iss"
+    subprocess.run(
+        [str(iscc), "/Q", f"/DMyAppVersion={version}", f"/DMySourceDir={folder}",
+         f"/DMyOutputDir={output}", str(iss)],
+        check=True,
+    )
+    setup_exe = output / "CM1B-Setup-x64.exe"
+    if not setup_exe.is_file():
+        raise ValueError("Inno Setup did not produce CM1B-Setup-x64.exe.")
+    h = sha256()
+    with setup_exe.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    setup_hash = h.hexdigest()
+    setup_exe.with_suffix(".exe.sha256").write_text(f"{setup_hash}  {setup_exe.name}\n", encoding="ascii")
+    return {"installer": setup_exe.name, "installer_bytes": setup_exe.stat().st_size, "installer_sha256": setup_hash}
+
+
+def build(output: Path, python_home: Path, uv: str, *, with_installer: bool = False) -> None:
     _, version = project_data(ROOT)
     name = f"CM1B-{version}-Windows-x64"
     folder, archive = output / name, output / "CM1B-Windows-x64.zip"
@@ -123,14 +155,18 @@ def build(output: Path, python_home: Path, uv: str) -> None:
         package.rename(folder)
         staged_archive.rename(archive)
         checksum.write_text(f"{zip_hash.hexdigest()}  {archive.name}\n", encoding="ascii")
-    print(json.dumps({"version": version, "folder": folder.name, "asset": archive.name,
-                      "zip_bytes": archive.stat().st_size, "sha256": zip_hash.hexdigest()}))
+    summary = {"version": version, "folder": folder.name, "asset": archive.name,
+               "zip_bytes": archive.stat().st_size, "sha256": zip_hash.hexdigest()}
+    if with_installer:
+        summary.update(build_installer(folder, output, version) or {})
+    print(json.dumps(summary))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python-home", required=True, type=Path, help="Root of standalone Windows x64 CPython with Tk")
     parser.add_argument("--output", required=True, type=Path, help="Destination outside the source checkout")
+    parser.add_argument("--installer", action="store_true", help="Also build CM1B-Setup-x64.exe via Inno Setup 6")
     args = parser.parse_args()
     uv = shutil.which("uv")
     if sys.platform != "win32" or not uv:
@@ -139,7 +175,7 @@ def main() -> None:
     if output.is_relative_to(ROOT):
         parser.error("Place generated bundles outside the source checkout.")
     try:
-        build(output, args.python_home.resolve(strict=True), uv)
+        build(output, args.python_home.resolve(strict=True), uv, with_installer=args.installer)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Windows bundle: {error}\n")
 

@@ -222,6 +222,7 @@ class IntegrationWindow:
         if event.widget is self.root:
             self.root.after_cancel(self.review_timer)
             self.review.close()
+            self.history.close()
             self.updates.close()
             self.settings.close()
 
@@ -254,6 +255,8 @@ class IntegrationWindow:
             for button in self.navigation.values():
                 button.relabel()
             self.review.relabel()
+            self.history.relabel()
+            self.updates.relabel()
             if self.aqua_menu is not None:
                 menu, view = self.aqua_menu
                 menu.entryconfigure(menu.index("end"), label=self.t("View"))
@@ -382,6 +385,7 @@ class IntegrationWindow:
 
     def build(self) -> None:
         pad = self.px(28)
+        from .history_panel import HistoryPanel
         from .review_panel import ReviewPanel
         from .settings_panel import SettingsPanel
         from .updates_panel import UpdatesPanel
@@ -422,6 +426,7 @@ class IntegrationWindow:
         self.build_inspector(workspace)
 
         self.review = ReviewPanel(views, self)
+        self.history = HistoryPanel(views, self)
         self.updates = UpdatesPanel(views, self)
         self.settings = SettingsPanel(views, self)
         self.build_navigation()
@@ -479,9 +484,10 @@ class IntegrationWindow:
         self.brand_subtitle.configure(wraplength=self.px(113))
         self.brand_subtitle.grid(row=1, column=1, sticky="nw", padx=(self.px(10), 0))
         self.pages = {"integrations": self.integrations, "pending-notes": self.review,
-                      "updates": self.updates, "settings": self.settings}
+                      "history": self.history, "updates": self.updates, "settings": self.settings}
         self.navigation = {}
         for page, title, icon in ((self.review, "Pending Notes", "notes"), (self.integrations, "Integrations", "link"),
+                                  (self.history, "Maintenance History", None),
                                   (self.updates, "Updates", None), (self.settings, "Settings", None)):
             options = {"image": self.images[icon, False], "compound": "left"} if icon else {}
             self.navigation[page] = NavigationButton(self, title, command=lambda page=page: self.open_view(page), **options)
@@ -499,7 +505,8 @@ class IntegrationWindow:
             self.rail.configure(pady=self.px(7 if short else 12))
             self.vault_bar.configure(pady=self.px(5 if short else 8))
             self.views.grid_configure(pady=(self.px(9 if short else 12), 0))
-            for heading in (self.integrations_heading, self.review.heading, self.updates.heading, self.settings.heading):
+            for heading in (self.integrations_heading, self.review.heading, self.history.heading,
+                            self.updates.heading, self.settings.heading):
                 heading.grid_configure(pady=(self.px(3 if short else 5), self.px(11 if short else 17)))
         self.main.configure(pady=self.px(9 if short else 12 if compact else 16))
         if compact == self.compact:
@@ -562,6 +569,8 @@ class IntegrationWindow:
             # arrived. Refresh the list on entry; the archive signature still
             # allows reuse of the last successful provider check.
             self.review.refresh(force=self.review.vault != self.vault)
+        elif selected is self.history:
+            self.history.sync(force=True)
         elif selected is self.settings:
             self.settings.sync()
         self.root.after_idle(lambda view=selected: refresh_surface(view))
@@ -817,6 +826,7 @@ class IntegrationWindow:
             self.vault_path.set(str(self.vault))
         self.render_inspector()
         self.review.refresh_controls()
+        self.history.render_controls()
         self.updates.controls()
         self.settings.sync()
 
@@ -927,6 +937,8 @@ class IntegrationWindow:
             self.notice_text("Choose a target vault to install or switch a connection." if self.vault is None else "")
             if self.active_view is self.review:
                 self.review.refresh()
+            elif self.active_view is self.history:
+                self.history.sync(force=True)
             elif self.vault is not None and self.desktop.sandbox is None and self.active_view is not self.settings:
                 self.root.after(250, self.settings.prewarm)
 
@@ -950,6 +962,8 @@ class IntegrationWindow:
         self.vault = vault
         if self.active_view is self.review:
             self.review.refresh(force=True)
+        elif self.active_view is self.history:
+            self.history.sync(force=True)
         self.vaults = sorted({*self.vaults, vault}, key=vault_order)
         self.notice_text(self.t("Target vault set to {vault}.", vault=vault.name or vault))
 

@@ -168,6 +168,8 @@ def explicit_opt_out(records: list[dict]) -> bool:
         text = str(row.get("content") or "").strip()
         if not text:
             continue
+        if "[kaydetme]" in text.casefold():
+            return True
         words = " ".join(_norm_words(text))
         if _OPT_OUT_RE.search(words):
             return True
@@ -370,12 +372,12 @@ def _stage_proposal(queue: Queue, profile: Path, oid: str, proposal: dict, today
 
 
 def _apply_proposal(vault: Path, queue: Queue, profile: Path, oid: str, proposal: dict,
-                    today: str, write_mode: str) -> str:
+                    today: str, write_mode: str) -> tuple[str, str]:
     """Apply one validated proposal via standard vault_ops (expected_rev + duplicate gate) or Pending Notes."""
     step_key = "prop-" + hashlib.sha256(proposal["title"].casefold().encode("utf-8")).hexdigest()[:12]
     if write_mode == "review":
         staged = _stage_proposal(queue, profile, oid, proposal, today)
-        return "staged" if staged else "skipped"
+        return ("staged", proposal["title"]) if staged else ("skipped", "")
 
     raw_hits = vault_ops.search(proposal["title"], limit=5)
     hits = raw_hits.get("results", []) if isinstance(raw_hits, dict) else list(raw_hits or [])
@@ -387,16 +389,16 @@ def _apply_proposal(vault: Path, queue: Queue, profile: Path, oid: str, proposal
         target = exact[0]["path"]
         op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="update")
         if op.get("action") == "NOOP":
-            return "noop"
+            return "noop", ""
         note = vault_ops.read_note(target)
         if note.get("error") or note.get("read_truncated") or not note.get("rev"):
             staged = _stage_proposal(queue, profile, oid, proposal, today)
-            return "staged" if staged else "skipped"
+            return ("staged", proposal["title"]) if staged else ("skipped", "")
         existing_body = str(note.get("content") or "")
         fresh_facts = [f for f in proposal["facts"] if f.rstrip(".").casefold() not in existing_body.casefold()]
         if not fresh_facts:
             _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
-            return "noop"
+            return "noop", ""
         res = vault_ops.update_note(
             target,
             append="\n" + _format_bullets(fresh_facts, today),
@@ -404,18 +406,18 @@ def _apply_proposal(vault: Path, queue: Queue, profile: Path, oid: str, proposal
         )
         if res.get("written"):
             _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
-            return "updated"
+            return "updated", target
         staged = _stage_proposal(queue, profile, oid, proposal, today)
-        return "staged" if staged else "skipped"
+        return ("staged", proposal["title"]) if staged else ("skipped", "")
 
     if len(exact) > 1:
         staged = _stage_proposal(queue, profile, oid, proposal, today)
-        return "staged" if staged else "skipped"
+        return ("staged", proposal["title"]) if staged else ("skipped", "")
 
     target = _safe_automatic_path(proposal["title"])
     op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="create")
     if op.get("action") == "NOOP":
-        return "noop"
+        return "noop", ""
     res = vault_ops.save_note(
         proposal["title"],
         bullets,
@@ -426,11 +428,11 @@ def _apply_proposal(vault: Path, queue: Queue, profile: Path, oid: str, proposal
     )
     if res.get("written"):
         _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="create")
-        return "created"
+        return "created", target
     if res.get("blocked") or res.get("duplicate_candidates"):
         staged = _stage_proposal(queue, profile, oid, proposal, today)
-        return "staged" if staged else "skipped"
-    return "skipped"
+        return ("staged", proposal["title"]) if staged else ("skipped", "")
+    return "skipped", ""
 
 
 def _prepare_llm_records(records: list[dict], *, max_chars: int = MAX_PROMPT_CHARS) -> list[dict]:
@@ -541,6 +543,9 @@ def run_archive_maintenance(
         "noop": 0,
         "redactions": 0,
         "rejected_proposals": 0,
+        "created_notes": [],
+        "updated_notes": [],
+        "staged_notes": [],
         "errors": [],
     }
     if not (profile / "state.db").is_file():
@@ -633,15 +638,21 @@ def run_archive_maintenance(
             staged_any = False
             outcomes: list[str] = []
             for proposal in valid:
-                outcome = _apply_proposal(vault, queue, profile, oid, proposal, today, write_mode)
+                outcome, note_ref = _apply_proposal(vault, queue, profile, oid, proposal, today, write_mode)
                 outcomes.append(outcome)
                 if outcome == "created":
                     summary["created"] += 1
+                    if note_ref:
+                        summary["created_notes"].append(note_ref)
                 elif outcome == "updated":
                     summary["updated"] += 1
+                    if note_ref:
+                        summary["updated_notes"].append(note_ref)
                 elif outcome == "staged":
                     summary["staged"] += 1
                     staged_any = True
+                    if note_ref:
+                        summary["staged_notes"].append(note_ref)
                 elif outcome == "noop":
                     summary["noop"] += 1
 
@@ -856,6 +867,9 @@ def run_all_profiles_maintenance(
     dry_run: bool = False,
     receipt_path: Path | None = None,
     deliver_report: bool = True,
+    trigger: str = "manual",
+    record_history: bool = True,
+    state_root: Path | None = None,
 ) -> dict:
     """Always scan every Hermes profile (default + profiles/*) and deliver report to report_profile."""
     from cm1b_install import maintenance
@@ -912,6 +926,11 @@ def run_all_profiles_maintenance(
         "noop": sum(int(r.get("noop", 0)) for r in runs),
         "redactions": sum(int(r.get("redactions", 0)) for r in runs),
         "rejected_proposals": sum(int(r.get("rejected_proposals", 0)) for r in runs),
+        "created_notes": [p for r in runs for p in (r.get("created_notes") or [])],
+        "updated_notes": [p for r in runs for p in (r.get("updated_notes") or [])],
+        "staged_notes": [p for r in runs for p in (r.get("staged_notes") or [])],
+        "quota_exhausted": any(r.get("quota_exhausted") for r in runs),
+        "trigger": trigger,
         "errors": errors,
         "runs": runs,
     }
@@ -920,6 +939,9 @@ def run_all_profiles_maintenance(
     agg["finished_at"] = datetime.now(timezone.utc).isoformat()
     if receipt_path is not None and not dry_run:
         _write_receipt_and_report(receipt_path, agg, backup_receipt=backup_receipt)
+    if record_history and not dry_run:
+        from cm1b_install.maintenance_history import record_run
+        record_run(vault, "archive", agg, trigger=trigger, state_root=state_root)
     return agg
 
 
@@ -1326,7 +1348,7 @@ def _client_cursor_path(vault: Path, client_kind: str, *, state_root: Path | Non
 
 
 def _apply_client_proposal(vault: Path, queue: Queue, sid: str, proposal: dict,
-                           today: str, write_mode: str) -> str:
+                           today: str, write_mode: str) -> tuple[str, str]:
     """Write or stage a validated proposal from a non-Hermes client using standard vault_ops gates."""
     if write_mode == "review":
         title = _sanitize_for_queue(proposal["title"])
@@ -1334,9 +1356,9 @@ def _apply_client_proposal(vault: Path, queue: Queue, sid: str, proposal: dict,
         try:
             clean_title, clean_body = clean_content(title, body)
             staged = queue.add(clean_title, clean_body, {"kind": "archive", "session": sid})
-            return "staged" if staged else "skipped"
+            return ("staged", proposal["title"]) if staged else ("skipped", "")
         except ReviewError:
-            return "skipped"
+            return "skipped", ""
 
     raw_hits = vault_ops.search(proposal["title"], limit=5)
     hits = raw_hits.get("results", []) if isinstance(raw_hits, dict) else list(raw_hits or [])
@@ -1351,11 +1373,11 @@ def _apply_client_proposal(vault: Path, queue: Queue, sid: str, proposal: dict,
         existing_body = str(note.get("content") or "")
         fresh_facts = [f for f in proposal["facts"] if f.rstrip(".").casefold() not in existing_body.casefold()]
         if not fresh_facts:
-            return "noop"
+            return "noop", ""
         res = vault_ops.update_note(
             target, append="\n" + _format_bullets(fresh_facts, today), expected_rev=note["rev"]
         )
-        return "updated" if res.get("written") else _apply_client_proposal(vault, queue, sid, proposal, today, "review")
+        return ("updated", target) if res.get("written") else _apply_client_proposal(vault, queue, sid, proposal, today, "review")
     if len(exact) > 1:
         return _apply_client_proposal(vault, queue, sid, proposal, today, "review")
     target = _safe_automatic_path(proposal["title"])
@@ -1364,10 +1386,10 @@ def _apply_client_proposal(vault: Path, queue: Queue, sid: str, proposal: dict,
         summary=proposal["summary"], allow_duplicate=False,
     )
     if res.get("written"):
-        return "created"
+        return "created", target
     if res.get("blocked") or res.get("duplicate_candidates"):
         return _apply_client_proposal(vault, queue, sid, proposal, today, "review")
-    return "skipped"
+    return "skipped", ""
 
 
 def run_client_archive_maintenance(
@@ -1417,6 +1439,9 @@ def run_client_archive_maintenance(
         "noop": 0,
         "redactions": 0,
         "rejected_proposals": 0,
+        "created_notes": [],
+        "updated_notes": [],
+        "staged_notes": [],
         "errors": [],
     }
     base = (home or Path.home()).expanduser().resolve()
@@ -1553,12 +1578,18 @@ def run_client_archive_maintenance(
             staged_any = False
             outcomes: list[str] = []
             for proposal in valid:
-                outcome = _apply_client_proposal(vault, queue, sid, proposal, today, write_mode)
+                outcome, note_ref = _apply_client_proposal(vault, queue, sid, proposal, today, write_mode)
                 outcomes.append(outcome)
                 if outcome in ("created", "updated", "staged", "noop"):
                     summary[outcome] += 1
-                    if outcome == "staged":
+                    if outcome == "created" and note_ref:
+                        summary["created_notes"].append(note_ref)
+                    elif outcome == "updated" and note_ref:
+                        summary["updated_notes"].append(note_ref)
+                    elif outcome == "staged":
                         staged_any = True
+                        if note_ref:
+                            summary["staged_notes"].append(note_ref)
             if not staged_any:
                 cursor[sid] = {
                     "bytes": size,
@@ -1592,9 +1623,11 @@ def run_configured_maintenance(
     write_mode: str = "auto",
     dry_run: bool = False,
     receipt_path: Path | None = None,
+    trigger: str = "manual",
 ) -> dict:
     """Dispatch archive maintenance across any user-selected combination of harnesses."""
     from cm1b_install import maintenance
+    from cm1b_install.maintenance_history import record_run
 
     selected = maintenance.normalize_source_clients(
         source_clients if source_clients is not None else source_client
@@ -1604,6 +1637,7 @@ def run_configured_maintenance(
             vault, hermes_home_dir or hermes_home(), selection,
             report_profile=report_profile, window_days=window_days, limit=limit,
             write_mode=write_mode, dry_run=dry_run, receipt_path=receipt_path,
+            trigger=trigger, record_history=True, state_root=state_root,
         )
     if len(selected) == 1:
         res = run_client_archive_maintenance(
@@ -1612,8 +1646,11 @@ def run_configured_maintenance(
         )
         res["sources_selected"] = list(selected)
         res["sources_scanned"] = [selected[0]] if (res.get("eligible_count", 0) > 0 or res.get("errors")) else []
+        res["trigger"] = trigger
         if receipt_path is not None and not dry_run:
             _write_receipt_and_report(receipt_path, res)
+        if not dry_run:
+            record_run(vault, "archive", res, trigger=trigger, state_root=state_root)
         return res
 
     # Multi-source selection (custom subset like ["hermes", "codex", "antigravity"] or all 6 harnesses):
@@ -1633,7 +1670,7 @@ def run_configured_maintenance(
         hres = run_all_profiles_maintenance(
             vault, hh, selection, report_profile=report_profile, window_days=window_days,
             limit=limit, write_mode=write_mode, dry_run=dry_run, receipt_path=None,
-            deliver_report=False,
+            deliver_report=False, trigger=trigger, record_history=False, state_root=state_root,
         )
         runs.append({"source_client": "hermes", **hres})
         sources_scanned.append("hermes")
@@ -1681,6 +1718,11 @@ def run_configured_maintenance(
         "noop": sum(int(r.get("noop", 0)) for r in runs),
         "redactions": sum(int(r.get("redactions", 0)) for r in runs),
         "rejected_proposals": sum(int(r.get("rejected_proposals", 0)) for r in runs),
+        "created_notes": [p for r in runs for p in (r.get("created_notes") or [])],
+        "updated_notes": [p for r in runs for p in (r.get("updated_notes") or [])],
+        "staged_notes": [p for r in runs for p in (r.get("staged_notes") or [])],
+        "quota_exhausted": quota_hit,
+        "trigger": trigger,
         "errors": errors,
         "runs": runs,
         "finished_at": datetime.now(timezone.utc).isoformat(),
@@ -1689,6 +1731,8 @@ def run_configured_maintenance(
         agg["report_delivery"] = deliver_hermes_report(hh, report_profile, agg)
     if receipt_path is not None and not dry_run:
         _write_receipt_and_report(receipt_path, agg)
+    if not dry_run:
+        record_run(vault, "archive", agg, trigger=trigger, state_root=state_root)
     return agg
 
 

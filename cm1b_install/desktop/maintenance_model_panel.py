@@ -67,6 +67,7 @@ class MaintenanceModelPanel:
         self._catalog_cache: dict[tuple, tuple] = {}
         self._catalog_worker = ThreadPoolExecutor(max_workers=1)
         self._catalog_future = None
+        self._catalog_poll_timer = None
         self.models: tuple[ModelOption, ...] = ()
         self.labels: dict[str, str] = {}
         self.native_providers: tuple[str, ...] = ()
@@ -261,6 +262,12 @@ class MaintenanceModelPanel:
         self.render()
 
     def close(self):
+        if self._catalog_poll_timer is not None:
+            try:
+                self.app.root.after_cancel(self._catalog_poll_timer)
+            except tk.TclError:
+                pass
+            self._catalog_poll_timer = None
         self._catalog_worker.shutdown(wait=False, cancel_futures=True)
 
     def _window_label(self, days: int) -> str:
@@ -434,8 +441,14 @@ class MaintenanceModelPanel:
         self._catalog_future = future
 
         def poll():
+            self._catalog_poll_timer = None
+            try:
+                if not self.app.root.winfo_exists():
+                    return
+            except tk.TclError:
+                return
             if not future.done():
-                self.app.root.after(80, poll)
+                self._catalog_poll_timer = self.app.root.after(80, poll)
                 return
             if future is not self._catalog_future:
                 return
@@ -447,7 +460,7 @@ class MaintenanceModelPanel:
             if vault == self.vault and self.active is not None and provider == self.provider_key() and self.api_values() == (base_url, key_env):
                 self._apply_catalog(result, notify=False)
 
-        self.app.root.after(80, poll)
+        self._catalog_poll_timer = self.app.root.after(80, poll)
 
     def _apply_catalog(self, result, *, notify: bool = True):
         current = self.model_id()

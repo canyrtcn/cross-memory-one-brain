@@ -556,10 +556,13 @@ def execute(config: Path, owner: str) -> int:
             vault_backup.PROFILE_STATE = None
             with redirect_stdout(StringIO()):
                 archive, code = vault_backup.backup(include_profile_state=False)
+            size_bytes = archive.stat().st_size if archive.is_file() else None
             receipt.update(status="verified" if code == 0 else "held", archive=archive.name, exit_code=code)
+            if size_bytes is not None:
+                receipt["bytes"] = size_bytes
         except (OSError, RuntimeError, ValueError, BadZipFile) as error:
             code = 1
-            receipt.update(status="failed", error=type(error).__name__, exit_code=code)
+            receipt.update(status="failed", error=type(error).__name__, detail=str(error)[:240], exit_code=code)
         try:
             review = Queue(vault)
             provider = GuardedReview(review, hermes_home())
@@ -570,7 +573,10 @@ def execute(config: Path, owner: str) -> int:
         except (OSError, RuntimeError, ValueError, BadZipFile, SQLiteError, subprocess.SubprocessError) as error:
             receipt["review"] = {"status": "failed", "error": type(error).__name__}
         receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
+        receipt["trigger"] = "scheduled"
         write_bytes(root / "last-run.json", _json(receipt))
+        from cm1b_install.maintenance_history import record_run
+        record_run(vault, "local_backup", receipt, trigger="scheduled", state_root=root.parent)
         return code
 
 
