@@ -109,17 +109,17 @@ class HistoryPanel(tk.Frame):
             columns=("trigger", "status", "summary"),
             show="tree headings",
             selectmode="browse",
-            style="Apps.Treeview",
+            style="History.Treeview",
         )
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.heading("#0", text="Time & Type", anchor="w")
         self.tree.heading("trigger", text="Trigger", anchor="w")
         self.tree.heading("status", text="Status", anchor="w")
         self.tree.heading("summary", text="Outcome", anchor="w")
-        self.tree.column("#0", width=px(165), minwidth=px(125), anchor="w")
-        self.tree.column("trigger", width=px(76), minwidth=px(66), stretch=False, anchor="w")
-        self.tree.column("status", width=px(88), minwidth=px(72), stretch=False, anchor="w")
-        self.tree.column("summary", width=px(140), minwidth=px(100), anchor="w")
+        self.tree.column("#0", width=px(124), minwidth=px(108), stretch=False, anchor="w")
+        self.tree.column("trigger", width=px(64), minwidth=px(56), stretch=False, anchor="w")
+        self.tree.column("status", width=px(72), minwidth=px(62), stretch=False, anchor="w")
+        self.tree.column("summary", width=px(110), minwidth=px(84), stretch=True, anchor="w")
         self.tree.bind("<<TreeviewSelect>>", lambda _: self.render_detail())
         list_scroll = ttk.Scrollbar(list_card, orient="vertical", command=self.tree.yview,
                                     style="Apps.Vertical.TScrollbar")
@@ -259,6 +259,7 @@ class HistoryPanel(tk.Frame):
                 return
             self.entries = rows
             self.render_rows()
+            self.app.notice_text("")
 
         self.app.run(work, show, "Reading maintenance history…", "Could not read maintenance history.")
 
