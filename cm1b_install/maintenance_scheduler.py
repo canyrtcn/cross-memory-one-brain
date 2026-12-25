@@ -38,7 +38,8 @@ def owned_bytes(path: Path) -> bytes | None:
 
 def command(args: list[str], *, check: bool = True, data: str | None = None) -> subprocess.CompletedProcess:
     result = subprocess.run(args, input=data, capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", timeout=30)
+                            errors="replace", timeout=30,
+                            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     if check and result.returncode:
         if Path(args[0]).name.lower() == "powershell.exe":
             known = next((line for line in result.stderr.splitlines() if line.startswith("CM1B: ")), None)

@@ -1,6 +1,7 @@
 """User preferences, local vault backup, and Google Drive backup schedules in the CM1B workspace."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import os
 from pathlib import Path
@@ -10,9 +11,13 @@ from threading import Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from payload.scripts.review_queue import ReviewError
+from tools.build_supplemental_index import active_model
 from .. import drive_maintenance
 from ..maintenance import backup_folder, manage, parse_day, parse_frequency, parse_time, parse_weekday
+from ..maintenance_model import ArchiveModel, model_settings
 from ..maintenance_scheduler import FREQUENCIES, WEEKDAYS
+from .appearance import refresh_surface, set_visible, set_widget_state
 from .embedding_panel import EmbeddingPanel
 from .localization import LANGUAGES
 from .maintenance_model_panel import FREQUENCY_LABELS, MaintenanceModelPanel, format_cadence
@@ -152,19 +157,41 @@ class DriveBackupPanel:
         self.needs_read = self.vault is not None
         self.sync(self.vault)
 
+    def reset_for_vault(self, vault):
+        self.vault = vault
+        self.status = None
+        self.unavailable = False
+        self.needs_read = False
+        self.time.set("23:45")
+        self.frequency.set(self.app.t(FREQUENCY_LABELS["weekly"]))
+        self.weekday.set(self.app.t("Sun"))
+        self.day.set("1")
+        self.folder_id.set("")
+        self.token_file.set("")
+        self.keep.set("7")
+
+    def apply_snapshot(self, vault, result):
+        if vault != self.vault:
+            return
+        self.status = result
+        self.unavailable = result is None
+        if result is not None:
+            self.time.set(result.get("time") or "23:45")
+            freq = result.get("frequency") or "weekly"
+            self.frequency.set(self.app.t(FREQUENCY_LABELS.get(freq, "Weekly")))
+            self.weekday.set(self.app.t(result.get("weekday") or "Sun"))
+            self.day.set(str(result.get("day") or 1))
+            cfg = result.get("drive_config") or {}
+            if cfg:
+                self.folder_id.set(cfg.get("folder_id", ""))
+                self.token_file.set(cfg.get("token_file", ""))
+                self.keep.set(str(cfg.get("keep", 7)))
+        self.render()
+
     def sync(self, vault):
         if vault != self.vault:
-            self.vault = vault
-            self.status = None
-            self.unavailable = False
+            self.reset_for_vault(vault)
             self.needs_read = vault is not None
-            self.time.set("23:45")
-            self.frequency.set(self.app.t(FREQUENCY_LABELS["weekly"]))
-            self.weekday.set(self.app.t("Sun"))
-            self.day.set("1")
-            self.folder_id.set("")
-            self.token_file.set("")
-            self.keep.set("7")
         if self.needs_read and self.vault is not None and not self.app.busy:
             self.needs_read = False
             self.read_status()
@@ -361,25 +388,35 @@ class DriveBackupPanel:
     def render(self):
         t = self.app.t
         idle = not self.app.busy
-        self.freq_picker.configure(values=tuple(t(FREQUENCY_LABELS[f]) for f in FREQUENCIES))
+        freq_vals = tuple(t(FREQUENCY_LABELS[f]) for f in FREQUENCIES)
+        if tuple(self.freq_picker.cget("values")) != freq_vals:
+            self.freq_picker.configure(values=freq_vals)
         freq = self.selected_frequency()
-        self.frequency.set(t(FREQUENCY_LABELS[freq]))
-        self.weekday_picker.configure(values=tuple(t(d) for d in WEEKDAYS))
-        self.weekday.set(t(self.selected_weekday()))
+        freq_text = t(FREQUENCY_LABELS[freq])
+        if self.frequency.get() != freq_text:
+            self.frequency.set(freq_text)
+        wd_vals = tuple(t(d) for d in WEEKDAYS)
+        if tuple(self.weekday_picker.cget("values")) != wd_vals:
+            self.weekday_picker.configure(values=wd_vals)
+        wd_text = t(self.selected_weekday())
+        if self.weekday.get() != wd_text:
+            self.weekday.set(wd_text)
         if freq == "weekly":
-            self.extra_label.configure(text=t("Weekday"))
-            self.extra_label.grid()
-            self.weekday_picker.grid()
-            self.day_picker.grid_remove()
+            if self.extra_label.cget("text") != t("Weekday"):
+                self.extra_label.configure(text=t("Weekday"))
+            set_visible(self.extra_label, True)
+            set_visible(self.weekday_picker, True)
+            set_visible(self.day_picker, False)
         elif freq == "monthly":
-            self.extra_label.configure(text=t("Day"))
-            self.extra_label.grid()
-            self.day_picker.grid()
-            self.weekday_picker.grid_remove()
+            if self.extra_label.cget("text") != t("Day"):
+                self.extra_label.configure(text=t("Day"))
+            set_visible(self.extra_label, True)
+            set_visible(self.day_picker, True)
+            set_visible(self.weekday_picker, False)
         else:
-            self.extra_label.grid_remove()
-            self.weekday_picker.grid_remove()
-            self.day_picker.grid_remove()
+            set_visible(self.extra_label, False)
+            set_visible(self.weekday_picker, False)
+            set_visible(self.day_picker, False)
 
         if self.vault is None:
             self.schedule.set(t("Select a vault above to configure Google Drive backups."))
@@ -394,17 +431,17 @@ class DriveBackupPanel:
         registered = bool(self.status and self.status.get("registered"))
         editable = idle and self.status is not None
         for entry in (self.folder_entry, self.keep_entry, self.token_entry, self.time_entry):
-            entry.configure(state="normal" if editable else "disabled")
+            set_widget_state(entry, "normal" if editable else "disabled")
         for picker in (self.freq_picker, self.weekday_picker, self.day_picker):
-            picker.configure(state="readonly" if editable else "disabled")
-        self.browse_button.configure(state="normal" if editable else "disabled")
-        self.save_button.configure(
-            text=t("Save Drive schedule" if registered else "Schedule Drive backup"),
-            state="normal" if editable else "disabled",
-        )
-        self.run_now_button.configure(state="normal" if editable else "disabled")
-        self.off_button.configure(state="normal" if editable and registered else "disabled")
-        self.refresh_button.configure(state="normal" if idle and self.vault is not None else "disabled")
+            set_widget_state(picker, "readonly" if editable else "disabled")
+        set_widget_state(self.browse_button, "normal" if editable else "disabled")
+        save_caption = t("Save Drive schedule" if registered else "Schedule Drive backup")
+        if self.save_button.cget("text") != save_caption:
+            self.save_button.configure(text=save_caption)
+        set_widget_state(self.save_button, "normal" if editable else "disabled")
+        set_widget_state(self.run_now_button, "normal" if editable else "disabled")
+        set_widget_state(self.off_button, "normal" if editable and registered else "disabled")
+        set_widget_state(self.refresh_button, "normal" if idle and self.vault is not None else "disabled")
 
 
 class SettingsPanel(tk.Frame):
@@ -430,6 +467,11 @@ class SettingsPanel(tk.Frame):
         self.wrapped_labels = []
         self.content_width = 0
         self.content_bounds = None
+        self._wheel_accum = 0.0
+        self._repaint_job = None
+        self._scrollregion_job = None
+        self._pointer_focus = False
+        self._windowing = str(app.root.tk.call("tk", "windowingsystem"))
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
 
@@ -438,9 +480,10 @@ class SettingsPanel(tk.Frame):
         app.label(self.heading, "Manage the app, maintenance, backups, and local search.", size=11, color=MUTED, background=PAPER).grid(
             row=1, column=0, sticky="w", pady=(px(5), 0))
 
-        self.canvas = tk.Canvas(self, highlightthickness=0, background=PAPER, borderwidth=0)
+        self.canvas = tk.Canvas(self, highlightthickness=0, background=PAPER, borderwidth=0,
+                                yscrollincrement=max(8, px(16)))
         self.canvas.grid(row=1, column=0, sticky="nsew")
-        scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview, style="Apps.Vertical.TScrollbar")
+        scrollbar = ttk.Scrollbar(self, orient="vertical", command=self._scrollbar_yview, style="Apps.Vertical.TScrollbar")
         # Auto-hiding the scrollbar must leave wrapped settings at the same width.
         self.columnconfigure(1, minsize=scrollbar.winfo_reqwidth() + px(6))
         scrollbar.grid(row=1, column=1, sticky="ns", padx=(px(6), 0))
@@ -450,9 +493,9 @@ class SettingsPanel(tk.Frame):
         content.columnconfigure(0, weight=1)
         content.bind("<Configure>", self.update_scroll_region)
         self.canvas.bind("<Configure>", self.resize_content)
-        self.canvas.bind("<MouseWheel>", lambda event: self.scroll(-1 if event.delta > 0 else 1))
-        self.canvas.bind("<Button-4>", lambda _: self.scroll(-1))
-        self.canvas.bind("<Button-5>", lambda _: self.scroll(1))
+        self.canvas.bind("<MouseWheel>", self._on_mousewheel)
+        self.canvas.bind("<Button-4>", lambda _: self.scroll(-3))
+        self.canvas.bind("<Button-5>", lambda _: self.scroll(3))
 
         app.label(content, "Application", size=12, bold=True, background=PAPER).grid(row=0, column=0, sticky="w")
         application = self.section(content, 1)
@@ -539,23 +582,80 @@ class SettingsPanel(tk.Frame):
             app.label(content, "Sandbox changes stay in this preview.", size=9, color=MUTED, background=PAPER).grid(
                 row=8, column=0, sticky="w", pady=px(8))
 
-        # Keep keyboard-focused controls reachable in a short window.
+        # Keep keyboard-focused controls reachable in a short window without
+        # jumping the canvas out from under a mouse click on a combobox.
         for control in (self.language_picker, self.reset_button, location, self.open_button,
                         self.frequency_picker, self.weekday_picker, self.day_picker, self.time_entry,
                         self.save_button, self.off_button, *self.archive_model.fields, self.archive_model.save_button,
                         self.archive_model.refresh_button, *self.drive_backup.fields,
                         *self.embedding.fields, self.embedding.test_button,
                         self.embedding.enable_button, self.embedding.off_button, self.embedding.stop_button):
-            control.bind("<FocusIn>", self.show_control)
+            control.bind("<ButtonPress-1>", self._mark_pointer_focus, add="+")
+            control.bind("<FocusIn>", self.show_control, add="+")
         widgets = [content]
         while widgets:
             widget = widgets.pop()
             widgets.extend(widget.winfo_children())
-            if not isinstance(widget, ttk.Combobox):
-                widget.bind("<MouseWheel>", lambda event: self.scroll(-1 if event.delta > 0 else 1), add="+")
-                widget.bind("<Button-4>", lambda _: self.scroll(-1), add="+")
-                widget.bind("<Button-5>", lambda _: self.scroll(1), add="+")
+            widget.bind("<MouseWheel>", self._on_mousewheel, add="+")
+            widget.bind("<Button-4>", lambda e: self._on_linux_wheel(e, -3), add="+")
+            widget.bind("<Button-5>", lambda e: self._on_linux_wheel(e, 3), add="+")
         self.render()
+
+    def close(self):
+        self.archive_model.close()
+
+    def _mark_pointer_focus(self, _event=None):
+        self._pointer_focus = True
+        self.after_idle(self._clear_pointer_focus)
+
+    def _clear_pointer_focus(self):
+        self._pointer_focus = False
+
+    def _schedule_repaint(self):
+        if self._repaint_job is not None:
+            return
+        self._repaint_job = self.after_idle(self._do_repaint)
+
+    def _do_repaint(self):
+        self._repaint_job = None
+        refresh_surface(self.canvas)
+
+    def _scrollbar_yview(self, *args):
+        self.canvas.yview(*args)
+        self._schedule_repaint()
+
+    def _combobox_popdown_open(self, widget) -> bool:
+        if not isinstance(widget, ttk.Combobox):
+            return False
+        try:
+            popup = self.tk.call("ttk::combobox::PopdownWindow", widget._w)
+            return bool(self.tk.getboolean(self.tk.call("winfo", "ismapped", popup)))
+        except tk.TclError:
+            return False
+
+    def _on_mousewheel(self, event):
+        if self._combobox_popdown_open(event.widget):
+            return None
+        delta = getattr(event, "delta", 0)
+        if not delta:
+            return "break"
+        if self._windowing == "aqua":
+            steps = -int(delta)
+            if steps == 0:
+                steps = -1 if delta > 0 else 1
+        else:
+            # Windows/X11: standard mouse notch is +-120; precision touchpads emit smaller deltas.
+            self._wheel_accum += -delta / 40.0
+            steps = int(self._wheel_accum)
+            if steps == 0:
+                return "break"
+            self._wheel_accum -= steps
+        return self.scroll(steps)
+
+    def _on_linux_wheel(self, event, steps: int):
+        if self._combobox_popdown_open(event.widget):
+            return None
+        return self.scroll(steps)
 
     def section(self, parent, row):
         px = self.app.px
@@ -584,15 +684,30 @@ class SettingsPanel(tk.Frame):
         width = self.content_width - 2 * (self.app.px(16) + 1)
         for label, fraction, inset in self.wrapped_labels:
             self.app.wrap(label, int(width * fraction) - inset)
+        self._schedule_repaint()
 
-    def update_scroll_region(self, _event):
+    def update_scroll_region(self, _event=None):
+        if self._scrollregion_job is not None:
+            return
+        self._scrollregion_job = self.after_idle(self._apply_scroll_region)
+
+    def _apply_scroll_region(self):
+        self._scrollregion_job = None
         bounds = self.canvas.bbox(self.content)
         if bounds and bounds != self.content_bounds:
             self.content_bounds = bounds
             self.canvas.configure(scrollregion=bounds)
+            self._schedule_repaint()
 
     def scroll(self, direction):
+        bounds = self.canvas.bbox(self.content)
+        if not bounds or bounds[3] <= self.canvas.winfo_height():
+            return "break"
+        first, last = self.canvas.yview()
+        if (direction < 0 and first <= 0.0) or (direction > 0 and last >= 1.0):
+            return "break"
         self.canvas.yview_scroll(direction, "units")
+        self._schedule_repaint()
         return "break"
 
     def show_backup(self):
@@ -606,8 +721,11 @@ class SettingsPanel(tk.Frame):
                 title_top = canvas.canvasy(0) + self.backup_title.winfo_rooty() - canvas.winfo_rooty()
                 top = max(title_top - self.app.px(6), actions_bottom - visible)
                 canvas.yview_moveto(top / bounds[3])
+                self._schedule_repaint()
 
     def show_control(self, event):
+        if self._pointer_focus:
+            return
         canvas, control = self.canvas, event.widget
         bounds = canvas.bbox("all")
         if not bounds or bounds[3] <= canvas.winfo_height():
@@ -616,8 +734,10 @@ class SettingsPanel(tk.Frame):
         bottom = top + control.winfo_height()
         if top < canvas.canvasy(0):
             canvas.yview_moveto(max(0, top - 8) / bounds[3])
+            self._schedule_repaint()
         elif bottom > canvas.canvasy(canvas.winfo_height()):
             canvas.yview_moveto((bottom - canvas.winfo_height() + 8) / bounds[3])
+            self._schedule_repaint()
 
     def request_reload(self):
         self.needs_read = True
@@ -649,21 +769,43 @@ class SettingsPanel(tk.Frame):
             self.frequency.set(self.app.t(FREQUENCY_LABELS["daily"]))
             self.weekday.set(self.app.t("Sun"))
             self.day.set("1")
-        self.archive_model.sync(self.vault)
+            self.archive_model.reset_for_vault(self.vault)
+            self.drive_backup.reset_for_vault(self.vault)
+            self.embedding.reset_for_vault(self.vault)
         if self.needs_read and self.vault is not None and not self.app.busy:
             self.needs_read = False
-            self.read_schedule()
-        self.drive_backup.sync(self.vault)
-        self.embedding.sync(self.vault)
+            self.load_all()
+        else:
+            self.archive_model.sync(self.vault)
+            self.drive_backup.sync(self.vault)
+            self.embedding.sync(self.vault)
         self.render()
 
-    def read_schedule(self):
+    def load_all(self):
+        """Read all Settings cards concurrently in one single background pass."""
         vault = self.vault
+        profile = self.archive_model.profile()
+        sandbox = self.app.desktop.sandbox is not None
+        state_dir = self.app.desktop.state_dir
+        maint_state = state_dir / "maintenance" if sandbox else None
 
-        def work():
-            state = self.app.desktop.state_dir / "maintenance" if self.app.desktop.sandbox is not None else None
+        def read_model():
             try:
-                folder = backup_folder(vault, state_root=state)
+                if sandbox:
+                    return self.archive_model.examples.get(vault, ArchiveModel("example", "", "", "high"))
+                return model_settings(vault, profile)
+            except Exception:
+                return None
+
+        def read_archive_sched():
+            try:
+                return self.archive_model.schedule_operation(vault, "status")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return None
+
+        def read_local_backup():
+            try:
+                folder = backup_folder(vault, state_root=maint_state)
                 exists = folder.is_dir()
             except (OSError, ValueError, RuntimeError):
                 return None, False, None
@@ -673,10 +815,36 @@ class SettingsPanel(tk.Frame):
                 status = None
             return folder, exists, status
 
+        def read_drive():
+            try:
+                return self.drive_backup.operation(vault, "status")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return None
+
+        def read_embedding():
+            try:
+                return active_model(vault, state_dir)
+            except (OSError, ReviewError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                return None
+
+        def work():
+            if sandbox:
+                return (read_model(), read_archive_sched(), read_local_backup(), read_drive(), read_embedding())
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                f_model = pool.submit(read_model)
+                f_arch = pool.submit(read_archive_sched)
+                f_local = pool.submit(read_local_backup)
+                f_drive = pool.submit(read_drive)
+                f_embed = pool.submit(read_embedding)
+                return (f_model.result(), f_arch.result(), f_local.result(), f_drive.result(), f_embed.result())
+
         def show(result):
+            if vault != self.vault:
+                return
+            active, arch_sched, (folder, exists, status), drive_st, embed_val = result
             old_time = (self.status or {}).get("time") or "23:30"
             keep_edit = self.time.get() != old_time
-            self.folder, self.folder_available, self.status = result
+            self.folder, self.folder_available, self.status = folder, exists, status
             self.unavailable = self.status is None
             if self.status is not None:
                 if not keep_edit:
@@ -685,9 +853,12 @@ class SettingsPanel(tk.Frame):
                 self.frequency.set(self.app.t(FREQUENCY_LABELS.get(freq, "Daily")))
                 self.weekday.set(self.app.t(self.status.get("weekday") or "Sun"))
                 self.day.set(str(self.status.get("day") or 1))
+            self.archive_model.apply_snapshot(vault, active, arch_sched)
+            self.drive_backup.apply_snapshot(vault, drive_st)
+            self.embedding.apply_snapshot(vault, embed_val)
             self.app.notice_text("")
             self.render()
-            self.drive_backup.sync(self.vault)
+            self._schedule_repaint()
 
         self.app.run(work, show, "Reading backup settings…", "Could not read the backup settings.")
 
@@ -839,8 +1010,10 @@ class SettingsPanel(tk.Frame):
     def render(self):
         t = self.app.t
         idle = not self.app.busy
-        self.language.set(LANGUAGES[self.app.language])
-        self.language_picker.configure(state="readonly" if idle else "disabled")
+        lang_label = LANGUAGES[self.app.language]
+        if self.language.get() != lang_label:
+            self.language.set(lang_label)
+        set_widget_state(self.language_picker, "readonly" if idle else "disabled")
         self.vault_name.set((self.vault.name or str(self.vault)) if self.vault else t("No vault selected"))
         self.location.set(str(self.folder) if self.folder else "")
         hint = ("This folder is created on the first backup." if self.folder else
@@ -849,36 +1022,51 @@ class SettingsPanel(tk.Frame):
         self.location_hint.set(t(hint) if not self.folder_available else "")
         self.schedule.set(self.schedule_text())
         self.last_backup.set(self.last_backup_text())
-        self.frequency_picker.configure(values=tuple(t(FREQUENCY_LABELS[f]) for f in FREQUENCIES))
+        freq_vals = tuple(t(FREQUENCY_LABELS[f]) for f in FREQUENCIES)
+        if tuple(self.frequency_picker.cget("values")) != freq_vals:
+            self.frequency_picker.configure(values=freq_vals)
         freq = self.selected_frequency()
-        self.frequency.set(t(FREQUENCY_LABELS[freq]))
-        self.weekday_picker.configure(values=tuple(t(d) for d in WEEKDAYS))
-        self.weekday.set(t(self.selected_weekday()))
+        freq_text = t(FREQUENCY_LABELS[freq])
+        if self.frequency.get() != freq_text:
+            self.frequency.set(freq_text)
+        wd_vals = tuple(t(d) for d in WEEKDAYS)
+        if tuple(self.weekday_picker.cget("values")) != wd_vals:
+            self.weekday_picker.configure(values=wd_vals)
+        wd_text = t(self.selected_weekday())
+        if self.weekday.get() != wd_text:
+            self.weekday.set(wd_text)
         if freq == "weekly":
-            self.extra_label.configure(text=t("Weekday"))
-            self.extra_label.grid()
-            self.weekday_picker.grid()
-            self.day_picker.grid_remove()
+            if self.extra_label.cget("text") != t("Weekday"):
+                self.extra_label.configure(text=t("Weekday"))
+            set_visible(self.extra_label, True)
+            set_visible(self.weekday_picker, True)
+            set_visible(self.day_picker, False)
         elif freq == "monthly":
-            self.extra_label.configure(text=t("Day"))
-            self.extra_label.grid()
-            self.day_picker.grid()
-            self.weekday_picker.grid_remove()
+            if self.extra_label.cget("text") != t("Day"):
+                self.extra_label.configure(text=t("Day"))
+            set_visible(self.extra_label, True)
+            set_visible(self.day_picker, True)
+            set_visible(self.weekday_picker, False)
         else:
-            self.extra_label.grid_remove()
-            self.weekday_picker.grid_remove()
-            self.day_picker.grid_remove()
+            set_visible(self.extra_label, False)
+            set_visible(self.weekday_picker, False)
+            set_visible(self.day_picker, False)
         registered = bool(self.status and self.status.get("registered"))
         editable = idle and self.status is not None
-        self.frequency_picker.configure(state="readonly" if editable else "disabled")
-        self.weekday_picker.configure(state="readonly" if editable else "disabled")
-        self.day_picker.configure(state="readonly" if editable else "disabled")
-        self.time_entry.configure(state="normal" if editable else "disabled")
+        set_widget_state(self.frequency_picker, "readonly" if editable else "disabled")
+        set_widget_state(self.weekday_picker, "readonly" if editable else "disabled")
+        set_widget_state(self.day_picker, "readonly" if editable else "disabled")
+        set_widget_state(self.time_entry, "normal" if editable else "disabled")
         save_label = ("Save backup time" if registered else
                       ("Schedule daily backup" if freq == "daily" else "Schedule backup"))
-        self.save_button.configure(text=t(save_label), state="normal" if editable else "disabled")
-        self.off_button.configure(state="normal" if editable and registered else "disabled")
-        self.reset_button.configure(state="normal" if idle and self.vault else "disabled")
-        self.open_button.configure(text=t("Open folder" if self.folder_available else "Copy folder path"),
-                                   state="normal" if idle and self.folder is not None else "disabled")
+        save_text = t(save_label)
+        if self.save_button.cget("text") != save_text:
+            self.save_button.configure(text=save_text)
+        set_widget_state(self.save_button, "normal" if editable else "disabled")
+        set_widget_state(self.off_button, "normal" if editable and registered else "disabled")
+        set_widget_state(self.reset_button, "normal" if idle and self.vault else "disabled")
+        open_text = t("Open folder" if self.folder_available else "Copy folder path")
+        if self.open_button.cget("text") != open_text:
+            self.open_button.configure(text=open_text)
+        set_widget_state(self.open_button, "normal" if idle and self.folder is not None else "disabled")
         self.drive_backup.render()

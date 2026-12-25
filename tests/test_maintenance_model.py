@@ -105,16 +105,20 @@ class ArchiveModelTests(unittest.TestCase):
             self.assertIn("agy", prior.providers)
             self.assertIn("brain", prior.hermes_profiles)
             saved = mm.save_model_settings(self.vault, self.profile, prior, "gemini-helium-high", "agy", "high",
-                                           hermes_profile="brain", source_client="openclaw", root=self.root)
+                                           hermes_profile="brain", source_client="openclaw", window_days=45,
+                                           root=self.root)
             self.assertEqual((saved.backend, saved.provider, saved.model, saved.effort,
-                              saved.hermes_profile, saved.source_client),
-                             ("cm1b", "agy", "gemini-helium-high", "high", "brain", "openclaw"))
+                              saved.hermes_profile, saved.source_client, saved.window_days),
+                             ("cm1b", "agy", "gemini-helium-high", "high", "brain", "openclaw", 45))
             self.assertEqual(mm.model_settings(self.vault, self.profile, root=self.root), saved)
             reloaded, prof_name, src_client = mm.maint.read_archive_full_config(
                 self.vault, state_root=self.root / "CM1B/maintenance"
             )
             self.assertEqual((reloaded.provider, reloaded.model, reloaded.effort, prof_name, src_client),
                              ("agy", "gemini-helium-high", "high", "brain", "openclaw"))
+            self.assertEqual(mm.maint.read_archive_window_days(self.vault, state_root=self.root / "CM1B/maintenance"), 45)
+            self.assertEqual(mm.maint.parse_window_days("All history"), 0)
+            self.assertEqual(mm.maint.parse_window_days("30 gün"), 30)
             self.assertEqual(mm.maint.resolve_hermes_profiles("brain", self.profile),
                              [(self.profile / "profiles/brain").resolve()])
 

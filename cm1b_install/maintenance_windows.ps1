@@ -41,7 +41,7 @@ function Plan-Description($plan) {
 }
 
 function Read-TriggerTime($trigger) {
-    if ($trigger.StartBoundary -cmatch '^\d{4}-\d{2}-\d{2}T(\d{2}:\d{2}):00$') { return $Matches[1] }
+    if ($trigger.StartBoundary -cmatch '^\d{4}-\d{2}-\d{2}T(\d{2}:\d{2}):00(?:Z|[+-]\d{2}:\d{2})?$') { return $Matches[1] }
     return $null
 }
 

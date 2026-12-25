@@ -1,4 +1,5 @@
 """Archive model preferences and dedicated schedule for the selected vault."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 import subprocess
@@ -7,11 +8,13 @@ from tkinter import messagebox, ttk
 
 from payload.scripts.osb_platform import hermes_home
 from .. import archive_schedule
-from ..maintenance import SOURCE_CLIENTS, SOURCE_LABELS, parse_day, parse_frequency, parse_time, parse_weekday
+from ..maintenance import (DEFAULT_WINDOW_DAYS, SOURCE_CLIENTS, SOURCE_LABELS, WINDOW_DAY_CHOICES,
+                           parse_day, parse_frequency, parse_time, parse_weekday, parse_window_days)
 from ..maintenance_model import ArchiveModel, model_settings, native_inference_catalog, save_model_settings
 from ..maintenance_providers import (AGY_VARIANT, API_PROVIDERS, EFFORTS, GO_BASE, PROVIDERS,
                                      ModelOption, model_catalog)
 from ..maintenance_scheduler import FREQUENCIES, WEEKDAYS
+from .appearance import set_visible, set_widget_state
 from .window import CARD, MUTED, RULE
 
 
@@ -57,6 +60,9 @@ class MaintenanceModelPanel:
         self.sched_status: dict | None = None
         self.examples = {}
         self.example_schedules = {}
+        self._catalog_cache: dict[tuple, tuple] = {}
+        self._catalog_worker = ThreadPoolExecutor(max_workers=1)
+        self._catalog_future = None
         self.models: tuple[ModelOption, ...] = ()
         self.labels: dict[str, str] = {}
         self.native_providers: tuple[str, ...] = ()
@@ -67,6 +73,7 @@ class MaintenanceModelPanel:
         self.base_url = tk.StringVar()
         self.key_env = tk.StringVar()
         self.source_client = tk.StringVar()
+        self.window_days = tk.StringVar()
         self.hermes_profile = tk.StringVar()
         self.sched_text = tk.StringVar()
         self.sched_last = tk.StringVar()
@@ -102,7 +109,7 @@ class MaintenanceModelPanel:
         self.model_picker.bind("<FocusOut>", lambda _: self.set_efforts())
         self.effort_picker.bind("<<ComboboxSelected>>", self.effort_changed)
 
-        api = self.api_fields = ttk.Frame(frame)
+        api = self.api_fields = tk.Frame(frame, background=CARD)
         api.columnconfigure(0, weight=3)
         api.columnconfigure(1, weight=2)
         self.api_url_label = app.label(api, "API base URL", size=9, bold=True)
@@ -114,21 +121,27 @@ class MaintenanceModelPanel:
         self.api_key.grid(row=1, column=1, sticky="ew", pady=(px(3), 0))
         api.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(px(4), px(7)))
 
-        src = self.source_fields = ttk.Frame(frame)
-        src.columnconfigure(0, weight=1)
+        src = self.source_fields = tk.Frame(frame, background=CARD)
+        src.columnconfigure(0, weight=2)
         src.columnconfigure(1, weight=1)
+        src.columnconfigure(2, weight=2)
         app.label(src, "Conversation source", size=9, bold=True).grid(row=0, column=0, sticky="w", padx=(0, px(6)))
         self.source_picker = ttk.Combobox(src, textvariable=self.source_client, width=1, style="Vault.TCombobox")
         self.source_picker.grid(row=1, column=0, sticky="ew", padx=(0, px(6)), pady=(px(3), 0))
         self.source_picker.bind("<<ComboboxSelected>>", lambda _: self.render())
-        self.profile_box = ttk.Frame(src)
+
+        app.label(src, "Lookback window", size=9, bold=True).grid(row=0, column=1, sticky="w", padx=(0, px(6)))
+        self.window_picker = ttk.Combobox(src, textvariable=self.window_days, width=1, style="Vault.TCombobox")
+        self.window_picker.grid(row=1, column=1, sticky="ew", padx=(0, px(6)), pady=(px(3), 0))
+
+        self.profile_box = tk.Frame(src, background=CARD)
         self.profile_box.columnconfigure(0, weight=1)
         app.label(self.profile_box, "Maintenance report profile (all profiles are scanned)", size=9, bold=True).grid(
             row=0, column=0, sticky="w")
         self.hermes_profile_picker = ttk.Combobox(self.profile_box, textvariable=self.hermes_profile, width=1,
                                                   style="Vault.TCombobox")
         self.hermes_profile_picker.grid(row=1, column=0, sticky="ew", pady=(px(3), 0))
-        self.profile_box.grid(row=0, column=1, rowspan=2, sticky="ew")
+        self.profile_box.grid(row=0, column=2, rowspan=2, sticky="ew")
         src.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(0, px(7)))
 
         self.save_button = app.caption(ttk.Button(frame, command=self.save, style="Update.TButton"),
@@ -192,11 +205,23 @@ class MaintenanceModelPanel:
         self.sched_off_button.grid(row=1, column=4, sticky="w")
 
         self.fields = [
-            *choices, self.api_url, self.api_key, self.source_picker, self.hermes_profile_picker,
-            self.sched_refresh_button, self.sched_freq_picker, self.sched_weekday_picker,
-            self.sched_day_picker, self.sched_time_entry, self.sched_save_button, self.sched_off_button,
+            *choices, self.api_url, self.api_key, self.source_picker, self.window_picker,
+            self.hermes_profile_picker, self.sched_refresh_button, self.sched_freq_picker,
+            self.sched_weekday_picker, self.sched_day_picker, self.sched_time_entry,
+            self.sched_save_button, self.sched_off_button,
         ]
         self.render()
+
+    def close(self):
+        self._catalog_worker.shutdown(wait=False, cancel_futures=True)
+
+    def _window_label(self, days: int) -> str:
+        if days == 0:
+            return self.app.t("All history")
+        return self.app.t("{days} days", days=days)
+
+    def selected_window_days(self) -> int:
+        return parse_window_days(self.window_days.get().strip() or DEFAULT_WINDOW_DAYS)
 
     def profile(self):
         for client, _ in self.app.rows.values():
@@ -262,25 +287,102 @@ class MaintenanceModelPanel:
         return (self.base_url.get().strip() if provider == "chat-api" else "",
                 self.key_env.get().strip() if provider in ("go-api", "chat-api") else "")
 
+    def reset_for_vault(self, vault):
+        self.vault, self.active = vault, None
+        self.models = ()
+        self.labels = {}
+        self.model_picker.configure(values=())
+        self.native_providers = ()
+        self.sched_status = None
+        self.sched_unavailable = False
+        self.sched_time.set("22:30")
+        self.sched_frequency.set(self.app.t(FREQUENCY_LABELS["daily"]))
+        self.sched_weekday.set(self.app.t("Sun"))
+        self.sched_day.set("1")
+        for var in (self.model, self.provider, self.effort, self.base_url, self.key_env,
+                    self.source_client, self.window_days, self.hermes_profile):
+            var.set("")
+        self.reload = False
+        self.sched_needs_read = False
+        self.catalog_pending = False
+
+    def apply_snapshot(self, vault, active, sched_status):
+        if vault != self.vault:
+            return
+        self.sched_status = sched_status
+        self.sched_unavailable = sched_status is None
+        if sched_status is not None:
+            self.sched_time.set(sched_status.get("time") or "22:30")
+            freq = sched_status.get("frequency") or "daily"
+            self.sched_frequency.set(self.app.t(FREQUENCY_LABELS.get(freq, "Daily")))
+            self.sched_weekday.set(self.app.t(sched_status.get("weekday") or "Sun"))
+            self.sched_day.set(str(sched_status.get("day") or 1))
+        if active is not None:
+            self.set_active(active)
+            if active.backend in ("hermes", "guarded", "cm1b") and active.provider not in ("chat-api", "go-api", "ollama"):
+                self._warm_catalog_quietly()
+        else:
+            self.render()
+
+    def _warm_catalog_quietly(self):
+        """Populate model dropdown options in background without locking Settings controls."""
+        if self.active is None or self.vault is None:
+            return
+        vault = self.vault
+        provider = self.provider_key()
+        backend = self.active.backend
+        profile = self.profile()
+        base_url, key_env = self.api_values()
+        cache_key = (backend, provider, base_url, key_env)
+        cached = self._catalog_cache.get(cache_key)
+        if cached is not None:
+            self._apply_catalog(cached, notify=False)
+            return
+
+        def fetch():
+            if backend == "hermes":
+                return native_inference_catalog(profile, provider)
+            return (), model_catalog(provider, base_url=base_url, key_env=key_env)
+
+        future = self._catalog_worker.submit(fetch)
+        self._catalog_future = future
+
+        def poll():
+            if not future.done():
+                self.app.root.after(80, poll)
+                return
+            if future is not self._catalog_future:
+                return
+            try:
+                result = future.result()
+            except Exception:
+                return
+            self._catalog_cache[cache_key] = result
+            if vault == self.vault and self.active is not None and provider == self.provider_key() and self.api_values() == (base_url, key_env):
+                self._apply_catalog(result, notify=False)
+
+        self.app.root.after(80, poll)
+
+    def _apply_catalog(self, result, *, notify: bool = True):
+        current = self.model_id()
+        self.native_providers, self.models = result
+        self.labels = {f"{option.name} · {option.id}" if option.name != option.id else option.id: option.id
+                       for option in self.models}
+        self.model_picker.configure(values=tuple(self.labels))
+        if current:
+            self.pick_model(current)
+        elif self.models and self.active and self.active.backend != "hermes":
+            self.pick_model(self.models[0].id)
+        self.set_efforts()
+        if notify:
+            self.app.notice_text(self.app.t("{count} models available", count=len(self.models))
+                                 if self.models else "No models listed. Check the selected provider.")
+
     def sync(self, vault):
         if vault != self.vault:
-            self.vault, self.active = vault, None
-            self.models = ()
-            self.labels = {}
-            self.model_picker.configure(values=())
-            self.native_providers = ()
-            self.sched_status = None
-            self.sched_unavailable = False
-            self.sched_time.set("22:30")
-            self.sched_frequency.set(self.app.t(FREQUENCY_LABELS["daily"]))
-            self.sched_weekday.set(self.app.t("Sun"))
-            self.sched_day.set("1")
-            for var in (self.model, self.provider, self.effort, self.base_url, self.key_env,
-                        self.source_client, self.hermes_profile):
-                var.set("")
+            self.reset_for_vault(vault)
             self.reload = vault is not None
             self.sched_needs_read = vault is not None
-            self.catalog_pending = False
         if not self.app.busy:
             if self.reload:
                 self.reload = False
@@ -390,11 +492,13 @@ class MaintenanceModelPanel:
     def refresh(self):
         if self.active is None or self.active.backend in ("none", "unsupported"):
             self.reload = self.vault is not None
+            self.sched_needs_read = self.vault is not None
         else:
             if self._is_multi_provider():
                 self.refresh_providers()
+            cache_key = (self.active.backend, self.provider_key(), *self.api_values())
+            self._catalog_cache.pop(cache_key, None)
             self.catalog_pending = True
-        self.sched_needs_read = self.vault is not None
         self.sync(self.vault)
 
     def refresh_providers(self):
@@ -431,6 +535,7 @@ class MaintenanceModelPanel:
         self.base_url.set(active.base_url or (GO_BASE if active.provider == "go-api" else ""))
         self.key_env.set(active.key_env)
         self.source_client.set(self._source_label(active.source_client or "hermes"))
+        self.window_days.set(self._window_label(active.window_days))
         self.hermes_profile.set(self._hermes_profile_label(active.hermes_profile or "default"))
         self.render()
 
@@ -469,18 +574,8 @@ class MaintenanceModelPanel:
         def show(result):
             if vault != self.vault or provider != self.provider_key() or self.api_values() != (base_url, key_env):
                 return
-            current = self.model_id()
-            self.native_providers, self.models = result
-            self.labels = {f"{option.name} · {option.id}" if option.name != option.id else option.id: option.id
-                           for option in self.models}
-            self.model_picker.configure(values=tuple(self.labels))
-            if current:
-                self.pick_model(current)
-            elif self.models and backend != "hermes":
-                self.pick_model(self.models[0].id)
-            self.set_efforts()
-            self.app.notice_text(self.app.t("{count} models available", count=len(self.models))
-                                 if self.models else "No models listed. Check the selected provider.")
+            self._catalog_cache[(backend, provider, base_url, key_env)] = result
+            self._apply_catalog(result, notify=True)
 
         self.app.run(work, show, "Refreshing available models…", "Could not refresh the model list.")
 
@@ -539,25 +634,34 @@ class MaintenanceModelPanel:
         t = self.app.t
         idle = not self.app.busy
         freq_values = tuple(t(FREQUENCY_LABELS[f]) for f in FREQUENCIES)
-        self.sched_freq_picker.configure(values=freq_values)
+        if tuple(self.sched_freq_picker.cget("values")) != freq_values:
+            self.sched_freq_picker.configure(values=freq_values)
         current_freq = self.selected_sched_frequency()
-        self.sched_frequency.set(t(FREQUENCY_LABELS[current_freq]))
-        self.sched_weekday_picker.configure(values=tuple(t(d) for d in WEEKDAYS))
-        self.sched_weekday.set(t(self.selected_sched_weekday()))
+        freq_text = t(FREQUENCY_LABELS[current_freq])
+        if self.sched_frequency.get() != freq_text:
+            self.sched_frequency.set(freq_text)
+        wd_values = tuple(t(d) for d in WEEKDAYS)
+        if tuple(self.sched_weekday_picker.cget("values")) != wd_values:
+            self.sched_weekday_picker.configure(values=wd_values)
+        wd_text = t(self.selected_sched_weekday())
+        if self.sched_weekday.get() != wd_text:
+            self.sched_weekday.set(wd_text)
         if current_freq == "weekly":
-            self.sched_extra_label.configure(text=t("Weekday"))
-            self.sched_extra_label.grid()
-            self.sched_weekday_picker.grid()
-            self.sched_day_picker.grid_remove()
+            if self.sched_extra_label.cget("text") != t("Weekday"):
+                self.sched_extra_label.configure(text=t("Weekday"))
+            set_visible(self.sched_extra_label, True)
+            set_visible(self.sched_weekday_picker, True)
+            set_visible(self.sched_day_picker, False)
         elif current_freq == "monthly":
-            self.sched_extra_label.configure(text=t("Day"))
-            self.sched_extra_label.grid()
-            self.sched_day_picker.grid()
-            self.sched_weekday_picker.grid_remove()
+            if self.sched_extra_label.cget("text") != t("Day"):
+                self.sched_extra_label.configure(text=t("Day"))
+            set_visible(self.sched_extra_label, True)
+            set_visible(self.sched_day_picker, True)
+            set_visible(self.sched_weekday_picker, False)
         else:
-            self.sched_extra_label.grid_remove()
-            self.sched_weekday_picker.grid_remove()
-            self.sched_day_picker.grid_remove()
+            set_visible(self.sched_extra_label, False)
+            set_visible(self.sched_weekday_picker, False)
+            set_visible(self.sched_day_picker, False)
 
         if self.vault is None:
             self.sched_text.set(t("Choose a vault to schedule archive maintenance."))
@@ -570,16 +674,16 @@ class MaintenanceModelPanel:
         self.sched_last.set(self._last_archive_text())
         registered = bool(self.sched_status and self.sched_status.get("registered"))
         editable = idle and self.sched_status is not None
-        self.sched_freq_picker.configure(state="readonly" if editable else "disabled")
-        self.sched_weekday_picker.configure(state="readonly" if editable else "disabled")
-        self.sched_day_picker.configure(state="readonly" if editable else "disabled")
-        self.sched_time_entry.configure(state="normal" if editable else "disabled")
-        self.sched_save_button.configure(
-            text=t("Save archive schedule" if registered else "Schedule archive maintenance"),
-            state="normal" if editable else "disabled",
-        )
-        self.sched_off_button.configure(state="normal" if editable and registered else "disabled")
-        self.sched_refresh_button.configure(state="normal" if idle and self.vault is not None else "disabled")
+        set_widget_state(self.sched_freq_picker, "readonly" if editable else "disabled")
+        set_widget_state(self.sched_weekday_picker, "readonly" if editable else "disabled")
+        set_widget_state(self.sched_day_picker, "readonly" if editable else "disabled")
+        set_widget_state(self.sched_time_entry, "normal" if editable else "disabled")
+        save_caption = t("Save archive schedule" if registered else "Schedule archive maintenance")
+        if self.sched_save_button.cget("text") != save_caption:
+            self.sched_save_button.configure(text=save_caption)
+        set_widget_state(self.sched_save_button, "normal" if editable else "disabled")
+        set_widget_state(self.sched_off_button, "normal" if editable and registered else "disabled")
+        set_widget_state(self.sched_refresh_button, "normal" if idle and self.vault is not None else "disabled")
 
     def render(self):
         backend = self.active.backend if self.active else ""
@@ -602,36 +706,41 @@ class MaintenanceModelPanel:
             status = t("Choose a vault to see its maintenance model.")
         else:
             status = t("Reading the archive model…" if self.app.busy else "Refresh to read the archive model settings.")
-        self.status.set(status)
+        if self.status.get() != status:
+            self.status.set(status)
         editable = backend in ("hermes", "guarded", "cm1b", "example") and not self.app.busy
-        self.refresh_button.configure(state="normal" if self.vault and not self.app.busy else "disabled")
-        self.save_button.configure(state="normal" if editable else "disabled")
+        set_widget_state(self.refresh_button, "normal" if self.vault and not self.app.busy else "disabled")
+        set_widget_state(self.save_button, "normal" if editable else "disabled")
         choices = (tuple(t(PROVIDERS[key]) for key in self.active.providers) if backend in ("guarded", "cm1b") else
                    tuple(dict.fromkeys(("", *self.native_providers, self.active.provider))) if editable else ())
-        self.provider_picker.configure(state=("readonly" if backend in ("guarded", "cm1b") else "normal") if editable else "disabled",
-                                       values=choices)
-        self.model_picker.configure(state="normal" if editable else "disabled")
-        self.effort_picker.configure(state="readonly" if editable else "disabled")
-        if backend in ("guarded", "cm1b") and provider in ("go-api", "chat-api"):
-            self.api_fields.grid()
-        else:
-            self.api_fields.grid_remove()
-        if backend == "cm1b":
+        if tuple(self.provider_picker.cget("values")) != choices:
+            self.provider_picker.configure(values=choices)
+        set_widget_state(self.provider_picker, ("readonly" if backend in ("guarded", "cm1b") else "normal") if editable else "disabled")
+        set_widget_state(self.model_picker, "normal" if editable else "disabled")
+        set_widget_state(self.effort_picker, "readonly" if editable else "disabled")
+        set_visible(self.api_fields, backend in ("guarded", "cm1b") and provider in ("go-api", "chat-api"))
+        show_source = backend in ("cm1b", "example")
+        if show_source:
             source_choices = tuple(self._source_label(s) for s in self.active.source_clients)
-            self.source_picker.configure(state="readonly" if editable else "disabled", values=source_choices)
+            if tuple(self.source_picker.cget("values")) != source_choices:
+                self.source_picker.configure(values=source_choices)
+            set_widget_state(self.source_picker, "readonly" if editable else "disabled")
             if not self.source_client.get():
                 self.source_client.set(self._source_label(self.active.source_client or "hermes"))
+            win_choices = tuple(self._window_label(d) for d in WINDOW_DAY_CHOICES)
+            if tuple(self.window_picker.cget("values")) != win_choices:
+                self.window_picker.configure(values=win_choices)
+            set_widget_state(self.window_picker, "normal" if editable else "disabled")
+            if not self.window_days.get():
+                self.window_days.set(self._window_label(self.active.window_days))
             prof_choices = tuple(self._hermes_profile_label(p) for p in self.active.hermes_profiles)
-            self.hermes_profile_picker.configure(state="readonly" if editable else "disabled", values=prof_choices)
-            self.source_fields.grid()
-            if self.selected_source_client() in ("hermes", "all"):
-                self.profile_box.grid()
-            else:
-                self.profile_box.grid_remove()
-        else:
-            self.source_fields.grid_remove()
-        self.api_url.configure(state="normal" if editable and provider == "chat-api" else "readonly")
-        self.api_key.configure(state="normal" if editable else "disabled")
+            if tuple(self.hermes_profile_picker.cget("values")) != prof_choices:
+                self.hermes_profile_picker.configure(values=prof_choices)
+            set_widget_state(self.hermes_profile_picker, "readonly" if editable else "disabled")
+        set_visible(self.source_fields, show_source)
+        set_visible(self.profile_box, show_source and self.selected_source_client() in ("hermes", "all"))
+        set_widget_state(self.api_url, "normal" if editable and provider == "chat-api" else "readonly")
+        set_widget_state(self.api_key, "normal" if editable else "disabled")
         if editable and not self.effort_picker.cget("values"):
             self.set_efforts()
         self.render_schedule()
@@ -644,6 +753,12 @@ class MaintenanceModelPanel:
         base_url, key_env = self.api_values()
         hermes_profile = self.selected_hermes_profile()
         source_client = self.selected_source_client()
+        try:
+            window_days = self.selected_window_days()
+        except ValueError as err:
+            self.app.notice_text(str(err), error=True)
+            self.window_picker.focus_set()
+            return
         if prior.backend in ("guarded", "cm1b") and (provider != prior.provider or base_url != prior.base_url):
             if not messagebox.askyesno(self.app.t("Change maintenance provider"), self.app.t(
                     "Allow scheduled archive maintenance to send its checked context to {provider}?",
@@ -652,13 +767,15 @@ class MaintenanceModelPanel:
 
         def work():
             if prior.backend == "example":
-                value = replace(prior, model=model, provider=provider, effort=effort, source_client=source_client)
+                value = replace(prior, model=model, provider=provider, effort=effort,
+                                source_client=source_client, window_days=window_days)
                 self.examples[vault] = value
                 return value
             if prior.backend == "cm1b":
                 return save_model_settings(vault, profile, prior, model, provider, effort,
                                            base_url=base_url, key_env=key_env,
-                                           hermes_profile=hermes_profile, source_client=source_client)
+                                           hermes_profile=hermes_profile, source_client=source_client,
+                                           window_days=window_days)
             return save_model_settings(vault, profile, prior, model, provider, effort,
                                        base_url=base_url, key_env=key_env)
 

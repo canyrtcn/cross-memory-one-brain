@@ -11,7 +11,7 @@ import webbrowser
 
 from payload.scripts.review_queue import Queue, ReviewError
 
-from .appearance import button_style, combobox_style, glyph, round_panel
+from .appearance import button_style, combobox_style, glyph, refresh_surface, round_panel, set_visible, set_widget_state
 from .clients import Client, Desktop, find_clients
 from .connections import Status, change_integration, client_status, validate_vault
 from .localization import read_language, read_startup_view, save_language, save_startup_view, translate
@@ -222,6 +222,7 @@ class IntegrationWindow:
             self.root.after_cancel(self.review_timer)
             self.review.close()
             self.updates.close()
+            self.settings.close()
 
     def px(self, pixels: int) -> int:
         return round(pixels * self.scale)
@@ -276,6 +277,12 @@ class IntegrationWindow:
     def styles(self) -> None:
         style = ttk.Style(self.root)
         style.theme_use("clam")
+        style.configure("TFrame", background=CARD)
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            try:
+                self.root.unbind_class("TCombobox", seq)
+            except tk.TclError:
+                pass
         style.configure("Updates.TCheckbutton", background=PAPER, foreground=INK, font=(self.family, 10))
         style.configure("Backup.TEntry", padding=self.px(6), fieldbackground=PAPER, foreground=INK,
                         bordercolor=RULE, lightcolor=RULE, darkcolor=RULE)
@@ -531,6 +538,7 @@ class IntegrationWindow:
         self.active_view = selected
         selected.place(x=0, y=0, relwidth=1, relheight=1)
         selected.lift()
+        selected.update_idletasks()
         if previous is not None:
             previous.place_forget()
         if previous is self.review:
@@ -549,7 +557,8 @@ class IntegrationWindow:
             # allows reuse of the last successful provider check.
             self.review.refresh(force=self.review.vault != self.vault)
         elif selected is self.settings:
-            self.settings.request_reload()
+            self.settings.sync()
+        self.root.after_idle(lambda view=selected: refresh_surface(view))
 
     def show_pending_count(self, count: int) -> None:
         self.navigation[self.review].configure(text=f"Pending Notes ({count})" if count else "Pending Notes")
@@ -806,14 +815,11 @@ class IntegrationWindow:
         self.settings.sync()
 
     def render_inspector(self) -> None:
-        self.primary.grid_remove()
-        self.disable.grid_remove()
-        self.capture_button.grid_remove()
-        self.actions.grid_remove()
-        self.config.grid_remove()
-        self.linked_vault_group.grid_remove()
         selected = self.selected()
         if selected is None:
+            for widget in (self.primary, self.disable, self.capture_button, self.actions,
+                           self.config, self.linked_vault_group):
+                set_visible(widget, False)
             self.app_name.set(self.t("Connections"))
             self.app_state.set("")
             self.app_scope.set("")
@@ -828,31 +834,37 @@ class IntegrationWindow:
         self.state_label.configure(foreground=BRIGHT if connected else COPPER)
         guide, action = next_step(client, status, self.vault, self.vaults, language=self.language)
         self.hint.set(guide)
-        if status.vault is not None:
+        show_linked = status.vault is not None
+        if show_linked:
             labels = {"Connected": "Connected vault", "Disabled": "Saved vault", "Needs repair": "Configured vault"}
             self.linked_vault_label.set(f"{self.t(labels.get(status.state, 'Vault'))}  ·  {status.vault.name or status.vault}")
             self.linked_vault_path.set(str(status.vault))
-            self.linked_vault_group.grid()
+        set_visible(self.linked_vault_group, show_linked)
         self.config_path.set(str(client.config))
-        self.config.grid()
+        set_visible(self.config, True)
         state = "disabled" if self.busy else "normal"
-        if action is not None:
+        show_primary = action is not None
+        if show_primary:
             command = self.choose_vault if action.operation == "choose" else lambda: self.apply(item, action)
             self.primary.configure(text=self.t(action.label), state=state, command=command)
-            self.primary.grid()
-            self.actions.grid()
-        if connected and status.vault is not None:
+        set_visible(self.primary, show_primary)
+        show_capture = connected and status.vault is not None
+        if show_capture:
             mode = next((name for name, code, _ in self.capture_modes if status.capture == code), "Profile default")
             self.capture_button.configure(text=self.t("Chat capture") + " · " + self.t(mode), state=state)
             for i, (label, _, _) in enumerate(self.capture_modes):
                 self.capture_menu.entryconfigure(i, label=self.t(label))
             self.capture_menu.entryconfigure(len(self.capture_modes) + 1, label=self.t("Last vault capture"))
-            self.capture_button.grid()
-            self.actions.grid()
-        if status.state in ("Connected", "Needs repair"):
+        set_visible(self.capture_button, show_capture)
+        show_disable = status.state in ("Connected", "Needs repair")
+        if show_disable:
             self.disable.configure(state=state, command=lambda: self.apply(item, Action("Disable", "disable")))
-            self.disable.grid(column=0 if action is None else 1)
-            self.actions.grid()
+            target_col = 0 if action is None else 1
+            if not self.disable.winfo_manager() or int(self.disable.grid_info().get("column", -1)) != target_col:
+                self.disable.grid(column=target_col)
+        else:
+            set_visible(self.disable, False)
+        set_visible(self.actions, show_primary or show_capture or show_disable)
 
     def notice_text(self, message: str, *, error=False) -> None:
         self.feedback.set(self.t(message))
@@ -1016,4 +1028,5 @@ class IntegrationWindow:
             except (OSError, ReviewError):
                 pass
         self.worker.shutdown(wait=False, cancel_futures=True)
+        self.settings.close()
         self.root.destroy()

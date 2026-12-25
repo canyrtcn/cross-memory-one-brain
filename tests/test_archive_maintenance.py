@@ -330,6 +330,114 @@ class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
         self.assertEqual(res["created"], 1)
         self.assertTrue((self.vault / "Inbox/automatic-notes/OpenClaw Loopback Port.md").is_file())
 
+    def test_expanding_window_days_never_reprocesses_already_processed_hermes_or_jsonl_sessions(self):
+        # 1. Hermes SQLite: one recent (2 days ago) and one older (40 days ago) session.
+        now = time.time()
+        con = sqlite3.connect(self.profile / "state.db")
+        try:
+            con.executescript(
+                """
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, title TEXT, source TEXT,
+                    message_count INTEGER, started_at REAL, ended_at REAL, last_activity_at REAL
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT,
+                    role TEXT, content TEXT, timestamp REAL
+                );
+                """
+            )
+            con.execute(
+                "INSERT INTO sessions VALUES (?, ?, 'cli', 1, ?, ?, ?)",
+                ("sess-recent", "Recent", now - 2 * 86400, now - 2 * 86400, now - 2 * 86400),
+            )
+            con.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+                ("sess-recent", "Recent session decided to use Parquet exports.", now - 2 * 86400),
+            )
+            con.execute(
+                "INSERT INTO sessions VALUES (?, ?, 'cli', 1, ?, ?, ?)",
+                ("sess-old", "Old", now - 40 * 86400, now - 40 * 86400, now - 40 * 86400),
+            )
+            con.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+                ("sess-old", "Older session decided to keep backups encrypted.", now - 40 * 86400),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        seen_payloads: list[str] = []
+
+        def recorder(selection, messages, session):
+            seen_payloads.append(messages[1]["content"])
+            return json.dumps({"proposals": []})
+
+        with patch.object(am, "text_reply", side_effect=recorder), \
+                patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
+            # First run with 14-day window processes ONLY sess-recent.
+            r1 = am.run_archive_maintenance(self.vault, self.profile, self.selection, window_days=14)
+            self.assertEqual(r1["scanned"], 1)
+            self.assertEqual(len(seen_payloads), 1)
+            self.assertIn("Parquet", seen_payloads[0])
+
+            # Expanding to 90 days MUST process ONLY sess-old and NEVER reprocess sess-recent.
+            r2 = am.run_archive_maintenance(self.vault, self.profile, self.selection, window_days=90)
+            self.assertEqual(r2["scanned"], 1)
+            self.assertEqual(len(seen_payloads), 2)
+            self.assertIn("encrypted", seen_payloads[1])
+            self.assertNotIn("Parquet", seen_payloads[1])
+
+            # Expanding further to 0 (All history) MUST process 0 sessions (dry-run and live).
+            dry_all = am.run_archive_maintenance(self.vault, self.profile, self.selection, window_days=0, dry_run=True)
+            self.assertEqual(dry_all["eligible_count"], 0)
+            r3 = am.run_archive_maintenance(self.vault, self.profile, self.selection, window_days=0)
+            self.assertEqual(r3["scanned"], 0)
+            self.assertEqual(len(seen_payloads), 2)
+
+        # 2. Non-Hermes JSONL (OpenClaw): expanding window & appending turns only sends unseen delta turns.
+        fake_home = self.root / "delta-home"
+        claw_sess = fake_home / ".openclaw/agents/main/sessions/delta.jsonl"
+        claw_sess.parent.mkdir(parents=True)
+        claw_sess.write_text(
+            json.dumps({"role": "user", "content": "Initial turn decided to use Redis cache."}) + "\n",
+            encoding="utf-8",
+        )
+        claw_payloads: list[str] = []
+
+        def claw_reply(selection, messages, session):
+            claw_payloads.append(messages[1]["content"])
+            return json.dumps({"proposals": []})
+
+        with patch.object(am, "text_reply", side_effect=claw_reply), \
+                patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
+            c1 = am.run_client_archive_maintenance(
+                self.vault, "openclaw", self.selection, home=fake_home,
+                state_root=self.root / "state/maintenance", window_days=14,
+            )
+            self.assertEqual(c1["scanned"], 1)
+            self.assertIn("Redis cache", claw_payloads[0])
+
+            # Expanding to 0 (All history) with unchanged file MUST NOT reprocess it.
+            c2 = am.run_client_archive_maintenance(
+                self.vault, "openclaw", self.selection, home=fake_home,
+                state_root=self.root / "state/maintenance", window_days=0,
+            )
+            self.assertEqual(c2["scanned"], 0)
+            self.assertEqual(len(claw_payloads), 1)
+
+            # Appending a new turn sends ONLY the newly appended turn (not the old Redis turn).
+            with claw_sess.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"role": "user", "content": "Follow-up turn switched cache to Valkey."}) + "\n")
+            c3 = am.run_client_archive_maintenance(
+                self.vault, "openclaw", self.selection, home=fake_home,
+                state_root=self.root / "state/maintenance", window_days=0,
+            )
+            self.assertEqual(c3["scanned"], 1)
+            self.assertEqual(len(claw_payloads), 2)
+            self.assertIn("Valkey", claw_payloads[1])
+            self.assertNotIn("Redis cache", claw_payloads[1])
+
 
 if __name__ == "__main__":
     unittest.main()

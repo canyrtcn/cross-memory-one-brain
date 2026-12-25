@@ -429,6 +429,11 @@ TURKISH = {
     "Sandbox preview completed": "Deneme önizlemesi tamamlandı",
     "Drive upload failed": "Drive yüklemesi başarısız",
     "Keep copies must be a number between 1 and 100.": "Saklanacak kopya sayısı 1 ile 100 arasında olmalıdır.",
+    "Lookback window": "Bakım penceresi",
+    "{days} days": "{days} gün",
+    "All history": "Tüm geçmiş",
+    "Choose a lookback window between 1 and 3650 days, or 0 for all history.":
+        "Bakım penceresi 1 ile 3650 gün arasında olmalı veya tüm geçmiş için 0 girilmelidir.",
 }
 
 

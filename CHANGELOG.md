@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.28.1
+
+- Eliminate desktop Settings rendering glitches, blank/ghosted widgets during scrolling, grey sub-frame artifacts, and sluggish or ignored combobox clicks across Windows, Linux, and macOS:
+  - Replace unstyled `ttk.Frame` containers inside `MaintenanceModelPanel` with matching card-colored `tk.Frame` panels and set a card-consistent `TFrame` style.
+  - Consolidate Settings vault loading into a single concurrent background snapshot (`SettingsPanel.load_all`) with passive model-catalog caching and avoid unnecessary reloads when revisiting Settings for the same vault.
+  - Guard all visibility and state updates (`set_visible`, `set_widget_state`) so `render()` never triggers redundant geometry/layout storms, and lay out views before unmapping the previous page on tab switch.
+  - Add smooth cross-platform mousewheel scrolling (`yscrollincrement`, precision touchpad accumulation on Windows, native delta scaling on macOS `aqua`, `<Button-4>`/`<Button-5>` on Linux `x11`), coalesce clean child repaints on Windows (`RedrawWindow`), unbind accidental closed-combobox wheel mutations, expand combobox dropdown arrow hit targets to full height (`sticky="ns"`), prevent `<FocusIn>` auto-scroll from jumping comboboxes during mouse clicks, and launch Windows scheduler subprocesses with `CREATE_NO_WINDOW` so background status checks never flash consoles or steal focus.
+- Add configurable archive **Lookback window** (`window_days`: `7`, `14`, `30`, `60`, `90`, `180`, `365` days, custom day count, or `All history` / `0`) in **Settings → Maintenance model**, persisted per vault in `archive-model.json` and honored by `archive_schedule` and `archive_maintenance`.
+- Fix `window_days=0` ("All history") cutoff handling in dry-run and non-Hermes session discovery, and track per-line watermarks (`last_line`) in non-Hermes JSONL cursors so expanding the lookback window or appending new messages never reprocesses already-processed turns or sessions.
+
 ## 1.28.0
 
 - Separate **Local vault backup** (`cm1b-vault-*`), **Google Drive cloud backup** (`cm1b-drive-*`), and **Conversation archive maintenance** (`cm1b-archive-*`) into independent schedules with configurable frequencies (**Daily**, **Twice daily**, **Weekly**, **Monthly**) across Windows Task Scheduler, macOS `launchd`, Linux `systemd`, the Desktop Settings UI, and terminal/agent CLIs (`cm1b_install.maintenance`, `cm1b_install.drive_maintenance`, `cm1b_install.archive_schedule`).

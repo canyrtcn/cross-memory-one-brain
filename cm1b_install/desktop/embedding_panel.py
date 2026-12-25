@@ -10,6 +10,7 @@ from tkinter import ttk
 from payload.scripts.review_queue import ReviewError
 from tools.build_supplemental_index import FORMATS, active_model, configure_model, disable_model, probe_model
 
+from .appearance import set_visible, set_widget_state
 from .window import INK, MUTED
 
 
@@ -58,12 +59,26 @@ class EmbeddingPanel:
             button.grid(row=6 + column // 2, column=column % 2, sticky="w", padx=(0, px(6)), pady=(px(5), 0))
         self.stop_button.grid_remove()
 
+    def reset_for_vault(self, vault):
+        self.vault, self.active = vault, None
+        self.endpoint.set("http://127.0.0.1:11434")
+        self.model.set("embeddinggemma")
+        self.format.set("embeddinggemma")
+        self.reload = False
+
+    def apply_snapshot(self, vault, value):
+        if vault != self.vault:
+            return
+        self.active = value
+        if value:
+            self.endpoint.set(value["endpoint"])
+            self.model.set(value["model"])
+            self.format.set(value["format"])
+        self.render()
+
     def sync(self, vault):
         if self.vault != vault:
-            self.vault, self.active = vault, None
-            self.endpoint.set("http://127.0.0.1:11434")
-            self.model.set("embeddinggemma")
-            self.format.set("embeddinggemma")
+            self.reset_for_vault(vault)
             self.reload = vault is not None
         if self.reload and not self.app.busy:
             self.reload = False
@@ -76,12 +91,7 @@ class EmbeddingPanel:
                     return None
 
             def ready(value):
-                self.active = value
-                if value:
-                    self.endpoint.set(value["endpoint"])
-                    self.model.set(value["model"])
-                    self.format.set(value["format"])
-                self.render()
+                self.apply_snapshot(vault, value)
 
             self.app.run(read, ready, "Reading the local embedding settings…",
                          "Could not read the local embedding settings.")
@@ -92,16 +102,14 @@ class EmbeddingPanel:
         stop = self.stop
         enabled = self.vault is not None and not app.busy
         for field in self.fields:
-            field.configure(state=("readonly" if isinstance(field, ttk.Combobox) else "normal")
-                            if enabled else "disabled")
+            target = ("readonly" if isinstance(field, ttk.Combobox) else "normal") if enabled else "disabled"
+            set_widget_state(field, target)
         for button in (self.test_button, self.enable_button):
-            button.configure(state="normal" if enabled else "disabled")
-        self.off_button.configure(state="normal" if enabled and self.active else "disabled")
-        if stop is None:
-            self.stop_button.grid_remove()
-        else:
-            self.stop_button.grid()
-            self.stop_button.configure(state="disabled" if stop.is_set() else "normal")
+            set_widget_state(button, "normal" if enabled else "disabled")
+        set_widget_state(self.off_button, "normal" if enabled and self.active else "disabled")
+        set_visible(self.stop_button, stop is not None)
+        if stop is not None:
+            set_widget_state(self.stop_button, "disabled" if stop.is_set() else "normal")
         if self.vault is None:
             self.status.set(app.t("Select a vault to set up a model."))
         elif self.active:

@@ -214,6 +214,7 @@ def execute(config: Path, owner: str) -> int:
             write_bytes(root / "last-run.json", _json(receipt))
             return 0
         selection, report_profile, source_client = loaded
+        window_days = maintenance.read_archive_window_days(vault, state_root=root.parent)
         try:
             from cm1b_install.archive_maintenance import run_configured_maintenance
             result = run_configured_maintenance(
@@ -223,6 +224,7 @@ def execute(config: Path, owner: str) -> int:
                 hermes_home_dir=hermes_home(),
                 report_profile=report_profile,
                 state_root=root.parent,
+                window_days=window_days,
                 receipt_path=root / "last-run.json",
             )
             return 0 if result.get("status") in ("completed", "dry_run", "skipped_no_state_db", "skipped_no_sources") else 1

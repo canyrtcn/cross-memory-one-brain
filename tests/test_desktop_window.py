@@ -443,10 +443,14 @@ class DesktopWindowTests(unittest.TestCase):
         panel.model.set("example-model")
         panel.provider.set("example-provider")
         panel.effort.set("medium")
+        panel.window_days.set("30 days")
         self.invoke(panel.save_button, "Save maintenance model")
-        self.assertEqual((panel.active.model, panel.active.provider, panel.active.effort),
-                         ("example-model", "example-provider", "medium"))
+        self.assertEqual((panel.active.model, panel.active.provider, panel.active.effort, panel.active.window_days),
+                         ("example-model", "example-provider", "medium", 30))
         self.assertIn("example-model", panel.status.get())
+        # Verify card sub-frames use matching CARD background (not unstyled grey ttk.Frame).
+        self.assertEqual(panel.source_fields.cget("background"), self.app.settings.backup_title.cget("background"))
+        self.assertEqual(panel.api_fields.cget("background"), self.app.settings.backup_title.cget("background"))
         for name in ("opencode", "deepseek", "openclaw"):
             icon = self.app.images[name, False]
             self.assertTrue(any(not icon.transparency_get(x, y) for x in range(icon.width())

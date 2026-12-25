@@ -1,10 +1,45 @@
 """Small, DPI-aware flat controls for the native desktop workspace."""
 
 from base64 import b64encode
+import ctypes
 from math import hypot
 import struct
+import sys
 import tkinter as tk
 import zlib
+
+
+def set_visible(widget, show: bool) -> bool:
+    """Toggle grid visibility only when state actually changes to avoid layout/repaint storms."""
+    shown = bool(widget.winfo_manager())
+    if show and not shown:
+        widget.grid()
+        return True
+    if not show and shown:
+        widget.grid_remove()
+        return True
+    return False
+
+
+def set_widget_state(widget, state: str) -> None:
+    """Update a Tk/ttk widget state only when it differs."""
+    if str(widget.cget("state")) != state:
+        widget.configure(state=state)
+
+
+def refresh_surface(widget) -> None:
+    """Force a clean child repaint on Windows where Tk Canvas/place can leave stale GDI regions."""
+    if sys.platform != "win32":
+        return
+    try:
+        if not widget.winfo_exists() or not widget.winfo_ismapped():
+            return
+        hwnd = widget.winfo_id()
+        if hwnd:
+            # RDW_INVALIDATE (0x0001) | RDW_ERASE (0x0004) | RDW_ALLCHILDREN (0x0080)
+            ctypes.windll.user32.RedrawWindow(hwnd, None, None, 0x0085)
+    except (AttributeError, OSError, tk.TclError, ValueError):
+        pass
 
 
 def rgb(color):
@@ -91,7 +126,8 @@ def combobox_style(style, root, name, radius, font, padding, palette):
     field, chevron = f"{name}.field", f"{name}.downarrow"
     style.element_create(field, "image", images[0], ("disabled", images[2]), ("focus", images[1]),
                          border=radius, padding=0, sticky="nsew")
-    style.element_create(chevron, "image", arrow, padding=(0, 0, padding[0] // 2, 0))
+    arrow_pad = max(4, padding[0] // 2)
+    style.element_create(chevron, "image", arrow, padding=(arrow_pad, padding[1], arrow_pad, padding[1]))
     style.layout(f"{name}.TCombobox", [(field, {"sticky": "nsew", "children": [
         (chevron, {"side": "right", "sticky": ""}),
         ("Combobox.padding", {"expand": True, "sticky": "nsew", "children": [

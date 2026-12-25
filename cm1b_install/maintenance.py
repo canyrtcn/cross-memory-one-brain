@@ -27,6 +27,9 @@ from payload.scripts.review_queue import Queue
 from cm1b_install.guarded_review import GuardedReview
 
 SOURCE_CLIENTS = ("hermes", "codex", "claude-code", "antigravity", "opencode", "openclaw", "all")
+DEFAULT_WINDOW_DAYS = 14
+MAX_WINDOW_DAYS = 3650
+WINDOW_DAY_CHOICES = (7, 14, 30, 60, 90, 180, 365, 0)
 SOURCE_LABELS = {
     "hermes": "Hermes",
     "codex": "Codex",
@@ -70,6 +73,31 @@ def normalize_source_client(value: str | None) -> str:
     if text not in SOURCE_CLIENTS:
         raise ValueError(f"Choose a supported archive source: {', '.join(SOURCE_CLIENTS)}")
     return text
+
+
+def parse_window_days(value: int | str | None) -> int:
+    """Validate lookback window in days: 0 means all history, or 1..3650 days."""
+    if value is None or value == "":
+        return DEFAULT_WINDOW_DAYS
+    if isinstance(value, bool):
+        raise ValueError("Choose a lookback window between 1 and 3650 days, or 0 for all history.")
+    if isinstance(value, str):
+        lowered = value.strip().casefold()
+        if lowered in ("0", "all", "all history", "unlimited", "tum gecmis", "tüm geçmiş", "sinirsiz", "sınırsız"):
+            return 0
+        digits = lowered.split()[0] if lowered else ""
+        try:
+            days = int(digits)
+        except ValueError as exc:
+            raise ValueError("Choose a lookback window between 1 and 3650 days, or 0 for all history.") from exc
+    else:
+        try:
+            days = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Choose a lookback window between 1 and 3650 days, or 0 for all history.") from exc
+    if days == 0 or 1 <= days <= MAX_WINDOW_DAYS:
+        return days
+    raise ValueError("Choose a lookback window between 1 and 3650 days, or 0 for all history.")
 
 
 def _state_root() -> Path:
@@ -175,17 +203,33 @@ def read_archive_full_config(
     try:
         data = json.loads(raw)
         allowed = {"version", "provider", "model", "effort", "base_url", "key_env"}
-        optional = {"hermes_profile", "source_client"}
+        optional = {"hermes_profile", "source_client", "window_days"}
         if (isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1
                 and allowed <= set(data) <= (allowed | optional)):
             selection = ProviderSelection(data["provider"], data["model"], data["effort"],
                                           data["base_url"], data["key_env"]).checked()
             profile_name = normalize_hermes_profile(data.get("hermes_profile"))
             source_client = normalize_source_client(data.get("source_client"))
+            if "window_days" in data:
+                parse_window_days(data.get("window_days"))
             return selection, profile_name, source_client
     except (ValueError, TypeError, ProviderError):
         return None
     return None
+
+
+def read_archive_window_days(vault: Path, *, state_root: Path | None = None) -> int:
+    """Return configured archive lookback window in days (0 = all history, default 14)."""
+    raw = owned_bytes(archive_model_path(vault, state_root=state_root))
+    if not raw or len(raw) > 4096:
+        return DEFAULT_WINDOW_DAYS
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and "window_days" in data:
+            return parse_window_days(data.get("window_days"))
+    except (ValueError, TypeError):
+        return DEFAULT_WINDOW_DAYS
+    return DEFAULT_WINDOW_DAYS
 
 
 def read_archive_config(vault: Path, *, state_root: Path | None = None) -> tuple[ProviderSelection, str] | None:

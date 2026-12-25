@@ -553,7 +553,9 @@ def run_archive_maintenance(
             con = sqlite3.connect(f"file:{profile / 'state.db'}?mode=ro", uri=True)
             try:
                 con.row_factory = sqlite3.Row
-                cutoff = datetime.now(timezone.utc).timestamp() - window_days * 86400
+                cutoff = float("-inf") if window_days == 0 else (
+                    datetime.now(timezone.utc).timestamp() - window_days * 86400
+                )
                 rows = con.execute(
                     "select id, source from sessions where coalesce(source, '') not in ('cron','subagent') "
                     "order by coalesce(last_activity_at, ended_at, started_at), id"
@@ -899,7 +901,7 @@ def _read_jsonl_conversation(client_kind: str, path: Path) -> list[dict]:
 def _discover_client_sessions(client_kind: str, *, home: Path | None = None, window_days: int = 14) -> list[tuple[str, Path]]:
     """Locate recent conversation transcript files for non-Hermes clients."""
     base = (home or Path.home()).expanduser().resolve()
-    cutoff = datetime.now(timezone.utc).timestamp() - window_days * 86400
+    cutoff = float("-inf") if window_days == 0 else (datetime.now(timezone.utc).timestamp() - window_days * 86400)
     patterns: list[tuple[Path, str]] = []
     if client_kind == "codex":
         codex_root = Path(os.environ.get("CODEX_HOME") or (base / ".codex")).expanduser()
@@ -1046,16 +1048,19 @@ def run_client_archive_maintenance(
         "errors": [],
     }
     sessions = _discover_client_sessions(client_kind, home=home, window_days=window_days)
-    pending: list[tuple[str, Path, int]] = []
+    pending: list[tuple[str, Path, int, int]] = []
     for sid, path in sessions:
         try:
             size = path.stat().st_size
         except OSError:
             continue
         prev = cursor.get(sid)
-        if isinstance(prev, dict) and prev.get("bytes") == size:
+        prev_bytes = int(prev.get("bytes", 0)) if isinstance(prev, dict) else 0
+        prev_line = int(prev.get("last_line", 0)) if isinstance(prev, dict) else 0
+        # Never reprocess already-processed sessions when lookback window expands.
+        if isinstance(prev, dict) and size <= prev_bytes:
             continue
-        pending.append((sid, path, size))
+        pending.append((sid, path, size, prev_line))
     summary["eligible_count"] = len(pending)
     if not pending:
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
@@ -1064,22 +1069,25 @@ def run_client_archive_maintenance(
     queue = Queue(vault)
     cursor_dirty = False
     with _bind_vault(vault):
-        for sid, path, size in pending[:limit]:
-            records = _read_jsonl_conversation(client_kind, path)
+        for sid, path, size, prev_line in pending[:limit]:
+            all_records = _read_jsonl_conversation(client_kind, path)
+            max_line = max((int(r.get("id") or 0) for r in all_records), default=prev_line)
+            # Only process genuinely unseen turns beyond the stored watermark line.
+            records = [r for r in all_records if int(r.get("id") or 0) > prev_line]
             safe_records, redactions = redact_records(records)
             summary["redactions"] += redactions
             summary["scanned"] += 1
             if explicit_opt_out(safe_records):
                 summary["opted_out"] += 1
                 if not dry_run:
-                    cursor[sid] = {"bytes": size, "note": "SOURCE_OPTED_OUT", "at": today}
+                    cursor[sid] = {"bytes": size, "last_line": max_line, "note": "SOURCE_OPTED_OUT", "at": today}
                     cursor_dirty = True
                 continue
             if dry_run:
                 continue
             if not safe_records:
                 summary["noop"] += 1
-                cursor[sid] = {"bytes": size, "note": "NOOP", "at": today}
+                cursor[sid] = {"bytes": size, "last_line": max_line, "note": "NOOP", "at": today}
                 cursor_dirty = True
                 continue
             try:
@@ -1095,7 +1103,7 @@ def run_client_archive_maintenance(
             summary["rejected_proposals"] += len(rejected)
             if not valid:
                 summary["noop"] += 1
-                cursor[sid] = {"bytes": size, "note": "NOOP", "at": today}
+                cursor[sid] = {"bytes": size, "last_line": max_line, "note": "NOOP", "at": today}
                 cursor_dirty = True
                 continue
             staged_any = False
@@ -1108,7 +1116,12 @@ def run_client_archive_maintenance(
                     if outcome == "staged":
                         staged_any = True
             if not staged_any:
-                cursor[sid] = {"bytes": size, "note": ",".join(sorted(set(outcomes))) or "NOOP", "at": today}
+                cursor[sid] = {
+                    "bytes": size,
+                    "last_line": max_line,
+                    "note": ",".join(sorted(set(outcomes))) or "NOOP",
+                    "at": today,
+                }
                 cursor_dirty = True
 
     if cursor_dirty and not dry_run:
@@ -1225,7 +1238,7 @@ def main() -> int:
     parser.add_argument("--effort", default="")
     parser.add_argument("--base-url", default="")
     parser.add_argument("--key-env", default="")
-    parser.add_argument("--window-days", type=int, default=14)
+    parser.add_argument("--window-days", type=int, default=None)
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--write-mode", choices=("auto", "review"), default="auto")
     parser.add_argument("--dry-run", action="store_true")
@@ -1236,6 +1249,8 @@ def main() -> int:
     vault = args.vault.expanduser().resolve()
     configured_profile = "default"
     configured_source = "hermes"
+    configured_window = maintenance.read_archive_window_days(vault)
+    window_days = maintenance.parse_window_days(configured_window if args.window_days is None else args.window_days)
     if args.provider and args.model:
         selection = ProviderSelection(args.provider, args.model, args.effort, args.base_url, args.key_env).checked()
     else:
@@ -1248,7 +1263,7 @@ def main() -> int:
     if args.profile is not None:
         output = run_archive_maintenance(
             vault, args.profile.expanduser().resolve(), selection,
-            window_days=args.window_days, limit=args.limit,
+            window_days=window_days, limit=args.limit,
             write_mode=args.write_mode, dry_run=args.dry_run,
             receipt_path=receipt,
         )
@@ -1260,7 +1275,7 @@ def main() -> int:
             source_client=source_target,
             hermes_home_dir=hermes_home(),
             report_profile=report_target,
-            window_days=args.window_days, limit=args.limit,
+            window_days=window_days, limit=args.limit,
             write_mode=args.write_mode, dry_run=args.dry_run,
             receipt_path=receipt,
         )

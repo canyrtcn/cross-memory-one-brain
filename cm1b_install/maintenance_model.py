@@ -43,6 +43,7 @@ class ArchiveModel:
     hermes_profiles: tuple[str, ...] = ("default", "all")
     source_client: str = "hermes"
     source_clients: tuple[str, ...] = maint.SOURCE_CLIENTS
+    window_days: int = maint.DEFAULT_WINDOW_DAYS
 
 
 def _identifier(value: str) -> str:
@@ -146,8 +147,10 @@ def _portable_settings(vault: Path, profile: Path | None = None) -> ArchiveModel
         rev = sha256(b"cm1b-portable:empty").hexdigest()
         return ArchiveModel("cm1b", "", default_provider, "", rev, providers=providers,
                             hermes_profile="default", hermes_profiles=avail_profiles,
-                            source_client="hermes", source_clients=maint.SOURCE_CLIENTS)
+                            source_client="hermes", source_clients=maint.SOURCE_CLIENTS,
+                            window_days=maint.DEFAULT_WINDOW_DAYS)
     selection, hermes_profile, source_client = loaded
+    window_days = maint.read_archive_window_days(vault)
     providers = tuple(dict.fromkeys((selection.provider, *detected)))
     profile_choices = tuple(dict.fromkeys((hermes_profile, *avail_profiles)))
     rev = sha256(b"cm1b-portable:" + (raw or b"")).hexdigest()
@@ -164,6 +167,7 @@ def _portable_settings(vault: Path, profile: Path | None = None) -> ArchiveModel
         hermes_profiles=profile_choices,
         source_client=source_client,
         source_clients=maint.SOURCE_CLIENTS,
+        window_days=window_days,
     )
 
 
@@ -215,7 +219,8 @@ def native_inference_catalog(profile: Path, provider: str):
 
 def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: str, provider: str, effort: str,
                         *, base_url="", key_env="", hermes_profile: str = "default",
-                        source_client: str = "hermes", root: Path = ROOT) -> ArchiveModel:
+                        source_client: str = "hermes", window_days: int = maint.DEFAULT_WINDOW_DAYS,
+                        root: Path = ROOT) -> ArchiveModel:
     vault, profile = vault.resolve(strict=True), profile.resolve()
     model, provider = _identifier(model), _identifier(provider)
     if effort and effort not in setup.REASONING_EFFORTS:
@@ -226,6 +231,7 @@ def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: 
         try:
             chosen_profile = maint.normalize_hermes_profile(hermes_profile)
             chosen_source = maint.normalize_source_client(source_client)
+            chosen_window = maint.parse_window_days(window_days)
         except ValueError as error:
             raise ReviewError(str(error)) from None
         try:
@@ -254,6 +260,7 @@ def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: 
                 "key_env": key_env,
                 "hermes_profile": chosen_profile,
                 "source_client": chosen_source,
+                "window_days": chosen_window,
             }
             content = (json.dumps(value, sort_keys=True) + "\n").encode("utf-8")
             if old != content:
@@ -262,8 +269,8 @@ def save_model_settings(vault: Path, profile: Path, prior: ArchiveModel, model: 
                 replace_private(path, content)
             result = _portable_settings(vault, profile)
             if (result.model, result.provider, result.effort, result.base_url, result.key_env,
-                    result.hermes_profile, result.source_client) != (
-                    model, provider, effort, base_url, key_env, chosen_profile, chosen_source):
+                    result.hermes_profile, result.source_client, result.window_days) != (
+                    model, provider, effort, base_url, key_env, chosen_profile, chosen_source, chosen_window):
                 if old is None:
                     path.unlink(missing_ok=True)
                 else:
