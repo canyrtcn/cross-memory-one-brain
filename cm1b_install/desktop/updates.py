@@ -102,6 +102,24 @@ def is_windows_setup_install(running: Path) -> bool:
     return (root / "CM1B.exe").is_file() and (root / "unins000.exe").is_file()
 
 
+def install_kind(running: Path, platform_name: str = sys.platform) -> str:
+    """Identify how CM1B was installed (inno, deb, translocated, or portable)."""
+    if platform_name == "win32" and is_windows_setup_install(running):
+        return "inno"
+    if platform_name == "darwin" and "AppTranslocation" in running.parts:
+        return "translocated"
+    marker = running.parent / "install_kind.json"
+    if marker.is_file():
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            kind = str(data.get("kind") or "").strip().lower()
+            if kind in ("deb", "dmg", "inno", "portable"):
+                return kind
+        except (OSError, ValueError):
+            pass
+    return "portable"
+
+
 def select_release(
     data: dict,
     current: str,
@@ -484,7 +502,8 @@ class Updater:
         self.current = project_data(running)[1]
         self.platform = platform_name
         self.machine = machine or platform.machine()
-        self.windows_setup = platform_name == "win32" and is_windows_setup_install(running)
+        self.install_kind = install_kind(running, platform_name)
+        self.windows_setup = self.install_kind == "inno"
 
     def settings(self) -> dict:
         try:
@@ -545,6 +564,13 @@ class Updater:
             raise UpdateError("The update could not be prepared. Open the release notes or try again.") from None
 
     def _prepare(self, offered: Release) -> Prepared:
+        if self.install_kind == "translocated":
+            raise UpdateError("Move CM1B.app into /Applications before preparing an update.")
+        if self.install_kind == "deb":
+            raise UpdateError(
+                "CM1B is installed via .deb package. Download CM1B-Linux-x64.deb from Releases "
+                "and run: sudo apt install ./CM1B-Linux-x64.deb"
+            )
         if offered.asset is None or self.release(latest()) != offered:
             raise UpdateError("The release changed. Check for updates again.")
         root = private_directory(self.state / "releases")

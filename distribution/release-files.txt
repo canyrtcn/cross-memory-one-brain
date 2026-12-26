@@ -130,8 +130,10 @@ tests/test_portability.py
 tests/test_project_memory.py
 tests/test_release_safety.py
 tests/test_release_updates.py
+tests/test_search_engine.py
 tests/test_vault_maintenance.py
 tests/test_write_history.py
+tests/test_write_quality.py
 tools/__init__.py
 tools/build_supplemental_index.py
 tools/build_unix.py

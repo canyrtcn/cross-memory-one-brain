@@ -153,8 +153,13 @@ def obsidian_save_note(
 ) -> str:
     """Save a new AI-first note.
 
+    Search before creating: if a canonical project, concept, decision, or person
+    note already exists for this topic, prefer `obsidian_update_note` with
+    `expected_rev` over creating a disconnected note. When creating a standalone
+    note, link its parent/related vault notes with verified `[[wikilinks]]`.
     Use `type`, never `note_type`. Unknown top-level arguments are refused.
-    Review returned classification_warning/preamble_warning without dropping facts.
+    Review returned classification_warning, preamble_warning, related_notes,
+    graph_hint, and fragmentation_warning without dropping facts.
 
     `path` is an optional vault-relative markdown path such as
     `wiki/entities/sample-person.md`. Omit it for a dated Inbox capture.
@@ -229,8 +234,12 @@ def obsidian_update_note(
 ) -> str:
     """Guarded edit of an EXISTING vault note (curator mode).
 
-    Appends a section (`append`, optionally under a `## heading`) and/or merges
-    scalar frontmatter fields (`set_fields`, e.g. {"owner": "alex"}). Preserves
+    Appends content (`append`, optionally under a `## heading`) and/or merges
+    scalar frontmatter fields (`set_fields`, e.g. {"owner": "alex"}). When
+    `heading` already exists once as a `## heading` in the note, the new lines
+    are merged cleanly at the end of that existing section (deduplicating
+    identical bullet lines) instead of duplicating the heading; if the heading
+    appears multiple times, the write refuses cleanly as ambiguous. Preserves
     the rest of the note verbatim, never creates a note, never touches list
     frontmatter like `tags:`, and refuses paths outside the vault. Stamps
     `updated` with today's date. To create a new note, use obsidian_save_note.

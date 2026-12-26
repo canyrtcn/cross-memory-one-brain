@@ -14,7 +14,7 @@
 
 CM1B is a shared **second brain** for project decisions and the plans, routines, and commitments of everyday life. Hermes, Codex, Google Antigravity, Claude Code, Claude Desktop, OpenCode, DeepSeek Harness, and OpenClaw connect to one Obsidian vault. Save a note in one client, find it in another, and edit the same Markdown file in Obsidian.
 
-**Fast, accurate recall is central to CM1B.** Its pure-stdlib multilingual retrieval engine combines incremental BM25F indexing (titles, aliases, incoming `[[wikilink]]` anchors, and body), Turkish/English/CJK morphology, typo recovery, atomic micro-block proximity, and optional **TM2C2 aligned-chunk hybrid fusion** across local or API embedding models. Each result points directly to the source note so agents can verify what they retrieve.
+**Fast, accurate recall and cohesive graph writing are central to CM1B.** On the read path, its pure-stdlib multilingual retrieval engine combines incremental BM25F indexing (titles, aliases, incoming `[[wikilink]]` anchors, and body), Turkish/English/CJK morphology, typo recovery, atomic micro-block proximity, and optional **TM2C2 aligned-chunk hybrid fusion** across local or API embedding models. On the write path, a shared canonical entity index and deterministic link verifier route updates into existing project/decision notes via smart section-merge (`obsidian_update_note`), attach verified `parent` and `## Related` links to standalone notes and live captures (zero broken wikilinks), and surface `peer_isolated` / `graph_cohesion_pct` diagnostics in `obsidian_vault_health`. Each result points directly to the source note so agents can verify what they retrieve.
 
 [Desktop downloads](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Benchmarks](#benchmarks) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Verify the handoff](#verify-the-handoff) · [Troubleshooting](#troubleshooting) · [Data and backups](#data-and-backups)
 
@@ -78,7 +78,13 @@ Install uv and a 64-bit build of Python 3.10 or later. Get the Windows ZIP below
 
 ### Desktop setup
 
-Download the desktop package for Windows x64, macOS Apple Silicon or Intel, or Linux x64. Extract it to a folder you plan to keep and open **CM1B.exe** (Windows), **CM1B.app** (macOS), or **CM1B** (Linux). The packages include Python, Tk, and the dependencies. [Downloads](https://github.com/canyrtcn/cross-memory-one-brain/releases) · [Desktop package guide](docs/launchers.md)
+Download either the **native installer** or the **portable archive** for your OS from [Releases](https://github.com/canyrtcn/cross-memory-one-brain/releases):
+
+- **Windows x64:** `CM1B-Setup-x64.exe` (user-level Inno Setup installer, no admin required) or portable `CM1B-Windows-x64.zip` (`CM1B.exe`).
+- **macOS (Apple Silicon / Intel):** `CM1B-macOS-arm64.dmg` / `CM1B-macOS-x64.dmg` (drag `CM1B.app` into **Applications**) or portable `.zip`.
+- **Linux x64:** `CM1B-Linux-x64.deb` (`sudo apt install ./CM1B-Linux-x64.deb`) or portable `CM1B-Linux-x64.tar.gz` (`CM1B` + `install-desktop.sh`).
+
+Every package bundles Python, Tk, and all locked dependencies — no external runtime required. [Downloads](https://github.com/canyrtcn/cross-memory-one-brain/releases) · [Desktop package guide](docs/launchers.md)
 
 From a source checkout, use this command with Tk-enabled Python.
 

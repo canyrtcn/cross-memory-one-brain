@@ -2544,7 +2544,25 @@ def _duplicate_scan(vault: Path, title: str, body: str, *,
         h1_fold = _fold(h1)
         names = {stem_fold, h1_fold, _fold(declared), *note_aliases}
         alias_hit = bool((t_low and t_low in names) or (alias_keys & names))
-        t_sim = difflib.SequenceMatcher(None, t_low, stem_fold).ratio()
+        best_title_sim = max(
+            difflib.SequenceMatcher(None, t_low, cand_name).ratio()
+            for cand_name in (stem_fold, h1_fold, _fold(declared))
+            if cand_name
+        ) if t_low else 0.0
+        # Entity-masked similarity: two different subtopics of the same project
+        # (e.g. "CM1B Benchmark Results" vs "CM1B Installer Notes") should not be
+        # flagged as title duplicates merely because they share a leading project token.
+        t_sim = best_title_sim
+        if t_sim >= 0.75 and not alias_hit:
+            t_words = re.findall(r"[a-z0-9]+", t_low)
+            c_words = re.findall(r"[a-z0-9]+", h1_fold or stem_fold)
+            if len(t_words) >= 2 and len(c_words) >= 2 and t_words[0] == c_words[0]:
+                rem_t = " ".join(t_words[1:])
+                rem_c = " ".join(c_words[1:])
+                if rem_t and rem_c:
+                    rem_sim = difflib.SequenceMatcher(None, rem_t, rem_c).ratio()
+                    if rem_sim < 0.55:
+                        t_sim = min(t_sim, round(rem_sim, 2))
         previous_title = h1 or declared or md.stem
         previous_content, previous_scope = _duplicate_content(text, previous_title)
         sh = _shingles(previous_content[:1200])
@@ -2731,6 +2749,13 @@ def save_note(
     _temporal = _temporal_scan(body)
     if _temporal["undated_volatile"]:
         result["temporal"] = _temporal
+    if not _live_capture and not _is_bookkeeping_surface(rel):
+        try:
+            graph = _save_graph_hints(vault, rel, title, body, aliases=clean_aliases)
+            if graph:
+                result.update(graph)
+        except Exception:
+            pass
     return result
 
 
@@ -2805,14 +2830,23 @@ def update_note(
 
     new_body = body
     append_present = False
+    section_action: Optional[str] = None
+    deduped_lines = 0
     if append:
-        section = append.strip()
         if heading:
-            section = f"## {heading.strip()}\n\n{section}"
-        tail = body.rstrip()
-        append_present = tail == section or tail.endswith("\n\n" + section)
-        if not append_present:
-            new_body = tail + f"\n\n{section}\n"
+            merged = _merge_section_append(body, heading, append)
+            if merged.get("error"):
+                return {"error": merged["error"], "written": False}
+            new_body = merged["body"]
+            section_action = merged["action"]
+            deduped_lines = int(merged.get("deduped_lines", 0))
+            append_present = section_action == "noop"
+        else:
+            section = append.strip()
+            tail = body.rstrip()
+            append_present = tail == section or tail.endswith("\n\n" + section)
+            if not append_present:
+                new_body = tail + f"\n\n{section}\n"
 
     out_text = "---\n" + "\n".join(fm_lines).strip("\n") + "\n---\n\n" + new_body.lstrip("\n")
     with _vault_lock(vault):
@@ -2827,8 +2861,15 @@ def update_note(
                 return {"error": f"stale revision: {rel} changed since it was read — re-read and retry",
                         "rev": cur_rev}
         if (append_present and not set_fields and not aliases) or out_text == text:
-            return {"noop": True, "written": False, "path": rel, "rev": _text_rev(text),
-                    "reason": "requested exact update is already present"}
+            noop_res: Dict[str, Any] = {
+                "noop": True, "written": False, "path": rel, "rev": _text_rev(text),
+                "reason": "requested exact update is already present",
+            }
+            if section_action is not None:
+                noop_res["section_action"] = section_action
+            if deduped_lines:
+                noop_res["deduped_lines"] = deduped_lines
+            return noop_res
         refusal = _refuse_if_invalid(rel, out_text, previous_text=text)
         if refusal:
             return refusal
@@ -2837,6 +2878,10 @@ def update_note(
             return _unverified_write(rel)
         out: Dict[str, Any] = {"updated": rel, "set": sorted(fields.keys()), "appended": bool(append),
                                "rev": _text_rev(out_text)}
+        if section_action is not None:
+            out["section_action"] = section_action
+        if deduped_lines:
+            out["deduped_lines"] = deduped_lines
         out.update(_bookkeep(vault, "update", rel, f"[[{rel[:-3]}]] " + ("appended" if append else "fields set: " + ", ".join(sorted(fields.keys())))))
     # Surface a retrieval-affecting change instead of making it silent: a status
     # in _STALE_STATUSES multiplies this note's score in every future search.
@@ -3355,10 +3400,72 @@ def vault_health() -> Dict[str, Any]:
     ]
     missing_fm = [rel for rel, _, has_frontmatter in rows
                   if not has_frontmatter and rel not in _VALIDATION_EXEMPT_ROOT_FILES]
+
+    # Graph cohesion metrics: measure real peer-to-peer linkage excluding hub files
+    # (index.md, Logs/, root entry points) so index-only islands are visible.
+    peer_out: Dict[str, set] = {}
+    peer_in: Dict[str, set] = {}
+    eligible_peers: List[str] = []
+    for rel, links, _ in rows:
+        if _is_graph_hub(rel):
+            continue
+        eligible_peers.append(rel)
+        peer_out.setdefault(rel, set())
+        peer_in.setdefault(rel, set())
+    eligible_set = set(eligible_peers)
+    for rel, links, _ in rows:
+        if rel not in eligible_set:
+            continue
+        for link in links:
+            candidates = _link_targets(link, paths, names, rel)
+            if len(candidates) == 1:
+                dst = next(iter(candidates))
+                if dst != rel and dst in eligible_set:
+                    peer_out[rel].add(dst)
+                    peer_in[dst].add(rel)
+    peer_isolated = sorted(rel for rel in eligible_peers if not peer_out[rel] and not peer_in[rel])
+    peer_linked_count = len(eligible_peers) - len(peer_isolated)
+    cohesion_pct = round(100.0 * peer_linked_count / len(eligible_peers), 1) if eligible_peers else 100.0
+
+    # Detect canonical entities that have unlinked notes whose title mentions that entity.
+    fragmented_sample: List[Dict[str, Any]] = []
+    fragmented_total = 0
+    try:
+        eidx = build_entity_index(vault)
+        by_canon: Dict[str, List[str]] = {}
+        for rel in eligible_peers:
+            if rel in eidx["by_path"]:
+                continue
+            stem_key = _entity_key(PurePosixPath(rel).stem)
+            if not stem_key:
+                continue
+            matched_canons = _match_entities_in_text(stem_key, eidx, title_mode=True)
+            for cpath in matched_canons:
+                if cpath == rel:
+                    continue
+                if cpath not in peer_out.get(rel, set()) and rel not in peer_out.get(cpath, set()):
+                    by_canon.setdefault(cpath, []).append(rel)
+        ranked_frag = sorted(by_canon.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        fragmented_total = len(ranked_frag)
+        for cpath, unlinked_list in ranked_frag[:10]:
+            meta = eidx["by_path"].get(cpath, {})
+            fragmented_sample.append({
+                "entity": meta.get("title") or PurePosixPath(cpath).stem,
+                "canonical_path": cpath,
+                "unlinked_count": len(unlinked_list),
+                "unlinked_sample": sorted(unlinked_list)[:5],
+            })
+    except Exception:
+        pass
+
     return {
         "notes_scanned": len(rows),
         "capped": len(rows) >= _MAX_FILES_SCANNED,
         "orphans": {"count": len(orphans), "sample": sorted(orphans)[:10]},
+        "peer_isolated": {"count": len(peer_isolated), "sample": peer_isolated[:10]},
+        "graph_cohesion_pct": cohesion_pct,
+        "fragmented_topics": {"count": fragmented_total, "sample": fragmented_sample},
+        "peer_definition": "non-hub notes with at least one inbound or outbound wikilink to another non-hub note (excluding index.md and Logs/)",
         "wanted_notes": wanted,
         "ambiguous_links": ambiguous,
         "missing_frontmatter": {"count": len(missing_fm), "sample": missing_fm[:10]},
@@ -3906,29 +4013,48 @@ def _slug(text: str) -> str:
     return s[:80] or "untitled"
 
 
-_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
-# Fenced blocks and inline code are quotation, not linkage: the bootstrapped
-# _CLAUDE.md demonstrates [[Related Project]] [[Person]] inside a fence, log
-# pointers ship their entry template in one, and doc notes demo [[wikilinks]]
-# in backticks. Counting those made them persistent false-positive wanted
-# notes in vault_health and false "unresolved wikilink" validation issues.
-# Same stripping the CLI applies (scripts/vault_health.py _strip_code, #82,
-# extended by #93); this server had the same gap. Deliberately the CLI's
-# exact scope: triple-backtick fences and single-backtick spans (tilde
-# fences and multi-backtick spans are a separate gap shared with the CLI).
-_CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
-_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_WIKILINK_RE = re.compile(r"!?\[\[([^\]|#^]+)")
+_FENCE_OPEN_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_OBSIDIAN_COMMENT_RE = re.compile(r"%%.*?%%", re.DOTALL)
+_INLINE_BACKTICK_RE = re.compile(r"(`+)[^\n]*?\1")
+
+
+def _strip_non_link_regions(text: str) -> str:
+    """Remove Obsidian %%comments%%, ```/~~~ code fences, and multi-backtick inline spans."""
+    cleaned = _OBSIDIAN_COMMENT_RE.sub("", text)
+    kept: List[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in cleaned.splitlines():
+        m = _FENCE_OPEN_LINE_RE.match(line)
+        if fence_char:
+            if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len and not line[m.end():].strip():
+                fence_char = ""
+                fence_len = 0
+            continue
+        if m:
+            marker = m.group(1)
+            if marker[0] == "~" or "`" not in line[m.end():]:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+        kept.append(_INLINE_BACKTICK_RE.sub("", line))
+    return "\n".join(kept)
 
 
 def _wikilinks(text: str) -> List[str]:
-    """Return the raw target of each [[wikilink]] (before any | alias or # anchor),
-    ignoring links quoted inside fenced code blocks or inline code spans.
+    """Return the raw target of each [[wikilink]] or ![[embed]] (before | alias, # heading, ^ block),
+    ignoring links quoted inside ```/~~~ code fences, inline code spans, or %%comments%%.
 
     A trailing backslash is dropped: it is the escape of the alias pipe inside
-    a Markdown table cell (`[[Note\\|alias]]`), not part of the target. Same
-    handling as scripts/vault_health.py (#344)."""
-    stripped = _INLINE_CODE_RE.sub("", _CODE_FENCE_RE.sub("", text))
-    return [m.group(1).strip().rstrip("\\").strip() for m in _WIKILINK_RE.finditer(stripped)]
+    a Markdown table cell (`[[Note\\|alias]]`), not part of the target."""
+    stripped = _strip_non_link_regions(text)
+    out: List[str] = []
+    for m in _WIKILINK_RE.finditer(stripped):
+        raw = m.group(1).strip().rstrip("\\").strip()
+        if raw and not raw.startswith(("http://", "https://")):
+            out.append(raw)
+    return out
 
 
 def _nfc(s: str) -> str:
@@ -4068,3 +4194,590 @@ def _apply_fields(fm_lines: List[str], fields: Dict[str, str]) -> List[str]:
     for k, v in remaining.items():
         lines.append(f"{k}: {_yaml_scalar(v)}")
     return lines
+
+
+# ---- Write Quality v2: section-merge, shared entity index & graph cohesion ----
+
+_GRAPH_HUB_ROOT_FILES = frozenset({
+    "index.md", "log.md", "home.md", "_claude.md", "agents.md", "catchup.md", "install.md",
+})
+_CANONICAL_FOLDERS = frozenset({
+    "wiki/projects", "wiki/concepts", "wiki/decisions", "wiki/people",
+    "wiki/goals", "wiki/entities", "wiki/research",
+})
+_CANONICAL_TYPES = frozenset({
+    "project", "concept", "decision", "person", "goal", "entity", "company", "tool",
+})
+_TR_APOSTROPHE_SUFFIX_RE = re.compile(
+    r"['’](?:nin|nın|nun|nün|in|ın|un|ün|den|dan|ten|tan|de|da|te|ta|"
+    r"yle|yla|le|la|ye|ya|yi|yı|yu|yü|ne|na|e|a|i|ı|u|ü|s|m)\b",
+    re.IGNORECASE,
+)
+_PAREN_ACRONYM_RE = re.compile(r"\(([^()]{2,32})\)")
+_BULLET_LINE_RE = re.compile(r"^[ \t]*([-*+])[ \t]+(?:\[[ xX]\][ \t]+)?(.*)$")
+_TRAILING_DATE_TAG_RE = re.compile(r"(?:\s*<!--\s*cm1b:[^>]+-->|\s*\(\d{4}-\d{2}(?:-\d{2})?\))+\s*$")
+_ATX_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_GENERIC_ENTITY_KEYS = frozenset({
+    "note", "notes", "not", "notlar", "project", "proje", "projects", "projeler",
+    "decision", "karar", "concept", "kavram", "plan", "test", "todo", "task", "gorev",
+    "update", "updates", "guncelleme", "guncellemeler", "summary", "ozet", "log", "logs",
+    "daily", "inbox", "wiki", "home", "index", "readme", "setup", "config", "guide",
+    "data", "veri", "code", "kod", "app", "tool", "system", "sistem", "model", "agent",
+    "ajan", "local", "lokal", "desktop", "mobile", "web", "server", "client", "vault",
+    "kasa", "backup", "yedek", "error", "hata", "status", "durum", "review", "draft",
+})
+
+
+def _is_graph_hub(rel: str) -> bool:
+    low = rel.replace("\\", "/").lower()
+    if "/" not in low and low in _GRAPH_HUB_ROOT_FILES:
+        return True
+    first = low.split("/", 1)[0]
+    return first in {"logs", "daily", "dev logs", "templates", "raw"}
+
+
+def _entity_key(text: str) -> str:
+    """Normalize an entity name or phrase for Turkish + English matching.
+
+    Strips Turkish apostrophe suffixes (e.g. CM1B'nin -> cm1b), folds Turkish
+    and Latin diacritics, and collapses non-alphanumeric separators."""
+    cleaned = unicodedata.normalize("NFC", str(text or ""))
+    cleaned = _TR_APOSTROPHE_SUFFIX_RE.sub("", cleaned)
+    folded = _fold(cleaned)
+    return " ".join(re.findall(r"[a-z0-9]+", folded))
+
+
+def _is_valid_entity_key(key: str, raw: str = "") -> bool:
+    if not key or key in _GENERIC_ENTITY_KEYS or key in _STOPWORDS:
+        return False
+    if key.isdigit():
+        return False
+    tokens = key.split()
+    if len(tokens) == 1:
+        tok = tokens[0]
+        if len(tok) >= 4:
+            return True
+        # Allow concise technical/brand acronyms >= 3 chars if uppercase or alphanumeric (e.g. CM1B, STT, SQL, API, AÖL)
+        if len(tok) == 3:
+            stripped_raw = (raw or "").strip()
+            has_digit = any(ch.isdigit() for ch in tok)
+            is_acronym = stripped_raw.isupper() and len(stripped_raw) == 3
+            return has_digit or is_acronym
+        return False
+    return len(key) >= 4
+
+
+def _bullet_dedup_key(line: str) -> Optional[str]:
+    m = _BULLET_LINE_RE.match(line)
+    if not m:
+        return None
+    content = _TRAILING_DATE_TAG_RE.sub("", m.group(2).strip()).rstrip(".! ")
+    return " ".join(re.findall(r"[a-z0-9]+", _fold(content))) or None
+
+
+def _merge_section_append(body: str, heading: str, append: str) -> Dict[str, Any]:
+    """Append under an existing H2 section (deduplicating bullets) or create a new H2 at EOF.
+
+    Fails closed ONLY when the heading matches >1 existing H2 sections (genuine ambiguity)."""
+    clean_heading = re.sub(r"^#{1,6}[ \t]+", "", heading.strip()).rstrip("#").strip()
+    if not clean_heading:
+        return {"error": "heading must not be empty"}
+    target_fold = _tr_lower(re.sub(r"\s+", " ", clean_heading))
+    append_clean = append.strip()
+    if not append_clean:
+        return {"body": body, "action": "noop", "deduped_lines": 0}
+
+    eol = "\r\n" if "\r\n" in body else "\n"
+    raw_lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    # Locate matching H2 headings outside code fences and %%comments%%.
+    matches: List[int] = []
+    heading_levels: Dict[int, int] = {}
+    fence_char = ""
+    fence_len = 0
+    in_comment = False
+    for idx, line in enumerate(raw_lines):
+        if in_comment:
+            if "%%" in line:
+                in_comment = False
+            continue
+        m_fence = _FENCE_OPEN_LINE_RE.match(line)
+        if fence_char:
+            if m_fence and m_fence.group(1)[0] == fence_char and len(m_fence.group(1)) >= fence_len and not line[m_fence.end():].strip():
+                fence_char = ""
+                fence_len = 0
+            continue
+        if m_fence:
+            marker = m_fence.group(1)
+            if marker[0] == "~" or "`" not in line[m_fence.end():]:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+        if line.strip().startswith("%%") and not (line.strip().endswith("%%") and len(line.strip()) > 2):
+            in_comment = True
+            continue
+        hm = _ATX_HEADING_RE.match(line)
+        if hm:
+            lvl = len(hm.group(1))
+            heading_levels[idx] = lvl
+            if lvl == 2:
+                h_norm = _tr_lower(re.sub(r"\s+", " ", hm.group(2).strip()))
+                if h_norm == target_fold:
+                    matches.append(idx)
+
+    if len(matches) > 1:
+        return {"error": f"ambiguous heading: '## {clean_heading}' appears {len(matches)} times in this note"}
+
+    if not matches:
+        section = f"## {clean_heading}\n\n{append_clean}"
+        tail = body.rstrip()
+        if tail == section or tail.endswith("\n\n" + section):
+            return {"body": body, "action": "noop", "deduped_lines": 0}
+        merged_text = (tail + f"\n\n{section}\n").replace("\n", eol)
+        return {"body": merged_text, "action": "created", "deduped_lines": 0}
+
+    start_idx = matches[0]
+    end_idx = len(raw_lines)
+    for idx in range(start_idx + 1, len(raw_lines)):
+        if idx in heading_levels and heading_levels[idx] <= 2:
+            end_idx = idx
+            break
+
+    section_slice = raw_lines[start_idx + 1:end_idx]
+    existing_bullets = {
+        k for ln in section_slice
+        if (k := _bullet_dedup_key(ln)) is not None
+    }
+    section_text_norm = "\n".join(section_slice).strip()
+    incoming_lines = append_clean.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    if section_text_norm == append_clean or section_text_norm.endswith("\n\n" + append_clean):
+        return {"body": body, "action": "noop", "deduped_lines": len(incoming_lines)}
+
+    kept_lines: List[str] = []
+    deduped = 0
+    seen_new: set = set()
+    for ln in incoming_lines:
+        bkey = _bullet_dedup_key(ln)
+        if bkey is not None:
+            if bkey in existing_bullets or bkey in seen_new:
+                deduped += 1
+                continue
+            seen_new.add(bkey)
+        kept_lines.append(ln)
+
+    if not any(ln.strip() for ln in kept_lines):
+        return {"body": body, "action": "noop", "deduped_lines": deduped}
+
+    # Find insertion point inside section: before trailing blank lines and trailing managed/comment markers.
+    insert_at = end_idx
+    while insert_at > start_idx + 1 and not raw_lines[insert_at - 1].strip():
+        insert_at -= 1
+    while insert_at > start_idx + 1 and (
+        raw_lines[insert_at - 1].strip().startswith("<!-- cm1b:")
+        or (raw_lines[insert_at - 1].strip().startswith("%%") and raw_lines[insert_at - 1].strip().endswith("%%"))
+    ):
+        insert_at -= 1
+        while insert_at > start_idx + 1 and not raw_lines[insert_at - 1].strip():
+            insert_at -= 1
+
+    # Separate cleanly from preceding content (single blank line after heading or prose, tight for bullets).
+    prev_line = raw_lines[insert_at - 1] if insert_at > start_idx else ""
+    both_bullets = (_bullet_dedup_key(prev_line) is not None and _bullet_dedup_key(kept_lines[0]) is not None)
+    prefix_blank = [] if (both_bullets or insert_at == start_idx + 1 and not prev_line.strip()) else [""]
+    if insert_at == start_idx + 1:
+        prefix_blank = [""]
+    suffix_blank = [""] if (end_idx < len(raw_lines) and insert_at == end_idx) else []
+    new_lines = raw_lines[:insert_at] + prefix_blank + kept_lines + suffix_blank + raw_lines[insert_at:]
+    merged_text = "\n".join(new_lines).rstrip("\n") + "\n"
+    if eol == "\r\n":
+        merged_text = merged_text.replace("\n", "\r\n")
+    return {"body": merged_text, "action": "appended", "deduped_lines": deduped}
+
+
+_ENTITY_INDEX_CACHE: Dict[str, Any] = {}
+
+
+def build_entity_index(vault: Path) -> Dict[str, Any]:
+    """Build a cached canonical entity & alias index over the vault.
+
+    Shared single source of truth for archive_maintenance, live_capture,
+    save_note graph hints, and vault_health fragmentation analysis.
+    """
+    notes = _scan_notes(vault)[:_MAX_FILES_SCANNED]
+    sig = (
+        str(vault),
+        len(notes),
+        sum(n.info.st_mtime_ns for n in notes),
+        sum(n.info.st_size for n in notes),
+    )
+    cached = _ENTITY_INDEX_CACHE.get(str(vault))
+    if cached is not None and cached["sig"] == sig:
+        return cached["data"]
+
+    by_path: Dict[str, Dict[str, Any]] = {}
+    key_to_paths: Dict[str, set] = {}
+    stem_counts: Dict[str, int] = Counter()
+    all_note_stems: Dict[str, set] = {}
+    inbound_counts: Dict[str, int] = Counter()
+    doc_freq: Dict[str, int] = Counter()
+
+    # Pass 1: collect canonical entities and vault stem inventory.
+    entries: List[tuple[str, str, _SearchEntry]] = []
+    for note in notes:
+        rel = note.relative
+        stem = PurePosixPath(rel).stem
+        stem_counts[_link_key(stem)] += 1
+        all_note_stems.setdefault(_link_key(stem), set()).add(rel)
+        if rel.lower().startswith("inbox/live-captures/"):
+            continue
+        entry = _scan_entry(note, vault)
+        if entry is None:
+            continue
+        entries.append((rel, stem, entry))
+        if _is_graph_hub(rel):
+            continue
+        folder = posixpath.dirname(rel).lower()
+        tm = _TYPE_RE.search(entry.frontmatter)
+        ntype = tm.group(1).lower() if tm else ""
+        is_canonical = (
+            folder in _CANONICAL_FOLDERS
+            or any(folder.startswith(cf + "/") for cf in _CANONICAL_FOLDERS)
+            or (folder.startswith("wiki") and ntype in _CANONICAL_TYPES)
+            or (not folder.startswith("inbox") and ntype in _CANONICAL_TYPES)
+        )
+        if not is_canonical:
+            continue
+        fm_lines = entry.frontmatter.splitlines() if entry.frontmatter else []
+        declared = next(
+            (_alias_text(ln.partition(":")[2]) for ln in fm_lines if ln.lower().startswith("title:")),
+            "",
+        )
+        aliases = _frontmatter_aliases(entry.text[:8_000])
+        h1_m = re.search(r"^#[ \t]+(.+)$", _strip_non_link_regions(entry.text[:4_000]), re.M)
+        h1 = h1_m.group(1).strip() if h1_m else ""
+        display_title = declared or stem
+
+        # Extract candidate lookup keys (stem, title, H1, aliases, parenthesized acronym & base).
+        raw_names: List[str] = [stem, declared, h1, *aliases]
+        for base_name in (stem, declared, h1):
+            if not base_name:
+                continue
+            for paren in _PAREN_ACRONYM_RE.findall(base_name):
+                raw_names.append(paren.strip())
+            without_paren = _PAREN_ACRONYM_RE.sub("", base_name).strip(" -–—:")
+            if without_paren and without_paren != base_name:
+                raw_names.append(without_paren)
+
+        keys: List[str] = []
+        for raw_name in raw_names:
+            k = _entity_key(raw_name)
+            if _is_valid_entity_key(k, raw_name) and k not in keys:
+                keys.append(k)
+                key_to_paths.setdefault(k, set()).add(rel)
+
+        if keys:
+            by_path[rel] = {
+                "path": rel,
+                "stem": stem,
+                "title": display_title,
+                "type": ntype or _folder_default_type(folder),
+                "aliases": aliases,
+                "keys": tuple(keys),
+                "status": entry.status,
+                "inbound": 0,
+            }
+
+    # Pass 2: count inbound peer links & entity document frequency for IDF hub guard.
+    unique_keys = {k: next(iter(ps)) for k, ps in key_to_paths.items() if len(ps) == 1}
+    total_non_hub = 0
+    for rel, _, entry in entries:
+        if _is_graph_hub(rel):
+            continue
+        total_non_hub += 1
+        for link in _wikilinks(entry.text):
+            lkey = _link_key(link)
+            if "/" in lkey:
+                target_rel = lkey + ".md"
+                if target_rel in by_path and target_rel != rel:
+                    inbound_counts[target_rel] += 1
+            else:
+                matches = all_note_stems.get(lkey, set())
+                if len(matches) == 1:
+                    dst = next(iter(matches))
+                    if dst in by_path and dst != rel:
+                        inbound_counts[dst] += 1
+        # Track document frequency of single-token entity keys to prevent noisy hub flooding.
+        if unique_keys:
+            doc_tokens = set(re.findall(r"[a-z0-9]+", entry.low))
+            for k in unique_keys:
+                if " " not in k and k in doc_tokens:
+                    doc_freq[k] += 1
+
+    for rel, meta in by_path.items():
+        meta["inbound"] = inbound_counts.get(rel, 0)
+
+    noisy_body_keys = frozenset(
+        k for k, cnt in doc_freq.items()
+        if total_non_hub >= 20 and (cnt / total_non_hub) > 0.25
+    )
+    max_ngram = max((len(k.split()) for k in unique_keys), default=1)
+    data = {
+        "by_path": by_path,
+        "key_to_paths": {k: frozenset(v) for k, v in key_to_paths.items()},
+        "unique_keys": unique_keys,
+        "stem_counts": dict(stem_counts),
+        "noisy_body_keys": noisy_body_keys,
+        "max_ngram": min(max_ngram, 6),
+        "total_notes": total_non_hub,
+    }
+    _ENTITY_INDEX_CACHE[str(vault)] = {"sig": sig, "data": data}
+    return data
+
+
+def _folder_default_type(folder: str) -> str:
+    tail = folder.rsplit("/", 1)[-1]
+    return {
+        "projects": "project", "concepts": "concept", "decisions": "decision",
+        "people": "person", "goals": "goal", "entities": "entity", "research": "research",
+    }.get(tail, "note")
+
+
+def format_canonical_link(rel: str, display: Optional[str] = None, *,
+                          stem_counts: Optional[Dict[str, int]] = None) -> str:
+    """Format an unambiguous Obsidian [[wikilink]] for a vault-relative .md path."""
+    noext = rel[:-3] if rel.lower().endswith(".md") else rel
+    stem = noext.rsplit("/", 1)[-1]
+    ambiguous = bool(stem_counts and stem_counts.get(_link_key(stem), 0) > 1)
+    target = noext if ambiguous else stem
+    if display and display.strip() and display.strip().casefold() != stem.casefold():
+        return f"[[{target}|{display.strip()}]]"
+    if ambiguous:
+        return f"[[{noext}|{stem}]]"
+    return f"[[{stem}]]"
+
+
+def _match_entities_in_text(norm_text: str, eidx: Dict[str, Any], *,
+                            title_mode: bool = False) -> Dict[str, int]:
+    """Return {canonical_path: hit_count} for unambiguous entity keys found in normalized text."""
+    unique_keys = eidx["unique_keys"]
+    if not unique_keys or not norm_text:
+        return {}
+    noisy = eidx["noisy_body_keys"]
+    tokens = norm_text.split()
+    n = len(tokens)
+    max_ng = eidx["max_ngram"]
+    counts: Dict[str, int] = Counter()
+    for i in range(n):
+        for span in range(1, min(max_ng, n - i) + 1):
+            phrase = " ".join(tokens[i:i + span])
+            cpath = unique_keys.get(phrase)
+            if cpath is None:
+                continue
+            if not title_mode and phrase in noisy:
+                continue
+            counts[cpath] += 1
+    return dict(counts)
+
+
+def resolve_exact_entity(vault: Path, title: str, aliases: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Deterministically resolve a title/aliases against canonical entities.
+
+    Returns {status: 'unique'|'ambiguous'|'none', path: str|None, candidates: list[str]}."""
+    eidx = build_entity_index(vault)
+    key_to_paths = eidx["key_to_paths"]
+    candidates: set = set()
+    for raw in (title, *(aliases or ())):
+        k = _entity_key(raw)
+        if k and k in key_to_paths:
+            candidates.update(key_to_paths[k])
+    if len(candidates) == 1:
+        return {"status": "unique", "path": next(iter(candidates)), "candidates": list(candidates)}
+    if len(candidates) > 1:
+        return {"status": "ambiguous", "path": None, "candidates": sorted(candidates)}
+    return {"status": "none", "path": None, "candidates": []}
+
+
+def discover_related_notes(
+    vault: Path,
+    title: str,
+    content: str,
+    *,
+    exclude: str = "",
+    aliases: Optional[List[str]] = None,
+    limit: int = 5,
+) -> List[Dict[str, Any]]:
+    """Discover verified related canonical notes using fast O(tokens) entity matching."""
+    eidx = build_entity_index(vault)
+    by_path = eidx["by_path"]
+    if not by_path:
+        return []
+    stem_counts = eidx["stem_counts"]
+    title_key = _entity_key(title)
+    body_key = _entity_key(_strip_non_link_regions(content)[:6_000])
+
+    scored: Dict[str, tuple[float, str]] = {}
+
+    # 1. Exact canonical match on title or aliases
+    for raw in (title, *(aliases or ())):
+        k = _entity_key(raw)
+        paths_for_k = eidx["key_to_paths"].get(k, frozenset())
+        if len(paths_for_k) == 1:
+            cpath = next(iter(paths_for_k))
+            if cpath != exclude:
+                scored[cpath] = (1.0, "canonical_exact")
+
+    # 2. Canonical entity mentioned inside title (strong parent/project signal)
+    title_hits = _match_entities_in_text(title_key, eidx, title_mode=True)
+    for cpath, cnt in title_hits.items():
+        if cpath == exclude or cpath in scored:
+            continue
+        scored[cpath] = (0.90 + min(0.05, 0.01 * cnt), "canonical_parent")
+
+    # 3. Canonical entity mentioned in body (>=2 mentions, or >=1 for multi-word / technical acronym)
+    body_hits = _match_entities_in_text(body_key, eidx, title_mode=False)
+    for cpath, cnt in body_hits.items():
+        if cpath == exclude or cpath in scored:
+            continue
+        meta = by_path[cpath]
+        strong_key = any(" " in k or any(ch.isdigit() for ch in k) for k in meta["keys"])
+        if cnt >= 2 or (cnt >= 1 and strong_key):
+            scored[cpath] = (min(0.85, 0.65 + 0.06 * cnt), "body_related")
+
+    ranked = sorted(
+        scored.items(),
+        key=lambda item: (-item[1][0], -by_path[item[0]]["inbound"], item[0]),
+    )[:limit]
+    out: List[Dict[str, Any]] = []
+    for cpath, (score, reason) in ranked:
+        meta = by_path[cpath]
+        out.append({
+            "path": cpath,
+            "title": meta["title"],
+            "type": meta["type"],
+            "link": format_canonical_link(cpath, stem_counts=stem_counts),
+            "reason": reason,
+            "score": round(score, 2),
+        })
+    return out
+
+
+_WIKILINK_SPAN_RE = re.compile(r"\[\[([^\[\]\r\n]{1,200})\]\]")
+
+
+def verify_and_clean_wikilinks(vault: Path, text: str) -> tuple[str, List[str]]:
+    """Verify every [[wikilink]] outside code regions against the live vault.
+
+    - Valid links (or unique canonical aliases) are kept/normalized to verified links.
+    - Hallucinated/unresolved links are unwrapped to plain display text so automated
+      writers satisfy the invariant: 0 unresolved wikilinks written.
+    Returns (cleaned_text, unwrapped_targets).
+    """
+    if "[[" not in text:
+        return text, []
+    paths, names, _ = _link_inventory(vault, with_links=False)
+    eidx = build_entity_index(vault)
+    stem_counts = eidx["stem_counts"]
+    unwrapped: List[str] = []
+
+    def _replace_segment(seg: str) -> str:
+        def _sub(m: re.Match) -> str:
+            inner = m.group(1)
+            target_part, sep, display = inner.partition("|")
+            escaped = target_part.endswith("\\")
+            if escaped:
+                target_part = target_part[:-1]
+            anchor = ""
+            if "#" in target_part:
+                target_part, _, rest = target_part.partition("#")
+                anchor = "#" + rest
+            elif "^" in target_part:
+                target_part, _, rest = target_part.partition("^")
+                anchor = "^" + rest
+            clean_target = target_part.strip()
+            candidates = _link_targets(clean_target, paths, names)
+            if len(candidates) == 1:
+                return m.group(0)
+            # Try canonical entity alias resolution (e.g. [[CM1B]] -> [[Cross-Memory One Brain (CM1B)|CM1B]])
+            ekey = _entity_key(clean_target)
+            epaths = eidx["key_to_paths"].get(ekey, frozenset())
+            if len(epaths) == 1:
+                resolved_rel = next(iter(epaths))
+                label = display.strip() if sep else clean_target
+                link = format_canonical_link(resolved_rel, display=label, stem_counts=stem_counts)
+                if anchor:
+                    # Insert anchor before | or ]]
+                    if "|" in link:
+                        left, right = link[2:-2].split("|", 1)
+                        return f"[[{left}{anchor}|{right}]]"
+                    return f"[[{link[2:-2]}{anchor}]]"
+                return link
+            # Unresolved or ambiguous link -> unwrap to clean plain text
+            unwrapped.append(clean_target)
+            return (display.strip() if sep and display.strip() else clean_target)
+        return _WIKILINK_SPAN_RE.sub(_sub, seg)
+
+    # Preserve fenced code blocks and inline code spans verbatim.
+    out_lines: List[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines(keepends=True):
+        m_fence = _FENCE_OPEN_LINE_RE.match(line)
+        if fence_char:
+            out_lines.append(line)
+            if m_fence and m_fence.group(1)[0] == fence_char and len(m_fence.group(1)) >= fence_len and not line[m_fence.end():].strip():
+                fence_char = ""
+                fence_len = 0
+            continue
+        if m_fence:
+            marker = m_fence.group(1)
+            if marker[0] == "~" or "`" not in line[m_fence.end():]:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                out_lines.append(line)
+                continue
+        rebuilt: List[str] = []
+        pos = 0
+        for cm in _INLINE_BACKTICK_RE.finditer(line):
+            rebuilt.append(_replace_segment(line[pos:cm.start()]))
+            rebuilt.append(cm.group(0))
+            pos = cm.end()
+        rebuilt.append(_replace_segment(line[pos:]))
+        out_lines.append("".join(rebuilt))
+    return "".join(out_lines), unwrapped
+
+
+def _save_graph_hints(vault: Path, rel: str, title: str, body: str, *,
+                      aliases: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Compute non-mutating graph-cohesion hints for direct save_note calls."""
+    existing_links = _wikilinks(body)
+    paths, names, _ = _link_inventory(vault, with_links=False)
+    linked_targets: set = set()
+    for link in existing_links:
+        cands = _link_targets(link, paths, names, rel)
+        if len(cands) == 1:
+            dst = next(iter(cands))
+            if dst != rel and not _is_graph_hub(dst):
+                linked_targets.add(dst)
+
+    discovered = discover_related_notes(vault, title, body, exclude=rel, aliases=aliases, limit=5)
+    unlinked = [item for item in discovered if item["path"] not in linked_targets]
+    if not unlinked:
+        return {}
+    hints: Dict[str, Any] = {"related_notes": unlinked}
+    canon = [item for item in unlinked if item["reason"] in ("canonical_exact", "canonical_parent")]
+    if canon:
+        hints["canonical_candidates"] = canon[:3]
+    if not linked_targets:
+        top = (canon or unlinked)[0]
+        hints["graph_hint"] = (
+            f"Note has 0 peer wikilinks; appears related to {top['link']} ({top['path']}). "
+            "Consider updating the canonical note with obsidian_update_note or adding a ## Related section."
+        )
+    if rel.lower().startswith("inbox/") and canon:
+        top = canon[0]
+        hints["fragmentation_warning"] = (
+            f"Saved under Inbox/ while canonical note {top['link']} ({top['path']}) exists. "
+            "Link to it or consolidate into the canonical note to avoid vault fragmentation."
+        )
+    return hints

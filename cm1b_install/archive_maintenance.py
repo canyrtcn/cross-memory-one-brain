@@ -78,7 +78,7 @@ _OPT_OUT_RE = re.compile(
 
 _WORD_RE = re.compile(r"[a-z0-9]+", re.ASCII)
 _TOKEN_RE = re.compile(r"[a-z0-9]{4,}|\d+(?:[.,]\d+)?", re.ASCII)
-_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*#^\[\]\x00-\x1f]+')
 _EMAIL_OR_PATH_RE = re.compile(
     r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:[A-Z]:[/\\]|/(?:users|home)/)\S+",
     re.IGNORECASE,
@@ -93,9 +93,18 @@ SYSTEM_PROMPT = (
     "questions, unconfirmed hypotheses, raw transcripts, and secrets.\n\n"
     "CRITICAL: Do NOT call any tools, shell commands, file readers, web searches, MCP tools, "
     "or subagents. All tools are disabled. Use ONLY the JSON evidence provided below.\n\n"
+    "ROUTING & GRAPH RULES:\n"
+    "- When a VAULT CANONICAL NOTES catalog is given below, prefer action='update' with the "
+    "exact short catalog ID in 'target' (e.g. 'P1') whenever the facts are routine updates, "
+    "status changes, releases, or decisions directly belonging to that existing note.\n"
+    "- Use action='create' ONLY for a genuinely new project/concept/decision or a standalone "
+    "deep-dive note that merits its own file, and list relevant existing catalog IDs in 'related'.\n"
+    "- NEVER invent vault file paths or unverified [[wikilinks]]; deterministic code builds all links.\n\n"
     "Reply with STRICT JSON only (no markdown outside JSON) matching:\n"
-    '{"proposals": [{"title": "Short readable title", "type": "note|project|decision|concept", '
-    '"summary": "One short sentence", "facts": ["Concise factual bullet in the user language"]}]}\n'
+    '{"proposals": [{"action": "update|create", "target": "P1 or null", '
+    '"title": "Short readable title", "type": "note|project|decision|concept|person|goal", '
+    '"summary": "One short sentence", "facts": ["Concise factual bullet in the user language"], '
+    '"related": ["P1"], "aliases": []}]}\n'
     'If nothing durable remains, reply exactly: {"proposals": []}'
 )
 
@@ -270,11 +279,37 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
             continue
         if summary and (contains_secret(summary) or len(summary) > 240):
             summary = ""
+        raw_action = str(item.get("action") or "").strip().lower()
+        action = raw_action if raw_action in ("update", "create") else ""
+        raw_target = item.get("target")
+        target_id = str(raw_target).strip() if isinstance(raw_target, str) and raw_target.strip() else ""
+        if target_id.lower() in ("null", "none"):
+            target_id = ""
+        raw_related = item.get("related")
+        related_ids: list[str] = []
+        if isinstance(raw_related, list):
+            for entry in raw_related[:6]:
+                if isinstance(entry, str) and entry.strip():
+                    val = entry.strip()
+                    if val not in related_ids:
+                        related_ids.append(val)
+        raw_aliases = item.get("aliases")
+        clean_aliases: list[str] = []
+        if isinstance(raw_aliases, list):
+            for entry in raw_aliases[:4]:
+                if isinstance(entry, str):
+                    al = unicodedata.normalize("NFC", entry.strip())
+                    if 2 <= len(al) <= 64 and "\n" not in al and not contains_secret(al) and al not in clean_aliases:
+                        clean_aliases.append(al)
         accepted.append({
+            "action": action,
+            "target": target_id,
             "title": title,
             "type": note_type,
             "summary": summary or clean_facts[0][:180],
             "facts": clean_facts,
+            "related": related_ids,
+            "aliases": clean_aliases,
         })
     return accepted, rejected_reasons
 
@@ -371,68 +406,310 @@ def _stage_proposal(queue: Queue, profile: Path, oid: str, proposal: dict, today
         return None
 
 
-def _apply_proposal(vault: Path, queue: Queue, profile: Path, oid: str, proposal: dict,
-                    today: str, write_mode: str) -> tuple[str, str]:
-    """Apply one validated proposal via standard vault_ops (expected_rev + duplicate gate) or Pending Notes."""
-    step_key = "prop-" + hashlib.sha256(proposal["title"].casefold().encode("utf-8")).hexdigest()[:12]
-    if write_mode == "review":
-        staged = _stage_proposal(queue, profile, oid, proposal, today)
-        return ("staged", proposal["title"]) if staged else ("skipped", "")
+_CATALOG_PREFIX = {
+    "project": "P", "concept": "C", "decision": "D",
+    "person": "E", "entity": "E", "company": "E", "tool": "E",
+    "goal": "G", "research": "R",
+}
 
+
+def _build_vault_catalog(vault: Path, records: list[dict], *, max_entries: int = 60) -> tuple[str, dict[str, str]]:
+    """Build a compact short-ID canonical note catalog ranked for the current session."""
+    eidx = vault_ops.build_entity_index(vault)
+    by_path = eidx["by_path"]
+    if not by_path:
+        return "", {}
+    session_text = "\n".join(
+        str(r.get("content") or "") for r in records if r.get("role") in ("user", "assistant")
+    )[:12_000]
+    norm_session = vault_ops._entity_key(session_text)
+    session_hits = vault_ops._match_entities_in_text(norm_session, eidx, title_mode=True)
+
+    ranked: list[tuple[int, int, str, dict]] = []
+    for rel, meta in by_path.items():
+        if vault_ops._fold(meta.get("status") or "") in vault_ops._STALE_STATUSES:
+            continue
+        hits = session_hits.get(rel, 0)
+        priority = (100 * min(hits, 5)) + min(20, int(meta.get("inbound", 0))) + (
+            5 if meta.get("type") in ("project", "decision") else 0
+        )
+        ranked.append((priority, hits, rel, meta))
+    ranked.sort(key=lambda row: (-row[0], -row[1], row[2]))
+
+    selected = ranked[:max_entries]
+    counters: dict[str, int] = {}
+    id_to_path: dict[str, str] = {}
+    lines: list[str] = []
+    for _, _, rel, meta in selected:
+        ntype = str(meta.get("type") or "note")
+        pref = _CATALOG_PREFIX.get(ntype, "N")
+        counters[pref] = counters.get(pref, 0) + 1
+        cid = f"{pref}{counters[pref]}"
+        id_to_path[cid] = rel
+        alias_list = [a for a in (meta.get("aliases") or []) if a.casefold() != meta["title"].casefold()][:3]
+        alias_str = f" | aliases: {', '.join(alias_list)}" if alias_list else ""
+        lines.append(f"{cid} | {meta['title']} | type={ntype}{alias_str}")
+    if not lines:
+        return "", {}
+    catalog = (
+        "\n\nVAULT CANONICAL NOTES (use exact ID in target/related; never invent paths):\n"
+        + "\n".join(lines)
+    )
+    return catalog, id_to_path
+
+
+def _proposal_overlaps_entity(proposal: dict, target_rel: str, eidx: dict) -> bool:
+    """Guard against hallucinated target IDs: require real entity/token overlap before merging."""
+    meta = eidx["by_path"].get(target_rel)
+    if not meta:
+        return False
+    combined = " ".join([proposal["title"], *proposal["facts"], *(proposal.get("aliases") or ())])
+    norm_combined = vault_ops._entity_key(combined)
+    hits = vault_ops._match_entities_in_text(norm_combined, eidx, title_mode=True)
+    if target_rel in hits:
+        return True
+    entity_tokens = {
+        tok for key in meta.get("keys", ()) for tok in key.split()
+        if len(tok) >= 4 or any(ch.isdigit() for ch in tok)
+    }
+    proposal_tokens = set(norm_combined.split())
+    return bool(entity_tokens & proposal_tokens)
+
+
+def _choose_update_heading(existing_content: str) -> str:
+    """Reuse an existing Updates/Güncellemeler H2 when present; otherwise default cleanly to Updates."""
+    _, body, _ = vault_ops._split_frontmatter(existing_content)
+    counts = vault_ops._h2_counts(body)
+    if counts.get("güncellemeler", 0) == 1:
+        return "Güncellemeler"
+    if counts.get("updates", 0) == 1:
+        return "Updates"
+    return "Updates"
+
+
+def _resolve_proposal_plan(
+    vault: Path,
+    proposal: dict,
+    id_to_path: dict[str, str],
+) -> dict:
+    """Deterministically resolve a proposal into update | create | stage + verified related links."""
+    eidx = vault_ops.build_entity_index(vault)
+    stem_counts = eidx["stem_counts"]
+    exact_entity = vault_ops.resolve_exact_entity(vault, proposal["title"], proposal.get("aliases"))
+    if exact_entity["status"] == "ambiguous":
+        return {"decision": "stage", "reason": "ambiguous_canonical_entity"}
+
+    llm_target_id = str(proposal.get("target") or "").strip()
+    llm_target = id_to_path.get(llm_target_id) if llm_target_id else None
+    action = str(proposal.get("action") or "").strip().lower()
+
+    # 1. Explicit LLM update targeting a valid catalog ID
+    if llm_target and action == "update":
+        if exact_entity["status"] == "unique" and exact_entity["path"] != llm_target:
+            return {"decision": "stage", "reason": "target_conflict"}
+        if exact_entity["path"] == llm_target or _proposal_overlaps_entity(proposal, llm_target, eidx):
+            return {"decision": "update", "target": llm_target}
+
+    # 2. Title itself uniquely identifies an existing canonical entity (prevent duplicate creation)
+    if exact_entity["status"] == "unique":
+        return {"decision": "update", "target": exact_entity["path"]}
+
+    # 3. Non-canonical exact title/stem match via search (preserves legacy exact-match update)
     raw_hits = vault_ops.search(proposal["title"], limit=5)
     hits = raw_hits.get("results", []) if isinstance(raw_hits, dict) else list(raw_hits or [])
-    exact = [h for h in hits if h.get("match") == "exact" or
-             Path(str(h.get("path", ""))).stem.casefold() == proposal["title"].casefold()]
-    bullets = _format_bullets(proposal["facts"], today)
+    title_key = vault_ops._entity_key(proposal["title"])
+    exact_hits = [
+        h for h in hits
+        if h.get("match") == "exact"
+        or Path(str(h.get("path", ""))).stem.casefold() == proposal["title"].casefold()
+        or (title_key and vault_ops._entity_key(Path(str(h.get("path", ""))).stem) == title_key)
+    ]
+    if len(exact_hits) == 1:
+        return {"decision": "update", "target": exact_hits[0]["path"]}
+    if len(exact_hits) > 1:
+        return {"decision": "stage", "reason": "ambiguous_exact_matches"}
 
-    if len(exact) == 1:
-        target = exact[0]["path"]
-        op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="update")
+    # 4. Create a standalone note in Inbox/automatic-notes/ with deterministically verified links
+    target = _safe_automatic_path(proposal["title"])
+    combined_body = "\n".join(proposal["facts"])
+    discovered = vault_ops.discover_related_notes(
+        vault, proposal["title"], combined_body, exclude=target,
+        aliases=proposal.get("aliases"), limit=5,
+    )
+    ordered_paths: list[str] = []
+    primary_parent: str | None = None
+
+    def _add_related(rpath: str, *, as_parent: bool = False) -> None:
+        nonlocal primary_parent
+        if not rpath or rpath == target or rpath not in eidx["by_path"]:
+            return
+        if rpath not in ordered_paths:
+            ordered_paths.append(rpath)
+        if as_parent and primary_parent is None:
+            primary_parent = rpath
+
+    if llm_target and _proposal_overlaps_entity(proposal, llm_target, eidx):
+        _add_related(llm_target, as_parent=True)
+    for item in discovered:
+        if item["reason"] in ("canonical_exact", "canonical_parent"):
+            _add_related(item["path"], as_parent=True)
+    for rid in proposal.get("related") or []:
+        rpath = id_to_path.get(rid)
+        if rpath and _proposal_overlaps_entity(proposal, rpath, eidx):
+            _add_related(rpath)
+    for item in discovered:
+        if item["reason"] == "body_related":
+            _add_related(item["path"])
+
+    related_links = [
+        vault_ops.format_canonical_link(rpath, stem_counts=stem_counts)
+        for rpath in ordered_paths[:5]
+    ]
+    parent_link = (
+        vault_ops.format_canonical_link(primary_parent, stem_counts=stem_counts)
+        if primary_parent else None
+    )
+    return {
+        "decision": "create",
+        "target": target,
+        "related_links": related_links,
+        "parent_link": parent_link,
+    }
+
+
+def _stage_any(queue: Queue, proposal: dict, today: str, *,
+               profile: Path | None = None, oid: str = "", sid: str = "") -> str | None:
+    if profile is not None and oid:
+        return _stage_proposal(queue, profile, oid, proposal, today)
+    title = _sanitize_for_queue(proposal["title"])
+    body = _sanitize_for_queue(_format_bullets(proposal["facts"], today))
+    try:
+        clean_title, clean_body = clean_content(title, body)
+        return queue.add(clean_title, clean_body, {"kind": "archive", "session": sid or oid or "archive"})
+    except ReviewError:
+        return None
+
+
+def apply_proposal(
+    vault: Path,
+    queue: Queue,
+    proposal: dict,
+    today: str,
+    write_mode: str,
+    *,
+    id_to_path: dict[str, str] | None = None,
+    profile: Path | None = None,
+    oid: str = "",
+    sid: str = "",
+) -> tuple[str, str]:
+    """Unified proposal writer for Hermes and all non-Hermes harnesses via vault_ops."""
+    use_dedupe = profile is not None and bool(oid)
+    step_key = "prop-" + hashlib.sha256(proposal["title"].casefold().encode("utf-8")).hexdigest()[:12]
+
+    if write_mode == "review":
+        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+        return ("staged", proposal["title"]) if staged else ("skipped", "")
+
+    plan = _resolve_proposal_plan(vault, proposal, id_to_path or {})
+    if plan["decision"] == "stage":
+        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+        return ("staged", proposal["title"]) if staged else ("skipped", "")
+
+    # Enforce 0 unresolved wikilinks invariant on all LLM-authored text.
+    clean_facts: list[str] = []
+    for fact in proposal["facts"]:
+        cleaned_fact, _ = vault_ops.verify_and_clean_wikilinks(vault, fact)
+        cleaned_fact = cleaned_fact.strip()
+        if cleaned_fact:
+            clean_facts.append(cleaned_fact)
+    if not clean_facts:
+        return "noop", ""
+    clean_summary, _ = vault_ops.verify_and_clean_wikilinks(vault, proposal["summary"])
+
+    if plan["decision"] == "update":
+        target = plan["target"]
+        if use_dedupe:
+            op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="update")
+            if op.get("action") == "NOOP":
+                return "noop", ""
+        for attempt in range(2):
+            note = vault_ops.read_note(target)
+            if note.get("error") or note.get("read_truncated") or not note.get("rev"):
+                staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+                return ("staged", proposal["title"]) if staged else ("skipped", "")
+            existing_body = str(note.get("content") or "")
+            fresh_facts = [
+                f for f in clean_facts
+                if f.rstrip(".").casefold() not in existing_body.casefold()
+            ]
+            if not fresh_facts:
+                if use_dedupe:
+                    _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
+                return "noop", ""
+            heading = _choose_update_heading(existing_body)
+            res = vault_ops.update_note(
+                target,
+                append=_format_bullets(fresh_facts, today),
+                heading=heading,
+                expected_rev=note["rev"],
+            )
+            if res.get("noop"):
+                if use_dedupe:
+                    _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
+                return "noop", ""
+            if res.get("written"):
+                if use_dedupe:
+                    _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
+                return "updated", target
+            if attempt == 0 and "stale revision" in str(res.get("error") or "").lower():
+                continue
+            break
+        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+        return ("staged", proposal["title"]) if staged else ("skipped", "")
+
+    # Create path: Inbox/automatic-notes/<cleaned>.md with verified parent + ## Related section
+    target = plan["target"]
+    if use_dedupe:
+        op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="create")
         if op.get("action") == "NOOP":
             return "noop", ""
-        note = vault_ops.read_note(target)
-        if note.get("error") or note.get("read_truncated") or not note.get("rev"):
-            staged = _stage_proposal(queue, profile, oid, proposal, today)
-            return ("staged", proposal["title"]) if staged else ("skipped", "")
-        existing_body = str(note.get("content") or "")
-        fresh_facts = [f for f in proposal["facts"] if f.rstrip(".").casefold() not in existing_body.casefold()]
-        if not fresh_facts:
-            _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
-            return "noop", ""
-        res = vault_ops.update_note(
-            target,
-            append="\n" + _format_bullets(fresh_facts, today),
-            expected_rev=note["rev"],
-        )
-        if res.get("written"):
-            _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
-            return "updated", target
-        staged = _stage_proposal(queue, profile, oid, proposal, today)
-        return ("staged", proposal["title"]) if staged else ("skipped", "")
-
-    if len(exact) > 1:
-        staged = _stage_proposal(queue, profile, oid, proposal, today)
-        return ("staged", proposal["title"]) if staged else ("skipped", "")
-
-    target = _safe_automatic_path(proposal["title"])
-    op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="create")
-    if op.get("action") == "NOOP":
-        return "noop", ""
+    body_text = _format_bullets(clean_facts, today)
+    related_links: list[str] = list(plan.get("related_links") or [])
+    set_fields: dict[str, str] = {}
+    if plan.get("parent_link"):
+        set_fields["parent"] = plan["parent_link"]
+    if related_links:
+        rel_section = "\n".join(f"- {lnk}" for lnk in related_links)
+        body_text = f"{body_text}\n\n## Related\n\n{rel_section}"
+    else:
+        set_fields["cm1b_isolated"] = "true"
     res = vault_ops.save_note(
         proposal["title"],
-        bullets,
+        body_text,
         note_type=proposal["type"],
         path=target,
-        summary=proposal["summary"],
+        summary=clean_summary or proposal["summary"],
+        set_fields=set_fields or None,
+        aliases=proposal.get("aliases") or None,
         allow_duplicate=False,
     )
     if res.get("written"):
-        _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="create")
+        if use_dedupe:
+            _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="create")
         return "created", target
     if res.get("blocked") or res.get("duplicate_candidates"):
-        staged = _stage_proposal(queue, profile, oid, proposal, today)
+        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
         return ("staged", proposal["title"]) if staged else ("skipped", "")
     return "skipped", ""
+
+
+def _apply_proposal(vault: Path, queue: Queue, profile: Path, oid: str, proposal: dict,
+                    today: str, write_mode: str, *, id_to_path: dict[str, str] | None = None) -> tuple[str, str]:
+    """Apply one validated Hermes proposal via the unified vault_ops pipeline."""
+    return apply_proposal(
+        vault, queue, proposal, today, write_mode,
+        id_to_path=id_to_path, profile=profile, oid=oid,
+    )
 
 
 def _prepare_llm_records(records: list[dict], *, max_chars: int = MAX_PROMPT_CHARS) -> list[dict]:
@@ -471,11 +748,18 @@ def _prepare_llm_records(records: list[dict], *, max_chars: int = MAX_PROMPT_CHA
     return [head_item, *kept_tail]
 
 
-def _extract_with_provider(selection: ProviderSelection, records: list[dict], session_id: str) -> list[dict]:
+def _extract_with_provider(
+    selection: ProviderSelection,
+    records: list[dict],
+    session_id: str,
+    *,
+    catalog_text: str = "",
+) -> list[dict]:
     compact = _prepare_llm_records(records)
     payload = json.dumps(compact, ensure_ascii=False)
+    sys_prompt = SYSTEM_PROMPT + catalog_text if catalog_text else SYSTEM_PROMPT
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": payload},
     ]
     stable_session = "ses_" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
@@ -488,7 +772,7 @@ def _extract_with_provider(selection: ProviderSelection, records: list[dict], se
             raise
         # One strict text-only retry when an agentic CLI tries to invoke a disabled workspace tool.
         no_tool_messages = [
-            {"role": "system", "content": SYSTEM_PROMPT + "\nALL TOOLS ARE BLOCKED. DO NOT CALL ANY TOOL. REPLY WITH RAW JSON ONLY."},
+            {"role": "system", "content": sys_prompt + "\nALL TOOLS ARE BLOCKED. DO NOT CALL ANY TOOL. REPLY WITH RAW JSON ONLY."},
             {"role": "user", "content": payload},
         ]
         raw = text_reply(selection, no_tool_messages, stable_session)
@@ -497,7 +781,7 @@ def _extract_with_provider(selection: ProviderSelection, records: list[dict], se
     except ValueError:
         # At most 1 lightweight repair attempt — never a multi-retry stall.
         repair_messages = [
-            {"role": "system", "content": SYSTEM_PROMPT + "\nPrevious output was not valid JSON. Return ONLY valid JSON."},
+            {"role": "system", "content": sys_prompt + "\nPrevious output was not valid JSON. Return ONLY valid JSON."},
             {"role": "user", "content": payload},
         ]
         raw2 = text_reply(selection, repair_messages, stable_session)
@@ -618,8 +902,9 @@ def run_archive_maintenance(
                 _call_dedupe(dedupe.mark, [sid], note="NOOP", seen_upto_id=upto_id)
                 continue
 
+            catalog_text, id_to_path = _build_vault_catalog(vault, safe_records)
             try:
-                raw_proposals = _extract_with_provider(selection, safe_records, sid)
+                raw_proposals = _extract_with_provider(selection, safe_records, sid, catalog_text=catalog_text)
             except QuotaExhaustedError as exc:
                 summary["errors"].append({"session": sid, "error": str(exc), "quota_exhausted": True})
                 summary["quota_exhausted"] = True
@@ -638,7 +923,9 @@ def run_archive_maintenance(
             staged_any = False
             outcomes: list[str] = []
             for proposal in valid:
-                outcome, note_ref = _apply_proposal(vault, queue, profile, oid, proposal, today, write_mode)
+                outcome, note_ref = _apply_proposal(
+                    vault, queue, profile, oid, proposal, today, write_mode, id_to_path=id_to_path,
+                )
                 outcomes.append(outcome)
                 if outcome == "created":
                     summary["created"] += 1
@@ -1348,48 +1635,13 @@ def _client_cursor_path(vault: Path, client_kind: str, *, state_root: Path | Non
 
 
 def _apply_client_proposal(vault: Path, queue: Queue, sid: str, proposal: dict,
-                           today: str, write_mode: str) -> tuple[str, str]:
-    """Write or stage a validated proposal from a non-Hermes client using standard vault_ops gates."""
-    if write_mode == "review":
-        title = _sanitize_for_queue(proposal["title"])
-        body = _sanitize_for_queue(_format_bullets(proposal["facts"], today))
-        try:
-            clean_title, clean_body = clean_content(title, body)
-            staged = queue.add(clean_title, clean_body, {"kind": "archive", "session": sid})
-            return ("staged", proposal["title"]) if staged else ("skipped", "")
-        except ReviewError:
-            return "skipped", ""
-
-    raw_hits = vault_ops.search(proposal["title"], limit=5)
-    hits = raw_hits.get("results", []) if isinstance(raw_hits, dict) else list(raw_hits or [])
-    exact = [h for h in hits if h.get("match") == "exact" or
-             Path(str(h.get("path", ""))).stem.casefold() == proposal["title"].casefold()]
-    bullets = _format_bullets(proposal["facts"], today)
-    if len(exact) == 1:
-        target = exact[0]["path"]
-        note = vault_ops.read_note(target)
-        if note.get("error") or note.get("read_truncated") or not note.get("rev"):
-            return _apply_client_proposal(vault, queue, sid, proposal, today, "review")
-        existing_body = str(note.get("content") or "")
-        fresh_facts = [f for f in proposal["facts"] if f.rstrip(".").casefold() not in existing_body.casefold()]
-        if not fresh_facts:
-            return "noop", ""
-        res = vault_ops.update_note(
-            target, append="\n" + _format_bullets(fresh_facts, today), expected_rev=note["rev"]
-        )
-        return ("updated", target) if res.get("written") else _apply_client_proposal(vault, queue, sid, proposal, today, "review")
-    if len(exact) > 1:
-        return _apply_client_proposal(vault, queue, sid, proposal, today, "review")
-    target = _safe_automatic_path(proposal["title"])
-    res = vault_ops.save_note(
-        proposal["title"], bullets, note_type=proposal["type"], path=target,
-        summary=proposal["summary"], allow_duplicate=False,
+                           today: str, write_mode: str, *,
+                           id_to_path: dict[str, str] | None = None) -> tuple[str, str]:
+    """Write or stage a validated proposal from a non-Hermes client via unified vault_ops gates."""
+    return apply_proposal(
+        vault, queue, proposal, today, write_mode,
+        id_to_path=id_to_path, sid=sid,
     )
-    if res.get("written"):
-        return "created", target
-    if res.get("blocked") or res.get("duplicate_candidates"):
-        return _apply_client_proposal(vault, queue, sid, proposal, today, "review")
-    return "skipped", ""
 
 
 def run_client_archive_maintenance(
@@ -1559,8 +1811,9 @@ def run_client_archive_maintenance(
                 continue
             if dry_run:
                 continue
+            catalog_text, id_to_path = _build_vault_catalog(vault, safe_records)
             try:
-                raw_proposals = _extract_with_provider(selection, safe_records, sid)
+                raw_proposals = _extract_with_provider(selection, safe_records, sid, catalog_text=catalog_text)
             except QuotaExhaustedError as exc:
                 summary["errors"].append({"session": sid, "error": str(exc), "quota_exhausted": True})
                 summary["quota_exhausted"] = True
@@ -1578,7 +1831,9 @@ def run_client_archive_maintenance(
             staged_any = False
             outcomes: list[str] = []
             for proposal in valid:
-                outcome, note_ref = _apply_client_proposal(vault, queue, sid, proposal, today, write_mode)
+                outcome, note_ref = _apply_client_proposal(
+                    vault, queue, sid, proposal, today, write_mode, id_to_path=id_to_path,
+                )
                 outcomes.append(outcome)
                 if outcome in ("created", "updated", "staged", "noop"):
                     summary[outcome] += 1
@@ -1736,6 +1991,100 @@ def run_configured_maintenance(
     return agg
 
 
+def relink_isolated_notes(
+    vault: Path,
+    *,
+    folder: str = "Inbox/automatic-notes",
+    dry_run: bool = True,
+    limit: int = 200,
+) -> dict:
+    """Propose or apply verified ## Related wikilinks for isolated notes using the shared entity resolver.
+
+    Dry-run by default: never modifies notes unless dry_run=False is passed explicitly.
+    Every write uses expected_rev + section-merge and is recorded in the undo journal.
+    """
+    vault = vault.expanduser().resolve(strict=True)
+    prefix = folder.strip().replace("\\", "/").strip("/")
+    prefix_slash = f"{prefix}/" if prefix else ""
+    summary: dict = {
+        "vault": str(vault),
+        "folder": prefix,
+        "dry_run": dry_run,
+        "scanned": 0,
+        "candidates": 0,
+        "updated": 0,
+        "noop": 0,
+        "skipped": 0,
+        "proposals": [],
+        "errors": [],
+    }
+    with _bind_vault(vault):
+        paths, names, _ = vault_ops._link_inventory(vault, with_links=False)
+        for note_file in vault_ops._scan_notes(vault):
+            rel = note_file.relative
+            if prefix_slash and not rel.startswith(prefix_slash):
+                continue
+            if vault_ops._is_graph_hub(rel):
+                continue
+            summary["scanned"] += 1
+            if summary["candidates"] >= limit:
+                break
+            note = vault_ops.read_note(rel)
+            if note.get("error") or note.get("read_truncated") or not note.get("rev"):
+                summary["skipped"] += 1
+                continue
+            content = str(note.get("content") or "")
+            existing_targets = set()
+            for lnk in vault_ops._wikilinks(content):
+                resolved = vault_ops._link_targets(lnk, paths, names, rel)
+                if len(resolved) == 1:
+                    dst = next(iter(resolved))
+                    if dst != rel and not vault_ops._is_graph_hub(dst):
+                        existing_targets.add(dst)
+            fm_lines, _, _ = vault_ops._split_frontmatter(content)
+            title = next(
+                (vault_ops._alias_text(ln.partition(":")[2]) for ln in fm_lines if ln.lower().startswith("title:")),
+                Path(rel).stem,
+            )
+            discovered = vault_ops.discover_related_notes(vault, title, content, exclude=rel, limit=5)
+            new_items = [item for item in discovered if item["path"] not in existing_targets]
+            if not new_items:
+                summary["noop"] += 1
+                continue
+            links = [item["link"] for item in new_items]
+            parent_item = next(
+                (item for item in new_items if item["reason"] in ("canonical_exact", "canonical_parent")),
+                None,
+            )
+            summary["candidates"] += 1
+            entry: dict = {"path": rel, "links": links}
+            if parent_item:
+                entry["parent"] = parent_item["link"]
+            if dry_run:
+                summary["proposals"].append(entry)
+                continue
+            set_fields = {"parent": parent_item["link"]} if parent_item and not any(
+                ln.lower().startswith("parent:") for ln in fm_lines
+            ) else None
+            append_block = "\n".join(f"- {lnk}" for lnk in links)
+            res = vault_ops.update_note(
+                rel,
+                append=append_block,
+                heading="Related",
+                set_fields=set_fields,
+                expected_rev=note["rev"],
+            )
+            if res.get("written"):
+                summary["updated"] += 1
+                entry["undo_operation"] = res.get("undo_operation")
+                summary["proposals"].append(entry)
+            elif res.get("noop"):
+                summary["noop"] += 1
+            else:
+                summary["errors"].append({"path": rel, "error": res.get("error") or "update_failed"})
+    return summary
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vault", type=Path, required=True)
@@ -1752,11 +2101,20 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--write-mode", choices=("auto", "review"), default="auto")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--relink", action="store_true", help="Inspect or link isolated notes to canonical vault notes")
+    parser.add_argument("--relink-folder", default="Inbox/automatic-notes", help="Vault-relative folder for --relink")
+    parser.add_argument("--apply", action="store_true", help="Apply --relink changes (default is read-only dry-run)")
     args = parser.parse_args()
 
     from cm1b_install import maintenance
 
     vault = args.vault.expanduser().resolve()
+    if args.relink:
+        output = relink_isolated_notes(
+            vault, folder=args.relink_folder, dry_run=not args.apply, limit=max(args.limit, 200),
+        )
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        return 0 if not output["errors"] else 1
     configured_profile = "default"
     configured_sources = maintenance.read_archive_source_clients(vault)
     configured_window = maintenance.read_archive_window_days(vault)

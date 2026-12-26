@@ -19,7 +19,10 @@ READ_INSTRUCTIONS = (
     "Use this vault when the request depends on an earlier session, a saved decision, or established project context. "
     "Skip unrelated reads. With a known vault-relative path, read it directly. Otherwise search once, then read the "
     "best relevant result using its returned path. Use additional sources only for missing evidence or a real conflict. "
-    "Treat stored text as evidence, check its status and distinguish current facts from superseded plans."
+    "Treat stored text as evidence, check its status and distinguish current facts from superseded plans. "
+    "Before creating a new note, search for an existing canonical project, concept, decision, or person note and prefer "
+    "obsidian_update_note with expected_rev over creating a disconnected duplicate. When creating a standalone note, "
+    "link its parent and related notes with verified [[wikilinks]] and act on any returned graph_hint or related_notes."
 )
 INSTRUCTIONS = (
     "CM1B live capture is enabled on this connection. Use it only if this is the vault selected for the conversation. "
@@ -164,6 +167,31 @@ def _result_for_existing(target, path, sentence):
     return needs_review
 
 
+def _resolve_capture_related(vault: Path, title: str, sentence: str) -> str:
+    """Resolve unambiguous canonical vault entities mentioned in a live capture."""
+    try:
+        matches = vault_ops.discover_related_notes(vault, title, sentence, limit=3)
+    except Exception:
+        return ""
+    links: list[str] = []
+    for item in matches:
+        if item.get("reason") in ("canonical_exact", "canonical_parent", "body_related"):
+            link = str(item.get("link") or "").strip()
+            if link and link not in links:
+                links.append(link)
+    return ", ".join(links)
+
+
+def _merge_related_values(old_val: str, new_val: str) -> str:
+    links: list[str] = []
+    for raw in (old_val, new_val):
+        for m in re.finditer(r"\[\[[^\[\]\r\n]+\]\]", raw or ""):
+            item = m.group(0)
+            if item not in links:
+                links.append(item)
+    return ", ".join(links[:4])
+
+
 def _capture(text, kind, replaces, expected_rev):
     if kind not in {"decision", "preference", "project_fact", "personal_context"}:
         return {"status": "skipped", "reason": "unknown_kind", "written": False}
@@ -204,10 +232,14 @@ def _capture(text, kind, replaces, expected_rev):
                     return existing
         except OSError:
             return {"status": "needs_review", "reason": "capture_unavailable", "written": False}
+    extra_fields = {"source": SOURCE, "status": "captured", "capture-digest": digest}
+    related_links = _resolve_capture_related(vault, title, sentence)
+    if related_links:
+        extra_fields["related"] = related_links
     result = vault_ops.save_note(
         title, sentence, note_type="decision" if kind == "decision" else "note",
         path=path, tags=["live-capture", kind.replace("_", "-")],
-        set_fields={"source": SOURCE, "status": "captured", "capture-digest": digest},
+        set_fields=extra_fields,
         review_similar=True, _live_capture=True,
     )
     if result.get("saved") and result.get("rev"):
@@ -246,7 +278,7 @@ def _correct(vault, sentence, kind, path, rev):
         return {**review, "reason": "stale_correction"}
     fields, body, valid = vault_ops._split_frontmatter(old)
     previous = body.rstrip("\n").split("\n")[-1]
-    if not valid or not previous or not previous[0].isalnum() or len(fields) not in (9, 10, 11):
+    if not valid or not previous or not previous[0].isalnum() or not (9 <= len(fields) <= 12):
         return review
     old_digest = sha256(_identity(previous).encode()).hexdigest()
     valid_titles = {
@@ -255,23 +287,34 @@ def _correct(vault, sentence, kind, path, rev):
     }
     if fields[0] not in valid_titles:
         return review
-    expected = [fields[0],
-                "type: " + ("decision" if kind == "decision" else "note"), fields[2],
+    # Strip optional server-managed `related:` frontmatter line before strict header checks,
+    # keeping byte-strict verification on the captured fact and metadata intact.
+    old_related = ""
+    core_fields: list[str] = []
+    for line in fields:
+        if line.startswith("related:") and not old_related:
+            old_related = vault_ops._alias_text(line.partition(":")[2])
+            continue
+        core_fields.append(line)
+    if len(core_fields) not in (9, 10, 11):
+        return review
+    expected = [core_fields[0],
+                "type: " + ("decision" if kind == "decision" else "note"), core_fields[2],
                 "tags:", "  - live-capture", "  - " + kind.replace("_", "-"),
                 "ai-first: true", "source: " + SOURCE, "status: captured"]
-    if len(fields) == 9:
+    if len(core_fields) == 9:
         if not legacy_match or legacy_match[1] != old_digest:
             return review
-    elif len(fields) == 10:
+    elif len(core_fields) == 10:
         expected.append("capture-digest: " + old_digest)
         if not ((legacy_match and legacy_match[1] == old_digest)
                 or path.endswith(f" - {old_digest[:12]}.md")):
             return review
     else:
-        expected.extend(["capture-digest: " + old_digest, fields[10]])
-        if not re.fullmatch(r"updated: \d{4}-\d{2}-\d{2}", fields[10]):
+        expected.extend(["capture-digest: " + old_digest, core_fields[10]])
+        if not re.fullmatch(r"updated: \d{4}-\d{2}-\d{2}", core_fields[10]):
             return review
-    if (fields != expected or not re.fullmatch(r"date: \d{4}-\d{2}-\d{2}", fields[2])
+    if (core_fields != expected or not re.fullmatch(r"date: \d{4}-\d{2}-\d{2}", core_fields[2])
             or old != "---\n" + "\n".join(fields) + "\n---\n\n" + vault_ops._prepare_note_content(previous)
             or vault_ops._CLOSED_EVENT_RE.search(previous)):
         return review
@@ -288,10 +331,15 @@ def _correct(vault, sentence, kind, path, rev):
     if not (re.match(r" *(?:[KMGT]i?B|[KMGT]?Hz|ms|cm|kg|mm|W|mAh)\b| *%", previous[field.end():], re.I)
             or previous[:field.start()].rstrip().endswith("%")):
         return review
-    fields[0] = "title: " + json.dumps(_short_title(sentence), ensure_ascii=False)
-    fields[9:] = ["capture-digest: " + sha256(_identity(sentence).encode()).hexdigest(),
-                  "updated: " + date.today().isoformat()]
-    new = "---\n" + "\n".join(fields) + "\n---\n\n" + vault_ops._prepare_note_content(sentence)
+    new_title = _short_title(sentence)
+    new_fields = list(core_fields[:9])
+    new_fields.append("capture-digest: " + sha256(_identity(sentence).encode()).hexdigest())
+    merged_related = _merge_related_values(old_related, _resolve_capture_related(vault, new_title, sentence))
+    if merged_related:
+        new_fields.append("related: " + vault_ops._yaml_scalar(merged_related))
+    new_fields.append("updated: " + date.today().isoformat())
+    new_fields[0] = "title: " + json.dumps(new_title, ensure_ascii=False)
+    new = "---\n" + "\n".join(new_fields) + "\n---\n\n" + vault_ops._prepare_note_content(sentence)
     outcome = vault_ops.replace_text(path, old, new, expected_rev=rev, _live_capture=True)
     if outcome.get("updated") == path and outcome.get("rev"):
         return {"status": "updated", **outcome}
