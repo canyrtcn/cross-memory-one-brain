@@ -473,17 +473,25 @@ def _cat_safe(value: str) -> str:
     return cleaned
 
 
-def _build_vault_catalog(vault: Path, records: list[dict], *, max_entries: int = 60) -> tuple[str, dict[str, str]]:
+def _build_vault_catalog(
+    vault: Path,
+    records: list[dict],
+    *,
+    max_entries: int = 60,
+    eidx: dict | None = None,
+) -> tuple[str, dict[str, str]]:
     """Build a compact, sanitized short-ID canonical note catalog ranked for the current session."""
-    eidx = vault_ops.build_entity_index(vault)
-    by_path = eidx["by_path"]
+    idx = eidx if eidx is not None else vault_ops.build_entity_index(vault)
+    by_path = idx["by_path"]
     if not by_path:
         return "", {}
     session_text = "\n".join(
         str(r.get("content") or "") for r in records if r.get("role") in ("user", "assistant")
     )[-12_000:]
-    norm_session = vault_ops._entity_key(session_text)
-    session_hits = vault_ops._match_entities_in_text(norm_session, eidx, title_mode=True)
+    span_hits = vault_ops._match_spans(
+        session_text, idx, allowed_classes=frozenset({"strong", "title_only"}),
+    )
+    session_hits = {rel: len(ents) for rel, ents in span_hits.items()}
 
     ranked: list[tuple[int, int, str, dict]] = []
     for rel, meta in by_path.items():
@@ -535,23 +543,55 @@ def _is_distinctive_token(tok: str) -> bool:
     return has_alpha and len(tok) >= 4
 
 
+def _filter_safe_aliases(raw_aliases: list[str] | None, title: str, eidx: dict) -> list[str]:
+    """Filter LLM-generated aliases before saving onto an automatic note so they cannot seed false links."""
+    if not raw_aliases:
+        return []
+    title_key = vault_ops._entity_key(title)
+    key_to_paths = eidx.get("key_to_paths") or {}
+    all_stems = eidx.get("all_note_stems") or {}
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_aliases:
+        al = unicodedata.normalize("NFC", str(raw or "").strip())
+        if len(al) < 4 or len(al) > 64:
+            continue
+        if contains_secret(al) or _EMAIL_OR_PATH_RE.search(al) or SENSITIVE.search(al):
+            continue
+        k = vault_ops._entity_key(al)
+        if not k or k == title_key or k in seen:
+            continue
+        toks = k.split()
+        if (k in vault_ops._RELATIONAL_ALIASES or vault_ops._VERSIONISH_RE.fullmatch(k)
+                or all(t in vault_ops._STOPWORDS or t in vault_ops._GENERIC_ENTITY_KEYS for t in toks)):
+            continue
+        if k in key_to_paths or vault_ops._link_key(al) in all_stems:
+            continue
+        seen.add(k)
+        out.append(al)
+    return out[:3]
+
+
 def _proposal_overlaps_entity(proposal: dict, target_rel: str, eidx: dict) -> bool:
-    """Strict guard against hallucinated target IDs: require distinctive entity overlap before merging."""
+    """Strict guard against hallucinated target IDs: require strong distinctive entity overlap before merging."""
     meta = eidx["by_path"].get(target_rel)
     if not meta:
         return False
-    combined = " ".join([proposal["title"], *proposal["facts"], *(proposal.get("aliases") or ())])
-    norm_combined = vault_ops._entity_key(combined)
-    hits = vault_ops._match_entities_in_text(norm_combined, eidx, title_mode=True)
+    # Never let LLM-authored aliases smuggle overlap on their own; verify against title + facts.
+    combined = "\n".join([proposal["title"], *proposal["facts"]])
+    hits = vault_ops._match_spans(
+        combined, eidx, allowed_classes=frozenset({"strong", "alias_multi"}),
+    )
     if target_rel in hits:
         return True
+    entity_keys = meta.get("strong_keys") or meta.get("keys", ())
     entity_tokens = {
-        tok for key in meta.get("keys", ()) for tok in key.split()
+        tok for key in entity_keys for tok in key.split()
         if _is_distinctive_token(tok)
     }
     if not entity_tokens:
         return False
-    proposal_tokens = set(norm_combined.split())
+    proposal_tokens = set(vault_ops._entity_key(combined).split())
     shared = entity_tokens & proposal_tokens
     needed = 1 if len(entity_tokens) <= 1 else 2
     return len(shared) >= needed
@@ -574,42 +614,77 @@ def _resolve_proposal_plan(
     vault: Path,
     proposal: dict,
     id_to_path: dict[str, str],
+    *,
+    eidx: dict | None = None,
 ) -> dict:
     """Deterministically resolve a proposal into update | create | stage + verified related links."""
-    eidx = vault_ops.build_entity_index(vault)
-    stem_counts = eidx["stem_counts"]
-    exact_entity = vault_ops.resolve_exact_entity(vault, proposal["title"], proposal.get("aliases"))
+    idx = eidx if eidx is not None else vault_ops.build_entity_index(vault)
+    by_path = idx["by_path"]
+    stem_counts = idx["stem_counts"]
+
+    # Step 2 precision lock: resolve canonical entity on TITLE ONLY — never let LLM-invented
+    # aliases (e.g. aliases=["bood"] on "Mert'in laptopu") choose a silent update target!
+    exact_entity = vault_ops.resolve_exact_entity(vault, proposal["title"], eidx=idx)
     if exact_entity["status"] == "ambiguous":
         return {"decision": "stage", "reason": "ambiguous_canonical_entity"}
+    alias_entity = (
+        vault_ops.resolve_exact_entity(vault, "", proposal.get("aliases"), eidx=idx)
+        if proposal.get("aliases") else {"status": "none", "path": None, "candidates": []}
+    )
+    exact_path = exact_entity.get("path")
+    if exact_entity["status"] == "unique":
+        if any(cand != exact_path for cand in alias_entity.get("candidates") or ()):
+            return {"decision": "stage", "reason": "alias_target_conflict"}
+    elif alias_entity.get("candidates"):
+        # Alias-only match without title match must ALWAYS stage instead of silently merging.
+        return {"decision": "stage", "reason": "alias_only_entity_match"}
 
     llm_target_id = str(proposal.get("target") or "").strip()
     llm_target = id_to_path.get(llm_target_id) if llm_target_id else None
     action = str(proposal.get("action") or "").strip().lower()
+    llm_meta = by_path.get(llm_target) if llm_target else None
+    llm_target_stale = bool(
+        llm_meta and vault_ops._fold(llm_meta.get("status") or "") in vault_ops._STALE_STATUSES
+    )
 
     # 1. Explicit LLM update targeting a valid catalog ID
     if llm_target and action == "update":
-        if exact_entity["status"] == "unique" and exact_entity["path"] != llm_target:
+        if llm_target_stale:
+            return {"decision": "stage", "reason": "stale_target"}
+        if exact_entity["status"] == "unique" and exact_path != llm_target:
             return {"decision": "stage", "reason": "target_conflict"}
-        if exact_entity["path"] == llm_target or _proposal_overlaps_entity(proposal, llm_target, eidx):
+        if exact_path == llm_target or _proposal_overlaps_entity(proposal, llm_target, idx):
             return {"decision": "update", "target": llm_target}
+        # Explicit update failed overlap check -> stage for review rather than creating a duplicate!
+        return {"decision": "stage", "reason": "unverified_llm_target"}
 
     # 2. Title itself uniquely identifies an existing canonical entity (prevent duplicate creation)
-    if exact_entity["status"] == "unique":
-        return {"decision": "update", "target": exact_entity["path"]}
+    if exact_entity["status"] == "unique" and exact_path:
+        exact_meta = by_path.get(exact_path)
+        if exact_meta and vault_ops._fold(exact_meta.get("status") or "") in vault_ops._STALE_STATUSES:
+            return {"decision": "stage", "reason": "stale_canonical_target"}
+        return {"decision": "update", "target": exact_path}
 
-    # 3. Non-canonical exact title/stem match via search (excluding stale/retired notes)
-    raw_hits = vault_ops.search(proposal["title"], limit=5)
+    # 3. Non-canonical exact title/stem match via search (excluding hubs, bookkeeping, live-captures, stale notes)
+    raw_hits = vault_ops.search(proposal["title"], limit=10)
     hits = raw_hits.get("results", []) if isinstance(raw_hits, dict) else list(raw_hits or [])
     title_key = vault_ops._entity_key(proposal["title"])
-    exact_hits = [
-        h for h in hits
-        if vault_ops._fold(str(h.get("status") or "")) not in vault_ops._STALE_STATUSES
-        and (
-            h.get("match") == "exact"
-            or Path(str(h.get("path", ""))).stem.casefold() == proposal["title"].casefold()
-            or (title_key and vault_ops._entity_key(Path(str(h.get("path", ""))).stem) == title_key)
-        )
-    ]
+    exact_hits = []
+    for h in hits:
+        hpath = str(h.get("path") or "")
+        if (not hpath or vault_ops._is_graph_hub(hpath)
+                or vault_ops._is_bookkeeping_surface(hpath)
+                or hpath.lower().startswith("inbox/live-captures/")):
+            continue
+        meta_st = (by_path.get(hpath) or {}).get("status") or h.get("status") or ""
+        if vault_ops._fold(str(meta_st)) in vault_ops._STALE_STATUSES:
+            continue
+        stem = Path(hpath).stem
+        if (
+            stem.casefold() == proposal["title"].casefold()
+            or (title_key and vault_ops._entity_key(stem) == title_key)
+        ):
+            exact_hits.append(h)
     if len(exact_hits) == 1:
         return {"decision": "update", "target": exact_hits[0]["path"]}
     if len(exact_hits) > 1:
@@ -617,35 +692,51 @@ def _resolve_proposal_plan(
 
     # 4. Create a standalone note in Inbox/automatic-notes/ with deterministically verified links
     target = _safe_automatic_path(proposal["title"])
+    target_cf = vault_ops._link_key(target)
+    existing_auto_rels = {
+        vault_ops._link_key(nf.relative)
+        for nf in vault_ops._scan_notes(vault)
+    }
+    if target_cf in existing_auto_rels:
+        return {"decision": "stage", "reason": "path_collision"}
+
     combined_body = "\n".join(proposal["facts"])
     discovered = vault_ops.discover_related_notes(
         vault, proposal["title"], combined_body, exclude=target,
-        aliases=proposal.get("aliases"), limit=5,
+        limit=5, eidx=idx,
     )
+    # A canonical_exact match on another path signals a duplicate; stage instead of using it as parent.
+    if any(item["reason"] == "canonical_exact" and item["path"] != target for item in discovered):
+        return {"decision": "stage", "reason": "canonical_exact_collision"}
+
     ordered_paths: list[str] = []
     primary_parent: str | None = None
 
     def _add_related(rpath: str, *, as_parent: bool = False) -> None:
         nonlocal primary_parent
-        if not rpath or rpath == target or rpath not in eidx["by_path"]:
+        if not rpath or rpath == target or rpath not in by_path:
+            return
+        if vault_ops._fold(by_path[rpath].get("status") or "") in vault_ops._STALE_STATUSES:
             return
         if rpath not in ordered_paths:
             ordered_paths.append(rpath)
         if as_parent and primary_parent is None:
             primary_parent = rpath
 
-    if llm_target and _proposal_overlaps_entity(proposal, llm_target, eidx):
+    if llm_target and not llm_target_stale and _proposal_overlaps_entity(proposal, llm_target, idx):
         _add_related(llm_target, as_parent=True)
     for item in discovered:
-        if item["reason"] in ("canonical_exact", "canonical_parent"):
+        if item["reason"] == "canonical_parent" and item.get("persistable"):
             _add_related(item["path"], as_parent=True)
     for rid in proposal.get("related") or []:
         rpath = id_to_path.get(rid)
-        if rpath and _proposal_overlaps_entity(proposal, rpath, eidx):
+        if rpath and _proposal_overlaps_entity(proposal, rpath, idx):
             _add_related(rpath)
+    body_added = 0
     for item in discovered:
-        if item["reason"] == "body_related":
+        if item["reason"] == "body_related" and item.get("persistable") and body_added < 3:
             _add_related(item["path"])
+            body_added += 1
 
     related_links = [
         vault_ops.format_canonical_link(rpath, stem_counts=stem_counts)
@@ -676,6 +767,28 @@ def _stage_any(queue: Queue, proposal: dict, today: str, *,
         return None
 
 
+def _existing_bullet_keys(text: str) -> set[str]:
+    """Collect normalized top-level bullet keys from existing note prose outside code fences."""
+    _, body, _ = vault_ops._split_frontmatter(text)
+    keys: set[str] = set()
+    f_char, f_len = "", 0
+    for ln in body.replace("\r\n", "\n").split("\n"):
+        mf = vault_ops._FENCE_OPEN_LINE_RE.match(ln)
+        if f_char:
+            if mf and mf.group(1)[0] == f_char and len(mf.group(1)) >= f_len and not ln[mf.end():].strip():
+                f_char, f_len = "", 0
+            continue
+        if mf:
+            mk = mf.group(1)
+            if mk[0] == "~" or "`" not in ln[mf.end():]:
+                f_char, f_len = mk[0], len(mk)
+                continue
+        bk = vault_ops._top_bullet_dedup_key(ln)
+        if bk is not None:
+            keys.add(bk)
+    return keys
+
+
 def apply_proposal(
     vault: Path,
     queue: Queue,
@@ -687,106 +800,127 @@ def apply_proposal(
     profile: Path | None = None,
     oid: str = "",
     sid: str = "",
+    eidx: dict | None = None,
 ) -> tuple[str, str]:
     """Unified proposal writer for Hermes and all non-Hermes harnesses via vault_ops."""
     use_dedupe = profile is not None and bool(oid)
-    step_key = "prop-" + hashlib.sha256(proposal["title"].casefold().encode("utf-8")).hexdigest()[:12]
 
     if write_mode == "review":
         staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
-        return ("staged", proposal["title"]) if staged else ("skipped", "")
+        return ("staged", proposal["title"]) if staged else ("skipped", "stage_rejected")
 
-    plan = _resolve_proposal_plan(vault, proposal, id_to_path or {})
-    if plan["decision"] == "stage":
+    # Privacy/secret guard parity on direct-write path: never write credentials, private keys, or emails directly.
+    _email_re = re.compile(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", re.I)
+    if (contains_secret(proposal["title"]) or _email_re.search(proposal["title"])
+            or contains_secret(proposal.get("summary") or "") or _email_re.search(proposal.get("summary") or "")
+            or any(contains_secret(f) or _email_re.search(f) for f in proposal["facts"])):
         staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
-        return ("staged", proposal["title"]) if staged else ("skipped", "")
+        return ("staged", proposal["title"]) if staged else ("skipped", "sensitive_content")
 
-    # Enforce 0 unresolved wikilinks invariant on all LLM-authored text.
-    clean_facts: list[str] = []
-    for fact in proposal["facts"]:
-        cleaned_fact, _ = vault_ops.verify_and_clean_wikilinks(vault, fact)
-        cleaned_fact = cleaned_fact.strip()
-        if cleaned_fact:
-            clean_facts.append(cleaned_fact)
-    if not clean_facts:
-        return "noop", ""
-    clean_summary, _ = vault_ops.verify_and_clean_wikilinks(vault, proposal["summary"])
+    with _bind_vault(vault):
+        idx = eidx if eidx is not None else vault_ops.build_entity_index(vault)
+        plan = _resolve_proposal_plan(vault, proposal, id_to_path or {}, eidx=idx)
+        if plan["decision"] == "stage":
+            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+            return ("staged", proposal["title"]) if staged else ("skipped", plan.get("reason", "stage_rejected"))
 
-    if plan["decision"] == "update":
         target = plan["target"]
+        # Enforce 0 unresolved wikilinks invariant on all LLM-authored text.
+        clean_facts: list[str] = []
+        for fact in proposal["facts"]:
+            cleaned_fact, _ = vault_ops.verify_and_clean_wikilinks(vault, fact, source=target, eidx=idx)
+            cleaned_fact = cleaned_fact.strip()
+            if cleaned_fact:
+                clean_facts.append(cleaned_fact)
+        if not clean_facts:
+            return "noop", ""
+        clean_summary, _ = vault_ops.verify_and_clean_wikilinks(
+            vault, proposal.get("summary") or "", source=target, eidx=idx,
+        )
+        clean_summary = clean_summary.strip()
+        step_payload = "\0".join([proposal["title"].casefold(), target.casefold(), *sorted(f.casefold() for f in clean_facts)])
+        step_key = "prop-" + hashlib.sha256(step_payload.encode("utf-8")).hexdigest()[:12]
+
+        if plan["decision"] == "update":
+            began = False
+            for attempt in range(2):
+                note = vault_ops.read_note(target)
+                if note.get("error") or note.get("read_truncated") or not note.get("rev"):
+                    staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+                    return ("staged", proposal["title"]) if staged else ("skipped", "read_failed")
+                existing_body = str(note.get("content") or "")
+                existing_bkeys = _existing_bullet_keys(existing_body)
+                fresh_facts = [
+                    f for f in clean_facts
+                    if vault_ops._top_bullet_dedup_key(f"- {f}") not in existing_bkeys
+                ]
+                if not fresh_facts:
+                    if use_dedupe and began:
+                        _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
+                    return "noop", ""
+                if use_dedupe and not began:
+                    op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="update")
+                    if op.get("action") == "NOOP":
+                        return "noop", ""
+                    began = True
+                heading = _choose_update_heading(existing_body)
+                res = vault_ops.update_note(
+                    target,
+                    append=_format_bullets(fresh_facts, today),
+                    heading=heading,
+                    expected_rev=note["rev"],
+                )
+                if res.get("noop"):
+                    if use_dedupe and began:
+                        _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
+                    return "noop", ""
+                if res.get("written"):
+                    if use_dedupe and began:
+                        _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
+                    return "updated", target
+                if attempt == 0 and "stale revision" in str(res.get("error") or "").lower():
+                    continue
+                break
+            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+            return ("staged", proposal["title"]) if staged else ("skipped", "update_failed")
+
+        # Create path: Inbox/automatic-notes/<cleaned>.md with verified parent + ## Related section
         if use_dedupe:
-            op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="update")
+            op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="create")
             if op.get("action") == "NOOP":
                 return "noop", ""
-        for attempt in range(2):
-            note = vault_ops.read_note(target)
-            if note.get("error") or note.get("read_truncated") or not note.get("rev"):
-                staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
-                return ("staged", proposal["title"]) if staged else ("skipped", "")
-            existing_body = str(note.get("content") or "")
-            fresh_facts = [
-                f for f in clean_facts
-                if f.rstrip(".").casefold() not in existing_body.casefold()
-            ]
-            if not fresh_facts:
-                if use_dedupe:
-                    _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
-                return "noop", ""
-            heading = _choose_update_heading(existing_body)
-            res = vault_ops.update_note(
-                target,
-                append=_format_bullets(fresh_facts, today),
-                heading=heading,
-                expected_rev=note["rev"],
-            )
-            if res.get("noop"):
-                if use_dedupe:
-                    _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
-                return "noop", ""
-            if res.get("written"):
-                if use_dedupe:
-                    _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
-                return "updated", target
-            if attempt == 0 and "stale revision" in str(res.get("error") or "").lower():
-                continue
-            break
+        body_text = _format_bullets(clean_facts, today)
+        related_links: list[str] = list(plan.get("related_links") or [])
+        set_fields: dict[str, str] = {}
+        if plan.get("parent_link"):
+            set_fields["parent"] = plan["parent_link"]
+        if related_links:
+            rel_section = "\n".join(f"- {lnk}" for lnk in related_links)
+            body_text = f"{body_text}\n\n## Related\n\n{rel_section}"
+        else:
+            set_fields["cm1b_isolated"] = "true"
+        safe_aliases = _filter_safe_aliases(proposal.get("aliases"), proposal["title"], idx)
+        if safe_aliases:
+            set_fields["cm1b_alias_unverified"] = "true"
+        res = vault_ops.save_note(
+            proposal["title"],
+            body_text,
+            note_type=proposal["type"],
+            path=target,
+            summary=clean_summary or None,
+            set_fields=set_fields or None,
+            aliases=safe_aliases or None,
+            allow_duplicate=False,
+        )
+        if res.get("written"):
+            if use_dedupe:
+                _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="create")
+            return "created", target
+        if res.get("blocked") or res.get("duplicate_candidates"):
+            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+            return ("staged", proposal["title"]) if staged else ("skipped", "duplicate_blocked")
         staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
-        return ("staged", proposal["title"]) if staged else ("skipped", "")
-
-    # Create path: Inbox/automatic-notes/<cleaned>.md with verified parent + ## Related section
-    target = plan["target"]
-    if use_dedupe:
-        op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="create")
-        if op.get("action") == "NOOP":
-            return "noop", ""
-    body_text = _format_bullets(clean_facts, today)
-    related_links: list[str] = list(plan.get("related_links") or [])
-    set_fields: dict[str, str] = {}
-    if plan.get("parent_link"):
-        set_fields["parent"] = plan["parent_link"]
-    if related_links:
-        rel_section = "\n".join(f"- {lnk}" for lnk in related_links)
-        body_text = f"{body_text}\n\n## Related\n\n{rel_section}"
-    else:
-        set_fields["cm1b_isolated"] = "true"
-    res = vault_ops.save_note(
-        proposal["title"],
-        body_text,
-        note_type=proposal["type"],
-        path=target,
-        summary=clean_summary or proposal["summary"],
-        set_fields=set_fields or None,
-        aliases=proposal.get("aliases") or None,
-        allow_duplicate=False,
-    )
-    if res.get("written"):
-        if use_dedupe:
-            _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="create")
-        return "created", target
-    if res.get("blocked") or res.get("duplicate_candidates"):
-        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
-        return ("staged", proposal["title"]) if staged else ("skipped", "")
-    return "skipped", ""
+        return ("staged", proposal["title"]) if staged else ("skipped", str(res.get("error") or "save_failed")[:80])
 
 
 def _apply_proposal(vault: Path, queue: Queue, profile: Path, oid: str, proposal: dict,
@@ -1029,7 +1163,7 @@ def run_archive_maintenance(
                 elif outcome == "noop":
                     summary["noop"] += 1
 
-            if not staged_any:
+            if not staged_any and "skipped" not in outcomes:
                 _call_dedupe(dedupe.mark, [sid], note=",".join(sorted(set(outcomes))) or "NOOP",
                              seen_upto_id=upto_id)
 
@@ -2077,97 +2211,220 @@ def run_configured_maintenance(
     return agg
 
 
+def _relink_history_path(vault: Path, *, state_root: Path | None = None) -> Path:
+    from cm1b_install import archive_schedule
+    _, _, root = archive_schedule._scope(vault, state_root)
+    return root / "relink-history.json"
+
+
+def _load_relink_history(path: Path) -> dict[str, dict[str, list[str]]]:
+    raw = read_private(path)
+    if not raw:
+        return {"applied": {}, "rejected": {}}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            applied = data.get("applied")
+            rejected = data.get("rejected")
+            return {
+                "applied": {str(k): list(v) for k, v in applied.items() if isinstance(v, list)} if isinstance(applied, dict) else {},
+                "rejected": {str(k): list(v) for k, v in rejected.items() if isinstance(v, list)} if isinstance(rejected, dict) else {},
+            }
+    except (ValueError, TypeError):
+        pass
+    return {"applied": {}, "rejected": {}}
+
+
+def _save_relink_history(path: Path, history: dict[str, dict[str, list[str]]]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    replace_private(path, (json.dumps(history, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+
 def relink_isolated_notes(
     vault: Path,
     *,
     folder: str = "Inbox/automatic-notes",
     dry_run: bool = True,
     limit: int = 200,
+    include_body_related: bool = False,
+    allow_vault_root: bool = False,
+    state_root: Path | None = None,
 ) -> dict:
-    """Propose or apply verified ## Related wikilinks for isolated notes using the shared entity resolver.
+    """Propose or apply verified ## Related wikilinks for truly isolated notes.
 
-    Dry-run by default: never modifies notes unless dry_run=False is passed explicitly.
-    Every write uses expected_rev + section-merge and is recorded in the undo journal.
+    - Dry-run by default: never modifies notes unless dry_run=False is passed explicitly.
+    - Only processes genuinely isolated notes (0 existing peer links or cm1b_isolated: true).
+    - In apply mode, writes ONLY `canonical_parent` links by default; `body_related` links
+      appear in dry-run proposals or require explicit `include_body_related=True` + persistable evidence.
+    - Remembers previously applied links outside the vault so manual removal or undo is respected
+      permanently on future runs (rejection memory).
     """
     vault = vault.expanduser().resolve(strict=True)
     prefix = folder.strip().replace("\\", "/").strip("/")
+    if not prefix and not allow_vault_root:
+        raise ValueError("Refusing to relink the entire vault root without allow_vault_root=True.")
     prefix_slash = f"{prefix}/" if prefix else ""
+    prefix_cf = prefix_slash.casefold()
+    batch_id = uuid4().hex[:12]
+    history_path = _relink_history_path(vault, state_root=state_root)
+    history = _load_relink_history(history_path)
+    history_dirty = False
+
     summary: dict = {
+        "batch_id": batch_id,
         "vault": str(vault),
         "folder": prefix,
         "dry_run": dry_run,
+        "include_body_related": include_body_related,
         "scanned": 0,
         "candidates": 0,
         "updated": 0,
         "noop": 0,
+        "stale": 0,
         "skipped": 0,
         "proposals": [],
+        "merge_candidates": [],
         "errors": [],
     }
     with _bind_vault(vault):
+        # Materialize scan + entity index once BEFORE any write so atomic temp writes never skew the walk.
+        notes = list(vault_ops._scan_notes(vault))
+        eidx = vault_ops.build_entity_index(vault)
         paths, names, _ = vault_ops._link_inventory(vault, with_links=False)
-        for note_file in vault_ops._scan_notes(vault):
-            rel = note_file.relative
-            if prefix_slash and not rel.startswith(prefix_slash):
+        for note_file in notes:
+            rel = vault_ops._nfc(note_file.relative)
+            if prefix_cf and not rel.casefold().startswith(prefix_cf):
                 continue
             if vault_ops._is_graph_hub(rel):
                 continue
-            summary["scanned"] += 1
             if summary["candidates"] >= limit:
                 break
+            summary["scanned"] += 1
             note = vault_ops.read_note(rel)
             if note.get("error") or note.get("read_truncated") or not note.get("rev"):
                 summary["skipped"] += 1
                 continue
             content = str(note.get("content") or "")
-            existing_targets = set()
+            existing_targets: set[str] = set()
             for lnk in vault_ops._wikilinks(content):
                 resolved = vault_ops._link_targets(lnk, paths, names, rel)
                 if len(resolved) == 1:
-                    dst = next(iter(resolved))
-                    if dst != rel and not vault_ops._is_graph_hub(dst):
-                        existing_targets.add(dst)
-            fm_lines, _, _ = vault_ops._split_frontmatter(content)
+                    dst = vault_ops._nfc(next(iter(resolved)))
+                    if vault_ops._link_key(dst) != vault_ops._link_key(rel) and not vault_ops._is_graph_hub(dst):
+                        existing_targets.add(vault_ops._link_key(dst))
+            fm_lines, body_only, _ = vault_ops._split_frontmatter(content)
+            is_flagged_isolated = any(
+                re.match(r"^cm1b_isolated:\s*true\s*$", ln, re.I) for ln in fm_lines
+            )
+
+            # Detect user-removed / undone links from prior relink runs -> permanent rejection memory.
+            rel_key = vault_ops._link_key(rel)
+            prev_applied = [vault_ops._nfc(p) for p in (history["applied"].get(rel_key) or [])]
+            rejected_set = set(history["rejected"].get(rel_key) or [])
+            for fm_rej in vault_ops._frontmatter_list_field(content, "cm1b_relink_rejected"):
+                cleaned_rej = fm_rej.strip().removeprefix("[[").removesuffix("]]").partition("|")[0].strip()
+                if cleaned_rej:
+                    rejected_set.add(vault_ops._link_key(cleaned_rej))
+            for prev_dst in prev_applied:
+                prev_k = vault_ops._link_key(prev_dst)
+                if prev_k not in existing_targets:
+                    rejected_set.add(prev_k)
+                    history["rejected"][rel_key] = sorted(rejected_set)
+                    history_dirty = True
+
+            # Only touch genuinely isolated notes (0 existing peer links or cm1b_isolated: true).
+            if existing_targets and not is_flagged_isolated:
+                summary["noop"] += 1
+                continue
+
             title = next(
                 (vault_ops._alias_text(ln.partition(":")[2]) for ln in fm_lines if ln.lower().startswith("title:")),
                 Path(rel).stem,
             )
-            discovered = vault_ops.discover_related_notes(vault, title, content, exclude=rel, limit=5)
-            new_items = [item for item in discovered if item["path"] not in existing_targets]
+            # Pass body only (discovery also strips code, URLs, links, ## Related).
+            discovered = vault_ops.discover_related_notes(
+                vault, title, body_only, exclude=rel, limit=5, eidx=eidx,
+            )
+            exact_merges = [
+                item for item in discovered
+                if item["reason"] == "canonical_exact" and item["path"] != rel
+            ]
+            if exact_merges:
+                summary["merge_candidates"].append({
+                    "path": rel,
+                    "canonical_path": exact_merges[0]["path"],
+                    "link": exact_merges[0]["link"],
+                })
+            # Filter out existing targets, rejected pairs, non-persistable hints, and canonical_exact.
+            new_items = []
+            for item in discovered:
+                if item["reason"] == "canonical_exact":
+                    continue
+                if not item.get("persistable"):
+                    continue
+                item_path_k = vault_ops._link_key(item["path"])
+                item_stem_k = vault_ops._link_key(Path(item["path"]).stem)
+                if item_path_k in existing_targets:
+                    continue
+                if item_path_k in rejected_set or item_stem_k in rejected_set:
+                    continue
+                if not dry_run and not include_body_related and item["reason"] != "canonical_parent":
+                    continue
+                new_items.append(item)
             if not new_items:
                 summary["noop"] += 1
                 continue
-            links = [item["link"] for item in new_items]
+
             parent_item = next(
-                (item for item in new_items if item["reason"] in ("canonical_exact", "canonical_parent")),
+                (item for item in new_items if item["reason"] == "canonical_parent"),
                 None,
             )
+            selected_items = [item for item in new_items if item["reason"] == "canonical_parent"]
+            if dry_run or include_body_related:
+                selected_items.extend(
+                    [item for item in new_items if item["reason"] == "body_related"][:3]
+                )
+            links = [item["link"] for item in selected_items]
             summary["candidates"] += 1
-            entry: dict = {"path": rel, "links": links}
+            entry: dict = {
+                "path": rel,
+                "links": links,
+                "reasons": [item["reason"] for item in selected_items],
+                "matched_keys": [item["matched_key"] for item in selected_items],
+            }
             if parent_item:
                 entry["parent"] = parent_item["link"]
             if dry_run:
                 summary["proposals"].append(entry)
                 continue
-            set_fields = {"parent": parent_item["link"]} if parent_item and not any(
-                ln.lower().startswith("parent:") for ln in fm_lines
-            ) else None
+            set_fields: dict[str, str] = {}
+            if parent_item and not any(ln.lower().startswith("parent:") for ln in fm_lines):
+                set_fields["parent"] = parent_item["link"]
+            if is_flagged_isolated:
+                set_fields["cm1b_isolated"] = "false"
             append_block = "\n".join(f"- {lnk}" for lnk in links)
             res = vault_ops.update_note(
                 rel,
                 append=append_block,
                 heading="Related",
-                set_fields=set_fields,
+                set_fields=set_fields or None,
                 expected_rev=note["rev"],
             )
             if res.get("written"):
                 summary["updated"] += 1
                 entry["undo_operation"] = res.get("undo_operation")
                 summary["proposals"].append(entry)
+                applied_now = set(prev_applied) | {item["path"] for item in selected_items}
+                history["applied"][rel_key] = sorted(applied_now)
+                history_dirty = True
             elif res.get("noop"):
                 summary["noop"] += 1
+            elif "stale revision" in str(res.get("error") or "").lower():
+                summary["stale"] += 1
             else:
                 summary["errors"].append({"path": rel, "error": res.get("error") or "update_failed"})
+    if history_dirty and not dry_run:
+        _save_relink_history(history_path, history)
     return summary
 
 
@@ -2184,11 +2441,13 @@ def main() -> int:
     parser.add_argument("--base-url", default="")
     parser.add_argument("--key-env", default="")
     parser.add_argument("--window-days", type=int, default=None)
-    parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--write-mode", choices=("auto", "review"), default="auto")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--relink", action="store_true", help="Inspect or link isolated notes to canonical vault notes")
     parser.add_argument("--relink-folder", default="Inbox/automatic-notes", help="Vault-relative folder for --relink")
+    parser.add_argument("--include-body-related", action="store_true", help="Also apply persistable body_related links during --relink --apply")
+    parser.add_argument("--allow-vault-root", action="store_true", help="Allow --relink across the entire vault when --relink-folder is empty")
     parser.add_argument("--apply", action="store_true", help="Apply --relink changes (default is read-only dry-run)")
     args = parser.parse_args()
 
@@ -2196,11 +2455,16 @@ def main() -> int:
 
     vault = args.vault.expanduser().resolve()
     if args.relink:
+        relink_limit = 200 if args.limit is None else max(1, args.limit)
         output = relink_isolated_notes(
-            vault, folder=args.relink_folder, dry_run=not args.apply, limit=max(args.limit, 200),
+            vault, folder=args.relink_folder, dry_run=not args.apply,
+            limit=relink_limit,
+            include_body_related=args.include_body_related,
+            allow_vault_root=args.allow_vault_root,
         )
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0 if not output["errors"] else 1
+    run_limit = 20 if args.limit is None else max(1, args.limit)
     configured_profile = "default"
     configured_sources = maintenance.read_archive_source_clients(vault)
     configured_window = maintenance.read_archive_window_days(vault)
@@ -2217,7 +2481,7 @@ def main() -> int:
     if args.profile is not None:
         output = run_archive_maintenance(
             vault, args.profile.expanduser().resolve(), selection,
-            window_days=window_days, limit=args.limit,
+            window_days=window_days, limit=run_limit,
             write_mode=args.write_mode, dry_run=args.dry_run,
             receipt_path=receipt,
         )
@@ -2234,7 +2498,7 @@ def main() -> int:
             source_clients=selected_targets,
             hermes_home_dir=hermes_home(),
             report_profile=report_target,
-            window_days=window_days, limit=args.limit,
+            window_days=window_days, limit=run_limit,
             write_mode=args.write_mode, dry_run=args.dry_run,
             receipt_path=receipt,
         )

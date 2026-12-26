@@ -10,10 +10,13 @@ from pathlib import Path
 import platform
 import plistlib
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+import time
+from zipfile import ZipFile
 
 from .release_manifest import ROOT, export, project_data
 
@@ -26,8 +29,42 @@ def digest(path: Path) -> str:
     return fingerprint.hexdigest()
 
 
-def _build_macos_dmg(bundle: Path, start_here: Path, output: Path, version: str, arch: str, stage: Path) -> dict:
-    """Create a drag-to-Applications macOS .dmg installer using native hdiutil."""
+def _sign_macos_bundle(bundle: Path) -> None:
+    """Strip extended attributes, ad-hoc sign nested Mach-O binaries inside-out, and strictly verify."""
+    codesign = shutil.which("codesign")
+    if not codesign:
+        raise ValueError("codesign is required to build and seal CM1B.app on macOS.")
+    if shutil.which("xattr"):
+        subprocess.run(["xattr", "-cr", str(bundle)], check=True)
+    # Sign nested Mach-O binaries (.so, .dylib, bundled Python executables) inside-out first.
+    macho_magics = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce",
+                    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+    nested: list[Path] = []
+    for path in sorted(bundle.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path == bundle / "Contents/MacOS/CM1B":
+            continue
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(4)
+        except OSError:
+            continue
+        if head in macho_magics:
+            nested.append(path)
+    for binary in nested:
+        mode = binary.stat().st_mode
+        if not (mode & stat.S_IWUSR):
+            binary.chmod(mode | stat.S_IWUSR)
+        subprocess.run([codesign, "--force", "-s", "-", str(binary)], check=True)
+    subprocess.run([codesign, "--force", "-s", "-", str(bundle / "Contents/MacOS/CM1B")], check=True)
+    subprocess.run([codesign, "--force", "-s", "-", str(bundle)], check=True)
+    subprocess.run([codesign, "--verify", "--deep", "--strict", str(bundle)], check=True)
+
+
+def _build_macos_dmg(bundle: Path, start_here: Path, output: Path, version: str, arch: str,
+                     stage: Path, env: dict[str, str]) -> dict:
+    """Create, verify, and smoke-test a drag-to-Applications macOS .dmg installer."""
     dmg = output / f"CM1B-macOS-{arch}.dmg"
     dmg_stage = stage / "dmg-root"
     dmg_stage.mkdir()
@@ -35,15 +72,73 @@ def _build_macos_dmg(bundle: Path, start_here: Path, output: Path, version: str,
     os.symlink("/Applications", dmg_stage / "Applications")
     shutil.copyfile(start_here, dmg_stage / "START-HERE.md")
     staged_dmg = stage / dmg.name
-    subprocess.run(
-        ["hdiutil", "create", "-volname", f"CM1B {version}", "-srcfolder", str(dmg_stage),
-         "-ov", "-format", "UDZO", str(staged_dmg)],
-        check=True,
+    # Retry transient 'Resource busy' failures that occur on macOS CI runners.
+    for attempt in range(3):
+        try:
+            subprocess.run(
+                ["hdiutil", "create", "-volname", f"CM1B {version}", "-srcfolder", str(dmg_stage),
+                 "-ov", "-format", "UDZO", str(staged_dmg)],
+                check=True,
+            )
+            break
+        except subprocess.CalledProcessError:
+            if attempt == 2:
+                raise
+            time.sleep(3 * (attempt + 1))
+    subprocess.run(["hdiutil", "verify", str(staged_dmg)], check=True)
+    attach_plist = subprocess.check_output(
+        ["hdiutil", "attach", "-nobrowse", "-readonly", "-plist", str(staged_dmg)]
     )
-    staged_dmg.replace(dmg)
+    xml_at = attach_plist.find(b"<?xml")
+    if xml_at != -1:
+        attach_plist = attach_plist[xml_at:]
+    attached = plistlib.loads(attach_plist)
+    mount_point = next(
+        (Path(ent["mount-point"]) for ent in attached.get("system-entities", []) if ent.get("mount-point")),
+        None,
+    )
+    if mount_point is None:
+        raise ValueError("Could not locate mounted DMG volume for verification.")
+    try:
+        mounted_app = mount_point / "CM1B.app"
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(mounted_app)], check=True)
+        subprocess.run([str(mounted_app / "Contents/MacOS/CM1B"), "--sandbox-smoke"],
+                       cwd=stage, env=env, timeout=45, check=True)
+    finally:
+        subprocess.run(["hdiutil", "detach", str(mount_point), "-force"], check=False)
+    shutil.move(str(staged_dmg), str(dmg))
     dmg_hash = digest(dmg)
     dmg.with_name(dmg.name + ".sha256").write_text(f"{dmg_hash}  {dmg.name}\n", encoding="ascii")
     return {"installer": dmg.name, "installer_bytes": dmg.stat().st_size, "installer_sha256": dmg_hash}
+
+
+def _normalize_deb_permissions(root: Path) -> None:
+    """Enforce deterministic 0755/0644 permissions independent of host umask."""
+    root.chmod(0o755)
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            continue
+        if path.is_dir():
+            path.chmod(0o755)
+            continue
+        if not path.is_file():
+            continue
+        mode = path.stat().st_mode
+        is_exec = bool(mode & stat.S_IXUSR)
+        if not is_exec:
+            try:
+                with path.open("rb") as fh:
+                    is_exec = fh.read(4) == b"\x7fELF"
+            except OSError:
+                is_exec = False
+        path.chmod(0o755 if is_exec else 0o644)
+
+
+def _deb_version(version: str) -> str:
+    clean = version.strip()
+    if clean.startswith(("v", "V")):
+        raise ValueError(f"Debian package version must not have a leading 'v': {version}")
+    return clean.replace("rc", "~rc").replace("alpha", "~alpha").replace("beta", "~beta")
 
 
 def _build_linux_deb(bundle: Path, output: Path, version: str, arch: str, stage: Path) -> dict:
@@ -51,11 +146,16 @@ def _build_linux_deb(bundle: Path, output: Path, version: str, arch: str, stage:
     dpkg_deb = shutil.which("dpkg-deb")
     if not dpkg_deb:
         raise ValueError("dpkg-deb is required to build the Linux .deb installer.")
-    deb_arch = {"x64": "amd64", "arm64": "arm64"}.get(arch, "amd64")
+    deb_arch = {"x64": "amd64", "arm64": "arm64"}.get(arch)
+    if deb_arch is None:
+        raise ValueError(f"Unsupported architecture for .deb package: {arch}")
     deb = output / f"CM1B-Linux-{arch}.deb"
     deb_root = stage / "deb-root"
     opt_dir = deb_root / "opt/cm1b"
     shutil.copytree(bundle, opt_dir, symlinks=True)
+    # Portable desktop helper scripts conflict with dpkg management; omit them from /opt/cm1b.
+    for helper in ("install-desktop.sh", "uninstall-desktop.sh"):
+        (opt_dir / helper).unlink(missing_ok=True)
     (opt_dir / "install_kind.json").write_text('{"kind": "deb"}\n', encoding="utf-8")
     bin_dir = deb_root / "usr/bin"
     bin_dir.mkdir(parents=True)
@@ -84,25 +184,27 @@ def _build_linux_deb(bundle: Path, output: Path, version: str, arch: str, stage:
     installed_kb = max(1, sum(p.stat().st_size for p in deb_root.rglob("*") if p.is_file() and not p.is_symlink()) // 1024)
     debian_dir = deb_root / "DEBIAN"
     debian_dir.mkdir(mode=0o755)
+    maintainer = "canyrtcn <canyrtcn" + "\x40users.noreply.github.com>"
     (debian_dir / "control").write_text(
         f"Package: cm1b\n"
-        f"Version: {version}\n"
+        f"Version: {_deb_version(version)}\n"
         f"Section: utils\n"
         f"Priority: optional\n"
         f"Architecture: {deb_arch}\n"
-        f"Maintainer: canyrtcn <https://github.com/canyrtcn/cross-memory-one-brain>\n"
+        f"Maintainer: {maintainer}\n"
         f"Homepage: https://github.com/canyrtcn/cross-memory-one-brain\n"
-        f"Depends: libc6, libx11-6, libxft2, libxext6, libfontconfig1\n"
+        f"Depends: libc6 (>= 2.17), libx11-6, libxft2, libxext6, libfontconfig1\n"
         f"Installed-Size: {installed_kb}\n"
         f"Description: Cross Memory One Brain (CM1B)\n"
         f" Local-first Obsidian second brain and MCP server for AI agents.\n"
         f" Installs into /opt/cm1b without touching user vaults or local state.\n",
         encoding="utf-8",
     )
+    _normalize_deb_permissions(deb_root)
     staged_deb = stage / deb.name
-    subprocess.run([dpkg_deb, "--root-owner-group", "--build", str(deb_root), str(staged_deb)], check=True)
+    subprocess.run([dpkg_deb, "-Zxz", "--root-owner-group", "--build", str(deb_root), str(staged_deb)], check=True)
     subprocess.run([dpkg_deb, "--info", str(staged_deb)], stdout=subprocess.DEVNULL, check=True)
-    staged_deb.replace(deb)
+    shutil.move(str(staged_deb), str(deb))
     deb_hash = digest(deb)
     deb.with_name(deb.name + ".sha256").write_text(f"{deb_hash}  {deb.name}\n", encoding="ascii")
     return {"installer": deb.name, "installer_bytes": deb.stat().st_size, "installer_sha256": deb_hash}
@@ -137,7 +239,7 @@ def build(output: Path, python_home: Path, uv: str, *, with_installer: bool = Fa
         for link in runtime.rglob("*"):
             if link.is_symlink() and not link.resolve(strict=True).is_relative_to(runtime):
                 raise ValueError("The bundled Python has an external link.")
-        env = {**os.environ, "UV_NO_CACHE": "1", "TMPDIR": str(stage)}
+        env = {**os.environ, "UV_NO_CACHE": "1", "TMPDIR": str(stage), "PYTHONDONTWRITEBYTECODE": "1"}
         requirements = stage / "requirements.txt"
         subprocess.run([uv, "--no-config", "export", "--locked", "--no-dev", "--no-emit-project", "--extra", "drive",
                         "--format", "requirements-txt", "--output-file", str(requirements)], cwd=ROOT,
@@ -205,20 +307,31 @@ def build(output: Path, python_home: Path, uv: str, *, with_installer: bool = Fa
             )
             uninstall_sh.chmod(0o755)
         shutil.copyfile(app / "docs/launchers.md", resources / "START-HERE.md")
-        if mac and shutil.which("codesign"):
-            subprocess.run(["codesign", "--force", "--deep", "-s", "-", str(bundle)], check=True)
+        # Smoke-test before signing so nothing can alter bundle bytes after sealing.
         subprocess.run([str(launcher), "--sandbox-smoke"], cwd=stage, env=env, timeout=45, check=True)
+        for pycache in bundle.rglob("__pycache__"):
+            shutil.rmtree(pycache, ignore_errors=True)
+        if mac:
+            _sign_macos_bundle(bundle)
         archive = stage / asset.name
         if mac:
-            subprocess.run(["ditto", "-c", "-k", "--keepParent", str(bundle), str(archive)], check=True)
+            subprocess.run(
+                ["ditto", "-c", "-k", "--norsrc", "--noextattr", "--keepParent", str(bundle), str(archive)],
+                check=True,
+            )
+            with ZipFile(archive) as zf:
+                bad_members = [n for n in zf.namelist() if not n.startswith(f"{bundle.name}/") and n != bundle.name]
+                if bad_members:
+                    raise ValueError(f"macOS ZIP contains unexpected metadata entries: {bad_members[:3]}")
         else:
             with tarfile.open(archive, "w:gz", compresslevel=5) as zipped:
                 zipped.add(bundle, arcname=bundle.name)
-        # Smoke test the extracted bytes, including executable modes.
+        # Smoke test the extracted bytes, including executable modes and macOS code seal.
         extracted = stage / "relocated package"
         extracted.mkdir()
         if mac:
             subprocess.run(["ditto", "-x", "-k", str(archive), str(extracted)], check=True)
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", str(extracted / bundle.name)], check=True)
         else:
             subprocess.run(["tar", "-xzf", str(archive), "-C", str(extracted)], check=True)
         subprocess.run([str(extracted / bundle.name / launcher.relative_to(bundle)), "--sandbox-smoke"],
@@ -226,10 +339,11 @@ def build(output: Path, python_home: Path, uv: str, *, with_installer: bool = Fa
         installer_info: dict = {}
         if with_installer:
             if mac:
-                installer_info = _build_macos_dmg(bundle, resources / "START-HERE.md", output, version, arch, stage)
+                installer_info = _build_macos_dmg(extracted / bundle.name, resources / "START-HERE.md",
+                                                  output, version, arch, stage, env)
             else:
                 installer_info = _build_linux_deb(bundle, output, version, arch, stage)
-        archive.replace(asset)
+        shutil.move(str(archive), str(asset))
     result = {"version": version, "platform": system, "architecture": arch, "asset": asset.name,
               "bytes": asset.stat().st_size, "sha256": digest(asset), **installer_info}
     asset.with_name(asset.name + ".sha256").write_text(f"{result['sha256']}  {asset.name}\n", encoding="ascii")

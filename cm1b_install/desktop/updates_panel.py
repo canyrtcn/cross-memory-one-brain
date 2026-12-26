@@ -87,7 +87,14 @@ class UpdatesPanel(tk.Frame):
     def controls(self):
         self.check_button.state(["disabled"] if self.sandbox or self.future else ["!disabled"])
         self.auto_check.state(["disabled"] if self.sandbox or self.future else ["!disabled"])
-        available = self.release is not None and self.release.asset is not None and not self.app.busy and not self.sandbox
+        managed_block = self.updater.install_kind in ("deb", "mounted_dmg", "translocated")
+        available = (
+            self.release is not None
+            and self.release.asset is not None
+            and not managed_block
+            and not self.app.busy
+            and not self.sandbox
+        )
         self.install_button.state(["!disabled"] if available else ["disabled"])
         self.install_button.configure(text=self.app.t("Open updated app" if self.prepared else "Download update"))
 
@@ -103,7 +110,18 @@ class UpdatesPanel(tk.Frame):
         elif release and release.asset:
             size = release.asset.size / (1024 * 1024)
             package = t(ASSET_LABELS.get(release.asset.name, "Source package"))
-            if release.asset.name == WINDOWS_SETUP:
+            if self.updater.install_kind == "deb":
+                deb_arch = "arm64" if self.updater.machine.lower() in ("arm64", "aarch64") else "x64"
+                message = t(
+                    "CM1B is installed via .deb package. Download CM1B-Linux-{arch}.deb from Releases "
+                    "and run: sudo apt install ./CM1B-Linux-{arch}.deb",
+                    arch=deb_arch,
+                )
+            elif self.updater.install_kind == "mounted_dmg":
+                message = t("Drag CM1B.app from the mounted disk image into /Applications before updating.")
+            elif self.updater.install_kind == "translocated":
+                message = t("Move CM1B.app into /Applications before preparing an update.")
+            elif release.asset.name == WINDOWS_SETUP:
                 message = t(
                     "{package} · {size:.1f} MiB. Run the verified installer to upgrade CM1B in place and keep your shortcuts.",
                     package=package, size=size,

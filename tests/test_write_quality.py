@@ -185,10 +185,22 @@ class WriteQualityV2Tests(unittest.TestCase):
         self.assertIn("related_notes", res)
         self.assertIn("canonical_candidates", res)
         self.assertIn("graph_hint", res)
-        self.assertIn("fragmentation_warning", res)
+        # Child subtopic is canonical_parent, NOT a duplicate — must NOT fire false fragmentation_warning!
+        self.assertNotIn("fragmentation_warning", res)
         self.assertEqual(res["canonical_candidates"][0]["path"], "wiki/projects/Cross-Memory One Brain (CM1B).md")
         saved_text = (self.vault / res["saved"]).read_text(encoding="utf-8")
         self.assertNotIn("## Related", saved_text)  # Direct MCP save_note never mutates user prose
+
+        # Exact canonical duplicate saved in Inbox/ DOES fire fragmentation_warning
+        res_dup = vault_ops.save_note(
+            "CM1B",
+            "A standalone inbox note duplicating the canonical CM1B topic.",
+            path="Inbox/CM1B.md",
+            summary="Duplicate topic note.",
+            allow_duplicate=True,
+        )
+        self.assertTrue(res_dup.get("written"), res_dup)
+        self.assertIn("fragmentation_warning", res_dup)
 
         # Distinct subtopic in same project is NOT false-blocked by duplicate guard
         res2 = vault_ops.save_note(
@@ -253,6 +265,7 @@ class WriteQualityV2Tests(unittest.TestCase):
             ("sess-subtopic", [("user", "QuotaDeck v0.2.0 benchmark design compares tray polling intervals and links to CM1B.")]),
             ("sess-conflict", [("user", "QuotaDeck switched to tray mode v0.3.0.")]),
             ("sess-hallucinated", [("user", "Brand new Hardware Rig uses silent fans and custom airflow.")]),
+            ("sess-standalone", [("user", "Fresh Cooling Lab tests silent fans and acoustic foam panels.")]),
         ])
         seen_system_prompts: list[str] = []
 
@@ -301,7 +314,7 @@ class WriteQualityV2Tests(unittest.TestCase):
                     "facts": ["QuotaDeck switched to tray mode v0.3.0"],
                 }]})
             if "Hardware Rig" in user_json:
-                # Hallucinated target on unrelated topic must NOT false-merge into CM1B
+                # Hallucinated explicit update on unrelated topic must STAGE (never false-merge or silently create)
                 cm1b_id = next(
                     ln.split("|")[0].strip() for ln in messages[0]["content"].splitlines()
                     if "Cross-Memory One Brain (CM1B)" in ln
@@ -314,6 +327,15 @@ class WriteQualityV2Tests(unittest.TestCase):
                     "summary": "Silent fan setup",
                     "facts": ["Brand new Hardware Rig uses silent fans and custom airflow"],
                 }]})
+            if "Cooling Lab" in user_json:
+                return json.dumps({"proposals": [{
+                    "action": "create",
+                    "target": None,
+                    "title": "Cooling Lab Acoustics",
+                    "type": "note",
+                    "summary": "Acoustic panel setup",
+                    "facts": ["Fresh Cooling Lab tests silent fans and acoustic foam panels"],
+                }]})
             return json.dumps({"proposals": []})
 
         sel = ProviderSelection("agy", "gemini-fixture-high", "high")
@@ -324,7 +346,7 @@ class WriteQualityV2Tests(unittest.TestCase):
         self.assertTrue(any("VAULT CANONICAL NOTES" in sp for sp in seen_system_prompts))
         self.assertEqual(res["updated"], 1, res)
         self.assertEqual(res["created"], 2, res)
-        self.assertEqual(res["staged"], 1, res)
+        self.assertEqual(res["staged"], 2, res)
 
         # Canonical CM1B note was updated cleanly under ## Updates, NOT overwritten by QuotaDeck conflict
         cm1b_text = (self.vault / "wiki/projects/Cross-Memory One Brain (CM1B).md").read_text(encoding="utf-8")
@@ -345,9 +367,9 @@ class WriteQualityV2Tests(unittest.TestCase):
         val = vault_ops.validate_note("Inbox/automatic-notes/QuotaDeck Tray Polling Design.md")
         self.assertTrue(val["ok"], val)
 
-        # Unrelated note flagged as isolated instead of false-merged
-        rig_text = (self.vault / "Inbox/automatic-notes/Hardware Rig Airflow.md").read_text(encoding="utf-8")
-        self.assertIn("cm1b_isolated: true", rig_text)
+        # Genuinely unrelated standalone create note flagged as isolated
+        lab_text = (self.vault / "Inbox/automatic-notes/Cooling Lab Acoustics.md").read_text(encoding="utf-8")
+        self.assertIn("cm1b_isolated: true", lab_text)
 
         # Obsidian-illegal wikilink chars (#, ^, [, ]) and Windows reserved names must be sanitized
         safe_path = am._safe_automatic_path("C# Launcher PR #42 [Draft]^1")
@@ -460,6 +482,340 @@ class WriteQualityV2Tests(unittest.TestCase):
         self.assertIn('parent: "[[Cross-Memory One Brain (CM1B)]]"', raw)
         self.assertIn("## Related", raw)
         self.assertIn("[[Cross-Memory One Brain (CM1B)]]", raw)
+
+    # ---- v1.30.6 Opus 5.5 audit regression tests (Parts A1, A2, B) ----
+
+    def test_v1306_person_alias_bood_and_generic_alias_never_false_link_or_merge(self):
+        (self.vault / "wiki/people").mkdir(parents=True, exist_ok=True)
+        (self.vault / "wiki/people/Mert Güngör.md").write_text(
+            "---\n"
+            'title: "Mert Güngör"\n'
+            "type: person\n"
+            "date: 2026-12-20\n"
+            "tags:\n  - person\n"
+            "aliases:\n  - bood\n  - yönetmen arkadaş\n"
+            "ai-first: true\n"
+            "---\n\n"
+            "## For future agent\nFriend working as a director.\n",
+            encoding="utf-8",
+        )
+        (self.vault / "wiki/concepts/Hermes Hook Semantiği.md").write_text(
+            "---\n"
+            'title: "Hermes Hook Semantiği"\n'
+            "type: concept\n"
+            "date: 2026-12-20\n"
+            "tags:\n  - concept\n"
+            "aliases:\n  - hook\n"
+            "ai-first: true\n"
+            "---\n\n"
+            "## For future agent\nHermes hook semantics reference.\n",
+            encoding="utf-8",
+        )
+        vault_ops.invalidate_entity_index(self.vault)
+
+        # 1. Single & double mentions of "Bood", title "Bood kulaklık" -> ZERO links to Mert Güngör
+        self.assertEqual(vault_ops.discover_related_notes(self.vault, "Donanım", "Masaüstünde Bood klavye var."), [])
+        self.assertEqual(vault_ops.discover_related_notes(self.vault, "Donanım", "Bood klavye ve Bood mouse aldım."), [])
+        self.assertEqual(vault_ops.discover_related_notes(self.vault, "Bood kulaklık", "Yeni Bood kulaklık taktım."), [])
+        self.assertEqual(vault_ops.discover_related_notes(self.vault, "Mobil Erişim", "Bir hook tetiklendi ve hook'ları inceledim."), [])
+
+        # 2. Full name "Mert Güngör" and full stem "Hermes Hook Semantiği" DO link cleanly
+        mert_hits = vault_ops.discover_related_notes(self.vault, "Toplantı", "Dün Mert Güngör ile proje üzerine konuştum.")
+        self.assertEqual([h["path"] for h in mert_hits], ["wiki/people/Mert Güngör.md"])
+        self.assertTrue(mert_hits[0]["persistable"])
+
+        hook_hits = vault_ops.discover_related_notes(self.vault, "Mimari", "Detaylar Hermes Hook Semantiği notunda yer alır.")
+        self.assertEqual([h["path"] for h in hook_hits], ["wiki/concepts/Hermes Hook Semantiği.md"])
+        self.assertTrue(hook_hits[0]["persistable"])
+
+        # 3. Cross-line "- Hermes\n- Hook" must NOT join into "hermes hook"
+        self.assertEqual(vault_ops.discover_related_notes(self.vault, "Liste", "- Hermes\n- Hook\n- Semantiği"), [])
+
+        # 4. Live capture title-mode bypass closed: "Bood kulaklık aldım" gets NO related link;
+        # and _correct() strips any pre-existing false `related:` from v1.30.5!
+        with patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
+            cap = live_capture.capture("Bood kulaklık güç tüketimi 80 W olarak ölçüldü.", "personal_context")
+            self.assertEqual(cap["status"], "saved", cap)
+            cap_text = (self.vault / cap["saved"]).read_text(encoding="utf-8")
+            self.assertNotIn("Mert Güngör", cap_text)
+            self.assertNotIn("related:", cap_text)
+
+            # Simulate an old v1.30.5 capture that had a false `related: "[[Mert Güngör]]"`
+            lines = cap_text.splitlines()
+            idx_dig = next(i for i, ln in enumerate(lines) if ln.startswith("capture-digest: "))
+            lines.insert(idx_dig + 1, 'related: "[[Mert Güngör]]"')
+            poisoned_text = "\n".join(lines) + "\n"
+            (self.vault / cap["saved"]).write_text(poisoned_text, encoding="utf-8")
+            old_rev = vault_ops._text_rev(poisoned_text)
+
+            fixed = live_capture.capture(
+                "Bood kulaklık güç tüketimi 85 W olarak ölçüldü.",
+                "personal_context",
+                replaces=cap["saved"],
+                expected_rev=old_rev,
+            )
+            self.assertEqual(fixed["status"], "updated", fixed)
+            fixed_text = (self.vault / cap["saved"]).read_text(encoding="utf-8")
+            self.assertIn("85 W", fixed_text)
+            self.assertNotIn("Mert Güngör", fixed_text)
+            self.assertNotIn("related:", fixed_text)
+
+        # 5. Archive proposal "Mert'in laptopu" with LLM aliases=["bood"] must NEVER merge into Mert Güngör.md
+        plan = am._resolve_proposal_plan(
+            self.vault,
+            {
+                "action": "create", "target": "", "title": "Mert'in laptopu",
+                "type": "note", "summary": "Laptop note",
+                "facts": ["Yeni Bood klavye takıldı"], "related": [], "aliases": ["bood"],
+            },
+            {},
+        )
+        self.assertNotEqual(plan.get("target"), "wiki/people/Mert Güngör.md")
+        self.assertNotEqual(plan.get("decision"), "update")
+
+        # 6. verify_and_clean_wikilinks unwraps [[bood]] and [[hook]] but preserves anchors, attachments, tables, ambiguous
+        (self.vault / "diagram.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (self.vault / "Inbox/SharedName.md").write_text("---\ntype: note\ndate: 2026-12-25\ntags:\n  - note\nai-first: true\n---\n\n## For future agent\nOne.\n", encoding="utf-8")
+        (self.vault / "wiki/concepts/SharedName.md").write_text("---\ntype: concept\ndate: 2026-12-25\ntags:\n  - concept\nai-first: true\n---\n\n## For future agent\nTwo.\n", encoding="utf-8")
+        vault_ops.invalidate_entity_index(self.vault)
+
+        sample = (
+            "Anchor [[#Heading]] and block [[^b1]] and ![[diagram.png]] and [[SharedName]] "
+            "and table [[CM1B\\|OneBrain]] and bad [[bood]] and [[hook]] and %% [[GhostInComment]] %%."
+        )
+        cleaned, unwrapped = vault_ops.verify_and_clean_wikilinks(self.vault, sample)
+        self.assertIn("[[#Heading]]", cleaned)
+        self.assertIn("[[^b1]]", cleaned)
+        self.assertIn("![[diagram.png]]", cleaned)
+        self.assertIn("[[SharedName]]", cleaned)
+        self.assertIn("[[Cross-Memory One Brain (CM1B)\\|OneBrain]]", cleaned)
+        self.assertIn("%% [[GhostInComment]] %%", cleaned)
+        self.assertNotIn("[[bood]]", cleaned)
+        self.assertNotIn("[[hook]]", cleaned)
+        self.assertIn("bad bood and hook", cleaned)
+        self.assertEqual(sorted(unwrapped), ["bood", "hook"])
+
+    def test_v1306_section_merge_crlf_fences_symbols_comments_and_unicode_headings(self):
+        # 1. CRLF note + new heading -> zero \r\r\n, second call is noop
+        crlf_rel = "wiki/projects/CRLFNote.md"
+        crlf_path = self.vault / crlf_rel
+        crlf_path.write_bytes(
+            b"---\r\ntype: project\r\ndate: 2026-12-25\r\ntags:\r\n  - project\r\nai-first: true\r\n---\r\n\r\n"
+            b"## For future agent\r\nCRLF test note.\r\n"
+        )
+        r1 = vault_ops.update_note(crlf_rel, heading="Updates", append="- First item")
+        self.assertTrue(r1.get("written"), r1)
+        raw_bytes = crlf_path.read_bytes()
+        self.assertNotIn(b"\r\r\n", raw_bytes)
+        self.assertIn(b"\r\n", raw_bytes)
+        r2 = vault_ops.update_note(crlf_rel, heading="Updates", append="- First item", expected_rev=r1["rev"])
+        self.assertTrue(r2.get("noop"), r2)
+
+        # 2. Turkish I/i + NFD headings match existing sections; C# preserved; newline heading rejected
+        uni_rel = "wiki/projects/UnicodeHeadings.md"
+        (self.vault / uni_rel).write_text(
+            "---\ntype: project\ndate: 2026-12-25\ntags:\n  - project\nai-first: true\n---\n\n"
+            "## For future agent\nUnicode heading test.\n\n"
+            "## Ideas\n- Alpha\n\n"
+            "## API\n- Endpoint 1\n\n"
+            "## Go\u0308revler\n- Ilk gorev\n\n"
+            "## C#\n- .NET launcher\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(vault_ops.update_note(uni_rel, heading="ideas", append="- Beta")["section_action"], "appended")
+        self.assertEqual(vault_ops.update_note(uni_rel, heading="Api", append="- Endpoint 2")["section_action"], "appended")
+        self.assertEqual(vault_ops.update_note(uni_rel, heading="Görevler", append="- Ikinci gorev")["section_action"], "appended")
+        self.assertEqual(vault_ops.update_note(uni_rel, heading="C#", append="- WinForms")["section_action"], "appended")
+        bad_h = vault_ops.update_note(uni_rel, heading="Foo\n## Bar", append="- Inject")
+        self.assertIn("error", bad_h)
+        uni_text = (self.vault / uni_rel).read_text(encoding="utf-8")
+        self.assertIn("## C#", uni_text)
+        self.assertEqual(uni_text.count("## Ideas"), 1)
+        self.assertEqual(uni_text.count("## API"), 1)
+
+        # 3. Fenced YAML repeated lines, nested children, +5%/-5%, C++/C#, [ ]/[x] all preserved!
+        sym_rel = "wiki/projects/SymbolsAndFences.md"
+        (self.vault / sym_rel).write_text(
+            "---\ntype: project\ndate: 2026-12-25\ntags:\n  - project\nai-first: true\n---\n\n"
+            "## For future agent\nSymbols test.\n\n"
+            "## Updates\n"
+            "- Q1: +5%\n"
+            "- C++\n"
+            "- [ ] Ship v1.30.6\n"
+            "<!-- cm1b:auto:start -->\n- Managed line\n<!-- cm1b:auto:end -->\n"
+            "%%\nmultiline hidden comment\n%%\n",
+            encoding="utf-8",
+        )
+        payload = (
+            "- Q1: -5%\n"
+            "- C#\n"
+            "- [x] Ship v1.30.6\n"
+            "- Server A\n  - status: ok\n- Server B\n  - status: ok\n"
+            "```yaml\n- run: pytest\n- run: pytest\n```"
+        )
+        rs = vault_ops.update_note(sym_rel, heading="Updates", append=payload)
+        self.assertTrue(rs.get("written"), rs)
+        sym_text = (self.vault / sym_rel).read_text(encoding="utf-8")
+        self.assertIn("- Q1: -5%", sym_text)
+        self.assertIn("- C#", sym_text)
+        self.assertIn("- [x] Ship v1.30.6", sym_text)
+        self.assertEqual(sym_text.count("- status: ok"), 2)
+        self.assertEqual(sym_text.count("- run: pytest"), 2)
+        # Inserted BEFORE managed block & multiline comment, never INSIDE them!
+        self.assertLess(sym_text.index("- Q1: -5%"), sym_text.index("<!-- cm1b:auto:start -->"))
+        self.assertIn("<!-- cm1b:auto:start -->\n- Managed line\n<!-- cm1b:auto:end -->", sym_text)
+        self.assertIn("%%\nmultiline hidden comment\n%%", sym_text)
+
+        # 4. Two code blocks containing %%time with [[QuotaDeck]] between them -> link counted!
+        code_pct = "```python\n%%time\nx = 1\n```\nSee [[QuotaDeck]] here.\n```python\n%%time\ny = 2\n```\n"
+        self.assertEqual(vault_ops._wikilinks(code_pct), ["QuotaDeck"])
+
+        # 5. Emoji-only filename does not crash _duplicate_scan / save_note
+        (self.vault / "Inbox/🚀.md").write_text(
+            "---\ntype: note\ndate: 2026-12-25\ntags:\n  - note\nai-first: true\n---\n\n## For future agent\nRocket.\n",
+            encoding="utf-8",
+        )
+        r_emoji = vault_ops.save_note("Normal Note After Emoji", "Content body.", path="Inbox/Normal Note After Emoji.md")
+        self.assertTrue(r_emoji.get("written"), r_emoji)
+
+    def test_v1306_cache_invalidation_on_rename_concurrency_and_relink_rejection_memory(self):
+        import concurrent.futures
+        # 1. Thread-safe concurrent build_entity_index returns frozen MappingProxyType
+        vault_ops.invalidate_entity_index(self.vault)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: vault_ops.build_entity_index(self.vault), range(8)))
+        self.assertTrue(all(r is results[0] for r in results))
+        with self.assertRaises(TypeError):
+            results[0]["by_path"] = {}
+
+        # 2. Rename with identical mtime & size invalidates entity index cache
+        old_p = self.vault / "wiki/projects/AlphaBox.md"
+        old_p.write_text(
+            "---\ntype: project\ndate: 2026-12-25\ntags:\n  - project\nai-first: true\n---\n\n"
+            "## For future agent\nAlphaBox service.\n",
+            encoding="utf-8",
+        )
+        idx1 = vault_ops.build_entity_index(self.vault)
+        self.assertIn("wiki/projects/AlphaBox.md", idx1["by_path"])
+        st = old_p.stat()
+        new_p = self.vault / "wiki/projects/BetaBox.md"
+        old_p.rename(new_p)
+        os.utime(new_p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        idx2 = vault_ops.build_entity_index(self.vault)
+        self.assertNotIn("wiki/projects/AlphaBox.md", idx2["by_path"])
+        self.assertIn("wiki/projects/BetaBox.md", idx2["by_path"])
+
+        # 3. Relink clears cm1b_isolated, supports undo + permanent rejection memory, and guards vault root
+        with self.assertRaises(ValueError):
+            am.relink_isolated_notes(self.vault, folder="", dry_run=True)
+
+        iso_rel = "Inbox/automatic-notes/CM1B Relink Rejection Test.md"
+        vault_ops.save_note(
+            "CM1B Relink Rejection Test",
+            "CM1B test note awaiting relink.",
+            path=iso_rel,
+            set_fields={"cm1b_isolated": "true"},
+        )
+        st_root = self.root / "relink-state"
+        r_apply = am.relink_isolated_notes(self.vault, dry_run=False, state_root=st_root)
+        self.assertEqual(r_apply["updated"], 1, r_apply)
+        self.assertTrue(r_apply.get("batch_id"))
+        after_relink = (self.vault / iso_rel).read_text(encoding="utf-8")
+        self.assertIn("cm1b_isolated: false", after_relink)
+        op_id = r_apply["proposals"][0]["undo_operation"]
+        self.assertTrue(op_id)
+
+        # Undo via write_history.rollback, then rerun relink -> rejection memory keeps link OFF!
+        import write_history
+        write_history.rollback(self.vault, op_id, apply=True)
+        r_again = am.relink_isolated_notes(self.vault, dry_run=False, state_root=st_root)
+        self.assertEqual(r_again["updated"], 0, r_again)
+        self.assertEqual(r_again["candidates"], 0, r_again)
+
+    def test_v1306_updates_install_kind_symlink_spoof_non_dict_and_all_assets(self):
+        # 1. Non-dict JSON marker never crashes; Linux "inno" marker spoof ignored; macOS /Volumes -> mounted_dmg
+        bad_dir = self.root / "bad-marker" / "app"
+        bad_dir.mkdir(parents=True)
+        (bad_dir.parent / "install_kind.json").write_text('"deb"\n', encoding="utf-8")
+        self.assertEqual(updates.install_kind(bad_dir, "linux"), "portable")
+
+        spoof_dir = self.root / "spoof-marker" / "app"
+        spoof_dir.mkdir(parents=True)
+        (spoof_dir.parent / "install_kind.json").write_text('{"kind": "inno"}\n', encoding="utf-8")
+        self.assertEqual(updates.install_kind(spoof_dir, "linux"), "portable")
+
+        mounted = Path("/Volumes/CM1B 1.30.6/CM1B.app/Contents/Resources/app")
+        self.assertEqual(updates.install_kind(mounted, "darwin"), "mounted_dmg")
+
+        # 2. select_release with all 10 release assets picks exact payload for each platform/install_kind
+        tag = "v1.31.0"
+        all_names = [
+            "CM1B-Windows-x64.zip", "CM1B-Setup-x64.exe",
+            "CM1B-Linux-x64.tar.gz", "CM1B-Linux-x64.deb",
+            "CM1B-macOS-arm64.zip", "CM1B-macOS-arm64.dmg",
+            "CM1B-macOS-x64.zip", "CM1B-macOS-x64.dmg",
+            "CM1B-Source.zip", "SHA256SUMS.txt",
+        ]
+        release_json = {
+            "tag_name": tag, "draft": False, "prerelease": False,
+            "assets": [{
+                "name": name, "state": "uploaded", "size": 1024,
+                "digest": "sha256:" + "a" * 64,
+                "browser_download_url": f"{updates.RELEASES}/download/{tag}/{name}",
+            } for name in all_names],
+        }
+        self.assertEqual(updates.select_release(release_json, "1.30.6", "win32", "AMD64", windows_setup=True).asset.name, "CM1B-Setup-x64.exe")
+        self.assertEqual(updates.select_release(release_json, "1.30.6", "win32", "AMD64", windows_setup=False).asset.name, "CM1B-Windows-x64.zip")
+        self.assertEqual(updates.select_release(release_json, "1.30.6", "linux", "x86_64").asset.name, "CM1B-Linux-x64.tar.gz")
+        self.assertEqual(updates.select_release(release_json, "1.30.6", "darwin", "arm64").asset.name, "CM1B-macOS-arm64.zip")
+        self.assertEqual(updates.select_release(release_json, "1.30.6", "darwin", "x86_64").asset.name, "CM1B-macOS-x64.zip")
+
+    def test_v1306_opus_final_ship_checks_alias_multi_attachments_and_quoted_person(self):
+        # 1. Saved title equal to another note's alias_multi ("One Brain") must NOT become canonical_exact/persistable,
+        #    and resolve_exact_entity must return weak_candidate (never unique).
+        res_exact = vault_ops.resolve_exact_entity(self.vault, "One Brain")
+        self.assertEqual(res_exact["status"], "weak_candidate", res_exact)
+        disc_alias = vault_ops.discover_related_notes(
+            self.vault, "One Brain", "A note discussing a different idea.", exclude="Inbox/One Brain.md",
+        )
+        self.assertFalse(any(d["reason"] == "canonical_exact" for d in disc_alias), disc_alias)
+
+        # 2. Real notes with dotted names (Node.js.md, package.json.md), table-escaped image ![[diagram.png\|300]],
+        #    and path-qualified [[wiki/projects/QuotaDeck]] must all be preserved verbatim.
+        (self.vault / "diagram.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        for dotted in ("Node.js", "package.json"):
+            (self.vault / f"wiki/concepts/{dotted}.md").write_text(
+                f"---\ntype: concept\ndate: 2026-12-25\ntags:\n  - concept\nai-first: true\n---\n\n## For future agent\n{dotted}.\n",
+                encoding="utf-8",
+            )
+        vault_ops.invalidate_entity_index(self.vault)
+        txt = "Links: [[Node.js]], [[package.json]], ![[diagram.png\\|300]], [[wiki/projects/QuotaDeck]]."
+        cleaned, unwrapped = vault_ops.verify_and_clean_wikilinks(self.vault, txt)
+        self.assertEqual(cleaned, txt)
+        self.assertEqual(unwrapped, [])
+
+        # 3. Quoted `type: "person"` keeps strict person-only protection; generic (WIP) acronym never auto-links
+        (self.vault / "wiki/concepts/QuotedPerson.md").write_text(
+            '---\ntitle: "Ali Veli"\ntype: "person"\ndate: 2026-12-25\ntags:\n  - person\naliases:\n  - buddy\nai-first: true\n---\n\n## For future agent\nPerson.\n',
+            encoding="utf-8",
+        )
+        (self.vault / "wiki/projects/Launch Plan (WIP).md").write_text(
+            "---\ntype: project\ndate: 2026-12-25\ntags:\n  - project\nai-first: true\n---\n\n## For future agent\nDraft plan.\n",
+            encoding="utf-8",
+        )
+        vault_ops.invalidate_entity_index(self.vault)
+        self.assertEqual(vault_ops.discover_related_notes(self.vault, "Notes", "My buddy called today."), [])
+        self.assertEqual(vault_ops.discover_related_notes(self.vault, "Notes", "This feature is still WIP for now."), [])
+
+        # 4. Archive Step 3 must NEVER target vault hub files (index.md, log.md, Home.md, AGENTS.md)
+        hub_plan = am._resolve_proposal_plan(
+            self.vault,
+            {"action": "create", "target": "", "title": "index", "type": "note",
+             "summary": "Index note", "facts": ["Discussed index structure"], "related": [], "aliases": []},
+            {},
+        )
+        self.assertNotEqual(hub_plan.get("target"), "index.md")
+        self.assertNotEqual(hub_plan.get("decision"), "update")
 
 
 if __name__ == "__main__":

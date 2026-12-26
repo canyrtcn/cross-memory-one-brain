@@ -320,7 +320,10 @@ def rollback(vault, operation, apply=False):
         public = [{'path':rel, 'action':action, 'before_sha256':digest(e['before']),
                    'expected_after_sha256':e['after']} for rel, e, action in plan]
         if apply:
-            _apply(vault, base, operation, grouped, plan, public)
+            try:
+                _apply(vault, base, operation, grouped, plan, public)
+            finally:
+                V.invalidate_entity_index(vault)
         result = {'operation': operation, 'applied': apply, 'files': public}
         if not apply and pending.exists():
             result['reconcile_required'] = True

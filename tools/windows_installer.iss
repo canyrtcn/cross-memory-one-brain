@@ -3,7 +3,7 @@
 ; and keeps user Obsidian vaults and %LOCALAPPDATA%\CM1B state intact across upgrades/uninstalls.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.30.5"
+  #define MyAppVersion "1.30.6"
 #endif
 #ifndef MySourceDir
   #error "Pass /DMySourceDir=<path to extracted CM1B-X.Y.Z-Windows-x64 folder>"
@@ -21,11 +21,11 @@ AppPublisher=canyrtcn
 AppPublisherURL=https://github.com/canyrtcn/cross-memory-one-brain
 AppSupportURL=https://github.com/canyrtcn/cross-memory-one-brain/issues
 AppUpdatesURL=https://github.com/canyrtcn/cross-memory-one-brain/releases
-DefaultDirName={localappdata}\Programs\CM1B
+DefaultDirName={autopf}\CM1B
 DefaultGroupName=CM1B
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=commandline dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#MyOutputDir}
@@ -44,6 +44,10 @@ Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\app"
+Type: filesandordirs; Name: "{app}\runtime"
 
 [Files]
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

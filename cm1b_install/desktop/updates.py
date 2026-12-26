@@ -98,25 +98,40 @@ class Prepared:
 
 def is_windows_setup_install(running: Path) -> bool:
     """Detect whether CM1B is running from an Inno Setup installation folder."""
-    root = running.parent
-    return (root / "CM1B.exe").is_file() and (root / "unins000.exe").is_file()
+    for base in running.parents[:3]:
+        if (base / "CM1B.exe").is_file() and (base / "unins000.exe").is_file():
+            return True
+    return False
 
 
 def install_kind(running: Path, platform_name: str = sys.platform) -> str:
-    """Identify how CM1B was installed (inno, deb, translocated, or portable)."""
+    """Identify how CM1B was installed (inno, deb, translocated, mounted_dmg, or portable)."""
+    if platform_name == sys.platform:
+        try:
+            running = running.resolve()
+        except OSError:
+            pass
     if platform_name == "win32" and is_windows_setup_install(running):
         return "inno"
-    if platform_name == "darwin" and "AppTranslocation" in running.parts:
-        return "translocated"
-    marker = running.parent / "install_kind.json"
-    if marker.is_file():
-        try:
-            data = json.loads(marker.read_text(encoding="utf-8"))
-            kind = str(data.get("kind") or "").strip().lower()
-            if kind in ("deb", "dmg", "inno", "portable"):
+    if platform_name == "darwin":
+        if "AppTranslocation" in running.parts:
+            return "translocated"
+        if running.as_posix().startswith("/Volumes/"):
+            # On live macOS, distinguish read-only DMG mounts from writable external SSDs.
+            if sys.platform != "darwin" or not os.access(running.parent, os.W_OK):
+                return "mounted_dmg"
+    allowed = {"linux": {"deb"}}.get(platform_name, set())
+    for base in running.parents[:4]:
+        marker = base / "install_kind.json"
+        if marker.is_file():
+            try:
+                data = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                break
+            kind = str(data.get("kind") or "").strip().lower() if isinstance(data, dict) else ""
+            if kind in allowed:
                 return kind
-        except (OSError, ValueError):
-            pass
+            break
     return "portable"
 
 
@@ -566,10 +581,13 @@ class Updater:
     def _prepare(self, offered: Release) -> Prepared:
         if self.install_kind == "translocated":
             raise UpdateError("Move CM1B.app into /Applications before preparing an update.")
+        if self.install_kind == "mounted_dmg":
+            raise UpdateError("Drag CM1B.app from the mounted disk image into /Applications before updating.")
         if self.install_kind == "deb":
+            deb_arch = "arm64" if self.machine.lower() in ("arm64", "aarch64") else "x64"
             raise UpdateError(
-                "CM1B is installed via .deb package. Download CM1B-Linux-x64.deb from Releases "
-                "and run: sudo apt install ./CM1B-Linux-x64.deb"
+                f"CM1B is installed via .deb package. Download CM1B-Linux-{deb_arch}.deb from Releases "
+                f"and run: sudo apt install ./CM1B-Linux-{deb_arch}.deb"
             )
         if offered.asset is None or self.release(latest()) != offered:
             raise UpdateError("The release changed. Check for updates again.")
@@ -653,8 +671,9 @@ class Updater:
             if (filesafe(prepared.folder).parent != filesafe(self.state / "releases")
                     or self.prepared(prepared.release, prepared.folder, prepared.source_hash) != prepared):
                 raise UpdateError("The prepared update changed. Check the release again.")
-            cwd = prepared.folder if prepared.release.asset.name == WINDOWS_SETUP else source_root(prepared.folder, prepared.release)
-            subprocess.Popen(prepared.command, cwd=cwd,
-                             env=runtime_environment(prepared.folder), stdin=subprocess.DEVNULL)
+            is_win_setup = prepared.release.asset.name == WINDOWS_SETUP
+            cwd = prepared.folder if is_win_setup else source_root(prepared.folder, prepared.release)
+            launch_env = None if is_win_setup else runtime_environment(prepared.folder)
+            subprocess.Popen(prepared.command, cwd=cwd, env=launch_env, stdin=subprocess.DEVNULL)
         except (OSError, ValueError, LookupError, ReviewError):
             raise UpdateError("The prepared update could not open.") from None

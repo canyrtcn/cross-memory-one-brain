@@ -167,29 +167,32 @@ def _result_for_existing(target, path, sentence):
     return needs_review
 
 
-def _resolve_capture_related(vault: Path, title: str, sentence: str) -> str:
-    """Resolve unambiguous canonical vault entities mentioned in a live capture."""
+_RELATED_VALUE_RE = re.compile(r"^\[\[[^\[\]\r\n]+\]\](?:, \[\[[^\[\]\r\n]+\]\])*$")
+
+
+def _resolve_capture_related(vault: Path, sentence: str, kind: str) -> str:
+    """Resolve persistable canonical vault entities mentioned in a live capture (body-only precision)."""
     try:
-        matches = vault_ops.discover_related_notes(vault, title, sentence, limit=3)
+        matches = vault_ops.discover_related_notes(
+            vault, "", sentence, limit=3, title_from_body=True,
+        )
     except Exception:
         return ""
     links: list[str] = []
+    seen_paths: set[str] = set()
     for item in matches:
-        if item.get("reason") in ("canonical_exact", "canonical_parent", "body_related"):
-            link = str(item.get("link") or "").strip()
-            if link and link not in links:
-                links.append(link)
-    return ", ".join(links)
-
-
-def _merge_related_values(old_val: str, new_val: str) -> str:
-    links: list[str] = []
-    for raw in (old_val, new_val):
-        for m in re.finditer(r"\[\[[^\[\]\r\n]+\]\]", raw or ""):
-            item = m.group(0)
-            if item not in links:
-                links.append(item)
-    return ", ".join(links[:4])
+        if not item.get("persistable"):
+            continue
+        if item.get("type") == "person" and (
+            kind == "personal_context" or item.get("key_class") != "strong"
+        ):
+            continue
+        path = str(item.get("path") or "").strip()
+        link = str(item.get("link") or "").strip()
+        if link and path and path not in seen_paths:
+            seen_paths.add(path)
+            links.append(link)
+    return ", ".join(links[:3])
 
 
 def _capture(text, kind, replaces, expected_rev):
@@ -233,7 +236,7 @@ def _capture(text, kind, replaces, expected_rev):
         except OSError:
             return {"status": "needs_review", "reason": "capture_unavailable", "written": False}
     extra_fields = {"source": SOURCE, "status": "captured", "capture-digest": digest}
-    related_links = _resolve_capture_related(vault, title, sentence)
+    related_links = _resolve_capture_related(vault, sentence, kind)
     if related_links:
         extra_fields["related"] = related_links
     result = vault_ops.save_note(
@@ -287,16 +290,15 @@ def _correct(vault, sentence, kind, path, rev):
     }
     if fields[0] not in valid_titles:
         return review
-    # Strip optional server-managed `related:` frontmatter line before strict header checks,
-    # keeping byte-strict verification on the captured fact and metadata intact.
-    old_related = ""
-    core_fields: list[str] = []
-    for line in fields:
-        if line.startswith("related:") and not old_related:
-            old_related = vault_ops._alias_text(line.partition(":")[2])
-            continue
-        core_fields.append(line)
-    if len(core_fields) not in (9, 10, 11):
+    # Allow an optional server-managed `related:` line ONLY at index 10 (immediately after
+    # `capture-digest:`), at most once, with strictly formatted [[wikilink]] values.
+    core_fields = list(fields)
+    if len(core_fields) >= 11 and core_fields[9].startswith("capture-digest: ") and core_fields[10].startswith("related:"):
+        rel_val = vault_ops._alias_text(core_fields[10].partition(":")[2])
+        if not _RELATED_VALUE_RE.fullmatch(rel_val):
+            return review
+        del core_fields[10]
+    if any(ln.startswith("related:") for ln in core_fields) or len(core_fields) not in (9, 10, 11):
         return review
     expected = [core_fields[0],
                 "type: " + ("decision" if kind == "decision" else "note"), core_fields[2],
@@ -334,9 +336,9 @@ def _correct(vault, sentence, kind, path, rev):
     new_title = _short_title(sentence)
     new_fields = list(core_fields[:9])
     new_fields.append("capture-digest: " + sha256(_identity(sentence).encode()).hexdigest())
-    merged_related = _merge_related_values(old_related, _resolve_capture_related(vault, new_title, sentence))
-    if merged_related:
-        new_fields.append("related: " + vault_ops._yaml_scalar(merged_related))
+    recomputed_related = _resolve_capture_related(vault, sentence, kind)
+    if recomputed_related:
+        new_fields.append("related: " + vault_ops._yaml_scalar(recomputed_related))
     new_fields.append("updated: " + date.today().isoformat())
     new_fields[0] = "title: " + json.dumps(new_title, ensure_ascii=False)
     new = "---\n" + "\n".join(new_fields) + "\n---\n\n" + vault_ops._prepare_note_content(sentence)
