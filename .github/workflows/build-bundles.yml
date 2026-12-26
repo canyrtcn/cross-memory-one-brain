@@ -64,10 +64,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+          architecture: "x64"
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.12.17"
-          python-version: "3.14"
           enable-cache: false
       - name: Verify Inno Setup 6
         shell: pwsh
@@ -76,20 +79,35 @@ jobs:
           if (-not $iscc -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup --no-progress -y
           }
-      - name: Build Windows ZIP and Setup EXE and smoke test launcher
+      - name: Build Windows ZIP and Setup EXE and verify relocated + installed launches
         shell: pwsh
         run: |
-          uv python install 3.14
-          $pythonBin = uv python find --managed-python 3.14
+          $pythonBin = (Get-Command python).Source
           $pythonHome = & $pythonBin -IB -c "import sys; print(sys.base_prefix)"
           $output = Join-Path $env:RUNNER_TEMP "cm1b-windows-bundle"
           & $pythonBin -B -m tools.build_windows --python-home $pythonHome --output $output --installer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $exe = Get-ChildItem -Path $output -Recurse -Filter "CM1B.exe" | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $exe) { throw "CM1B.exe missing from build output" }
-          & $exe --sandbox-smoke
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path (Join-Path $output "CM1B-Setup-x64.exe"))) { throw "CM1B-Setup-x64.exe missing" }
+
+          # Smoke-test the relocated ZIP copy (not the build staging tree)
+          $reloc = Join-Path $env:RUNNER_TEMP "cm1b-relocated-portable"
+          Expand-Archive -Path (Join-Path $output "CM1B-Windows-x64.zip") -DestinationPath $reloc -Force
+          $zipExe = Get-ChildItem -Path $reloc -Recurse -Filter "CM1B.exe" | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $zipExe) { throw "CM1B.exe missing from extracted portable ZIP" }
+          $p1 = Start-Process -FilePath $zipExe -ArgumentList "--sandbox-smoke" -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "Relocated portable smoke failed with exit code $($p1.ExitCode)" }
+
+          # Smoke-test a real silent user-level Inno Setup installation
+          $setup = Join-Path $output "CM1B-Setup-x64.exe"
+          if (-not (Test-Path $setup)) { throw "CM1B-Setup-x64.exe missing" }
+          $instDir = Join-Path $env:RUNNER_TEMP "cm1b-installed-app"
+          $pInst = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$instDir" -Wait -PassThru
+          if ($pInst.ExitCode -ne 0) { throw "Silent Inno Setup failed with exit code $($pInst.ExitCode)" }
+          $instExe = Join-Path $instDir "CM1B.exe"
+          if (-not (Test-Path $instExe) -or -not (Test-Path (Join-Path $instDir "unins000.exe"))) {
+            throw "Installed CM1B.exe or unins000.exe missing"
+          }
+          $p2 = Start-Process -FilePath $instExe -ArgumentList "--sandbox-smoke" -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "Installed Setup smoke failed with exit code $($p2.ExitCode)" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: CM1B-Windows-x64

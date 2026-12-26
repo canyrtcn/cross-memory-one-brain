@@ -4662,7 +4662,7 @@ def discover_related_notes(
     return out
 
 
-_WIKILINK_SPAN_RE = re.compile(r"\[\[([^\[\]\r\n]{1,200})\]\]")
+_WIKILINK_SPAN_RE = re.compile(r"(!?)\[\[([^\[\]\r\n]{1,200})\]\]")
 
 
 def verify_and_clean_wikilinks(vault: Path, text: str) -> tuple[str, List[str]]:
@@ -4682,7 +4682,8 @@ def verify_and_clean_wikilinks(vault: Path, text: str) -> tuple[str, List[str]]:
 
     def _replace_segment(seg: str) -> str:
         def _sub(m: re.Match) -> str:
-            inner = m.group(1)
+            bang = m.group(1)
+            inner = m.group(2)
             target_part, sep, display = inner.partition("|")
             escaped = target_part.endswith("\\")
             if escaped:
@@ -4709,10 +4710,10 @@ def verify_and_clean_wikilinks(vault: Path, text: str) -> tuple[str, List[str]]:
                     # Insert anchor before | or ]]
                     if "|" in link:
                         left, right = link[2:-2].split("|", 1)
-                        return f"[[{left}{anchor}|{right}]]"
-                    return f"[[{link[2:-2]}{anchor}]]"
-                return link
-            # Unresolved or ambiguous link -> unwrap to clean plain text
+                        return f"{bang}[[{left}{anchor}|{right}]]"
+                    return f"{bang}[[{link[2:-2]}{anchor}]]"
+                return f"{bang}{link}"
+            # Unresolved or ambiguous link -> unwrap to clean plain text (dropping any embed bang)
             unwrapped.append(clean_target)
             return (display.strip() if sep and display.strip() else clean_target)
         return _WIKILINK_SPAN_RE.sub(_sub, seg)

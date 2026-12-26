@@ -281,25 +281,25 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
             summary = ""
         raw_action = str(item.get("action") or "").strip().lower()
         action = raw_action if raw_action in ("update", "create") else ""
-        raw_target = item.get("target")
-        target_id = str(raw_target).strip() if isinstance(raw_target, str) and raw_target.strip() else ""
-        if target_id.lower() in ("null", "none"):
-            target_id = ""
+        target_id = _norm_cid(item.get("target"))
         raw_related = item.get("related")
         related_ids: list[str] = []
         if isinstance(raw_related, list):
             for entry in raw_related[:6]:
-                if isinstance(entry, str) and entry.strip():
-                    val = entry.strip()
-                    if val not in related_ids:
-                        related_ids.append(val)
+                cid = _norm_cid(entry)
+                if cid and cid not in related_ids:
+                    related_ids.append(cid)
         raw_aliases = item.get("aliases")
         clean_aliases: list[str] = []
         if isinstance(raw_aliases, list):
             for entry in raw_aliases[:4]:
                 if isinstance(entry, str):
                     al = unicodedata.normalize("NFC", entry.strip())
-                    if 2 <= len(al) <= 64 and "\n" not in al and not contains_secret(al) and al not in clean_aliases:
+                    if (2 <= len(al) <= 64 and "\n" not in al and "\r" not in al
+                            and not contains_secret(al) and not _EMAIL_OR_PATH_RE.search(al)
+                            and not re.search(r"[\[\]|#^]", al)
+                            and not al.startswith(("-", ":", ">"))
+                            and al not in clean_aliases):
                         clean_aliases.append(al)
         accepted.append({
             "action": action,
@@ -311,7 +311,31 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
             "related": related_ids,
             "aliases": clean_aliases,
         })
-    return accepted, rejected_reasons
+    # Merge proposals within the same batch that normalize to the same entity key
+    # so non-Hermes runs never collide on the same filename or emit duplicate notes.
+    merged_by_key: dict[str, dict] = {}
+    ordered_merged: list[dict] = []
+    for prop in accepted:
+        ekey = vault_ops._entity_key(prop["title"]) or prop["title"].casefold()
+        existing = merged_by_key.get(ekey)
+        if existing is None:
+            merged_by_key[ekey] = prop
+            ordered_merged.append(prop)
+            continue
+        for f in prop["facts"]:
+            if f not in existing["facts"] and len(existing["facts"]) < 12:
+                existing["facts"].append(f)
+        for r in prop["related"]:
+            if r not in existing["related"] and len(existing["related"]) < 6:
+                existing["related"].append(r)
+        for a in prop["aliases"]:
+            if a not in existing["aliases"] and len(existing["aliases"]) < 4:
+                existing["aliases"].append(a)
+        if not existing["target"] and prop["target"]:
+            existing["target"] = prop["target"]
+        if not existing["action"] and prop["action"]:
+            existing["action"] = prop["action"]
+    return ordered_merged, rejected_reasons
 
 
 @contextmanager
@@ -370,9 +394,19 @@ def _read_session_records(profile: Path, sid: str, seen_from: dict, upto_id: int
         con.close()
 
 
+_RESERVED_WIN_NAMES = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
 def _safe_automatic_path(title: str) -> str:
-    cleaned = _UNSAFE_FILENAME_RE.sub(" ", title)
+    cleaned = unicodedata.normalize("NFC", str(title or ""))
+    cleaned = _UNSAFE_FILENAME_RE.sub(" ", cleaned)
     cleaned = " ".join(cleaned.split()).strip(" .")[:80].strip(" .") or "Archive Note"
+    if cleaned.casefold() in _RESERVED_WIN_NAMES:
+        cleaned = f"{cleaned} Note"
     return f"Inbox/automatic-notes/{cleaned}.md"
 
 
@@ -411,17 +445,43 @@ _CATALOG_PREFIX = {
     "person": "E", "entity": "E", "company": "E", "tool": "E",
     "goal": "G", "research": "R",
 }
+_CID_RE = re.compile(r"\b([PCDEGRN]\d{1,3})\b", re.IGNORECASE)
+_OVERLAP_GENERIC_TOKENS = frozenset({
+    "project", "projects", "proje", "projesi", "notes", "note", "notlar",
+    "update", "updates", "guncelleme", "guncellemeler", "plan", "meeting",
+    "version", "surum", "release", "status", "durum", "karar", "karari",
+    "sistem", "system", "config", "setup", "kurulum", "kurulumu", "guide",
+    "review", "model", "modeli", "test", "tests", "task", "gorev",
+})
+
+
+def _norm_cid(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    stripped = value.strip()
+    if not stripped or stripped.lower() in ("null", "none"):
+        return ""
+    m = _CID_RE.search(stripped)
+    return m.group(1).upper() if m else ""
+
+
+def _cat_safe(value: str) -> str:
+    """Sanitize a vault title or alias before placing it into the LLM prompt catalog."""
+    cleaned = " ".join(re.sub(r"[\r\n|]+", " ", unicodedata.normalize("NFC", str(value or ""))).split())[:80].strip()
+    if not cleaned or contains_secret(cleaned) or _EMAIL_OR_PATH_RE.search(cleaned):
+        return ""
+    return cleaned
 
 
 def _build_vault_catalog(vault: Path, records: list[dict], *, max_entries: int = 60) -> tuple[str, dict[str, str]]:
-    """Build a compact short-ID canonical note catalog ranked for the current session."""
+    """Build a compact, sanitized short-ID canonical note catalog ranked for the current session."""
     eidx = vault_ops.build_entity_index(vault)
     by_path = eidx["by_path"]
     if not by_path:
         return "", {}
     session_text = "\n".join(
         str(r.get("content") or "") for r in records if r.get("role") in ("user", "assistant")
-    )[:12_000]
+    )[-12_000:]
     norm_session = vault_ops._entity_key(session_text)
     session_hits = vault_ops._match_entities_in_text(norm_session, eidx, title_mode=True)
 
@@ -429,11 +489,14 @@ def _build_vault_catalog(vault: Path, records: list[dict], *, max_entries: int =
     for rel, meta in by_path.items():
         if vault_ops._fold(meta.get("status") or "") in vault_ops._STALE_STATUSES:
             continue
+        safe_title = _cat_safe(meta.get("title") or "")
+        if not safe_title:
+            continue
         hits = session_hits.get(rel, 0)
         priority = (100 * min(hits, 5)) + min(20, int(meta.get("inbound", 0))) + (
             5 if meta.get("type") in ("project", "decision") else 0
         )
-        ranked.append((priority, hits, rel, meta))
+        ranked.append((priority, hits, rel, {**meta, "_safe_title": safe_title}))
     ranked.sort(key=lambda row: (-row[0], -row[1], row[2]))
 
     selected = ranked[:max_entries]
@@ -446,9 +509,13 @@ def _build_vault_catalog(vault: Path, records: list[dict], *, max_entries: int =
         counters[pref] = counters.get(pref, 0) + 1
         cid = f"{pref}{counters[pref]}"
         id_to_path[cid] = rel
-        alias_list = [a for a in (meta.get("aliases") or []) if a.casefold() != meta["title"].casefold()][:3]
+        safe_title = meta["_safe_title"]
+        alias_list = [
+            sa for a in (meta.get("aliases") or [])
+            if (sa := _cat_safe(a)) and sa.casefold() != safe_title.casefold()
+        ][:3]
         alias_str = f" | aliases: {', '.join(alias_list)}" if alias_list else ""
-        lines.append(f"{cid} | {meta['title']} | type={ntype}{alias_str}")
+        lines.append(f"{cid} | {safe_title} | type={ntype}{alias_str}")
     if not lines:
         return "", {}
     catalog = (
@@ -458,8 +525,18 @@ def _build_vault_catalog(vault: Path, records: list[dict], *, max_entries: int =
     return catalog, id_to_path
 
 
+def _is_distinctive_token(tok: str) -> bool:
+    if not tok or tok.isdigit() or tok in _OVERLAP_GENERIC_TOKENS or tok in vault_ops._STOPWORDS:
+        return False
+    has_alpha = any(ch.isalpha() for ch in tok)
+    has_digit = any(ch.isdigit() for ch in tok)
+    if has_alpha and has_digit and len(tok) >= 3:
+        return True
+    return has_alpha and len(tok) >= 4
+
+
 def _proposal_overlaps_entity(proposal: dict, target_rel: str, eidx: dict) -> bool:
-    """Guard against hallucinated target IDs: require real entity/token overlap before merging."""
+    """Strict guard against hallucinated target IDs: require distinctive entity overlap before merging."""
     meta = eidx["by_path"].get(target_rel)
     if not meta:
         return False
@@ -470,10 +547,14 @@ def _proposal_overlaps_entity(proposal: dict, target_rel: str, eidx: dict) -> bo
         return True
     entity_tokens = {
         tok for key in meta.get("keys", ()) for tok in key.split()
-        if len(tok) >= 4 or any(ch.isdigit() for ch in tok)
+        if _is_distinctive_token(tok)
     }
+    if not entity_tokens:
+        return False
     proposal_tokens = set(norm_combined.split())
-    return bool(entity_tokens & proposal_tokens)
+    shared = entity_tokens & proposal_tokens
+    needed = 1 if len(entity_tokens) <= 1 else 2
+    return len(shared) >= needed
 
 
 def _choose_update_heading(existing_content: str) -> str:
@@ -482,6 +563,8 @@ def _choose_update_heading(existing_content: str) -> str:
     counts = vault_ops._h2_counts(body)
     if counts.get("güncellemeler", 0) == 1:
         return "Güncellemeler"
+    if counts.get("guncellemeler", 0) == 1:
+        return "Guncellemeler"
     if counts.get("updates", 0) == 1:
         return "Updates"
     return "Updates"
@@ -514,15 +597,18 @@ def _resolve_proposal_plan(
     if exact_entity["status"] == "unique":
         return {"decision": "update", "target": exact_entity["path"]}
 
-    # 3. Non-canonical exact title/stem match via search (preserves legacy exact-match update)
+    # 3. Non-canonical exact title/stem match via search (excluding stale/retired notes)
     raw_hits = vault_ops.search(proposal["title"], limit=5)
     hits = raw_hits.get("results", []) if isinstance(raw_hits, dict) else list(raw_hits or [])
     title_key = vault_ops._entity_key(proposal["title"])
     exact_hits = [
         h for h in hits
-        if h.get("match") == "exact"
-        or Path(str(h.get("path", ""))).stem.casefold() == proposal["title"].casefold()
-        or (title_key and vault_ops._entity_key(Path(str(h.get("path", ""))).stem) == title_key)
+        if vault_ops._fold(str(h.get("status") or "")) not in vault_ops._STALE_STATUSES
+        and (
+            h.get("match") == "exact"
+            or Path(str(h.get("path", ""))).stem.casefold() == proposal["title"].casefold()
+            or (title_key and vault_ops._entity_key(Path(str(h.get("path", ""))).stem) == title_key)
+        )
     ]
     if len(exact_hits) == 1:
         return {"decision": "update", "target": exact_hits[0]["path"]}

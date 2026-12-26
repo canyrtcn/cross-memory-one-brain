@@ -349,10 +349,49 @@ class WriteQualityV2Tests(unittest.TestCase):
         rig_text = (self.vault / "Inbox/automatic-notes/Hardware Rig Airflow.md").read_text(encoding="utf-8")
         self.assertIn("cm1b_isolated: true", rig_text)
 
-        # Obsidian-illegal wikilink chars (#, ^, [, ]) must be stripped from automatic filenames
+        # Obsidian-illegal wikilink chars (#, ^, [, ]) and Windows reserved names must be sanitized
         safe_path = am._safe_automatic_path("C# Launcher PR #42 [Draft]^1")
         for ch in ("#", "^", "[", "]"):
             self.assertNotIn(ch, safe_path)
+        self.assertEqual(am._safe_automatic_path("CON"), "Inbox/automatic-notes/CON Note.md")
+        self.assertEqual(am._safe_automatic_path("NUL."), "Inbox/automatic-notes/NUL Note.md")
+
+    def test_opus_audit_hardening_overlap_catalog_batch_merge_and_embed_unwrap(self):
+        # 1. _proposal_overlaps_entity must reject generic words ("project", "release", "2026")
+        eidx = vault_ops.build_entity_index(self.vault)
+        cm1b_path = "wiki/projects/Cross-Memory One Brain (CM1B).md"
+        generic_prop = {
+            "title": "Project Release 2026",
+            "facts": ["Planned a release update for 2026 project status"],
+            "aliases": [],
+        }
+        self.assertFalse(am._proposal_overlaps_entity(generic_prop, cm1b_path, eidx))
+
+        # 2. _cat_safe blocks prompt-injection delimiters, emails, and secrets
+        self.assertEqual(am._cat_safe("Clean | Title\nInjected"), "Clean Title Injected")
+        self.assertEqual(am._cat_safe("user" + "@" + "example.com"), "")
+        self.assertEqual(am._cat_safe("sk-" + "proj-AbCdEfGhIjKlMnOpQrSt1234"), "")
+
+        # 3. _norm_cid normalizes lowercase / wrapped IDs
+        self.assertEqual(am._norm_cid("p1"), "P1")
+        self.assertEqual(am._norm_cid("[[P2]]"), "P2")
+        self.assertEqual(am._norm_cid("C4 - Summary"), "C4")
+        self.assertEqual(am._norm_cid("null"), "")
+
+        # 4. Same-batch duplicate entity titles merge cleanly in validate_proposals
+        records = [{"role": "user", "content": "Alpha Engine added caching and logging in v2."}]
+        valid, _ = am.validate_proposals([
+            {"title": "Alpha Engine", "facts": ["Alpha Engine added caching in v2"], "related": ["p1"]},
+            {"title": "alpha engine", "facts": ["Alpha Engine added logging in v2"], "related": ["[[P2]]"]},
+        ], records)
+        self.assertEqual(len(valid), 1)
+        self.assertEqual(len(valid[0]["facts"]), 2)
+        self.assertEqual(valid[0]["related"], ["P1", "P2"])
+
+        # 5. Unresolved ![[embed]] unwraps cleanly without stray '!'
+        cleaned, unwrapped = vault_ops.verify_and_clean_wikilinks(self.vault, "See ![[MissingImage]] and ![[QuotaDeck]]")
+        self.assertEqual(cleaned, "See MissingImage and ![[QuotaDeck]]")
+        self.assertEqual(unwrapped, ["MissingImage"])
 
     def test_relink_isolated_notes_dry_run_and_apply(self):
         vault_ops.save_note(
