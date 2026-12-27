@@ -41,10 +41,25 @@ from payload.scripts.review_queue import read_private, replace_private
 
 
 MAX_PACKET_SOURCES = 8
-MAX_PACKET_HOMES = 4
+MAX_PACKET_HOMES = 6
 MAX_SCAN_SOURCES = 120
 MAX_GARDENER_RESPONSE = 28_000
 _REF_ID_FULL_RE = re.compile(r"^[A-Z]\d{1,3}$", re.IGNORECASE)
+DISMISSAL_REASONS = (
+    "wrong_project",
+    "mention_only",
+    "person_mismatch",
+    "external_board",
+    "already_covered",
+    "standalone",
+)
+_PROMOTION_FOLDERS = {
+    "decision": "wiki/decisions",
+    "preference": "wiki/preferences",
+    "concept": "wiki/concepts",
+    "project": "wiki/projects",
+}
+_LOCAL_PROVIDERS = frozenset({"ollama"})
 
 GARDENER_SYSTEM_PROMPT = (
     "You are CM1B's Second Brain Wiki Gardener. You review ONE bounded topic packet of "
@@ -270,19 +285,29 @@ def scan_inventory(
                 fingerprint_skipped += 1
                 continue
 
-            if len(source_records) < MAX_SCAN_SOURCES:
-                title = fm.get("title") or PurePosixPath(rel).stem
-                source_records.append({
-                    "path": rel,
-                    "title": title,
-                    "role": role,
-                    "rev": vault_ops._text_rev(text),
-                    "sha": sha,
-                    "text": text,
-                    "excerpt": knowledge_router._extract_excerpt(text, max_chars=260),
-                    "has_peer": has_peer,
-                    "has_home": has_home,
-                })
+            title = fm.get("title") or PurePosixPath(rel).stem
+            source_records.append({
+                "path": rel,
+                "title": title,
+                "role": role,
+                "rev": vault_ops._text_rev(text),
+                "sha": sha,
+                "text": text,
+                "excerpt": knowledge_router._extract_excerpt(text, max_chars=260),
+                "has_peer": has_peer,
+                "has_home": has_home,
+            })
+
+        # M8: Persistent rotating scan cursor so large vaults (>MAX_SCAN_SOURCES) never starve later notes!
+        total_eligible_sources = len(source_records)
+        cursor_offset = int(state.get("scan_cursor") or 0) if not force_rescan else 0
+        if total_eligible_sources > MAX_SCAN_SOURCES:
+            cursor_offset = cursor_offset % total_eligible_sources
+            rotated = source_records[cursor_offset:] + source_records[:cursor_offset]
+            source_records = rotated[:MAX_SCAN_SOURCES]
+            next_cursor = (cursor_offset + MAX_SCAN_SOURCES) % total_eligible_sources
+        else:
+            next_cursor = 0
 
         # Stage G1: Retrieval-based topic packet clustering (strictly lexical/local; no remote calls).
         packets_by_key: dict[str, dict] = {}
@@ -290,11 +315,16 @@ def scan_inventory(
             _, body_only, _ = knowledge_schema.split_frontmatter(rec["text"])
             prep = knowledge_router.prepare_write(
                 vault, body_only[:2000], title=rec["title"], note_type=rec["role"],
-                limit=4, semantic=False, eidx=eidx,
+                exclude_path=rec["path"], limit=6, semantic=False, eidx=eidx,
             )
             cands = [c for c in prep["candidates"] if c["path"] != rec["path"]]
             prots = list(prep.get("protected_targets") or [])
-            top_home = next((c for c in cands if c["can_be_parent"]), None)
+            rec_obj = dict(prep["recommendation"])
+            top_home = None
+            if rec_obj.get("parent_path"):
+                top_home = next((c for c in cands if c["path"] == rec_obj["parent_path"] and c["can_be_parent"]), None)
+            if top_home is None:
+                top_home = next((c for c in cands if c["can_be_parent"]), None)
             if top_home is not None:
                 bucket_key = f"home::{top_home['path']}"
                 topic_label = top_home["title"]
@@ -326,10 +356,17 @@ def scan_inventory(
                 "sha": rec["sha"],
                 "excerpt": rec["excerpt"],
                 "has_home": rec["has_home"],
-                "recommendation": prep["recommendation"],
+                "recommendation": rec_obj,
                 "top_candidate_paths": [c["path"] for c in cands[:3]],
             })
-            for c in cands:
+            # Guarantee top_home and recommended parent/target are prioritized into packet homes (M7)!
+            priority_cands = []
+            for p_wanted in (rec_obj.get("parent_path"), rec_obj.get("target_path"), top_home["path"] if top_home else None):
+                if p_wanted:
+                    found = next((c for c in cands if c["path"] == p_wanted), None)
+                    if found and found not in priority_cands:
+                        priority_cands.append(found)
+            for c in [*priority_cands, *cands]:
                 if len(pkt["homes_by_path"]) < MAX_PACKET_HOMES and c["path"] not in pkt["homes_by_path"]:
                     pkt["homes_by_path"][c["path"]] = c
             for p in prots:
@@ -341,12 +378,21 @@ def scan_inventory(
                 continue
             homes = list(pkt["homes_by_path"].values())[:MAX_PACKET_HOMES]
             prots = list(pkt["protected_by_path"].values())[:4]
-            for i, s in enumerate(pkt["sources"], start=1):
-                s["sid"] = f"S{i}"
+            path_to_pkt_ref: dict[str, str] = {}
             for j, h in enumerate(homes, start=1):
                 h = dict(h)
                 h["ref"] = f"C{j}"
                 homes[j - 1] = h
+                path_to_pkt_ref[h["path"]] = h["ref"]
+            # M7: Re-map EVERY source's recommendation parent_ref / target_ref to packet-local C* IDs!
+            for i, s in enumerate(pkt["sources"], start=1):
+                s["sid"] = f"S{i}"
+                rec_map = dict(s.get("recommendation") or {})
+                p_path = rec_map.get("parent_path")
+                t_path = rec_map.get("target_path")
+                rec_map["parent_ref"] = path_to_pkt_ref.get(p_path) if p_path else None
+                rec_map["target_ref"] = path_to_pkt_ref.get(t_path) if t_path else None
+                s["recommendation"] = rec_map
             ranked_packets.append({
                 "packet_id": "pkt-" + hashlib.sha256(pkt["bucket_key"].encode("utf-8")).hexdigest()[:10],
                 "topic_label": pkt["topic_label"],
@@ -362,8 +408,10 @@ def scan_inventory(
         return {
             "vault": str(vault),
             "scanned_at": datetime.now(timezone.utc).isoformat(),
+            "next_scan_cursor": next_cursor,
             "counts": {
                 "notes_total": len(notes),
+                "eligible_sources": total_eligible_sources,
                 "orphans": len(orphans),
                 "unowned_decisions": len(unowned_decisions),
                 "inbox_backlog": len(inbox_backlog),
@@ -455,10 +503,14 @@ def _build_preview_for_op(
     today: str,
 ) -> tuple[str, str]:
     """Generate a unified diff preview and expected output hash using the exact apply transform."""
+    if action == "promote_note":
+        return f"--- a/{source_path}\n+++ b/{target_path}\n@@ move_note @@\n- path: {source_path}\n+ path: {target_path}", ""
+    if action == "consolidate_note":
+        return f"--- a/{source_path}\n+++ b/{target_path}\n@@ consolidate @@\n+ merge distinct facts into {target_path}\n+ mark {source_path} status: merged", ""
     target_file = vault_ops._resolve_in_vault(vault, source_path)
     if target_file is None:
         return "", ""
-    before = vault_ops._read_safe(target_file, limit=32_000) or ""
+    before = vault_ops._read_safe(target_file) or ""
     if not before or getattr(before, "read_truncated", False):
         return "", ""
     after, changed, err = _compute_op_transform(
@@ -475,6 +527,48 @@ def _build_preview_for_op(
         lineterm="",
     ))
     return "\n".join(diff_lines[:60]), _note_sha(after)
+
+
+def preview_combined_source_diff(
+    vault: Path,
+    source_path: str,
+    ops: list[dict],
+    eidx: dict,
+    *,
+    today: str | None = None,
+) -> tuple[str, str]:
+    """Merge multiple pending ops targeting the same source into ONE final-document unified diff (Section 5.3)."""
+    day = today or datetime.now().strftime("%Y-%m-%d")
+    target_file = vault_ops._resolve_in_vault(vault, source_path)
+    if target_file is None:
+        return "", ""
+    before = vault_ops._read_safe(target_file) or ""
+    if not before or getattr(before, "read_truncated", False):
+        return "", ""
+    cur = before.replace("\r\n", "\n").replace("\r", "\n")
+    stem_counts = eidx.get("stem_counts", {})
+    for op in ops:
+        act = op.get("action") or ""
+        if act in ("promote_note", "consolidate_note"):
+            continue
+        nxt, changed, err = _compute_op_transform(
+            cur, act, op["target_path"], op.get("verb") or "", stem_counts, today=day,
+        )
+        if err:
+            return "", ""
+        if changed:
+            cur = nxt
+    if cur == before.replace("\r\n", "\n").replace("\r", "\n"):
+        return "", ""
+    diff_lines = list(difflib.unified_diff(
+        before.replace("\r\n", "\n").splitlines(),
+        cur.splitlines(),
+        fromfile=f"a/{source_path}",
+        tofile=f"b/{source_path}",
+        n=2,
+        lineterm="",
+    ))
+    return "\n".join(diff_lines[:80]), _note_sha(cur)
 
 
 def _extract_verbatim_evidence(source_text: str, target_title: str) -> str:
@@ -495,8 +589,19 @@ def _extract_verbatim_evidence(source_text: str, target_title: str) -> str:
     return ""
 
 
+def _already_links_to(vault: Path, source_path: str, source_text: str, target_path: str, eidx: dict) -> bool:
+    """Return True if source_text already contains a resolved wikilink to target_path."""
+    graph = eidx.get("graph")
+    if graph is None:
+        return False
+    for lnk in vault_ops._wikilinks(source_text):
+        if graph.resolve(lnk, source_path) == {target_path}:
+            return True
+    return False
+
+
 def _deterministic_packet_ops(vault: Path, packet: dict, eidx: dict) -> list[dict]:
-    """High-precision deterministic proposals when running without an LLM provider."""
+    """High-precision deterministic proposals driven by the shared `knowledge_router.decide_placement` contract."""
     ops: list[dict] = []
     if not packet.get("has_canonical_home"):
         return ops
@@ -507,9 +612,33 @@ def _deterministic_packet_ops(vault: Path, packet: dict, eidx: dict) -> list[dic
         target_file = vault_ops._resolve_in_vault(vault, s_path)
         if target_file is None:
             continue
-        s_text = vault_ops._read_safe(target_file, limit=32_000) or ""
-        if not s_text:
+        s_text = vault_ops._read_safe(target_file) or ""
+        if not s_text or getattr(s_text, "read_truncated", False):
             continue
+
+        # 1. Shared placement decision from `knowledge_router.decide_placement` (handles canonical_parent
+        # AND unique title-leading project prefixes like Pinlist decisions vs Pinlist.md external board,
+        # while NEVER auto-parenting body-only mentions like WhatsApp MCP!).
+        rec = src.get("recommendation") or {}
+        if (rec.get("confidence") == "high" and not rec.get("requires_review")
+                and rec.get("parent_path") and rec["parent_path"] in homes_by_path
+                and not src.get("has_home")):
+            home = homes_by_path[rec["parent_path"]]
+            if home.get("can_be_parent"):
+                ev = _extract_verbatim_evidence(s_text, home["title"]) or src["title"]
+                if not knowledge_schema.verify_evidence_quote(s_text, ev):
+                    ev = _extract_verbatim_evidence(s_text, src["title"]) or src["title"]
+                ops.append({
+                    "source": src["sid"],
+                    "action": "set_parent",
+                    "target": home["ref"],
+                    "verb": "part_of",
+                    "evidence": ev,
+                    "rationale": f"Verified canonical home '{home['title']}' via shared placement ({rec.get('reason')}).",
+                })
+                continue
+
+        # 2. Fallback to discover_related_notes for strong canonical_parent or NEW body_related links.
         discovered = vault_ops.discover_related_notes(
             vault, src["title"], s_text[:8_000], exclude=s_path, limit=4, eidx=eidx,
         )
@@ -559,13 +688,12 @@ def _deterministic_packet_ops(vault: Path, packet: dict, eidx: dict) -> list[dic
                         "evidence": ev,
                         "rationale": f"Verified canonical project '{home['title']}' matched strongly via '{rel_hit['matched_key']}'.",
                     })
-                else:
-                    verb = "relates_to"
+                elif not _already_links_to(vault, s_path, s_text, home["path"], eidx):
                     ops.append({
                         "source": src["sid"],
                         "action": "add_relation",
                         "target": home["ref"],
-                        "verb": verb,
+                        "verb": "relates_to",
                         "evidence": ev,
                         "rationale": f"Body mentions verified entity '{home['title']}' via '{rel_hit['matched_key']}'.",
                     })
@@ -620,23 +748,110 @@ def _llm_packet_ops(selection: ProviderSelection, packet: dict, plan_id: str) ->
     return [op for op in parsed["operations"] if isinstance(op, dict)]
 
 
+def _feedback_suppresses(
+    feedback_list: list[dict],
+    source_path: str,
+    action: str,
+    target_path: str,
+    source_sha: str,
+) -> str | None:
+    """Consult structured user feedback rules from prior dismissals (surpassing Avenox feedback loop)."""
+    src_k = vault_ops._link_key(source_path)
+    tgt_k = vault_ops._link_key(target_path)
+    for fb in feedback_list:
+        if not isinstance(fb, dict):
+            continue
+        if vault_ops._link_key(str(fb.get("source") or "")) != src_k:
+            continue
+        reason = str(fb.get("reason") or "")
+        fb_sha = str(fb.get("source_sha") or "")
+        fb_tgt = vault_ops._link_key(str(fb.get("target") or ""))
+        # `standalone` suppresses ALL parent/promote suggestions for this source until its content changes!
+        if reason == "standalone" and action in ("set_parent", "promote_note"):
+            if not fb_sha or fb_sha == source_sha:
+                return "feedback_standalone"
+        # Pair-scoped feedback suppresses repeated suggestions to the same rejected target.
+        if fb_tgt == tgt_k:
+            if reason in ("person_mismatch", "external_board"):
+                return f"feedback_{reason}"
+            if reason in ("wrong_project", "mention_only", "already_covered") and (not fb_sha or fb_sha == source_sha):
+                return f"feedback_{reason}"
+    return None
+
+
+def _plan_promotion_or_consolidation(
+    vault: Path,
+    src: dict,
+    s_text: str,
+    eidx: dict,
+) -> dict | None:
+    """Propose review-gated promote_note or consolidate_note for mature Inbox/automatic-notes/* items."""
+    s_path = src["path"]
+    if not s_path.lower().startswith("inbox/automatic-notes/"):
+        return None
+    s_role = src["role"]
+    if s_role not in _PROMOTION_FOLDERS:
+        return None
+    # Check if an exact canonical target already exists -> consolidate_note (zero deletion, mark merged)!
+    exact = vault_ops.resolve_exact_entity(vault, src["title"], eidx=eidx)
+    if exact.get("status") == "unique" and exact.get("path") and exact["path"] != s_path:
+        tgt = exact["path"]
+        if tgt not in eidx["external_managed_paths"] and eidx["graph"].statuses.get(tgt) == "active":
+            return {
+                "action": "consolidate_note",
+                "target_path": tgt,
+                "target_title": (eidx["by_path"].get(tgt) or {}).get("title") or PurePosixPath(tgt).stem,
+                "verb": "derived_from",
+                "rationale": f"Automatic Inbox note duplicates canonical '{tgt}'; consolidate distinct facts and mark merged.",
+            }
+    # Otherwise, if the automatic note already has a canonical owner and target canonical slot is free -> promote_note!
+    if src.get("has_home"):
+        dest_dir = _PROMOTION_FOLDERS[s_role]
+        dest_path = f"{dest_dir}/{PurePosixPath(s_path).name}"
+        dest_file = vault_ops._resolve_in_vault(vault, dest_path)
+        if dest_file is not None and not dest_file.exists():
+            return {
+                "action": "promote_note",
+                "target_path": dest_path,
+                "target_title": src["title"],
+                "verb": "part_of",
+                "rationale": f"Promote owned Inbox {s_role} into canonical folder '{dest_dir}/'.",
+            }
+    return None
+
+
 def plan_garden(
     vault: Path,
     selection: ProviderSelection | None = None,
     *,
+    mode: str = "quick",
     max_packets: int = 10,
     include_existing_linked: bool = False,
+    include_promotions: bool = False,
     force_rescan: bool = False,
     dry_run: bool = False,
     state_root: Path | None = None,
 ) -> dict:
-    """Run G0 -> G4 and optionally persist a review-first Garden Plan outside the vault."""
+    """Run G0 -> G4 and optionally persist a review-first Garden Plan outside the vault.
+
+    Modes:
+    - `quick` (default when selection is None): local deterministic only (0 LLM calls).
+    - `ambiguous`: deterministic first; sends ONLY packets with unresolved/ambiguous sources to `selection`.
+    - `semantic`: full model-assisted review across all packets via `selection`.
+    """
     vault = vault.expanduser().resolve(strict=True)
+    mode_norm = (mode or "quick").strip().lower()
+    if mode_norm not in ("quick", "ambiguous", "semantic"):
+        mode_norm = "quick"
     if selection is not None:
         selection.checked()
+        if mode_norm == "quick":
+            mode_norm = "semantic"
     gdir = _gardener_dir(vault, state_root)
-    state = _load_json(gdir / "gardener-state.json", {"version": 1, "fingerprints": {}, "rejected": {}})
+    state_path = gdir / "gardener-state.json"
+    state = _load_json(state_path, {"version": 1, "fingerprints": {}, "rejected": {}, "feedback": []})
     rejected_sigs = set((state.get("rejected") or {}).keys())
+    feedback_list = [f for f in (state.get("feedback") or []) if isinstance(f, dict)]
 
     inventory = scan_inventory(
         vault,
@@ -645,11 +860,19 @@ def plan_garden(
         max_packets=max_packets,
         state_root=state_root,
     )
+    if not dry_run:
+        with _gardener_lock(gdir):
+            st_cur = _load_json(state_path, {"version": 1, "fingerprints": {}, "rejected": {}, "feedback": []})
+            st_cur["scan_cursor"] = int(inventory.get("next_scan_cursor") or 0)
+            _save_json(state_path, st_cur)
+
     today = datetime.now().strftime("%Y-%m-%d")
     plan_id = "garden-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6]
     validated_ops: list[dict] = []
     rejected_by_validator: list[dict] = []
     errors: list[dict] = []
+    seen_op_keys: set[tuple[str, str, str]] = set()
+    llm_packets_sent = 0
 
     with _bound_vault(vault):
         eidx = vault_ops.build_entity_index(vault)
@@ -657,7 +880,6 @@ def plan_garden(
         planned_parent_graph: dict[str, set[str]] = {
             k: set(v) for k, v in (eidx.get("parent_graph") or {}).items()
         }
-
         planned_supersedes = {k: set(v) for k, v in eidx["supersession_graph"].items()}
         for packet in inventory["packets"]:
             src_by_id = {s["sid"]: s for s in packet["sources"]}
@@ -665,7 +887,8 @@ def plan_garden(
             for idx_x, prot in enumerate(packet.get("protected_targets") or (), start=1):
                 cand_map[f"X{idx_x}"] = prot
 
-            if selection is not None:
+            if selection is not None and mode_norm == "semantic":
+                llm_packets_sent += 1
                 try:
                     raw_ops = _llm_packet_ops(selection, packet, plan_id)
                 except QuotaExhaustedError as exc:
@@ -674,6 +897,20 @@ def plan_garden(
                 except (ProviderError, ValueError) as exc:
                     errors.append({"packet": packet["packet_id"], "error": str(exc)})
                     continue
+            elif selection is not None and mode_norm == "ambiguous":
+                raw_ops = _deterministic_packet_ops(vault, packet, eidx)
+                covered_sids = {str(o.get("source") or "").upper() for o in raw_ops}
+                ambiguous_sources = [s for s in packet["sources"] if s["sid"] not in covered_sids]
+                if ambiguous_sources:
+                    sub_pkt = {**packet, "sources": ambiguous_sources}
+                    llm_packets_sent += 1
+                    try:
+                        raw_ops.extend(_llm_packet_ops(selection, sub_pkt, plan_id))
+                    except QuotaExhaustedError as exc:
+                        errors.append({"packet": packet["packet_id"], "error": str(exc), "quota_exhausted": True})
+                        break
+                    except (ProviderError, ValueError) as exc:
+                        errors.append({"packet": packet["packet_id"], "error": str(exc)})
             else:
                 raw_ops = _deterministic_packet_ops(vault, packet, eidx)
 
@@ -700,7 +937,7 @@ def plan_garden(
                 s_file = vault_ops._resolve_in_vault(vault, src["path"])
                 if s_file is None:
                     continue
-                s_text = vault_ops._read_safe(s_file, limit=32_000) or ""
+                s_text = vault_ops._read_safe(s_file) or ""
                 if not s_text or getattr(s_text, "read_truncated", False):
                     continue
 
@@ -745,6 +982,9 @@ def plan_garden(
 
                 target_cand = cand_map[tid]
                 target_path = target_cand["path"]
+                dedup_key = (vault_ops._link_key(src["path"]), action, vault_ops._link_key(target_path))
+                if dedup_key in seen_op_keys:
+                    continue
                 if action == "set_parent" or verb == "part_of":
                     if knowledge_schema.would_create_parent_cycle(src["path"], target_path, planned_parent_graph):
                         rejected_by_validator.append({
@@ -762,9 +1002,11 @@ def plan_garden(
                         continue
 
                 sig = _rejection_sig(src["path"], action, target_path, verb, src["sha"])
-                if sig in rejected_sigs:
+                fb_block = _feedback_suppresses(feedback_list, src["path"], action, target_path, src["sha"])
+                if sig in rejected_sigs or fb_block:
                     rejected_by_validator.append({
-                        "source": src["path"], "action": action, "target": target_path, "errors": ["previously_dismissed"],
+                        "source": src["path"], "action": action, "target": target_path,
+                        "errors": [fb_block or "previously_dismissed"],
                     })
                     continue
 
@@ -773,6 +1015,7 @@ def plan_garden(
                 )
                 if not diff_preview:
                     continue
+                seen_op_keys.add(dedup_key)
                 if action == "set_parent" or verb == "part_of":
                     planned_parent_graph.setdefault(src["path"], set()).add(target_path)
                 if action == "supersede" or verb == "supersedes":
@@ -803,11 +1046,76 @@ def plan_garden(
                     "diff_preview": diff_preview,
                 })
 
+            # Optional Inbox promotion / consolidation proposals (review-gated, non-destructive, undoable).
+            if include_promotions:
+                for src in packet["sources"]:
+                    s_file = vault_ops._resolve_in_vault(vault, src["path"])
+                    s_text = vault_ops._read_safe(s_file) if s_file else None
+                    if not s_text or getattr(s_text, "read_truncated", False):
+                        continue
+                    pc = _plan_promotion_or_consolidation(vault, src, str(s_text), eidx)
+                    if not pc:
+                        continue
+                    act = pc["action"]
+                    tpath = pc["target_path"]
+                    dkey = (vault_ops._link_key(src["path"]), act, vault_ops._link_key(tpath))
+                    if dkey in seen_op_keys:
+                        continue
+                    sig = _rejection_sig(src["path"], act, tpath, pc["verb"], src["sha"])
+                    if sig in rejected_sigs or _feedback_suppresses(feedback_list, src["path"], act, tpath, src["sha"]):
+                        continue
+                    diff_preview, after_sha = _build_preview_for_op(vault, src["path"], act, tpath, pc["verb"], eidx, today=today)
+                    if not diff_preview:
+                        continue
+                    seen_op_keys.add(dkey)
+                    t_rev = ""
+                    if act == "consolidate_note":
+                        tf = vault_ops._resolve_in_vault(vault, tpath)
+                        tt = vault_ops._read_safe(tf) if (tf and tf.is_file()) else None
+                        t_rev = vault_ops._text_rev(str(tt)) if tt else ""
+                    op_id = "op-" + hashlib.sha256(f"{plan_id}:{sig}".encode("utf-8")).hexdigest()[:10]
+                    validated_ops.append({
+                        "op_id": op_id,
+                        "packet_id": packet["packet_id"],
+                        "topic_label": packet["topic_label"],
+                        "status": "pending",
+                        "action": act,
+                        "source_path": src["path"],
+                        "source_title": src["title"],
+                        "source_role": src["role"],
+                        "source_rev": src["rev"],
+                        "source_sha": src["sha"],
+                        "target_path": tpath,
+                        "target_title": pc["target_title"],
+                        "target_rev": t_rev,
+                        "target_link": f"[[{PurePosixPath(tpath).stem}]]",
+                        "verb": pc["verb"],
+                        "evidence": src["title"],
+                        "rationale": pc["rationale"],
+                        "rejection_sig": sig,
+                        "expected_after_sha": after_sha,
+                        "plan_date": today,
+                        "diff_preview": diff_preview,
+                    })
+
+    model_disclosure = (
+        {
+            "provider": selection.provider,
+            "model": selection.model,
+            "is_local": selection.provider in _LOCAL_PROVIDERS,
+            "mode": mode_norm,
+            "packets_sent": llm_packets_sent,
+        }
+        if selection is not None
+        else {"provider": "local", "model": "deterministic", "is_local": True, "mode": "quick", "packets_sent": 0}
+    )
+
     plan = {
         "plan_id": plan_id,
         "vault": str(vault),
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "mode": f"llm:{selection.provider}/{selection.model}" if selection is not None else "deterministic",
+        "mode": f"{mode_norm}:{selection.provider}/{selection.model}" if selection is not None else "deterministic",
+        "model_disclosure": model_disclosure,
         "status": "dry_run" if dry_run else ("pending" if validated_ops else "empty"),
         "dry_run": dry_run,
         "inventory_counts": inventory["counts"],
@@ -845,11 +1153,13 @@ def dismiss_garden_operation(
     plan_id: str,
     op_id: str,
     *,
+    reason: str = "wrong_project",
     dry_run: bool = False,
     state_root: Path | None = None,
 ) -> dict:
-    """Dismiss one proposed operation permanently (for the current source content fingerprint)."""
+    """Dismiss one proposed operation with a structured feedback reason persisted outside the vault."""
     vault = vault.expanduser().resolve(strict=True)
+    clean_reason = reason if reason in DISMISSAL_REASONS else "wrong_project"
     gdir = _gardener_dir(vault, state_root)
     plans_path = gdir / "garden-plans.json"
     with _gardener_lock(gdir):
@@ -866,28 +1176,44 @@ def dismiss_garden_operation(
             op["source_path"], op["action"], op["target_path"], op.get("verb") or "", op.get("source_sha") or "",
         )
         if dry_run:
-            return {"dismissed": False, "dry_run": True, "plan_id": plan_id, "op_id": op_id, "rejection_sig": sig}
+            return {
+                "dismissed": False, "dry_run": True, "plan_id": plan_id, "op_id": op_id,
+                "reason": clean_reason, "rejection_sig": sig,
+            }
 
         op["status"] = "dismissed"
+        op["dismissal_reason"] = clean_reason
         if all(o.get("status") != "pending" for o in plan.get("operations") or ()):
             plan["status"] = "settled"
         _save_json(plans_path, {"version": 1, "plans": plans})
 
         state_path = gdir / "gardener-state.json"
         state = _load_json(
-            state_path, {"version": 1, "fingerprints": {}, "rejected": {}},
+            state_path, {"version": 1, "fingerprints": {}, "rejected": {}, "feedback": []},
             strict=True, schema={"fingerprints": dict, "rejected": dict},
         )
         rejected = dict(state.get("rejected") or {})
+        now_iso = datetime.now(timezone.utc).isoformat()
         rejected[sig] = {
-            "at": datetime.now(timezone.utc).isoformat(),
+            "at": now_iso,
             "source": op["source_path"],
             "target": op["target_path"],
             "action": op["action"],
+            "reason": clean_reason,
         }
+        feedback = [f for f in (state.get("feedback") or []) if isinstance(f, dict)]
+        feedback.append({
+            "at": now_iso,
+            "source": op["source_path"],
+            "target": op["target_path"],
+            "action": op["action"],
+            "reason": clean_reason,
+            "source_sha": op.get("source_sha") or "",
+        })
         state["rejected"] = rejected
+        state["feedback"] = feedback[-250:]
         _save_json(state_path, state)
-    return {"dismissed": True, "plan_id": plan_id, "op_id": op_id, "rejection_sig": sig}
+    return {"dismissed": True, "plan_id": plan_id, "op_id": op_id, "reason": clean_reason, "rejection_sig": sig}
 
 
 _UNFINISHED_BATCH_STATUSES = frozenset({"in_progress", "undo_in_progress", "reconcile_required"})
@@ -1047,11 +1373,20 @@ def apply_garden_plan(
                 if cur_rev != op["source_rev"]:
                     stale.append({"op_id": op["op_id"], "path": src_path, "expected_rev": op["source_rev"], "actual_rev": cur_rev})
                     continue
-                if eidx["graph"].statuses.get(src_path) != "active" or eidx["graph"].statuses.get(op["target_path"]) != "active":
+                if eidx["graph"].statuses.get(src_path) != "active":
                     preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": "inactive_endpoint"})
                     continue
                 if src_path in eidx["external_managed_paths"]:
                     preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": "external_managed_source"})
+                    continue
+                if op["action"] == "promote_note":
+                    dest_file = vault_ops._resolve_in_vault(vault, op["target_path"])
+                    if dest_file is None or dest_file.exists():
+                        preflight_errors.append({"op_id": op["op_id"], "path": op["target_path"], "error": "promote_destination_unavailable"})
+                        continue
+                    continue
+                if eidx["graph"].statuses.get(op["target_path"]) != "active":
+                    preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": "inactive_endpoint"})
                     continue
                 tgt_file = vault_ops._resolve_in_vault(vault, op["target_path"])
                 tgt_text = vault_ops._read_safe(tgt_file) if (tgt_file and tgt_file.is_file()) else None
@@ -1068,7 +1403,8 @@ def apply_garden_plan(
                         })
                         continue
                 if op["target_path"] in eidx["external_managed_paths"] and (
-                        op["action"] in ("set_parent", "supersede") or op.get("verb") in knowledge_schema.STRUCTURAL_VERBS):
+                        op["action"] in ("set_parent", "supersede", "consolidate_note")
+                        or op.get("verb") in knowledge_schema.STRUCTURAL_VERBS):
                     preflight_errors.append({"op_id": op["op_id"], "path": op["target_path"], "error": "external_managed_target"})
                     continue
                 if op["action"] == "set_parent" or op.get("verb") == "part_of":
@@ -1171,6 +1507,82 @@ def apply_garden_plan(
                                     expected_rev=exp_rev,
                                     protect_external=True,
                                 )
+                            elif action == "promote_note":
+                                res = vault_ops.move_note(
+                                    src_path, op["target_path"], protect_external=True,
+                                )
+                                if res.get("moved") and not res.get("error"):
+                                    res = {**res, "written": True, "verified": True, "rev": res.get("rev") or "moved"}
+                            elif action == "consolidate_note":
+                                _, src_body, _ = knowledge_schema.split_frontmatter(str(live_txt))
+                                src_bullets = [
+                                    ln.strip() for _, ln in knowledge_schema.markdown_lines(src_body.splitlines())
+                                    if ln.strip().startswith("- ") and len(ln.strip()) >= 6
+                                ]
+                                tgt_file_live = vault_ops._resolve_in_vault(vault, op["target_path"])
+                                tgt_txt_live = vault_ops._read_safe(tgt_file_live) if tgt_file_live else None
+                                if tgt_txt_live is None or getattr(tgt_txt_live, "read_truncated", False):
+                                    res = {"error": "consolidate_target_unreadable", "written": False}
+                                else:
+                                    tgt_rev_live = latest_rev_by_path.get(op["target_path"], vault_ops._text_rev(str(tgt_txt_live)))
+                                    tgt_bkeys = {
+                                        vault_ops._top_bullet_dedup_key(ln)
+                                        for _, ln in knowledge_schema.markdown_lines(str(tgt_txt_live).splitlines())
+                                    }
+                                    new_bullets = [b for b in src_bullets if vault_ops._top_bullet_dedup_key(b) not in tgt_bkeys]
+                                    if new_bullets:
+                                        res_tgt = vault_ops.update_note(
+                                            op["target_path"],
+                                            append="\n".join(new_bullets[:15]),
+                                            heading="Updates",
+                                            expected_rev=tgt_rev_live,
+                                            protect_external=True,
+                                        )
+                                    else:
+                                        res_tgt = {"noop": True, "written": False}
+                                    if res_tgt.get("error"):
+                                        res = res_tgt
+                                    else:
+                                        if res_tgt.get("written") and res_tgt.get("rev"):
+                                            step_rec["undo_operation"] = res_tgt.get("undo_operation") or pre_uid
+                                            step_rec["committed"] = True
+                                            latest_rev_by_path[op["target_path"]] = res_tgt["rev"]
+                                            pre_uid_src = uuid4().hex
+                                            src_step = {
+                                                "op_id": op["op_id"] + ":mark_merged",
+                                                "source_path": src_path,
+                                                "target_path": op["target_path"],
+                                                "action": "consolidate_mark_merged",
+                                                "undo_operation": pre_uid_src,
+                                                "noop": False,
+                                                "undo_status": "pending",
+                                                "committed": False,
+                                            }
+                                            applied_records.append(src_step)
+                                            step_rec = src_step
+                                            pre_uid = pre_uid_src
+                                            batch_record["operations"] = list(applied_records)
+                                            _save_json(batches_path, {"version": 1, "batches": batches[:30]})
+                                            with vault_ops._write_history.preallocate_operation(pre_uid_src):
+                                                res = vault_ops.update_note(
+                                                    src_path,
+                                                    set_fields={
+                                                        "status": "merged",
+                                                        "merged_into": op.get("target_link") or f"[[{PurePosixPath(op['target_path']).stem}]]",
+                                                    },
+                                                    expected_rev=exp_rev,
+                                                    protect_external=True,
+                                                )
+                                        else:
+                                            res = vault_ops.update_note(
+                                                src_path,
+                                                set_fields={
+                                                    "status": "merged",
+                                                    "merged_into": op.get("target_link") or f"[[{PurePosixPath(op['target_path']).stem}]]",
+                                                },
+                                                expected_rev=exp_rev,
+                                                protect_external=True,
+                                            )
                             else:
                                 applied_records.pop()
                                 apply_errors.append({"op_id": op["op_id"], "error": f"unsupported_action:{action}"})
@@ -1388,6 +1800,14 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--undo", metavar="BATCH_ID", help="Rollback a grouped Gardener batch")
     parser.add_argument("--dry-run", action="store_true", help="Preview without persisting state or mutating the vault")
     parser.add_argument("--max-packets", type=int, default=10, help="Max topic packets per run (default 10)")
+    parser.add_argument("--mode", choices=("quick", "ambiguous", "semantic"), default="quick",
+                        help="Planning mode: quick (local deterministic), ambiguous (AI for unresolved), semantic (full AI)")
+    parser.add_argument("--use-maintenance-model", action="store_true",
+                        help="Load this vault's configured Maintenance Model for ambiguous/semantic planning")
+    parser.add_argument("--include-promotions", action="store_true",
+                        help="Also include review-gated Inbox promotion and consolidation proposals")
+    parser.add_argument("--reason", choices=DISMISSAL_REASONS, default="wrong_project",
+                        help="Structured dismissal reason for --dismiss")
     parser.add_argument("--force-rescan", action="store_true", help="Ignore stored note fingerprints")
     parser.add_argument("--execute-undo", action="store_true", help="Execute rollback (default --undo is dry-run plan)")
     args = parser.parse_args(argv)
@@ -1399,8 +1819,17 @@ def main(argv: list[str] | None = None) -> int:
         out = scan_inventory(args.vault, max_packets=args.max_packets, force_rescan=args.force_rescan,
                              state_root=args.state_root)
     elif args.plan:
-        out = plan_garden(args.vault, selection=None, max_packets=args.max_packets,
-                          force_rescan=args.force_rescan, dry_run=args.dry_run, state_root=args.state_root)
+        sel = None
+        if args.use_maintenance_model or args.mode in ("ambiguous", "semantic"):
+            from cm1b_install import maintenance
+            sel = maintenance.read_archive_model(args.vault)
+            if sel is None and args.mode in ("ambiguous", "semantic"):
+                parser.error("No configured Maintenance Model found for this vault; configure one in Settings first.")
+        out = plan_garden(
+            args.vault, selection=sel, mode=args.mode, max_packets=args.max_packets,
+            include_promotions=args.include_promotions,
+            force_rescan=args.force_rescan, dry_run=args.dry_run, state_root=args.state_root,
+        )
     elif args.list:
         out = {
             "plans": list_garden_plans(args.vault, state_root=args.state_root),
@@ -1412,7 +1841,9 @@ def main(argv: list[str] | None = None) -> int:
         plan_id, sep, op_id = args.dismiss.partition(":")
         if not sep:
             parser.error("--dismiss expects PLAN_ID:OP_ID")
-        out = dismiss_garden_operation(args.vault, plan_id, op_id, dry_run=args.dry_run, state_root=args.state_root)
+        out = dismiss_garden_operation(
+            args.vault, plan_id, op_id, reason=args.reason, dry_run=args.dry_run, state_root=args.state_root,
+        )
     else:
         out = undo_garden_batch(args.vault, args.undo, apply=(args.execute_undo and not args.dry_run),
                                 state_root=args.state_root)

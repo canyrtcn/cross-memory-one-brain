@@ -187,6 +187,8 @@ class GardenPlansDialog(tk.Toplevel):
         self.recovery_batches: list[dict] = []
         self.op_index: dict[str, tuple[str, dict]] = {}
         self.status_var = tk.StringVar(master=self)
+        self.scan_mode_var = tk.StringVar(master=self, value=app.t("Quick scan (local)"))
+        self.dismiss_reason_var = tk.StringVar(master=self, value="wrong_project")
 
         px = app.px
         self.configure(background=PAPER, padx=px(16), pady=px(14))
@@ -199,14 +201,22 @@ class GardenPlansDialog(tk.Toplevel):
         header.grid(row=0, column=0, sticky="ew")
         header.columnconfigure(0, weight=1)
         app.label(header, "Wiki Gardener", size=19, display=True, background=PAPER).grid(row=0, column=0, sticky="w")
+        self.mode_picker = ttk.Combobox(
+            header,
+            textvariable=self.scan_mode_var,
+            state="readonly",
+            width=24,
+            values=(app.t("Quick scan (local)"), app.t("Review ambiguous notes (AI)")),
+        )
+        self.mode_picker.grid(row=0, column=1, padx=(px(8), 0))
         self.scan_btn = ttk.Button(header, text=app.t("Scan vault"), command=self.scan_vault, style="Primary.TButton")
-        self.scan_btn.grid(row=0, column=1, padx=(px(8), 0))
+        self.scan_btn.grid(row=0, column=2, padx=(px(6), 0))
         self.recover_btn = ttk.Button(header, text=app.t("Resume recovery"), command=self.resume_recovery, style="Quiet.TButton")
-        self.recover_btn.grid(row=0, column=2, padx=(px(6), 0))
+        self.recover_btn.grid(row=0, column=3, padx=(px(6), 0))
         self.inspect_conflict_btn = ttk.Button(header, text=app.t("Inspect conflict"), command=self.inspect_conflict, style="Quiet.TButton")
-        self.inspect_conflict_btn.grid(row=0, column=3, padx=(px(6), 0))
+        self.inspect_conflict_btn.grid(row=0, column=4, padx=(px(6), 0))
         self.undo_btn = ttk.Button(header, text=app.t("Undo last batch"), command=self.undo_last_batch, style="Quiet.TButton")
-        self.undo_btn.grid(row=0, column=4, padx=(px(6), 0))
+        self.undo_btn.grid(row=0, column=5, padx=(px(6), 0))
 
         app.label(self, variable=self.status_var, size=10, color=MUTED, background=PAPER).grid(
             row=1, column=0, sticky="w", pady=(px(4), px(8)))
@@ -244,12 +254,20 @@ class GardenPlansDialog(tk.Toplevel):
         footer = tk.Frame(self, background=PAPER)
         footer.grid(row=3, column=0, sticky="ew", pady=(px(10), 0))
         footer.columnconfigure(0, weight=1)
+        self.reason_picker = ttk.Combobox(
+            footer,
+            textvariable=self.dismiss_reason_var,
+            state="readonly",
+            width=18,
+            values=wiki_gardener.DISMISSAL_REASONS,
+        )
+        self.reason_picker.grid(row=0, column=1, padx=(0, px(6)))
         self.dismiss_btn = ttk.Button(footer, text=app.t("Dismiss"), command=self.dismiss_selected, style="Quiet.TButton")
-        self.dismiss_btn.grid(row=0, column=1, padx=(0, px(6)))
+        self.dismiss_btn.grid(row=0, column=2, padx=(0, px(6)))
         self.apply_one_btn = ttk.Button(footer, text=app.t("Apply selected"), command=self.apply_selected, style="Quiet.TButton")
-        self.apply_one_btn.grid(row=0, column=2, padx=(0, px(6)))
-        self.apply_all_btn = ttk.Button(footer, text=app.t("Apply all pending"), command=self.apply_all, style="Primary.TButton")
-        self.apply_all_btn.grid(row=0, column=3)
+        self.apply_one_btn.grid(row=0, column=3, padx=(0, px(6)))
+        self.apply_all_btn = ttk.Button(footer, text=app.t("Apply this plan"), command=self.apply_all, style="Primary.TButton")
+        self.apply_all_btn.grid(row=0, column=4)
 
         self.bind("<Escape>", lambda _: self.close())
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -268,7 +286,14 @@ class GardenPlansDialog(tk.Toplevel):
             return
         self.plans = wiki_gardener.list_garden_plans(self.vault, state_root=self.state_root)
         all_batches = wiki_gardener.list_garden_batches(self.vault, state_root=self.state_root)
-        self.batches = [b for b in all_batches if b.get("status") == "applied"]
+        # Verify real undo eligibility instead of blindly assuming all applied batches remain undoable (Section 5.5).
+        self.batches = []
+        for b in all_batches:
+            if b.get("status") != "applied":
+                continue
+            chk = wiki_gardener.undo_garden_batch(self.vault, b["batch_id"], apply=False, state_root=self.state_root)
+            if not chk.get("error") and int(chk.get("eligible") or 0) > 0:
+                self.batches.append(b)
         self.recovery_batches = [
             b for b in all_batches
             if b.get("status") in ("reconcile_required", "undo_in_progress", "in_progress")
@@ -276,11 +301,16 @@ class GardenPlansDialog(tk.Toplevel):
         self.op_list.delete(0, "end")
         self.op_index.clear()
         keys: list[str] = []
+        seen_pairs: set[tuple[str, str, str]] = set()
         for plan in self.plans:
             pid = plan.get("plan_id", "")
             for op in plan.get("operations") or ():
                 if op.get("status") != "pending":
                     continue
+                dedup = (str(op.get("source_path") or ""), str(op.get("action") or ""), str(op.get("target_path") or ""))
+                if dedup in seen_pairs:
+                    continue
+                seen_pairs.add(dedup)
                 oid = op.get("op_id", "")
                 key = f"{pid}:{oid}"
                 self.op_index[key] = (pid, op)
@@ -324,13 +354,14 @@ class GardenPlansDialog(tk.Toplevel):
             self.apply_one_btn.configure(state="disabled")
             return
         self.dismiss_btn.configure(state="normal" if not self.sandbox else "disabled")
-        self.apply_one_btn.configure(state="normal" if not self.sandbox else "disabled")
+        self.apply_one_btn.configure(state="normal" if (not self.sandbox and not self.recovery_batches) else "disabled")
+        t = self.app.t
         lines = [
-            f"Plan: {pid}",
-            f"Source: {op.get('source_path')} ({op.get('source_role')})",
-            f"Action: {op.get('action')} ({op.get('verb')}) -> {op.get('target_path')}",
-            f"Evidence: \"{op.get('evidence')}\"",
-            f"Rationale: {op.get('rationale')}",
+            f"{t('Plan')}: {pid}",
+            f"{t('Source')}: {op.get('source_path')} ({op.get('source_role')})",
+            f"{t('Action')}: {op.get('action')} ({op.get('verb')}) -> {op.get('target_path')}",
+            f"{t('Evidence')}: \"{op.get('evidence')}\"",
+            f"{t('Rationale')}: {op.get('rationale')}",
             "",
             op.get("diff_preview") or "",
         ]
@@ -342,17 +373,36 @@ class GardenPlansDialog(tk.Toplevel):
         vault = self.vault
         state_root = self.state_root
         sandbox = self.sandbox
+        use_ai = self.scan_mode_var.get() == self.app.t("Review ambiguous notes (AI)")
+
+        def work():
+            sel = None
+            mode = "quick"
+            if use_ai:
+                from cm1b_install import maintenance
+                sel = maintenance.read_archive_model(vault)
+                if sel is None:
+                    raise RuntimeError(self.app.t("Configure a Maintenance Model in Settings before running AI review."))
+                mode = "ambiguous"
+            return wiki_gardener.plan_garden(
+                vault, selection=sel, mode=mode, dry_run=sandbox, state_root=state_root,
+            )
 
         def done(plan):
             if not self.winfo_exists():
                 return
             self.reload()
+            disc = plan.get("model_disclosure") or {}
+            extra = ""
+            if disc.get("packets_sent"):
+                loc = self.app.t("local") if disc.get("is_local") else self.app.t("remote")
+                extra = f" ({disc.get('provider')}/{disc.get('model')}, {loc}, {disc.get('packets_sent')} pkts)"
             self.app.notice_text(
-                self.app.t("Wiki Gardener found {count} verified proposals.", count=len(plan.get("operations") or ()))
+                self.app.t("Wiki Gardener found {count} verified proposals.", count=len(plan.get("operations") or ())) + extra
             )
 
         self.app.run(
-            lambda: wiki_gardener.plan_garden(vault, selection=None, dry_run=sandbox, state_root=state_root),
+            work,
             done,
             "Scanning vault with Wiki Gardener…",
             "Could not scan vault with Wiki Gardener.",
@@ -362,10 +412,22 @@ class GardenPlansDialog(tk.Toplevel):
         pid, op = self._selected_entry()
         if op is None or self.vault is None or self.app.busy or self.sandbox:
             return
-        wiki_gardener.dismiss_garden_operation(self.vault, pid, op["op_id"], state_root=self.state_root)
-        if self.winfo_exists():
-            self.reload()
-        self.app.notice_text("Proposal dismissed permanently for this note version.")
+        vault, state_root, oid = self.vault, self.state_root, op["op_id"]
+        reason = self.dismiss_reason_var.get() or "wrong_project"
+
+        def done(_res):
+            if self.winfo_exists():
+                self.reload()
+            self.app.notice_text(self.app.t("Proposal dismissed ({reason}).", reason=reason))
+
+        self.app.run(
+            lambda: wiki_gardener.dismiss_garden_operation(
+                vault, pid, oid, reason=reason, state_root=state_root,
+            ),
+            done,
+            "Dismissing Wiki Gardener proposal…",
+            "Could not dismiss Wiki Gardener proposal.",
+        )
 
     def apply_selected(self) -> None:
         pid, op = self._selected_entry()
@@ -380,36 +442,19 @@ class GardenPlansDialog(tk.Toplevel):
         )
 
     def apply_all(self) -> None:
+        """Apply ONLY the currently selected plan (Section 5.2) — never silently apply stale older plans."""
         if self.vault is None or self.app.busy or self.sandbox or not self.plans:
             return
-        pending_plans = [
-            p["plan_id"] for p in self.plans
-            if any(o.get("status") == "pending" for o in p.get("operations") or ())
-        ]
-        if not pending_plans:
+        sel_pid, _ = self._selected_entry()
+        target_plan_id = sel_pid or next(
+            (p["plan_id"] for p in self.plans if any(o.get("status") == "pending" for o in p.get("operations") or ())),
+            None,
+        )
+        if not target_plan_id:
             return
         vault, state_root = self.vault, self.state_root
-
-        def work():
-            total_applied = 0
-            all_errors: list = []
-            preflight_failed = False
-            for pid in pending_plans:
-                res = wiki_gardener.apply_garden_plan(vault, pid, state_root=state_root)
-                total_applied += int(res.get("applied", 0))
-                if res.get("preflight_failed"):
-                    preflight_failed = True
-                if res.get("error"):
-                    all_errors.append(res["error"])
-                all_errors.extend(res.get("errors") or [])
-            return {
-                "applied": total_applied,
-                "preflight_failed": preflight_failed,
-                "errors": all_errors,
-            }
-
         self.app.run(
-            work,
+            lambda: wiki_gardener.apply_garden_plan(vault, target_plan_id, state_root=state_root),
             self._after_apply,
             "Applying Wiki Gardener plan…",
             "Could not apply Wiki Gardener plan.",

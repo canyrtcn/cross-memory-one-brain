@@ -202,15 +202,23 @@ def _collect_ambiguous_and_stem_hits(
     title: str,
     eidx: Dict[str, Any],
 ) -> Dict[str, List[str]]:
-    """Surface colliding note stems and ambiguous multi-path entity keys (e.g. Pinlist.md vs Pinlist Projesi.md)."""
+    """Surface colliding note stems and ambiguous multi-path entity keys (e.g. Pinlist.md vs Pinlist Projesi.md).
+
+    Distinguishes title-leading project prefixes (`title_project_prefix_match`) from body-only mentions
+    (`body_project_prefix_match`) so a note titled "Pinlist Arayüz Kararları" routes cleanly to
+    `wiki/projects/Pinlist Projesi.md` while a WhatsApp note merely mentioning "Pinlist" in the body
+    is never auto-parented to Pinlist.
+    """
     hits: Dict[str, List[str]] = {}
-    combined = f"{title}\n{text[:1200]}"
-    toks = vault_ops._entity_key(combined).split()
+    title_toks = vault_ops._entity_key(title).split()
+    body_toks = vault_ops._entity_key(text[:1200]).split()
+    toks = title_toks + body_toks
     if not toks:
         return hits
 
     key_to_paths = eidx.get("key_to_paths", {})
     all_note_stems = eidx.get("all_note_stems", {})
+    ext_paths = eidx.get("external_managed_paths", frozenset())
     generic = vault_ops._GENERIC_ENTITY_KEYS | vault_ops._STOPWORDS
 
     # Check 1- to 3-word phrases against all_note_stems and key_to_paths.
@@ -233,21 +241,71 @@ def _collect_ambiguous_and_stem_hits(
                 for p in all_note_stems[phrase]:
                     hits.setdefault(p, []).append("stem_match")
 
-    # Also catch stem collisions where a single token matches a root external-managed board
-    # AND is a distinctive leading word of a canonical project note (e.g. "pinlist" -> Pinlist.md + Pinlist Projesi.md).
+    # Build a map of leading distinctive token -> active canonical projects (excluding external boards!),
+    # recording each project's full set of distinctive stem tokens so a 1-word prefix (e.g. "hermes")
+    # matches a single-distinctive-token project ("Pinlist Projesi" -> {"pinlist"}) cleanly,
+    # while NEVER falsely parenting an unrelated note ("Hermes STT") onto a multi-word sub-project
+    # ("Hermes Antigravity OAuth Kurulum Asistanı") unless >=2 distinctive tokens align!
+    project_suffixes = frozenset({
+        "project", "projects", "proje", "projesi", "app", "application",
+        "uygulama", "uygulamasi", "tool", "arac", "araci", "system", "sistem", "sistemi",
+        "hub", "home", "not", "notu", "notlari", "notes", "note",
+    })
     by_path = eidx.get("by_path", {})
+    prefix_to_projects: Dict[str, List[Tuple[str, set[str]]]] = {}
+    for cpath, meta in by_path.items():
+        if meta.get("is_person") or cpath in ext_paths:
+            continue
+        role = meta.get("role") or meta.get("type") or ""
+        if role not in ("project", "area"):
+            continue
+        if eidx["graph"].statuses.get(cpath) != "active":
+            continue
+        c_stem_toks = vault_ops._entity_key(meta.get("stem") or "").split()
+        distinct_stem = {
+            t for t in c_stem_toks
+            if len(t) >= 3 and t not in generic and t not in project_suffixes and not t.isdigit()
+        }
+        if c_stem_toks and len(c_stem_toks[0]) >= 4 and c_stem_toks[0] not in generic and not c_stem_toks[0].isdigit():
+            prefix_to_projects.setdefault(c_stem_toks[0], []).append((cpath, distinct_stem))
+
+    # Check title-leading tokens first (first 3 title tokens -> strong project prefix signal ONLY when
+    # either the project has 1 distinctive token like "Pinlist Projesi", OR >=2 distinctive tokens appear in the title!).
+    title_tok_set = set(title_toks)
+    title_lead_toks = [t for t in title_toks[:3] if len(t) >= 4 and t not in generic and not t.isdigit()]
+    title_matched_projects: set[str] = set()
+    for tok in title_lead_toks:
+        if tok in all_note_stems:
+            for p in all_note_stems[tok]:
+                hits.setdefault(p, []).append("stem_match")
+        matched_projs = prefix_to_projects.get(tok, [])
+        qualified = [
+            cpath for cpath, dset in matched_projs
+            if len(dset) <= 1 or len(dset & title_tok_set) >= 2
+        ]
+        if len(qualified) == 1 and len(matched_projs) == 1:
+            cpath = qualified[0]
+            hits.setdefault(cpath, []).append("title_project_prefix_match")
+            title_matched_projects.add(cpath)
+        elif len(qualified) == 1:
+            cpath = qualified[0]
+            hits.setdefault(cpath, []).append("title_project_prefix_match")
+            title_matched_projects.add(cpath)
+        elif len(qualified) > 1:
+            for cpath in qualified:
+                hits.setdefault(cpath, []).append("ambiguous_project_prefix_match")
+
+    # Remaining tokens in title/body only emit body_project_prefix_match (candidate discovery, NOT auto-parent).
     for tok in set(toks):
         if len(tok) < 4 or tok in generic or tok.isdigit():
             continue
         if tok in all_note_stems:
             for p in all_note_stems[tok]:
-                hits.setdefault(p, []).append("stem_match")
-        for cpath, meta in by_path.items():
-            if meta.get("is_person"):
-                continue
-            c_stem_toks = vault_ops._entity_key(meta.get("stem") or "").split()
-            if c_stem_toks and c_stem_toks[0] == tok:
-                hits.setdefault(cpath, []).append("project_prefix_match")
+                if "stem_match" not in hits.get(p, ()):
+                    hits.setdefault(p, []).append("stem_match")
+        for cpath, _dset in prefix_to_projects.get(tok, ()):
+            if cpath not in title_matched_projects:
+                hits.setdefault(cpath, []).append("body_project_prefix_match")
     return hits
 
 
@@ -318,6 +376,7 @@ def prepare_write(
     note_type: str = "note",
     project_hint: str = "",
     workspace: str = "",
+    exclude_path: str = "",
     limit: int = 6,
     semantic: bool = False,
     eidx: Optional[Dict[str, Any]] = None,
@@ -327,6 +386,7 @@ def prepare_write(
     vault = vault.expanduser().resolve()
     title = (title or "").strip()
     text = (text or "").strip()
+    exclude_cf = vault_ops._link_key(exclude_path) if exclude_path else ""
     limit = max(1, min(int(limit), 12))
     source_role = (
         knowledge_schema.classify_document_role("Inbox/draft.md", f"---\ntype: {note_type or 'note'}\n---\n")
@@ -347,6 +407,8 @@ def prepare_write(
         def _add(rel: str, weight: float, reason: str) -> None:
             if not rel or vault_ops._is_graph_hub(rel) or vault_ops._is_bookkeeping_surface(rel):
                 return
+            if exclude_cf and vault_ops._link_key(rel) == exclude_cf:
+                return
             if rel.lower().startswith("inbox/live-captures/"):
                 return
             scores[rel] = scores.get(rel, 0.0) + weight
@@ -364,7 +426,8 @@ def prepare_write(
                     _add(cp, 8.0, "ambiguous_title_entity")
 
         discovered = vault_ops.discover_related_notes(
-            vault, title, text[:8_000], limit=8, title_from_body=not bool(title), eidx=idx,
+            vault, title, text[:8_000], exclude=exclude_path, limit=8,
+            title_from_body=not bool(title), eidx=idx,
         )
         for item in discovered:
             bonus = {"canonical_exact": 14.0, "canonical_parent": 9.0, "body_related": 5.0}.get(item["reason"], 3.0)
@@ -374,7 +437,14 @@ def prepare_write(
 
         for rel, hit_reasons in _collect_ambiguous_and_stem_hits(text, title, idx).items():
             for hr in hit_reasons:
-                _add(rel, 4.0 if hr == "entity_key_match" else 3.0, hr)
+                w = {
+                    "title_project_prefix_match": 9.5,
+                    "entity_key_match": 4.0,
+                    "stem_match": 3.0,
+                    "body_project_prefix_match": 2.5,
+                    "ambiguous_project_prefix_match": 2.0,
+                }.get(hr, 2.5)
+                _add(rel, w, hr)
 
         # Strip frontmatter and sanitize credentials/local paths before passing query to vault_ops.search.
         body_for_query = (
@@ -429,14 +499,17 @@ def prepare_write(
         for idx_num, card in enumerate(candidates, start=1):
             card["ref"] = f"C{idx_num}"
 
-        # Compute deterministic placement recommendation.
-        recommendation = _recommend_placement(
-            title=title, source_role=source_role, candidates=candidates, project_info=project_info,
+        # Compute shared deterministic placement decision.
+        recommendation = decide_placement(
+            title=title,
+            source_role=source_role,
+            candidates=candidates,
+            project_info=project_info,
         )
         if project_info is None:
             top_parent = next((c for c in candidates if c["can_be_parent"] and c["role"] == "project"), None)
             if top_parent and any(
-                r in ("canonical_parent", "canonical_exact", "exact_title_entity")
+                r in ("canonical_parent", "canonical_exact", "exact_title_entity", "title_project_prefix_match")
                 for r in top_parent["match_reasons"]
             ):
                 project_info = {
@@ -459,13 +532,21 @@ def prepare_write(
         }
 
 
-def _recommend_placement(
+def decide_placement(
     *,
     title: str,
     source_role: str,
     candidates: List[Dict[str, Any]],
-    project_info: Optional[Dict[str, Any]],
+    project_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """Unified deterministic placement decision shared by prepare_write, Gardener, Archive, and Live Capture.
+
+    Derives verifiable confidence (`high` | `medium` | `low`) strictly from evidence signals:
+    - `high`: explicit project/workspace binding, unique exact canonical match, verified `canonical_parent`,
+      or unique leading title prefix matching a single active canonical project (ignoring external boards).
+    - `low` (`requires_review=True`): body-only prefix mentions (e.g. a note about WhatsApp mentioning Pinlist
+      as a task board) or competing/ambiguous candidates — NEVER auto-parented!
+    """
     exact_writable = [
         c for c in candidates
         if c["can_update"] and any(
@@ -479,6 +560,9 @@ def _recommend_placement(
             "target_ref": top["ref"],
             "target_path": top["path"],
             "parent_ref": None,
+            "parent_path": None,
+            "confidence": "high",
+            "requires_review": False,
             "reason": "exact_canonical_match",
         }
     if len(exact_writable) > 1:
@@ -487,35 +571,88 @@ def _recommend_placement(
             "target_ref": None,
             "target_path": None,
             "parent_ref": None,
+            "parent_path": None,
+            "confidence": "low",
+            "requires_review": True,
             "reason": "multiple_exact_candidates",
         }
 
-    parent_cand = None
+    # 1. Explicit project hint or workspace binding
     if project_info:
-        parent_cand = next((c for c in candidates if c["path"] == project_info["path"] and c["can_be_parent"]), None)
-    if parent_cand is None:
-        parent_cand = next(
-            (c for c in candidates if c["can_be_parent"] and any(
-                r in ("canonical_parent", "project_prefix_match", "entity_key_match")
-                for r in c["match_reasons"]
-            )),
-            None,
+        bound = next((c for c in candidates if c["path"] == project_info["path"] and c["can_be_parent"]), None)
+        if bound is not None:
+            return {
+                "action": "create",
+                "target_ref": None,
+                "target_path": None,
+                "parent_ref": bound["ref"],
+                "parent_path": bound["path"],
+                "confidence": "high",
+                "requires_review": False,
+                "reason": project_info.get("source") or "workspace_binding",
+            }
+
+    # 2. High-confidence canonical parent: verified canonical_parent OR unique title-leading project prefix!
+    strong_parents = [
+        c for c in candidates
+        if c["can_be_parent"] and any(
+            r in ("canonical_parent", "title_project_prefix_match") for r in c["match_reasons"]
         )
-    if parent_cand is not None:
+    ]
+    if len(strong_parents) == 1:
+        top_p = strong_parents[0]
+        sig = "canonical_parent" if "canonical_parent" in top_p["match_reasons"] else "unique_title_project_prefix"
         return {
             "action": "create",
             "target_ref": None,
             "target_path": None,
-            "parent_ref": parent_cand["ref"],
-            "parent_path": parent_cand["path"],
-            "reason": "create_under_canonical_home",
+            "parent_ref": top_p["ref"],
+            "parent_path": top_p["path"],
+            "confidence": "high",
+            "requires_review": False,
+            "reason": sig,
         }
+    if len(strong_parents) > 1:
+        return {
+            "action": "review",
+            "target_ref": None,
+            "target_path": None,
+            "parent_ref": None,
+            "parent_path": None,
+            "confidence": "low",
+            "requires_review": True,
+            "reason": "competing_canonical_parents",
+        }
+
+    # 3. Body-only mentions (e.g. task-board reference) stay low-confidence and NEVER auto-parent!
+    body_only = [
+        c for c in candidates
+        if c["can_be_parent"] and any(
+            r in ("body_project_prefix_match", "entity_key_match", "body_related") for r in c["match_reasons"]
+        )
+    ]
+    if body_only:
+        return {
+            "action": "create",
+            "target_ref": None,
+            "target_path": None,
+            "parent_ref": None,
+            "parent_path": None,
+            "suggested_review_parent": body_only[0]["path"],
+            "confidence": "low",
+            "requires_review": True,
+            "reason": "body_mention_requires_review",
+        }
+
     if source_role == "troubleshooting":
         return {
             "action": "create",
             "target_ref": None,
             "target_path": None,
             "parent_ref": None,
+            "parent_path": None,
+            "confidence": "high",
+            "requires_review": False,
             "reason": "standalone_troubleshooting_allowed",
         }
     return {
@@ -523,8 +660,23 @@ def _recommend_placement(
         "target_ref": None,
         "target_path": None,
         "parent_ref": None,
+        "parent_path": None,
+        "confidence": "low",
+        "requires_review": False,
         "reason": "no_existing_canonical_home",
     }
+
+
+def _recommend_placement(
+    *,
+    title: str,
+    source_role: str,
+    candidates: List[Dict[str, Any]],
+    project_info: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    return decide_placement(
+        title=title, source_role=source_role, candidates=candidates, project_info=project_info,
+    )
 
 
 def build_routing_evidence_pack(

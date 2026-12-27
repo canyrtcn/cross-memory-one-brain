@@ -506,23 +506,27 @@ class ProjectBindingsPanel:
             ttk.Button(btns, command=self.remove_selected, style="CardQuiet.TButton"), "Remove binding"
         )
         self.remove_button.grid(row=0, column=1, sticky="w", padx=(0, px(6)))
+        self.preview_map_button = app.caption(
+            ttk.Button(btns, command=self.preview_selected_map, style="CardQuiet.TButton"), "Preview map"
+        )
+        self.preview_map_button.grid(row=0, column=2, sticky="w", padx=(0, px(6)))
         self.map_button = app.caption(
             ttk.Button(btns, command=self.refresh_selected_map, style="CardQuiet.TButton"), "Refresh project map"
         )
-        self.map_button.grid(row=0, column=2, sticky="w")
+        self.map_button.grid(row=0, column=3, sticky="w")
 
         self.list_box = tk.Listbox(frame, height=4, font=(app.family, 10), exportselection=False,
                                    background=PAPER, foreground=INK, relief="flat", highlightthickness=1,
                                    selectmode="browse")
         self.list_box.grid(row=4, column=0, columnspan=2, sticky="ew")
-        self.list_box.bind("<<ListboxSelect>>", lambda _: self.render())
+        self.list_box.bind("<<ListboxSelect>>", self._on_binding_selected)
         status_lbl = app.label(frame, variable=self.status_var, size=9, color=MUTED)
         status_lbl.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(px(4), 0))
         wrap_label(status_lbl)
 
         self.fields = [
             self.refresh_button, self.workspace_entry, self.browse_button,
-            self.project_picker, self.bind_button, self.remove_button, self.map_button,
+            self.project_picker, self.bind_button, self.remove_button, self.preview_map_button, self.map_button,
         ]
         self.render()
 
@@ -622,14 +626,43 @@ class ProjectBindingsPanel:
             "Could not remove project binding.",
         )
 
+    def _on_binding_selected(self, _event=None) -> None:
+        sel = self.list_box.curselection()
+        if sel and sel[0] < len(self.bindings):
+            bpath = self.bindings[sel[0]].get("project_path", "")
+            for c in self.choices:
+                if c["path"] == bpath:
+                    self.project_var.set(f"{c['title']} ({c['path']})")
+                    break
+        self.render()
+
+    def preview_selected_map(self) -> None:
+        vault = self.vault
+        if vault is None or self.app.busy:
+            return
+        proj = self._selected_project_path()
+        if not proj:
+            self.app.notice_text("Select a project note first.", error=True)
+            return
+        self.app.run(
+            lambda: project_context.refresh_project_map(vault, proj, dry_run=True),
+            lambda res: self.app.notice_text(
+                self.app.t("Map preview for {project}: {count} linked notes.", project=Path(proj).stem, count=res.get("children", 0))
+                if not res.get("error") else str(res["error"]),
+                error=bool(res.get("error")),
+            ),
+            "Previewing managed project map…",
+            "Could not preview managed project map.",
+        )
+
     def refresh_selected_map(self) -> None:
         vault = self.vault
         if vault is None or self.app.busy:
             return
-        sel = self.list_box.curselection()
-        proj = self.bindings[sel[0]]["project_path"] if (sel and sel[0] < len(self.bindings)) else self._selected_project_path()
+        # Always target the unambiguously displayed project_picker selection (Section 5.4)!
+        proj = self._selected_project_path()
         if not proj:
-            self.app.notice_text("Select a project binding or project note first.", error=True)
+            self.app.notice_text("Select a project note first.", error=True)
             return
         dry = self.app.desktop.sandbox is not None
         self.app.run(
@@ -673,7 +706,8 @@ class ProjectBindingsPanel:
         set_widget_state(self.project_picker, "readonly" if editable and bool(choice_labels) else "disabled")
         set_widget_state(self.bind_button, "normal" if editable and bool(choice_labels) else "disabled")
         set_widget_state(self.remove_button, "normal" if editable and has_sel else "disabled")
-        set_widget_state(self.map_button, "normal" if editable and (has_sel or bool(choice_labels)) else "disabled")
+        set_widget_state(self.preview_map_button, "normal" if editable and bool(choice_labels) else "disabled")
+        set_widget_state(self.map_button, "normal" if editable and bool(choice_labels) else "disabled")
         set_widget_state(self.refresh_button, "normal" if editable else "disabled")
 
 

@@ -1440,5 +1440,176 @@ class Stage2GroundingAndRecoveryTests(unittest.TestCase):
         self.assertEqual((self.vault / cm1b_inbox).read_text(encoding="utf-8"), orig_cm1b)
 
 
+class Stage3PlacementFeedbackAndConsolidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory(prefix="cm1b-stage3-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.vault = self.root / "vault"
+        self.state = self.root / "state"
+        self.vault.mkdir()
+        self.state.mkdir()
+        _build_realistic_vault(self.vault)
+        # Add realistic Pinlist decision fragmentation + WhatsApp board mention case!
+        _write(
+            self.vault / "Inbox/automatic-notes/Pinlist AI, Takvim ve Obsidian Entegrasyon Kararları.md",
+            "---\ntitle: Pinlist AI, Takvim ve Obsidian Entegrasyon Kararları\ntype: decision\ndate: 2026-12-20\n"
+            "tags:\n  - decision\nai-first: true\n---\n\n"
+            "## For future agent\nPinlist uygulaması takvim ve Obsidian senkronizasyonunu yerel JSON üzerinden yürütür.\n",
+        )
+        _write(
+            self.vault / "Inbox/automatic-notes/Pinlist Arayüz ve Tema Tercihleri.md",
+            "---\ntitle: Pinlist Arayüz ve Tema Tercihleri\ntype: preference\ndate: 2026-12-21\n"
+            "tags:\n  - preference\nai-first: true\n---\n\n"
+            "## For future agent\nPinlist koyu tema ve sade kenarlıksız pencere görünümünü varsayılan tutar.\n",
+        )
+        _write(
+            self.vault / "Inbox/automatic-notes/WhatsApp MCP entegrasyon fikri.md",
+            "---\ntitle: WhatsApp MCP entegrasyon fikri\ntype: note\ndate: 2026-12-22\n"
+            "tags:\n  - note\nai-first: true\n---\n\n"
+            "## For future agent\nWhatsApp MCP entegrasyon fikri daha sonra değerlendirilmek üzere Pinlist görev panosuna not edildi.\n",
+        )
+        self._env = patch.dict(
+            os.environ,
+            {
+                "OBSIDIAN_VAULT_PATH": str(self.vault),
+                "OBSIDIAN_LIVE_CAPTURE": "1",
+                "OBSIDIAN_SEARCH_SEMANTIC": "0",
+            },
+        )
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        vault_ops.invalidate_entity_index()
+
+    def test_real_pinlist_vs_whatsapp_board_mention_and_packet_id_alignment(self) -> None:
+        # M7: Verify 0 ref/path mismatches and 0 self-update recommendations across all packets!
+        inv = wiki_gardener.scan_inventory(self.vault, force_rescan=True, state_root=self.state)
+        for pkt in inv["packets"]:
+            ref_to_path = {h["ref"]: h["path"] for h in pkt["canonical_homes"]}
+            for s in pkt["sources"]:
+                rec = s.get("recommendation") or {}
+                self.assertNotEqual(rec.get("target_path"), s["path"])
+                if rec.get("parent_ref"):
+                    self.assertEqual(ref_to_path.get(rec["parent_ref"]), rec.get("parent_path"))
+
+        # Shared placement solves BOTH Pinlist decisions while refusing to auto-parent WhatsApp board mention!
+        plan = wiki_gardener.plan_garden(self.vault, selection=None, force_rescan=True, dry_run=True, state_root=self.state)
+        by_src = {o["source_path"]: o for o in plan["operations"] if o["action"] == "set_parent"}
+        p1 = "Inbox/automatic-notes/Pinlist AI, Takvim ve Obsidian Entegrasyon Kararları.md"
+        p2 = "Inbox/automatic-notes/Pinlist Arayüz ve Tema Tercihleri.md"
+        wa = "Inbox/automatic-notes/WhatsApp MCP entegrasyon fikri.md"
+        self.assertIn(p1, by_src, plan["operations"])
+        self.assertEqual(by_src[p1]["target_path"], "wiki/projects/Pinlist Projesi.md")
+        self.assertIn(p2, by_src, plan["operations"])
+        self.assertEqual(by_src[p2]["target_path"], "wiki/projects/Pinlist Projesi.md")
+        self.assertNotIn(wa, by_src)
+
+        # Multi-word sub-project precision guard: "Hermes STT" MUST NOT auto-parent onto
+        # "Hermes Antigravity OAuth Kurulum Asistanı" purely on the shared first word "Hermes"!
+        _write(
+            self.vault / "wiki/projects/Hermes Antigravity OAuth Kurulum Asistanı.md",
+            "---\ntitle: Hermes Antigravity OAuth Kurulum Asistanı\ntype: project\ndate: 2026-12-09\n"
+            "tags:\n  - project\nai-first: true\n---\n\n## For future agent\nOAuth kurulum asistanı.\n",
+        )
+        _write(
+            self.vault / "Inbox/automatic-notes/Hermes STT Mikrofon Ayarları.md",
+            "---\ntitle: Hermes STT Mikrofon Ayarları\ntype: note\ndate: 2026-12-23\n"
+            "tags:\n  - note\nai-first: true\n---\n\n## For future agent\nHermes STT Gemini Transcribe 1 kullanır.\n",
+        )
+        vault_ops.invalidate_entity_index()
+        plan_sub = wiki_gardener.plan_garden(self.vault, selection=None, force_rescan=True, dry_run=True, state_root=self.state)
+        sub_parents = {o["source_path"]: o["target_path"] for o in plan_sub["operations"] if o["action"] == "set_parent"}
+        self.assertNotIn("Inbox/automatic-notes/Hermes STT Mikrofon Ayarları.md", sub_parents)
+
+    def test_structured_feedback_standalone_and_ambiguous_semantic_mode(self) -> None:
+        plan = wiki_gardener.plan_garden(self.vault, selection=None, force_rescan=True, state_root=self.state)
+        p1 = "Inbox/automatic-notes/Pinlist AI, Takvim ve Obsidian Entegrasyon Kararları.md"
+        op = next(o for o in plan["operations"] if o["source_path"] == p1)
+        # Dismiss with structured reason `standalone` -> suppresses ALL future set_parent for that note version!
+        dis = wiki_gardener.dismiss_garden_operation(
+            self.vault, plan["plan_id"], op["op_id"], reason="standalone", state_root=self.state,
+        )
+        self.assertTrue(dis["dismissed"])
+        self.assertEqual(dis["reason"], "standalone")
+        plan_again = wiki_gardener.plan_garden(self.vault, selection=None, force_rescan=True, dry_run=True, state_root=self.state)
+        self.assertNotIn(p1, {o["source_path"] for o in plan_again["operations"] if o["action"] == "set_parent"})
+
+        # Ambiguous AI mode: calls LLM ONLY for unresolved sources (e.g. WhatsApp) and emits disclosure!
+        sel = ProviderSelection(provider="ollama", model="qwen2.5:7b")
+        seen_sources: list[str] = []
+
+        def fake_reply(_sel, messages, _sid):
+            payload = json.loads(messages[1]["content"])
+            for s in payload["sources"]:
+                seen_sources.append(s["title"])
+            return json.dumps({"operations": []})
+
+        with patch.object(wiki_gardener, "text_reply", side_effect=fake_reply):
+            amb = wiki_gardener.plan_garden(
+                self.vault, selection=sel, mode="ambiguous", force_rescan=True, dry_run=True, state_root=self.state,
+            )
+        self.assertTrue(amb["model_disclosure"]["is_local"])
+        self.assertEqual(amb["model_disclosure"]["mode"], "ambiguous")
+        self.assertGreaterEqual(amb["model_disclosure"]["packets_sent"], 1)
+        # Already deterministically resolved Pinlist Arayüz preference should NOT be re-sent to LLM in ambiguous mode!
+        self.assertNotIn("Pinlist Arayüz ve Tema Tercihleri", seen_sources)
+
+    def test_promote_note_and_consolidate_note_apply_and_byte_exact_undo(self) -> None:
+        # 1. Promote an already-owned Inbox decision into wiki/decisions/ + undo restores original location!
+        owned_dec = "Inbox/automatic-notes/Pinlist Yerel Depolama Kararı.md"
+        _write(
+            self.vault / owned_dec,
+            "---\ntitle: Pinlist Yerel Depolama Kararı\ntype: decision\ndate: 2026-12-22\nstatus: active\n"
+            "project: \"[[Pinlist Projesi]]\"\ntags:\n  - decision\nai-first: true\n---\n\n"
+            "## For future agent\nPinlist yerel JSON deposunu kilitli olarak yazar.\n",
+        )
+        # 2. Consolidate a duplicate Inbox automatic note into an existing canonical note + undo restores BOTH!
+        dup_inbox = "Inbox/automatic-notes/Pinlist Bildirim Mimarisi.md"
+        _write(
+            self.vault / dup_inbox,
+            "---\ntitle: Pinlist Bildirim Mimarisi\ntype: decision\ndate: 2026-12-23\nstatus: active\n"
+            "tags:\n  - decision\nai-first: true\n---\n\n"
+            "## Details\n- Pinlist bildirim penceresi maksimum 350 ms gecikmeyle açılır.\n",
+        )
+        orig_owned = (self.vault / owned_dec).read_text(encoding="utf-8")
+        orig_dup = (self.vault / dup_inbox).read_text(encoding="utf-8")
+        canon_dec = "wiki/decisions/Pinlist Bildirim Mimarisi.md"
+        orig_canon = (self.vault / canon_dec).read_text(encoding="utf-8")
+        vault_ops.invalidate_entity_index()
+
+        plan = wiki_gardener.plan_garden(
+            self.vault, selection=None, include_existing_linked=True, include_promotions=True,
+            force_rescan=True, state_root=self.state,
+        )
+        promote_ops = [o for o in plan["operations"] if o["action"] == "promote_note" and o["source_path"] == owned_dec]
+        consol_ops = [o for o in plan["operations"] if o["action"] == "consolidate_note" and o["source_path"] == dup_inbox]
+        self.assertEqual(len(promote_ops), 1, plan["operations"])
+        self.assertEqual(promote_ops[0]["target_path"], "wiki/decisions/Pinlist Yerel Depolama Kararı.md")
+        self.assertEqual(len(consol_ops), 1, plan["operations"])
+        self.assertEqual(consol_ops[0]["target_path"], canon_dec)
+
+        applied = wiki_gardener.apply_garden_plan(
+            self.vault, plan["plan_id"],
+            op_ids=[promote_ops[0]["op_id"], consol_ops[0]["op_id"]],
+            state_root=self.state,
+        )
+        self.assertGreaterEqual(applied["applied"], 2, applied)
+        self.assertTrue((self.vault / "wiki/decisions/Pinlist Yerel Depolama Kararı.md").is_file())
+        self.assertFalse((self.vault / owned_dec).exists())
+        self.assertIn("maksimum 350 ms", (self.vault / canon_dec).read_text(encoding="utf-8"))
+        # Zero deletion: duplicate source stays on disk marked status: merged!
+        self.assertTrue((self.vault / dup_inbox).is_file())
+        self.assertIn("status: merged", (self.vault / dup_inbox).read_text(encoding="utf-8"))
+
+        # Grouped undo restores EVERY moved & consolidated file byte-for-byte!
+        undone = wiki_gardener.undo_garden_batch(self.vault, applied["batch_id"], apply=True, state_root=self.state)
+        self.assertFalse(undone.get("error"), undone)
+        self.assertTrue((self.vault / owned_dec).is_file())
+        self.assertFalse((self.vault / "wiki/decisions/Pinlist Yerel Depolama Kararı.md").exists())
+        self.assertEqual((self.vault / owned_dec).read_text(encoding="utf-8"), orig_owned)
+        self.assertEqual((self.vault / dup_inbox).read_text(encoding="utf-8"), orig_dup)
+        self.assertEqual((self.vault / canon_dec).read_text(encoding="utf-8"), orig_canon)
+
+
 if __name__ == "__main__":
     unittest.main()
