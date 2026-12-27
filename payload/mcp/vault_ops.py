@@ -4467,6 +4467,25 @@ _GENERIC_ACRONYMS = frozenset({
     "WIP", "TBD", "MVP", "FAQ", "PDF", "URL", "URI", "API", "SQL", "CLI", "GUI", "TUI",
     "CPU", "GPU", "RAM", "SSD", "HDD", "USB", "HDMI", "HTTP", "HTTPS", "JSON", "YAML",
     "HTML", "CSS", "XML", "CSV", "UTF", "EOF", "TODO", "NOTE", "INFO", "WARN", "README",
+    "LLM", "MCP", "RAG", "SDK", "SSH", "DNS", "VPN", "JWT", "ORM", "STT", "TTS", "OCR",
+    "NLP", "AWS", "GCP", "TLS", "SSL", "TCP", "UDP", "FTP", "CORS", "CRUD", "REST", "GRPC",
+    "TOML", "INI", "PNG", "JPG", "JPEG", "SVG", "GIF", "MP3", "MP4", "WAV", "ZIP", "TAR",
+    "EXE", "MSI", "DMG", "PKG", "DEB", "RPM", "ISO", "IOS", "MAC", "WIN", "WSL", "IDE",
+    "GIT", "VCS", "UTC", "GMT", "BOM", "EOL", "CRLF", "SSO", "IAM", "SLA", "SLO", "KPI",
+    "OKR", "ROI", "ALL", "ANY", "NEW", "OLD", "MAX", "MIN", "AVG", "SUM", "LOG", "DOC",
+    "DEV", "OPS", "SEC", "NET", "WEB", "APP", "BOT", "HUB", "LAB", "PRO", "RUN", "FIX",
+    "BUG", "END", "TOP", "LOW", "MID", "KEY", "TAG", "REF", "SRC", "DST", "TMP", "ENV",
+    "VAR", "ARG", "OPT", "ERR", "MSG", "REQ", "RES",
+})
+_INITIALISM_CONNECTORS = frozenset({
+    "and", "of", "the", "for", "in", "on", "to", "with", "by", "at", "from", "ve", "ile", "icin",
+    "der", "die", "das", "und", "fur", "de", "du", "la", "le", "les", "et", "pour",
+    "y", "en", "el", "los", "las", "para", "и", "в", "на", "для", "с",
+})
+_INITIALISM_SUFFIXES = frozenset({
+    "project", "projects", "proje", "projesi", "app", "application", "uygulama", "uygulamasi",
+    "tool", "arac", "araci", "system", "sistem", "sistemi", "hub", "home",
+    "notes", "note", "not", "notu", "notlari",
 })
 _GENERIC_ENTITY_KEYS = frozenset({
     "note", "notes", "not", "notlar", "project", "proje", "projects", "projeler",
@@ -4489,6 +4508,7 @@ class _EntityKeyEntry(NamedTuple):
     cls: str      # strong | alias_multi | title_only | never
     is_person: bool
     exact_form: str
+    require_upper: bool = False
 
 
 def _is_graph_hub(rel: str) -> bool:
@@ -4583,7 +4603,9 @@ def _classify_entity_key(
         if is_acro or is_ident:
             return "strong"
         return "alias_multi" if multi else "never"
-    # origin in ("stem", "title", "acronym")
+    if origin == "acronym":
+        return "strong" if (is_acro or is_ident) else "reject"
+    # origin in ("stem", "title")
     if multi or is_acro or is_ident or is_camel:
         return "strong"
     return "title_only"
@@ -4750,7 +4772,7 @@ def _merge_section_append(body: str, heading: str, append: str) -> Dict[str, Any
     return {"body": merged_text, "action": "appended", "deduped_lines": deduped}
 
 
-_INDEX_SCHEMA = "entity-index/5"
+_INDEX_SCHEMA = "entity-index/6"
 _ENTITY_LOCK = Lock()
 _BUILD_LOCKS: Dict[str, Lock] = {}
 _ENTITY_INDEX_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
@@ -4857,6 +4879,64 @@ def _clean_text_for_matching(text: str) -> str:
     return src
 
 
+def _raw_surface_tokens(text: str) -> List[str]:
+    """Tokenize preserving original letter case (NFC-normalized, apostrophe suffixes stripped) for strict acronym matching."""
+    cleaned = unicodedata.normalize("NFC", unicodedata.normalize("NFKC", str(text or "")))
+    cleaned = _TR_APOSTROPHE_SUFFIX_RE.sub("", cleaned)
+    spaced = _CJK_ENTITY_RE.sub(lambda m: f" {m.group(0)} ", cleaned)
+    return re.findall(r"[^\W_]+", spaced, re.UNICODE)
+
+
+def _confirmed_project_initialisms(
+    stem: str,
+    title: str,
+    fm_block: str,
+    body_text: str,
+    aliases: Iterable[str],
+) -> List[str]:
+    """Derive 3..8-letter project/area initialisms that are explicitly confirmed by the project note itself.
+
+    Confirmation checks frontmatter tags and aliases first (fast path), scanning the cleaned body
+    ONLY for remaining unconfirmed candidates. Normalizes NFD inputs to NFC before tokenization.
+    """
+    candidates: set[str] = set()
+    for raw_name in (stem, title):
+        if not raw_name:
+            continue
+        cleaned = _PAREN_ACRONYM_RE.sub(" ", unicodedata.normalize("NFC", raw_name))
+        words = re.findall(r"[^\W_]+", cleaned, re.UNICODE)
+        sig = [w for w in words if _fold(w) not in _INITIALISM_CONNECTORS and not w.isdigit()]
+        sig_ns = [w for w in sig if _fold(w) not in _INITIALISM_SUFFIXES]
+        for seq in (sig, sig_ns):
+            if not (3 <= len(seq) <= 8):
+                continue
+            ini = "".join(_fold(w)[0] for w in seq if _fold(w)).upper()
+            if 3 <= len(ini) <= 8 and ini.isascii() and ini.isalpha() and ini not in _GENERIC_ACRONYMS:
+                candidates.add(ini)
+    if not candidates:
+        return []
+    note_tags = {_fold(t) for t in _frontmatter_list_field(fm_block, "tags")}
+    note_aliases = {_fold(a) for a in aliases}
+    confirmed: List[str] = []
+    remaining: List[str] = []
+    for ini in sorted(candidates):
+        ini_low = ini.lower()
+        if ini_low in note_tags or ini_low in note_aliases:
+            confirmed.append(ini)
+        else:
+            remaining.append(ini)
+    if remaining and body_text:
+        snippet = body_text[:12_000]
+        # Fast C-level precheck: skip body cleaning/tokenizing when no remaining uppercase initialism can match.
+        if any(ini in snippet for ini in remaining) or any(ord(ch) > 127 and ch.isupper() for ch in snippet):
+            body_clean = _clean_text_for_matching(snippet)
+            body_upper_folded = {_fold(tok) for tok in _raw_surface_tokens(body_clean) if tok.isupper()}
+            for ini in remaining:
+                if ini.lower() in body_upper_folded:
+                    confirmed.append(ini)
+    return sorted(confirmed)
+
+
 def _match_spans(
     text: str,
     eidx: Dict[str, Any],
@@ -4877,6 +4957,7 @@ def _match_spans(
             continue
         toks = _entity_key(seg).split()
         exact_toks = _exact_entity_form(seg).split()
+        raw_toks: Optional[List[str]] = None
         same_len = len(toks) == len(exact_toks)
         i, n = 0, len(toks)
         while i < n:
@@ -4891,9 +4972,15 @@ def _match_spans(
                     continue
                 if allowed_origins is not None and entry.origin not in allowed_origins:
                     continue
-                # Guard single-word cross-language diacritic homographs ("ask" vs "aşk"):
-                # require exact diacritic form when a single-word key has Turkish letters.
-                if span == 1 and same_len and entry.exact_form != entry.key:
+                # Guard short pure-alpha acronyms (e.g. CMI/DRL/MAP): lazily check ALL-CAPS surface token
+                # so lowercase prose words ("map", "car", "fan") never false-match and zero cost when unused!
+                if span == 1 and entry.require_upper:
+                    if raw_toks is None:
+                        raw_toks = _raw_surface_tokens(seg)
+                    if not (len(raw_toks) == n and raw_toks[i].isupper()):
+                        continue
+                # Symmetric single-word cross-language diacritic homograph guard ("ask" vs "aşk", "ASK" vs "AŞK"):
+                if span == 1 and same_len and (entry.exact_form != entry.key or exact_toks[i] != toks[i]):
                     if exact_toks[i] != entry.exact_form:
                         continue
                 hit_span = span
@@ -4982,14 +5069,13 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
         if _knowledge_schema.is_inbox_path(rel) or doc.role not in _knowledge_schema.CANONICAL_ENTITY_ROLES:
             continue
         is_person = doc.role == "person"
-        fm_lines, body_only, _ = _split_frontmatter(entry.text)
-        declared = next(
-            (_alias_text(ln.partition(":")[2]) for ln in fm_lines if ln.lower().startswith("title:")),
-            "",
-        )
-        unverified_aliases = bool(_FM_UNVERIFIED_ALIAS_RE.search(entry.frontmatter))
-        aliases = () if unverified_aliases else tuple(_frontmatter_aliases(entry.text[:8_000]))
-        optin_keys = tuple(_frontmatter_list_field(entry.text[:8_000], "cm1b-link-keys"))
+        fm_lines, body_only, had_fm = _split_frontmatter(text)
+        fm_block = ("---\n" + "\n".join(fm_lines) + "\n---\n") if had_fm else ""
+        fm_scalars = _knowledge_schema.parse_frontmatter_scalars(fm_block) if had_fm else {}
+        declared = fm_scalars.get("title") or ""
+        unverified_aliases = fm_scalars.get("cm1b_alias_unverified", "").strip().casefold() == "true"
+        aliases = () if unverified_aliases else tuple(_frontmatter_aliases(fm_block))
+        optin_keys = tuple(_frontmatter_list_field(fm_block, "cm1b-link-keys"))
         h1_m = re.search(r"^#[ \t]+(.+)$", _strip_non_link_regions(body_only[:4_000]), re.M)
         h1 = h1_m.group(1).strip() if h1_m and "{{" not in h1_m.group(1) else ""
         display_title = declared or stem
@@ -5014,6 +5100,9 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
             without_paren = _PAREN_ACRONYM_RE.sub("", base_name).strip(" -–—:")
             if without_paren and without_paren != base_name:
                 origin_pairs.append((without_paren, "base"))
+        if not is_person and doc.role in ("project", "area"):
+            for ini in _confirmed_project_initialisms(stem, declared, fm_block, body_only, aliases):
+                origin_pairs.append((ini, "acronym"))
 
         cls_rank = {"strong": 3, "alias_multi": 2, "title_only": 1, "never": 0}
         origin_rank = {"optin": 6, "stem": 5, "title": 4, "acronym": 3, "h1": 2, "base": 1, "alias": 0}
@@ -5026,14 +5115,29 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
             )
             if cls == "reject":
                 continue
+            req_upper = (
+                origin in ("acronym", "alias")
+                and cls == "strong"
+                and " " not in k
+                and len(k) <= 4
+                and k.isalpha()
+            )
             prev = per_note_keys.get(k)
-            cand = _EntityKeyEntry(rel, k, origin, cls, is_person, _exact_entity_form(raw_name))
+            cand = _EntityKeyEntry(rel, k, origin, cls, is_person, _exact_entity_form(raw_name), req_upper)
             if prev is None or (cls_rank[cls], origin_rank[origin]) > (cls_rank[prev.cls], origin_rank[prev.origin]):
                 per_note_keys[k] = cand
 
         if per_note_keys:
             for k, ke in per_note_keys.items():
                 raw_candidates.setdefault(k, []).append(ke)
+            acronyms = tuple(sorted({
+                ke.key for ke in per_note_keys.values()
+                if ke.cls == "strong" and not is_person and " " not in ke.key and (
+                    ke.origin == "acronym"
+                    or ke.origin == "alias"
+                    or (ke.origin in ("stem", "title") and len(ke.key) <= 4)
+                )
+            }))
             by_path[rel] = {
                 "path": rel,
                 "stem": stem,
@@ -5043,6 +5147,7 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
                 "external_managed": rel in external_managed_paths,
                 "is_person": is_person,
                 "aliases": aliases,
+                "acronyms": acronyms,
                 "keys": tuple(ke.key for ke in per_note_keys.values() if ke.cls != "never"),
                 "strong_keys": tuple(ke.key for ke in per_note_keys.values() if ke.cls == "strong"),
                 "inbound": 0,
@@ -5119,7 +5224,7 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
             calibrated_keys[k] = ke
         elif ke.cls == "title_only":
             if not ke.is_person and m_cnt >= 3 and rate >= 0.67:
-                calibrated_keys[k] = _EntityKeyEntry(ke.path, ke.key, ke.origin, "strong", ke.is_person, ke.exact_form)
+                calibrated_keys[k] = _EntityKeyEntry(ke.path, ke.key, ke.origin, "strong", ke.is_person, ke.exact_form, ke.require_upper)
             else:
                 calibrated_keys[k] = ke
                 if m_cnt >= 3 and rate < 0.5:
@@ -5129,7 +5234,7 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
             or high_unlinked_freq
             or (ke.cls == "alias_multi" and m_cnt >= 3 and rate < 0.5)
         ):
-            calibrated_keys[k] = _EntityKeyEntry(ke.path, ke.key, ke.origin, "title_only", ke.is_person, ke.exact_form)
+            calibrated_keys[k] = _EntityKeyEntry(ke.path, ke.key, ke.origin, "title_only", ke.is_person, ke.exact_form, ke.require_upper)
             demoted_keys.add(k)
         else:
             calibrated_keys[k] = ke
@@ -5312,7 +5417,7 @@ def format_canonical_link(rel: str, display: Optional[str] = None, *,
 
 
 def _canonical_primary_keys(meta: MappingProxyType) -> set:
-    """Return normalized primary keys (stem, declared title, parenthesized acronyms) of a canonical note."""
+    """Return normalized primary keys (stem, declared title, confirmed/parenthesized acronyms) of a canonical note."""
     stem = str(meta.get("stem") or "")
     title = str(meta.get("title") or "")
     out = set()
@@ -5325,6 +5430,9 @@ def _canonical_primary_keys(meta: MappingProxyType) -> set:
                 pk = _entity_key(paren.strip())
                 if pk and paren.strip() not in _GENERIC_ACRONYMS:
                     out.add(pk)
+    for ac in (meta.get("acronyms") or ()):
+        if ac:
+            out.add(ac)
     return out
 
 
@@ -5333,6 +5441,7 @@ def resolve_exact_entity(
     title: str,
     aliases: Optional[List[str]] = None,
     *,
+    exclude: str = "",
     eidx: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Deterministically resolve a title (and optional aliases) against canonical entities.
@@ -5345,6 +5454,18 @@ def resolve_exact_entity(
     by_path = idx["by_path"]
     key_to_paths = idx["key_to_paths"]
     unique_keys: Dict[str, _EntityKeyEntry] = idx["unique_keys"]
+    exclude_cf = _link_key(exclude) if exclude else ""
+
+    def _surface_ok_for_acronym(raw_in: str, key: str, exact_form: str, req_upper: bool) -> bool:
+        raw_toks = _raw_surface_tokens(raw_in)
+        if req_upper and not (len(raw_toks) == 1 and raw_toks[0].isupper()):
+            return False
+        if " " not in key:
+            ex_in = _exact_entity_form(raw_in)
+            if exact_form != key or ex_in != key:
+                if ex_in != exact_form:
+                    return False
+        return True
 
     def _lookup_key(raw: str) -> tuple[set, set]:
         """Return (primary_matches, alias_only_matches)."""
@@ -5353,6 +5474,8 @@ def resolve_exact_entity(
             return set(), set()
         ke = unique_keys.get(k)
         if ke is not None:
+            if not _surface_ok_for_acronym(raw, ke.key, ke.exact_form, ke.require_upper):
+                return set(), set()
             if ke.cls in ("strong", "title_only"):
                 return {ke.path}, set()
             if ke.cls == "alias_multi":
@@ -5365,9 +5488,24 @@ def resolve_exact_entity(
             if meta is None:
                 continue
             if k in _canonical_primary_keys(meta):
+                is_short_acro = (k in (meta.get("acronyms") or ()) and len(k) <= 4 and k.isalpha()
+                                 and k != _entity_key(meta.get("stem") or "") and k != _entity_key(meta.get("title") or ""))
+                stem_ex = _exact_entity_form(meta.get("stem") or "")
+                title_ex = _exact_entity_form(meta.get("title") or "")
+                ref_ex = stem_ex if _entity_key(meta.get("stem") or "") == k else (title_ex if _entity_key(meta.get("title") or "") == k else k)
+                if not _surface_ok_for_acronym(raw, k, ref_ex, is_short_acro):
+                    continue
                 prim.add(cpath)
             else:
                 weak.add(cpath)
+        # Include any non-excluded colliding note stem (e.g. Inbox/MAP.md) so exact lookup stays ambiguous!
+        if prim:
+            stem_colliders = {
+                p for p in idx.get("all_note_stems", {}).get(_link_key(k), set())
+                if p not in prim and (not exclude_cf or _link_key(p) != exclude_cf)
+            }
+            if stem_colliders:
+                prim = prim | stem_colliders
         return prim, weak
 
     title_cands, title_weak = _lookup_key(title)
@@ -5423,17 +5561,37 @@ def discover_related_notes(
     if not title_from_body and not idx.get("partial"):
         tk = _entity_key(title)
         ke = unique_keys.get(tk) if tk else None
-        if (ke is not None and ke.cls in ("strong", "title_only")
+        raw_t = _raw_surface_tokens(title) if (ke is not None and ke.require_upper) else ()
+        upper_ok = (not ke.require_upper) or (len(raw_t) == 1 and raw_t[0].isupper()) if ke is not None else True
+        ex_t = _exact_entity_form(title) if tk else ""
+        diacritic_ok = (
+            (not ke)
+            or (ke.exact_form == ke.key and ex_t == tk)
+            or (ex_t == ke.exact_form)
+        )
+        if (ke is not None and upper_ok and diacritic_ok and ke.cls in ("strong", "title_only")
                 and ke.origin in ("stem", "title", "acronym", "optin")
                 and not _is_excluded(ke.path)):
             is_stale = by_path[ke.path]["status"] != "active"
             scored[ke.path] = (1.0, "canonical_exact", ke, not is_stale)
         elif ke is None and tk and exclude_cf:
-            # Only recover a stem-collision suppressed primary key (stem/title/acronym),
-            # never promote an alias_multi / h1 / base match into canonical_exact!
+            # Only recover a stem-collision suppressed primary key when the ONLY collider is `exclude` itself,
+            # never when another non-excluded note stem (e.g. Inbox/MAP.md) collides or diacritics differ!
+            raw_t_all = _raw_surface_tokens(title)
+            other_stem_colliders = {
+                p for p in idx.get("all_note_stems", {}).get(_link_key(tk), set())
+                if not _is_excluded(p)
+            }
             canon_cands = [
                 p for p in idx["key_to_paths"].get(tk, ())
                 if not _is_excluded(p) and tk in _canonical_primary_keys(by_path[p])
+                and (not other_stem_colliders or other_stem_colliders == {p})
+                and (ex_t == tk or ex_t == _exact_entity_form(by_path[p].get("title") or "") or ex_t == _exact_entity_form(by_path[p].get("stem") or ""))
+                and not (
+                    tk in (by_path[p].get("acronyms") or ()) and len(tk) <= 4 and tk.isalpha()
+                    and tk != _entity_key(by_path[p].get("stem") or "") and tk != _entity_key(by_path[p].get("title") or "")
+                    and not (len(raw_t_all) == 1 and raw_t_all[0].isupper())
+                )
             ]
             if len(canon_cands) == 1:
                 cpath = canon_cands[0]
@@ -5442,26 +5600,35 @@ def discover_related_notes(
                 scored[cpath] = (1.0, "canonical_exact", synth_ke, not is_stale)
 
     # 2. Canonical parent entity named inside the title (strong stem/title/acronym/optin keys,
-    # plus non-demoted single-word project/tool/company stems >= 5 chars like Pinlist/Opensky)
+    # explicit uppercase acronym aliases on projects/areas, plus non-demoted single-word project/tool/company stems >= 5 chars)
     if not title_from_body and title:
         demoted = idx.get("demoted_keys", frozenset())
         title_spans = _match_spans(
             title, idx,
             allowed_classes=frozenset({"strong", "title_only"}),
-            allowed_origins=frozenset({"stem", "title", "acronym", "optin"}),
+            allowed_origins=frozenset({"stem", "title", "acronym", "optin", "alias"}),
         )
         for cpath, hit_entries in title_spans.items():
             if _is_excluded(cpath) or cpath in scored:
                 continue
+            crole = by_path[cpath].get("role") or by_path[cpath].get("type") or ""
             eligible = [
                 he for he in hit_entries
-                if he.cls == "strong" or (
+                if (he.cls == "strong" and (
+                    he.origin != "alias" or (not he.is_person and crole in ("project", "area"))
+                ))
+                or (
                     he.cls == "title_only"
                     and not he.is_person
-                    and he.origin in ("stem", "title")
-                    and len(he.key) >= 5
                     and he.key not in demoted
-                    and by_path[cpath].get("type") in ("project", "tool", "company")
+                    and (
+                        (he.origin == "acronym" and crole in ("project", "area") and (he.require_upper or _ALNUM_IDENT_RE.fullmatch(he.key)))
+                        or (
+                            he.origin in ("stem", "title")
+                            and len(he.key) >= 5
+                            and by_path[cpath].get("type") in ("project", "tool", "company")
+                        )
+                    )
                 )
             ]
             if not eligible:

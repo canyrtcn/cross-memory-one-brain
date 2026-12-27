@@ -58,15 +58,84 @@ INACTIVE_STATUSES = UNCONFIRMED_STATUSES | frozenset({
     "archivado", "obsoleto", "cancelado", "reemplazado", "completado",
     "архив", "устарело", "отменено", "заменено", "завершено",
 })
-LIFECYCLE_STATUSES = INACTIVE_STATUSES | {"active"}
+# Confirmed live/released lifecycle labels valid for both ownership and supersession.
+CONFIRMED_ACTIVE_STATUSES = frozenset({
+    "active", "live", "production", "prod",
+    "released", "release", "private-release", "public-release", "internal-release",
+    "shipped", "launched", "deployed", "published", "stable", "current",
+    "maintaining", "maintenance", "running", "enabled",
+    "aktif", "yayinda", "canli", "guncel",
+    "aktiv", "produktiv", "veroffentlicht",
+    "actif", "publie",
+    "activo", "publicado",
+    "активный", "выпущен",
+    "稼働中", "公開", "有効",
+})
+# In-flight / pre-release lifecycle labels valid for canonical homes (project/area/concept/goal)
+# to remain active owners, but NEVER permitted to approve a `supersedes` edge.
+IN_FLIGHT_ACTIVE_STATUSES = frozenset({
+    "in-progress", "wip", "ongoing", "open",
+    "beta", "alpha", "preview", "rc", "release-candidate", "early-access",
+    "private-beta", "public-beta", "internal-beta",
+    "building", "development", "dev", "working",
+    "devam", "devam-ediyor", "acik", "calisiyor",
+    "laufend", "offen",
+    "en-cours", "ouvert",
+    "en-curso", "abierto",
+    "в-работе", "открыт",
+    "進行中",
+})
+ACTIVE_STATUSES = CONFIRMED_ACTIVE_STATUSES | IN_FLIGHT_ACTIVE_STATUSES
+LIFECYCLE_STATUSES = INACTIVE_STATUSES | ACTIVE_STATUSES
 
 
-def effective_status(status: str = "", *, superseded: bool = False) -> str:
-    """Legacy notes without a status are active. Unknown labels never approve a successor."""
-    value = (status or "").strip().casefold() or "active"
-    if value in ("active", "captured") and superseded:
+def _strip_latin_accents(text: str) -> str:
+    """Fold diacritics ONLY on Latin characters so Cyrillic `й` and other scripts stay intact."""
+    out: List[str] = []
+    for ch in text:
+        if ord(ch) > 127 and "LATIN" in unicodedata.name(ch, ""):
+            decomp = unicodedata.normalize("NFKD", ch)
+            out.append("".join(c for c in decomp if not unicodedata.combining(c)))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _norm_status(status: str) -> str:
+    """Normalize a lifecycle status label (folding Latin diacritics & collapsing spaces/underscores to hyphens)."""
+    s = _norm_key(status)
+    if not s:
+        return ""
+    s = _strip_latin_accents(s)
+    return re.sub(r"[\s_]+", "-", s).strip("-")
+
+
+def effective_status(
+    status: str = "",
+    *,
+    superseded: bool = False,
+    role: str = "",
+    allow_in_flight: bool = False,
+) -> str:
+    """Legacy notes without a status and confirmed active labels resolve to 'active'.
+
+    In-flight labels (`beta`, `wip`, `in-progress`, etc.) resolve to 'active' ONLY for
+    canonical home roles (`project`/`area`/`concept`/`goal`) when `allow_in_flight=True`;
+    unknown, punctuation-only (`_`), unconfirmed, and in-flight decision labels fail closed.
+    """
+    raw = (status or "").strip().casefold()
+    if not raw:
+        return "superseded" if superseded else "active"
+    norm = _norm_status(raw)
+    if not norm:
+        return raw
+    if norm in CONFIRMED_ACTIVE_STATUSES:
+        return "superseded" if superseded else "active"
+    if allow_in_flight and role in CANONICAL_HOME_ROLES and norm in IN_FLIGHT_ACTIVE_STATUSES:
+        return "superseded" if superseded else "active"
+    if norm == "captured" and superseded:
         return "superseded"
-    return value
+    return raw
 
 
 RELATIONS_START = "<!-- cm1b:relations:start -->"
@@ -881,15 +950,18 @@ class Document(NamedTuple):
     status: str
     aliases: tuple[str, ...]
     relations: tuple[tuple[str, str], ...]
+    supersession_eligible: bool = True
 
 
 def document(rel: str, text: str, policy: ProtectionPolicy = ProtectionPolicy()) -> Document:
     lines, _, _ = split_frontmatter(text)
     aliases = tuple(value for _, value in frontmatter_values(lines, {"aliases", "alias"}) if value)
     statuses = [_scalar(raw) for key, raw in _fields(lines) if key == "status"]
-    status = statuses[0] if len(statuses) == 1 and statuses[0].strip() else ("unknown" if statuses else "")
-    return Document(classify_document_role(rel, text), is_external_managed(rel, text, policy),
-                    effective_status(status), aliases, tuple(parse_relations(text)))
+    raw_status = statuses[0] if len(statuses) == 1 and statuses[0].strip() else ("unknown" if statuses else "")
+    role = classify_document_role(rel, text)
+    eff = effective_status(raw_status, role=role, allow_in_flight=True)
+    can_supersede = effective_status(raw_status, role=role, allow_in_flight=False) == "active"
+    return Document(role, is_external_managed(rel, text, policy), eff, aliases, tuple(parse_relations(text)), can_supersede)
 
 
 def _cycle_members(adj):
@@ -977,7 +1049,7 @@ class DocumentGraph:
                     continue
                 if verb == "part_of":
                     valid_parents.setdefault(src, set()).add(dst)
-                elif doc.status == "active":
+                elif doc.status == "active" and doc.supersession_eligible:
                     claims.setdefault(dst, set()).add(src)
 
         for verb, adj in (("part_of", parents), ("supersedes", successors)):

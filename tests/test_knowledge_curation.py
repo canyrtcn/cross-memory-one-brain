@@ -2676,6 +2676,260 @@ class AstraFinalAuditRegressionTests(unittest.TestCase):
             self.assertTrue(mv_res.get("moved"), mv_res)
         self.assertEqual(seen_modes, [0o600])
 
+    def test_active_custom_statuses_and_self_confirmed_project_acronyms(self):
+        """Custom active lifecycle statuses (e.g. private-release, in-progress) and self-confirmed acronyms route cleanly without false positives."""
+        # 1. Lifecycle status normalization:
+        #    - Confirmed active/released labels -> active everywhere (including Russian `активный`)
+        #    - In-flight labels (`beta`, `wip`, `in-progress`, `alpha`, `dev`, `preview`, `building`) -> active ONLY for canonical homes, NEVER for decisions or supersession!
+        #    - Punctuation-only (`_`), unknown, unconfirmed, inactive, arbitrary labels -> fail closed!
+        for label in ("private-release", "live", "shipped", "yayında", "aktif", "активный", "publié"):
+            self.assertEqual(knowledge_schema.effective_status(label), "active", label)
+            self.assertEqual(knowledge_schema.effective_status(label, superseded=True), "superseded", label)
+        for label in ("in-progress", "in progress", "in_progress", "beta", "alpha", "wip", "dev", "preview", "building", "en-cours"):
+            self.assertEqual(knowledge_schema.effective_status(label, role="project", allow_in_flight=True), "active", label)
+            self.assertNotEqual(knowledge_schema.effective_status(label, role="decision", allow_in_flight=True), "active", label)
+            self.assertNotEqual(knowledge_schema.effective_status(label, role="project", allow_in_flight=False), "active", label)
+        for label in ("_", "---", "unknown", "draft", "proposed", "pending-review", "archived", "merged", "superseded", "done", "banana"):
+            self.assertNotEqual(knowledge_schema.effective_status(label, role="project", allow_in_flight=True), "active", label)
+
+        # Verify in-flight/punctuation decisions CANNOT suppress an active predecessor via `supersedes`!
+        _write(self.vault / "wiki/decisions/Old Sup Target.md", "---\ntitle: Old Sup Target\ntype: decision\nstatus: active\n---\n\nOld.\n")
+        for bad_st in ("alpha", "beta", "wip", "dev", "preview", "building", "in-progress", "_"):
+            _write(
+                self.vault / "wiki/decisions/New Sup Candidate.md",
+                f"---\ntitle: New Sup Candidate\ntype: decision\nstatus: {bad_st}\nsupersedes: \"[[Old Sup Target]]\"\n---\n\nNew.\n",
+            )
+            with vault_ops.bind_vault(self.vault):
+                vault_ops.invalidate_entity_index(self.vault)
+                g = vault_ops.build_entity_index(self.vault)["graph"]
+                self.assertEqual(g.statuses["wiki/decisions/Old Sup Target.md"], "active", bad_st)
+        (self.vault / "wiki/decisions/New Sup Candidate.md").unlink()
+        (self.vault / "wiki/decisions/Old Sup Target.md").unlink()
+
+        # 2. Project with `status: private-release` + confirmed acronym (`CMI`)
+        _write(
+            self.vault / "wiki/projects/Customer Migration Intelligence.md",
+            "---\ntitle: Customer Migration Intelligence\ntype: project\ntags: [project, cmi]\nstatus: private-release\n---\n\nCMI analytics engine.\n",
+        )
+        # Unconfirmed multi-word project (`Global Analytics Platform` never mentions GAP)
+        _write(
+            self.vault / "wiki/projects/Global Analytics Platform.md",
+            "---\ntitle: Global Analytics Platform\ntype: project\nstatus: in-progress\n---\n\nAnalytics workspace.\n",
+        )
+        # Lowercase parenthetical `(beta)` must NEVER become an auto-parenting acronym!
+        _write(
+            self.vault / "wiki/projects/Global Platform (beta).md",
+            "---\ntitle: Global Platform (beta)\ntype: project\nstatus: active\n---\n\nPlatform.\n",
+        )
+        # Confirmed 3-letter acronym whose lowercase form is a real English word (`MAP` -> `Mobile Asset Portal`)
+        _write(
+            self.vault / "wiki/projects/Mobile Asset Portal.md",
+            "---\ntitle: Mobile Asset Portal\ntype: project\ntags: [project, map]\nstatus: live\n---\n\nMAP sync layer.\n",
+        )
+        # NFD German project (`Mu\u0308ller Logistik Partner` -> `MLP`) + Turkish diacritic guard (`ASK` vs `AŞK`)
+        _write(
+            self.vault / "wiki/projects/Müller Logistik Partner.md",
+            "---\ntitle: \"Mu\u0308ller Logistik Partner\"\ntype: project\ntags: [project, mlp]\nstatus: active\n---\n\nMLP logistics.\n",
+        )
+        _write(
+            self.vault / "wiki/projects/Automated Sensor Kit.md",
+            "---\ntitle: Automated Sensor Kit\ntype: project\ntags: [project, ask]\nstatus: active\n---\n\nASK telemetry.\n",
+        )
+        # Project with unverified alias flag + inline comment must NOT auto-parent via alias!
+        _write(
+            self.vault / "wiki/projects/Secret Unverified Proj.md",
+            "---\ntitle: Secret Unverified Proj\ntype: project\ncm1b_alias_unverified: true # pending\naliases:\n  - ZQX\n---\n\nSecret.\n",
+        )
+        # Two competing projects sharing the same confirmed acronym (`NDC`)
+        _write(
+            self.vault / "wiki/projects/Nordic Data Core.md",
+            "---\ntitle: Nordic Data Core\ntype: project\ntags: [project, ndc]\n---\n\nNDC pipeline.\n",
+        )
+        _write(
+            self.vault / "wiki/projects/Network Delivery Console.md",
+            "---\ntitle: Network Delivery Console\ntype: project\ntags: [project, ndc]\n---\n\nNDC console.\n",
+        )
+        # Workflow-qualified sub-projects must NOT steal unrelated `Hermes Gateway` decisions!
+        _write(
+            self.vault / "wiki/projects/Hermes Approval Workflow.md",
+            "---\ntitle: Hermes Approval Workflow\ntype: project\nstatus: active\n---\n\nApproval workflow.\n",
+        )
+        _write(
+            self.vault / "wiki/projects/Hermes desktop auxiliary model onay akışı PR çalışması.md",
+            "---\ntitle: Hermes desktop auxiliary model onay akışı PR çalışması\ntype: project\nstatus: active\n---\n\nDesktop PR.\n",
+        )
+
+        # Two unowned CMI decisions (one with full name in body, one acronym-only in title & body)
+        d1 = "Inbox/automatic-notes/CMI provider boundaries.md"
+        d2 = "Inbox/automatic-notes/CMI interface and memory preferences.md"
+        _write(self.vault / d1, "---\ntitle: CMI provider boundaries\ntype: decision\n---\n\nCustomer Migration Intelligence must stay provider-agnostic.\n")
+        _write(self.vault / d2, "---\ntitle: CMI interface and memory preferences\ntype: decision\n---\n\nCMI should support Windows, macOS, and Linux.\n")
+        _write(
+            self.vault / "Inbox/automatic-notes/Hermes Gateway Restart Onay Kuralı.md",
+            "---\ntitle: Hermes Gateway Restart Onay Kuralı\ntype: decision\n---\n\nGateway restart requires explicit user approval.\n",
+        )
+
+        with vault_ops.bind_vault(self.vault):
+            vault_ops.invalidate_entity_index(self.vault)
+            eidx = vault_ops.build_entity_index(self.vault)
+
+            # CMI & NFD MLP resolve cleanly via exact entity, project_hint, and save_note(project="CMI")
+            self.assertEqual(vault_ops.resolve_exact_entity(self.vault, "CMI", eidx=eidx)["path"], "wiki/projects/Customer Migration Intelligence.md")
+            self.assertEqual(vault_ops.resolve_exact_entity(self.vault, "MLP", eidx=eidx)["path"], "wiki/projects/Müller Logistik Partner.md")
+            self.assertEqual(knowledge_router.resolve_project_ref(self.vault, project_hint="CMI", eidx=eidx)["path"], "wiki/projects/Customer Migration Intelligence.md")
+            saved = vault_ops.save_note("CMI Caching Decision", "CMI caches report outputs locally.", note_type="decision", project="CMI")
+            self.assertTrue(saved.get("written"), saved)
+            saved_rel = saved.get("saved") or saved.get("path")
+            self.assertIn("[[Customer Migration Intelligence]]", (self.vault / saved_rel).read_text(encoding="utf-8"))
+
+            # Unconfirmed `GAP` & unverified alias `ZQX` & lowercase `map` & `(beta)` must NOT resolve or auto-parent!
+            self.assertEqual(vault_ops.resolve_exact_entity(self.vault, "GAP", eidx=eidx)["status"], "none")
+            self.assertEqual(vault_ops.resolve_exact_entity(self.vault, "ZQX", eidx=eidx)["status"], "none")
+            self.assertEqual(vault_ops.resolve_exact_entity(self.vault, "map", eidx=eidx)["status"], "none")
+            lower_exact_prep = knowledge_router.prepare_write(self.vault, "A map of server zones.", title="map", note_type="note", eidx=eidx, track_usage=False)
+            self.assertNotEqual(lower_exact_prep["recommendation"].get("action"), "update")
+            beta_prep = knowledge_router.prepare_write(self.vault, "Beta testing checklist.", title="beta testing", note_type="decision", eidx=eidx, track_usage=False)
+            self.assertIsNone(beta_prep["recommendation"].get("parent_path"))
+            # Turkish `AŞK` must NEVER match ASCII `ASK` (neither confirmed acronym nor literal `ASK.md` stem)!
+            _write(self.vault / "wiki/projects/ASK.md", "---\ntitle: ASK\ntype: project\nstatus: active\n---\n\nASK project.\n")
+            vault_ops.invalidate_entity_index(self.vault)
+            eidx_ask = vault_ops.build_entity_index(self.vault)
+            ask_exact = knowledge_router.prepare_write(self.vault, "AŞK şiirleri listesi.", title="AŞK", note_type="note", eidx=eidx_ask, track_usage=False)
+            self.assertNotEqual(ask_exact["recommendation"].get("action"), "update", ask_exact["recommendation"])
+            (self.vault / "wiki/projects/ASK.md").unlink()
+            vault_ops.invalidate_entity_index(self.vault)
+            eidx = vault_ops.build_entity_index(self.vault)
+            ask_prep = knowledge_router.prepare_write(self.vault, "AŞK şiirleri listesi.", title="AŞK notları", note_type="note", eidx=eidx, track_usage=False)
+            self.assertNotEqual(ask_prep["recommendation"].get("parent_path"), "wiki/projects/Automated Sensor Kit.md")
+
+            # Strict uppercase guard for short pure-alpha confirmed acronyms (`MAP` vs `map`/`Map`)
+            lower_prep = knowledge_router.prepare_write(self.vault, "We have a map of server zones.", title="Map coverage review", note_type="decision", eidx=eidx, track_usage=False)
+            self.assertNotEqual(lower_prep["recommendation"].get("parent_path"), "wiki/projects/Mobile Asset Portal.md")
+            upper_prep = knowledge_router.prepare_write(self.vault, "MAP sync interval is 30 seconds.", title="MAP sync policy", note_type="decision", eidx=eidx, track_usage=False)
+            self.assertEqual(upper_prep["recommendation"].get("parent_path"), "wiki/projects/Mobile Asset Portal.md")
+            self.assertEqual(upper_prep["recommendation"].get("confidence"), "high")
+
+            # Validator MUST reject beta project as supersession successor AND reject frontmatter-only/fabricated/parenthesized-(MAP)/roadmap evidence!
+            _write(self.vault / "wiki/projects/Beta Next.md", "---\ntitle: Beta Next\ntype: project\nstatus: beta\n---\n\nBeta Next replaces Mobile Asset Portal.\n")
+            vault_ops.invalidate_entity_index(self.vault)
+            eidx_b = vault_ops.build_entity_index(self.vault)
+            map_card = next(c for c in upper_prep["candidates"] if c["path"] == "wiki/projects/Mobile Asset Portal.md")
+            sup_beta = knowledge_router.validate_routing_proposal(
+                self.vault, {"action": "supersede", "target": "C1", "evidence": "Beta Next replaces Mobile Asset Portal."},
+                {"C1": map_card}, "---\ntitle: Beta Next\ntype: project\nstatus: beta\n---\n\nBeta Next replaces Mobile Asset Portal.\n",
+                source_rel="wiki/projects/Beta Next.md", source_role="project", require_evidence=True, eidx=eidx_b,
+            )
+            self.assertFalse(sup_beta["ok"], sup_beta)
+            self.assertIn("inactive_supersession_endpoint", sup_beta["errors"])
+            (self.vault / "wiki/projects/Beta Next.md").unlink()
+            vault_ops.invalidate_entity_index(self.vault)
+            eidx = vault_ops.build_entity_index(self.vault)
+
+            fab_v = knowledge_router.validate_routing_proposal(
+                self.vault, {"action": "link", "project": "C1", "evidence": "A MAP of local roads."},
+                {"C1": map_card}, "---\ntitle: Road notes\n---\n\nA map of local roads.\n",
+                source_rel="Inbox/road.md", source_role="note", require_evidence=True, eidx=eidx,
+            )
+            self.assertFalse(fab_v["ok"], fab_v)
+            self.assertIn("evidence_unrelated_to_project_target", fab_v["errors"])
+            # Parenthesized `(MAP)` title MUST NOT bypass case check against lowercase body!
+            paren_card = {**map_card, "title": "Mobile Asset Portal (MAP)"}
+            fab_paren = knowledge_router.validate_routing_proposal(
+                self.vault, {"action": "link", "project": "C1", "evidence": "A map of local roads."},
+                {"C1": paren_card}, "---\ntitle: Road notes\n---\n\nA map of local roads.\n",
+                source_rel="Inbox/road.md", source_role="note", require_evidence=True, eidx=eidx,
+            )
+            self.assertFalse(fab_paren["ok"], fab_paren)
+            # All-generic-word project title with `(MAP)` must STILL enforce strict acronym case & uniqueness (never short-circuit on empty target_toks)!
+            _write(self.vault / "wiki/projects/Mobile App Project (ZQP).md", "---\ntitle: Mobile App Project (ZQP)\ntype: project\nstatus: active\n---\n\nZQP app.\n")
+            vault_ops.invalidate_entity_index(self.vault)
+            eidx_g = vault_ops.build_entity_index(self.vault)
+            zqp_card = knowledge_router._note_metadata_card(self.vault, "wiki/projects/Mobile App Project (ZQP).md", source_role="note", eidx=eidx_g, match_reasons=[])
+            zqp_low = knowledge_router.validate_routing_proposal(
+                self.vault, {"action": "link", "project": "C1", "evidence": "A zqp of local roads."},
+                {"C1": zqp_card}, "---\ntitle: Road notes\n---\n\nA zqp of local roads.\n",
+                source_rel="Inbox/road.md", source_role="note", require_evidence=True, eidx=eidx_g,
+            )
+            self.assertFalse(zqp_low["ok"], zqp_low)
+            zqp_up = knowledge_router.validate_routing_proposal(
+                self.vault, {"action": "link", "project": "C1", "evidence": "ZQP sync runs hourly."},
+                {"C1": zqp_card}, "---\ntitle: Sync notes\n---\n\nZQP sync runs hourly.\n",
+                source_rel="Inbox/sync.md", source_role="note", require_evidence=True, eidx=eidx_g,
+            )
+            self.assertTrue(zqp_up["ok"], zqp_up)
+            (self.vault / "wiki/projects/Mobile App Project (ZQP).md").unlink()
+            vault_ops.invalidate_entity_index(self.vault)
+            eidx = vault_ops.build_entity_index(self.vault)
+
+            fm_only_v = knowledge_router.validate_routing_proposal(
+                self.vault, {"action": "link", "project": "C1", "evidence": "tags: [MAP]"},
+                {"C1": map_card}, "---\ntitle: MAP note\ntags: [MAP]\n---\n\nUnrelated prose without target.\n",
+                source_rel="Inbox/fm_only.md", source_role="note", require_evidence=True, eidx=eidx,
+            )
+            self.assertFalse(fm_only_v["ok"], fm_only_v)
+            rel_fm_only = knowledge_router.validate_routing_proposal(
+                self.vault, {"action": "link", "relations": [{"verb": "part_of", "target": "C1", "evidence": "tags: [MAP]"}], "evidence": "Unrelated prose without target."},
+                {"C1": map_card}, "---\ntitle: MAP note\ntags: [MAP]\n---\n\nUnrelated prose without target.\n",
+                source_rel="Inbox/fm_only.md", source_role="note", require_evidence=True, eidx=eidx,
+            )
+            self.assertFalse(rel_fm_only["ok"], rel_fm_only)
+            ev_road = wiki_gardener._extract_verbatim_evidence(
+                "---\ntitle: Plan\n---\n\nThe roadmap covers Q3.\n\nMAP sync runs hourly.\n",
+                "Mobile Asset Portal", extra_terms=("map",),
+            )
+            self.assertEqual(ev_road, "MAP sync runs hourly.")
+            ev_road_only = wiki_gardener._extract_verbatim_evidence(
+                "---\ntitle: Plan\n---\n\nThe roadmap covers Q3.\n",
+                "Mobile Asset Portal", extra_terms=("map",),
+            )
+            self.assertEqual(ev_road_only, "")
+
+            # Ambiguous acronym (`NDC`) explicitly routes to review & never auto-parents!
+            amb_prep = knowledge_router.prepare_write(self.vault, "NDC retry limit is 3.", title="NDC retry policy", note_type="decision", eidx=eidx, track_usage=False)
+            self.assertIsNone(amb_prep["recommendation"].get("parent_path"))
+            self.assertEqual(amb_prep["recommendation"].get("action"), "review")
+            self.assertTrue(amb_prep["recommendation"].get("requires_review"))
+
+            # Multilingual negative/comparative titles & body-only mention never auto-parent!
+            for neg_title in ("Alternatives to CMI", "No MAP integration", "No usar MAP", "MAP не нужен", "MAPを使わない", "Ne pas utiliser MAP"):
+                neg_prep = knowledge_router.prepare_write(self.vault, f"Notes: {neg_title}.", title=neg_title, note_type="decision", eidx=eidx, track_usage=False)
+                self.assertIsNone(neg_prep["recommendation"].get("parent_path"), neg_title)
+                self.assertTrue(neg_prep["recommendation"].get("requires_review"), neg_title)
+            body_prep = knowledge_router.prepare_write(self.vault, "Daily backup also archives CMI exports.", title="Nightly backup policy", note_type="decision", eidx=eidx, track_usage=False)
+            self.assertIsNone(body_prep["recommendation"].get("parent_path"))
+            self.assertTrue(body_prep["recommendation"].get("requires_review"))
+
+            # Stem collision (`Inbox/MAP.md`) suppresses unique key and forces review for BOTH `MAP sync` AND exact `MAP`!
+            _write(self.vault / "Inbox/MAP.md", "---\ntitle: MAP\ntype: note\n---\n\nUnrelated scratch note.\n")
+            vault_ops.invalidate_entity_index(self.vault)
+            eidx_col = vault_ops.build_entity_index(self.vault)
+            col_prep = knowledge_router.prepare_write(self.vault, "MAP sync interval is 30 seconds.", title="MAP sync policy", note_type="decision", eidx=eidx_col, track_usage=False)
+            self.assertIsNone(col_prep["recommendation"].get("parent_path"), col_prep["recommendation"])
+            self.assertEqual(col_prep["recommendation"].get("action"), "review")
+            col_exact = knowledge_router.prepare_write(self.vault, "MAP overview notes.", title="MAP", note_type="note", eidx=eidx_col, track_usage=False)
+            self.assertNotEqual(col_exact["recommendation"].get("action"), "update", col_exact["recommendation"])
+            (self.vault / "Inbox/MAP.md").unlink()
+            vault_ops.invalidate_entity_index(self.vault)
+            eidx = vault_ops.build_entity_index(self.vault)
+
+            # Workflow-qualified & multi-word sub-projects must NOT steal unrelated Hermes Gateway decision
+            gw_prep = knowledge_router.prepare_write(
+                self.vault, "Gateway restart requires explicit user approval.",
+                title="Hermes Gateway Restart Onay Kuralı", note_type="decision", eidx=eidx, track_usage=False,
+            )
+            self.assertIsNone(gw_prep["recommendation"].get("parent_path"))
+
+            # Deterministic Gardener links BOTH CMI decisions to `Customer Migration Intelligence.md` with zero false ops!
+            plan = wiki_gardener.plan_garden(self.vault, mode="quick", force_rescan=True, state_root=self.state)
+            cmi_ops = {o["source_path"]: o["target_path"] for o in plan["operations"] if o["action"] == "set_parent"}
+            self.assertEqual(cmi_ops.get(d1), "wiki/projects/Customer Migration Intelligence.md", plan["operations"])
+            self.assertEqual(cmi_ops.get(d2), "wiki/projects/Customer Migration Intelligence.md", plan["operations"])
+            self.assertNotIn("Inbox/automatic-notes/Hermes Gateway Restart Onay Kuralı.md", cmi_ops)
+            applied = wiki_gardener.apply_garden_plan(self.vault, plan["plan_id"], state_root=self.state)
+            self.assertEqual(applied["errors"], [], applied)
+            health = vault_ops.vault_health()["curation"]
+            self.assertEqual(health["ownership_conflicts"]["count"], 0, health["ownership_conflicts"])
+
 
 if __name__ == "__main__":
     unittest.main()

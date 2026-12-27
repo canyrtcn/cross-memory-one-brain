@@ -169,7 +169,9 @@ def _note_metadata_card(
         or (knowledge_schema.classify_document_role(rel, text) if knowledge_schema is not None else meta.get("type", "note"))
     )
     fm = knowledge_schema.parse_frontmatter_scalars(text) if knowledge_schema is not None else {}
-    status = eidx["graph"].statuses.get(rel, knowledge_schema.effective_status(fm.get("status")))
+    status = eidx["graph"].statuses.get(
+        rel, knowledge_schema.effective_status(fm.get("status"), role=role, allow_in_flight=True)
+    )
     is_stale = status != "active"
     review = knowledge_schema.review_date(fm) if knowledge_schema else ""
     title = str(meta.get("title") or fm.get("title") or PurePosixPath(rel).stem)
@@ -208,13 +210,14 @@ def _note_metadata_card(
 
 _NEGATIVE_TITLE_GUARD_RE = re.compile(
     r"\b(?:"
-    r"not|isn'?t|aren'?t|wasn'?t|never|without|no\s+longer|reject(?:ed|ing)?|avoid(?:ed|ing)?|skip(?:ped)?"
+    r"not|no(?!\s*\.\s*\d|\s+\d)|isn'?t|aren'?t|wasn'?t|never|without|no\s+longer|reject(?:ed|ing)?|avoid(?:ed|ing)?|skip(?:ped)?"
     r"|instead\s+of|alternative(?:s)?\s+to|vs\.?|versus|unlike|unrelated\s+to|dropped|replaced"
     r"|degil|yerine|olmadan|haric|disinda|vazgectik|reddettik|ilgisiz"
     r"|nicht|kein(?:e[nmrs]?)?|statt|ohne|abgelehnt"
-    r"|sans|plutot\s+que|rejete|contrairement"
+    r"|ne|pas|jamais|aucun(?:e)?|sans|plutot\s+que|rejete|contrairement"
     r"|sin|en\s+lugar\s+de|rechazado|alternativas"
-    r")\b",
+    r"|не|без|вместо|альтернатив\w*|отказ\w*"
+    r")\b|(?:使わない|不要|なし|除外|代わり|以外|ではない|じゃない)",
     re.IGNORECASE,
 )
 
@@ -271,13 +274,21 @@ def _collect_ambiguous_and_stem_hits(
     # matches a single-distinctive-token project ("Pinlist Projesi" -> {"pinlist"}) cleanly,
     # while NEVER falsely parenting an unrelated note ("Hermes STT") onto a multi-word sub-project
     # ("Hermes Antigravity OAuth Kurulum Asistanı") unless >=2 distinctive tokens align!
-    project_suffixes = frozenset({
+    container_suffixes = frozenset({
         "project", "projects", "proje", "projesi", "app", "application",
         "uygulama", "uygulamasi", "tool", "arac", "araci", "system", "sistem", "sistemi",
         "hub", "home", "not", "notu", "notlari", "notes", "note",
     })
+    workflow_nouns = frozenset({
+        "onay", "kural", "kurali", "tercih", "tercihi", "tercihleri", "ayar", "ayari", "ayarlari",
+        "karar", "karari", "kararlari", "akisi", "calismasi", "plani", "plan", "pr",
+        "approval", "rule", "rules", "policy", "workflow", "config", "preference", "preferences",
+        "decision", "decisions", "fix", "issue", "guide",
+    })
     by_path = eidx.get("by_path", {})
-    prefix_to_projects: Dict[str, List[Tuple[str, set[str]]]] = {}
+    unique_keys = eidx.get("unique_keys", {})
+    prefix_to_projects: Dict[str, List[Tuple[str, set[str], set[str]]]] = {}
+    acronym_to_projects: Dict[str, List[Tuple[str, bool, bool]]] = {}
     for cpath, meta in by_path.items():
         if meta.get("is_person") or cpath in ext_paths:
             continue
@@ -287,15 +298,25 @@ def _collect_ambiguous_and_stem_hits(
         if eidx["graph"].statuses.get(cpath) != "active":
             continue
         c_stem_toks = vault_ops._entity_key(meta.get("stem") or "").split()
-        distinct_stem = {
+        # Preserve original project specificity (`non_container`) separately from workflow-stripped `distinct_stem`
+        # so "Hermes Approval Workflow" never collapses to 1 token `{hermes}`!
+        non_container = {
             t for t in c_stem_toks
-            if len(t) >= 3 and t not in generic and t not in project_suffixes and not t.isdigit()
+            if len(t) >= 3 and t not in generic and t not in container_suffixes and not t.isdigit()
         }
+        distinct_stem = non_container - workflow_nouns
         if c_stem_toks and len(c_stem_toks[0]) >= 4 and c_stem_toks[0] not in generic and not c_stem_toks[0].isdigit():
-            prefix_to_projects.setdefault(c_stem_toks[0], []).append((cpath, distinct_stem))
+            prefix_to_projects.setdefault(c_stem_toks[0], []).append((cpath, non_container, distinct_stem))
+        for ac in (meta.get("acronyms") or ()):
+            if ac and " " not in ac and ac not in generic:
+                ke = unique_keys.get(ac)
+                is_unique_verified = bool(ke is not None and ke.path == cpath and ke.cls == "strong")
+                req_upper = len(ac) <= 4 and ac.isalpha()
+                acronym_to_projects.setdefault(ac, []).append((cpath, req_upper, is_unique_verified))
 
     # Check title-leading tokens first (first 3 title tokens -> strong project prefix signal ONLY when
-    # either the project has 1 distinctive token like "Pinlist Projesi", OR >=2 distinctive tokens appear in the title!).
+    # either the project has 1 non-container token like "Pinlist Projesi", >=2 non-workflow distinctive tokens
+    # covering >=60% of the project's non-container stem align, OR a unique verified acronym leads the title!).
     title_tok_set = set(title_toks)
     title_lead_toks = [t for t in title_toks[:3] if len(t) >= 4 and t not in generic and not t.isdigit()]
     title_matched_projects: set[str] = set()
@@ -305,8 +326,11 @@ def _collect_ambiguous_and_stem_hits(
                 hits.setdefault(p, []).append("stem_match")
         matched_projs = prefix_to_projects.get(tok, [])
         qualified = [
-            cpath for cpath, dset in matched_projs
-            if len(dset) <= 1 or len(dset & title_tok_set) >= 2
+            cpath for cpath, nc_set, dset in matched_projs
+            if len(nc_set) <= 1 or (
+                len(dset & title_tok_set) >= 2
+                and (len(dset & title_tok_set) / len(nc_set)) >= 0.6
+            )
         ]
         if len(qualified) == 1:
             cpath = qualified[0]
@@ -319,7 +343,47 @@ def _collect_ambiguous_and_stem_hits(
             for cpath in qualified:
                 hits.setdefault(cpath, []).append("ambiguous_project_prefix_match")
 
+    raw_title_toks = vault_ops._raw_surface_tokens(title)
+    exact_title_toks = vault_ops._exact_entity_form(title).split()
+    same_raw_t = len(raw_title_toks) == len(title_toks)
+    same_ex_t = len(exact_title_toks) == len(title_toks)
+    if same_raw_t:
+        for idx_t, (tok, raw_tok) in enumerate(zip(title_toks[:3], raw_title_toks[:3])):
+            acro_projs = acronym_to_projects.get(tok, [])
+            if not acro_projs:
+                continue
+            # Symmetric diacritic guard: `AŞK` must never match `ASK`
+            if same_ex_t and exact_title_toks[idx_t] != tok:
+                continue
+            matched_acro = [
+                (cpath, is_uniq) for cpath, req_upper, is_uniq in acro_projs
+                if (not req_upper) or raw_tok.isupper()
+            ]
+            if len(matched_acro) == 1 and matched_acro[0][1]:
+                cpath = matched_acro[0][0]
+                if cpath not in title_matched_projects:
+                    if negative_title:
+                        hits.setdefault(cpath, []).append("body_project_prefix_match")
+                    else:
+                        hits.setdefault(cpath, []).append("title_project_prefix_match")
+                        title_matched_projects.add(cpath)
+            elif matched_acro:
+                # Colliding stem (e.g. Inbox/MAP.md) or multiple competing projects -> strictly ambiguous!
+                for cpath, _ in matched_acro:
+                    hits.setdefault(cpath, []).append("ambiguous_project_prefix_match")
+
     # Remaining tokens in title/body only emit body_project_prefix_match (candidate discovery, NOT auto-parent).
+    raw_body_toks = vault_ops._raw_surface_tokens(text[:1200])
+    exact_body_toks = vault_ops._exact_entity_form(text[:1200]).split()
+    if len(raw_body_toks) == len(body_toks):
+        same_ex_b = len(exact_body_toks) == len(body_toks)
+        for idx_b, (tok, raw_tok) in enumerate(zip(body_toks, raw_body_toks)):
+            if same_ex_b and exact_body_toks[idx_b] != tok:
+                continue
+            for cpath, req_upper, _is_uniq in acronym_to_projects.get(tok, ()):
+                if cpath not in title_matched_projects and ((not req_upper) or raw_tok.isupper()):
+                    if "body_project_prefix_match" not in hits.get(cpath, ()):
+                        hits.setdefault(cpath, []).append("body_project_prefix_match")
     for tok in set(toks):
         if len(tok) < 4 or tok in generic or tok.isdigit():
             continue
@@ -327,7 +391,7 @@ def _collect_ambiguous_and_stem_hits(
             for p in all_note_stems[tok]:
                 if "stem_match" not in hits.get(p, ()):
                     hits.setdefault(p, []).append("stem_match")
-        for cpath, _dset in prefix_to_projects.get(tok, ()):
+        for cpath, _nc, _dset in prefix_to_projects.get(tok, ()):
             if cpath not in title_matched_projects:
                 hits.setdefault(cpath, []).append("body_project_prefix_match")
     return hits
@@ -444,7 +508,7 @@ def prepare_write(
             _add(project_info["path"], 12.0, project_info["source"])
 
         if title:
-            exact = vault_ops.resolve_exact_entity(vault, title, eidx=idx)
+            exact = vault_ops.resolve_exact_entity(vault, title, exclude=exclude_path, eidx=idx)
             if exact.get("status") == "unique" and exact.get("path"):
                 _add(exact["path"], 15.0, "exact_title_entity")
             elif exact.get("status") == "ambiguous":
@@ -664,6 +728,17 @@ def decide_placement(
 
     if len(exact_writable) == 1:
         top = exact_writable[0]
+        if any(r in ("ambiguous_title_entity", "ambiguous_project_prefix_match") for r in top["match_reasons"]):
+            return {
+                "action": "review",
+                "target_ref": None,
+                "target_path": None,
+                "parent_ref": None,
+                "parent_path": None,
+                "confidence": "low",
+                "requires_review": True,
+                "reason": "ambiguous_exact_candidate",
+            }
         return {
             "action": "update",
             "target_ref": top["ref"],
@@ -744,6 +819,23 @@ def decide_placement(
             "confidence": "low",
             "requires_review": True,
             "reason": "competing_canonical_parents",
+        }
+
+    # 2b. Ambiguous project prefix / colliding acronym -> explicitly surface for human review!
+    ambig_parents = [
+        c for c in candidates
+        if c["can_be_parent"] and "ambiguous_project_prefix_match" in c["match_reasons"]
+    ]
+    if ambig_parents:
+        return {
+            "action": "review",
+            "target_ref": None,
+            "target_path": None,
+            "parent_ref": None,
+            "parent_path": None,
+            "confidence": "low",
+            "requires_review": True,
+            "reason": "ambiguous_project_prefix",
         }
 
     # 3. Body-only mentions (e.g. task-board reference) stay low-confidence and NEVER auto-parent!
@@ -933,8 +1025,18 @@ def validate_routing_proposal(
                                                         target_external_managed=path in ext_paths)
         if not ok:
             errors.append(reason)
-        if graph.statuses.get(path) != "active" or (source_rel and graph.statuses.get(source_rel) != "active"):
+        if graph.statuses.get(path) != "active":
             errors.append("inactive_supersession_endpoint")
+        elif source_rel:
+            sdoc = graph.documents.get(source_rel)
+            if graph.statuses.get(source_rel) != "active" or (sdoc is not None and not sdoc.supersession_eligible):
+                errors.append("inactive_supersession_endpoint")
+        else:
+            src_fm_s = knowledge_schema.parse_frontmatter_scalars(source_text) if knowledge_schema is not None else {}
+            if knowledge_schema is not None and knowledge_schema.effective_status(
+                src_fm_s.get("status", ""), role=source_role, allow_in_flight=False
+            ) != "active":
+                errors.append("inactive_supersession_endpoint")
         if source_rel and knowledge_schema.would_create_parent_cycle(source_rel, path, graph.supersedes):
             errors.append("supersession_cycle_detected")
         if require_evidence and path in graph.documents:
@@ -986,32 +1088,71 @@ def validate_routing_proposal(
             else:
                 resolved_project = pcand
 
+    _, source_body_only, _ = (
+        knowledge_schema.split_frontmatter(source_text)
+        if knowledge_schema is not None
+        else vault_ops._split_frontmatter(source_text)
+    )
+
     def _quote_relates_to_target(cand: Dict[str, Any], quote: str) -> bool:
-        """M13: Confirm target entity tokens appear in evidence quote or source document (blocks ungrounded guesses)."""
+        """M13: Confirm target entity tokens or unique verified acronyms appear in actual cleaned source body."""
         path = str(cand.get("path") or "")
-        names = [PurePosixPath(path).stem, str(cand.get("title") or "")]
-        if path in graph.documents:
-            names.extend(graph.documents[path].aliases)
+        meta = idx.get("by_path", {}).get(path) or {}
+        acronyms = tuple(meta.get("acronyms") or ())
+        acro_set = set(acronyms)
+        names = [
+            vault_ops._PAREN_ACRONYM_RE.sub(" ", PurePosixPath(path).stem),
+            vault_ops._PAREN_ACRONYM_RE.sub(" ", str(cand.get("title") or "")),
+        ]
+        # Only include non-acronym verified aliases in plain token matching; short/acronym aliases and
+        # parenthesized acronyms `(MAP)` MUST pass the strict unique_keys + surface-case check below!
+        for al in (meta.get("aliases") or ()):
+            ak = vault_ops._entity_key(al)
+            if ak and ak not in acro_set and not (" " not in ak and len(ak) <= 4 and ak.isalpha()):
+                names.append(al)
+        cleaned_body = vault_ops._clean_text_for_matching(source_body_only[:4000]).strip()
         q_toks = set(vault_ops._entity_key(quote).split())
-        src_toks = set(vault_ops._entity_key(source_text[:4000]).split())
+        src_toks = set(vault_ops._entity_key(cleaned_body).split())
         generic = vault_ops._GENERIC_ENTITY_KEYS | vault_ops._STOPWORDS
         target_toks = {
             t for nm in names for t in vault_ops._entity_key(nm).split()
-            if len(t) >= 2 and t not in generic and not t.isdigit()
+            if len(t) >= 2 and t not in generic and t not in acro_set and not t.isdigit()
         }
-        if not target_toks:
+        if not target_toks and not acronyms:
             return True
-        # Target must appear in either the quoted evidence OR the source text itself!
-        return bool((q_toks & target_toks) or (src_toks & target_toks))
+        if (q_toks & target_toks) or (src_toks & target_toks):
+            return True
+        # Allow ONLY unique, verified acronyms actually present in the cleaned source body (preserving surface case,
+        # so fabricated uppercase quotes, ambiguous acronyms, and frontmatter-only tags NEVER pass!).
+        unique_keys = idx.get("unique_keys", {})
+        if acronyms:
+            raw_src = vault_ops._raw_surface_tokens(cleaned_body)
+            exact_src = vault_ops._exact_entity_form(cleaned_body).split()
+            same_ex = len(raw_src) == len(exact_src)
+            upper_src = {
+                vault_ops._entity_key(tok)
+                for j, tok in enumerate(raw_src)
+                if tok.isupper() and (not same_ex or exact_src[j] == vault_ops._entity_key(tok))
+            }
+            for ac in acronyms:
+                ke = unique_keys.get(ac)
+                if ke is None or ke.path != path or ke.cls != "strong":
+                    continue
+                if ke.require_upper:
+                    if ac in upper_src:
+                        return True
+                elif ac in src_toks:
+                    return True
+        return False
 
     evidence_quote = str(proposal.get("evidence") or "").strip()
     if require_evidence:
-        if knowledge_schema is None or not knowledge_schema.verify_evidence_quote(source_text, evidence_quote):
+        if knowledge_schema is None or not knowledge_schema.verify_evidence_quote(source_body_only, evidence_quote):
             errors.append("evidence_quote_not_found_in_source")
         elif resolved_project is not None and not _quote_relates_to_target(resolved_project, evidence_quote):
             errors.append("evidence_unrelated_to_project_target")
     elif evidence_quote and knowledge_schema is not None:
-        if not knowledge_schema.verify_evidence_quote(source_text, evidence_quote):
+        if not knowledge_schema.verify_evidence_quote(source_body_only, evidence_quote):
             errors.append("evidence_quote_not_found_in_source")
 
     validated_relations: List[Dict[str, str]] = []
@@ -1057,8 +1198,11 @@ def validate_routing_proposal(
                         parent_graph.setdefault(source_rel, set()).add(rcand["path"])
                 rel_ev = str(rel_item.get("evidence") or evidence_quote).strip()
                 if require_evidence and knowledge_schema is not None:
-                    if not knowledge_schema.verify_evidence_quote(source_text, rel_ev):
+                    if not knowledge_schema.verify_evidence_quote(source_body_only, rel_ev):
                         errors.append(f"relation_evidence_missing:{verb}->{rid}")
+                        continue
+                    if verb == "part_of" and not _quote_relates_to_target(rcand, rel_ev):
+                        errors.append("evidence_unrelated_to_project_target")
                         continue
                 validated_relations.append({
                     "verb": verb,

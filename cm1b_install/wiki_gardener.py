@@ -1034,21 +1034,34 @@ def preview_combined_source_diff(
     return "\n".join(diff_lines[:80]), _note_sha(cur)
 
 
-def _extract_verbatim_evidence(source_text: str, target_title: str) -> str:
-    """Find a genuine verbatim line in source_text mentioning the target entity (for deterministic mode)."""
+def _extract_verbatim_evidence(
+    source_text: str,
+    target_title: str,
+    *,
+    extra_terms: tuple[str, ...] = (),
+) -> str:
+    """Find a genuine verbatim line in source_text mentioning complete target tokens or case-validated acronyms."""
     _, body, _ = knowledge_schema.split_frontmatter(source_text)
-    t_toks = [t for t in vault_ops._entity_key(target_title).split() if len(t) >= 3 and t not in vault_ops._STOPWORDS]
+    title_toks = {t for t in vault_ops._entity_key(target_title).split() if len(t) >= 3 and t not in vault_ops._STOPWORDS}
+    upper_acros = {
+        vault_ops._entity_key(ex) for ex in extra_terms
+        if vault_ops._entity_key(ex) and len(vault_ops._entity_key(ex)) <= 4 and vault_ops._entity_key(ex).isalpha()
+    }
+    other_acros = {
+        vault_ops._entity_key(ex) for ex in extra_terms
+        if vault_ops._entity_key(ex) and vault_ops._entity_key(ex) not in upper_acros
+    }
     for raw in body.splitlines():
         s = raw.strip()
         if len(s) < 12 or s.startswith(("#", "---", "<!--", "```")):
             continue
-        low = vault_ops._entity_key(s)
-        if t_toks and any(t in low for t in t_toks):
+        line_toks = set(vault_ops._entity_key(s).split())
+        if (title_toks and (line_toks & title_toks)) or (other_acros and (line_toks & other_acros)):
             return s[:160]
-    for raw in body.splitlines():
-        s = raw.strip()
-        if len(s) >= 12 and not s.startswith(("#", "---", "<!--", "```")):
-            return s[:160]
+        if upper_acros:
+            raw_upper = {vault_ops._entity_key(tok) for tok in vault_ops._raw_surface_tokens(s) if tok.isupper()}
+            if raw_upper & upper_acros:
+                return s[:160]
     return ""
 
 
@@ -1088,9 +1101,10 @@ def _deterministic_packet_ops(vault: Path, packet: dict, eidx: dict) -> list[dic
                 and not src.get("has_home")):
             home = homes_by_path[rec["parent_path"]]
             if home.get("can_be_parent"):
-                ev = _extract_verbatim_evidence(s_text, home["title"]) or src["title"]
+                h_acros = tuple((eidx.get("by_path", {}).get(home["path"]) or {}).get("acronyms") or ())
+                ev = _extract_verbatim_evidence(s_text, home["title"], extra_terms=h_acros) or src["title"]
                 if not knowledge_schema.verify_evidence_quote(s_text, ev):
-                    ev = _extract_verbatim_evidence(s_text, src["title"]) or src["title"]
+                    ev = _extract_verbatim_evidence(s_text, src["title"], extra_terms=h_acros) or src["title"]
                 ops.append({
                     "source": src["sid"],
                     "action": "set_parent",
@@ -1269,7 +1283,7 @@ def _plan_promotion_or_consolidation(
         return None
     # Check if an exact canonical target already exists -> consolidate_note (zero deletion, mark merged)!
     # P1 (H1): Enforce compatible role AND non-conflicting ownership before proposing consolidation!
-    exact = vault_ops.resolve_exact_entity(vault, src["title"], eidx=eidx)
+    exact = vault_ops.resolve_exact_entity(vault, src["title"], exclude=s_path, eidx=eidx)
     if exact.get("status") == "unique" and exact.get("path") and exact["path"] != s_path:
         tgt = exact["path"]
         tgt_role = eidx.get("note_roles", {}).get(tgt) or (eidx["by_path"].get(tgt) or {}).get("role") or "note"
