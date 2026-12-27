@@ -198,6 +198,21 @@ def _note_metadata_card(
     }
 
 
+_NEGATIVE_TITLE_GUARD_RE = re.compile(
+    r"\b(?:"
+    r"not|isn'?t|aren'?t|wasn'?t|never|without|no\s+longer|reject(?:ed|ing)?|avoid(?:ed|ing)?|skip(?:ped)?"
+    r"|instead\s+of|alternative(?:s)?\s+to|vs\.?|versus|unlike|unrelated\s+to|dropped|replaced"
+    r"|degil|yerine|olmadan|haric|disinda|vazgectik|reddettik|ilgisiz"
+    r"|nicht|kein(?:e[nmrs]?)?|statt|ohne|abgelehnt"
+    r"|sans|plutot\s+que|rejete|contrairement"
+    r"|sin|en\s+lugar\s+de|rechazado|alternativas"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _title_has_negative_or_comparative_framing(title: str) -> bool:
+    return bool(_NEGATIVE_TITLE_GUARD_RE.search(vault_ops._fold(title or "")))
 def _collect_ambiguous_and_stem_hits(
     text: str,
     title: str,
@@ -208,7 +223,7 @@ def _collect_ambiguous_and_stem_hits(
     Distinguishes title-leading project prefixes (`title_project_prefix_match`) from body-only mentions
     (`body_project_prefix_match`) so a note titled "Pinlist Arayüz Kararları" routes cleanly to
     `wiki/projects/Pinlist Projesi.md` while a WhatsApp note merely mentioning "Pinlist" in the body
-    is never auto-parented to Pinlist.
+    or a negative/comparative title ("Pinlist is not involved...", "Alternatives to Atlas") is never auto-parented.
     """
     hits: Dict[str, List[str]] = {}
     title_toks = vault_ops._entity_key(title).split()
@@ -221,6 +236,7 @@ def _collect_ambiguous_and_stem_hits(
     all_note_stems = eidx.get("all_note_stems", {})
     ext_paths = eidx.get("external_managed_paths", frozenset())
     generic = vault_ops._GENERIC_ENTITY_KEYS | vault_ops._STOPWORDS
+    negative_title = _title_has_negative_or_comparative_framing(title)
 
     # Check 1- to 3-word phrases against all_note_stems and key_to_paths.
     seen_phrases: set[str] = set()
@@ -284,14 +300,13 @@ def _collect_ambiguous_and_stem_hits(
             cpath for cpath, dset in matched_projs
             if len(dset) <= 1 or len(dset & title_tok_set) >= 2
         ]
-        if len(qualified) == 1 and len(matched_projs) == 1:
+        if len(qualified) == 1:
             cpath = qualified[0]
-            hits.setdefault(cpath, []).append("title_project_prefix_match")
-            title_matched_projects.add(cpath)
-        elif len(qualified) == 1:
-            cpath = qualified[0]
-            hits.setdefault(cpath, []).append("title_project_prefix_match")
-            title_matched_projects.add(cpath)
+            if negative_title:
+                hits.setdefault(cpath, []).append("body_project_prefix_match")
+            else:
+                hits.setdefault(cpath, []).append("title_project_prefix_match")
+                title_matched_projects.add(cpath)
         elif len(qualified) > 1:
             for cpath in qualified:
                 hits.setdefault(cpath, []).append("ambiguous_project_prefix_match")
@@ -500,6 +515,28 @@ def prepare_write(
         for idx_num, card in enumerate(candidates, start=1):
             card["ref"] = f"C{idx_num}"
 
+        # Phase 5C: Surface vault-external note quality feedback warnings directly on candidate cards!
+        pb = _project_bindings_mod()
+        if pb is not None and hasattr(pb, "list_note_feedback"):
+            try:
+                fb_rows = pb.list_note_feedback(vault, state_root=state_root)
+                if fb_rows:
+                    fb_by_key: Dict[str, List[Dict[str, Any]]] = {}
+                    for fbr in fb_rows:
+                        nk = vault_ops._link_key(str(fbr.get("note_path") or ""))
+                        if nk:
+                            fb_by_key.setdefault(nk, []).append({
+                                "flag": fbr.get("flag"),
+                                "note": fbr.get("note", ""),
+                                "at": fbr.get("at", ""),
+                            })
+                    for card in candidates:
+                        c_fb = fb_by_key.get(vault_ops._link_key(card["path"]))
+                        if c_fb:
+                            card["quality_feedback"] = c_fb[-3:]
+            except Exception:
+                pass
+
         # Compute shared deterministic placement decision.
         recommendation = decide_placement(
             title=title,
@@ -646,12 +683,25 @@ def decide_placement(
             }
 
     # 2. High-confidence canonical parent: verified canonical_parent OR unique title-leading project prefix!
+    # Phase 5C: Guard against negative/comparative/rejection titles ("Atlas is not involved...", "Alternatives to Atlas")!
     strong_parents = [
         c for c in candidates
         if c["can_be_parent"] and any(
             r in ("canonical_parent", "title_project_prefix_match") for r in c["match_reasons"]
         )
     ]
+    if strong_parents and _title_has_negative_or_comparative_framing(title):
+        return {
+            "action": "create",
+            "target_ref": None,
+            "target_path": None,
+            "parent_ref": None,
+            "parent_path": None,
+            "suggested_review_parent": strong_parents[0]["path"],
+            "confidence": "low",
+            "requires_review": True,
+            "reason": "negative_or_comparative_title_requires_review",
+        }
     if len(strong_parents) == 1:
         top_p = strong_parents[0]
         sig = "canonical_parent" if "canonical_parent" in top_p["match_reasons"] else "unique_title_project_prefix"

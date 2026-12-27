@@ -4487,23 +4487,31 @@ def _heading_key(text: str) -> str:
     return " ".join(s.casefold().split())
 
 
+_CJK_ENTITY_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff66-\uff9d]+"
+)
+_ZETTEL_PREFIX_RE = re.compile(r"^\d{12,14}[\s_-]+")
+
+
 def _exact_entity_form(text: str) -> str:
-    """Normalized form preserving Turkish diacritics for exact-vs-folded homograph protection."""
+    """Normalized form preserving diacritics and non-Latin scripts for homograph protection."""
     cleaned = unicodedata.normalize("NFKC", str(text or "")).replace("I\u0307", "i").replace("i\u0307", "i")
     cleaned = _TR_APOSTROPHE_SUFFIX_RE.sub("", cleaned)
     cleaned = cleaned.replace("İ", "i").replace("I", "i").replace("ı", "i").casefold()
-    return " ".join(re.findall(r"[^\W_]+", cleaned, re.UNICODE))
+    spaced = _CJK_ENTITY_RE.sub(lambda m: f" {m.group(0)} ", cleaned)
+    return " ".join(re.findall(r"[^\W_]+", spaced, re.UNICODE))
 
 
 def _entity_key(text: str) -> str:
-    """Normalize an entity name or phrase for Turkish + English matching.
+    """Normalize an entity name or phrase across Latin (EN/TR/DE/FR/ES), Cyrillic, Greek, Arabic, and CJK scripts.
 
-    Strips Turkish apostrophe suffixes (e.g. CM1B'nin -> cm1b), folds Turkish
-    and Latin diacritics, and collapses non-alphanumeric separators."""
+    Strips Turkish apostrophe suffixes (e.g. CM1B'nin -> cm1b), folds Latin diacritics,
+    and preserves Cyrillic/Greek/Arabic/CJK runs so non-Latin entities never collide."""
     cleaned = unicodedata.normalize("NFKC", str(text or "")).replace("I\u0307", "i").replace("i\u0307", "i")
     cleaned = _TR_APOSTROPHE_SUFFIX_RE.sub("", cleaned)
     folded = _fold(cleaned)
-    return " ".join(re.findall(r"[a-z0-9]+", folded))
+    spaced = _CJK_ENTITY_RE.sub(lambda m: f" {m.group(0)} ", folded)
+    return " ".join(re.findall(r"[^\W_]+", spaced, re.UNICODE))
 
 
 def _classify_entity_key(
@@ -4952,7 +4960,7 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
         folder = posixpath.dirname(rel).lower()
         tm = _FM_TYPE_ANCHORED_RE.search(entry.frontmatter)
         ntype = tm.group(1).lower() if tm else ""
-        if folder.startswith("inbox") or doc.role not in _knowledge_schema.CANONICAL_ENTITY_ROLES:
+        if _knowledge_schema.is_inbox_path(rel) or doc.role not in _knowledge_schema.CANONICAL_ENTITY_ROLES:
             continue
         is_person = doc.role == "person"
         fm_lines, body_only, _ = _split_frontmatter(entry.text)
@@ -4968,10 +4976,12 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
         display_title = declared or stem
         stem_k = _entity_key(stem)
         title_k = _entity_key(declared) if declared else stem_k
+        zettel_stem = _ZETTEL_PREFIX_RE.sub("", stem).strip()
 
         # Extract candidate keys with explicit origin tags.
         origin_pairs: List[tuple[str, str]] = [
             (stem, "stem"),
+            *([(zettel_stem, "stem")] if zettel_stem and zettel_stem != stem else []),
             *([(declared, "title")] if declared else []),
             *([(h1, "h1")] if h1 else []),
             *((al, "alias") for al in aliases),

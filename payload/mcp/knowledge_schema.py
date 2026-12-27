@@ -51,6 +51,10 @@ INACTIVE_STATUSES = UNCONFIRMED_STATUSES | frozenset({
     "cancelled", "closed", "parked", "inactive",
     "kapandi", "kapanmis", "bitti", "tamamlandi", "tamamlanmis",
     "iptal", "arsiv", "arsivlendi", "gecersiz", "eskidi",
+    "archiviert", "veraltet", "abgebrochen", "erledigt", "ersetzt",
+    "archive", "obsolete", "remplace", "annule", "termine",
+    "archivado", "obsoleto", "cancelado", "reemplazado", "completado",
+    "архив", "устарело", "отменено", "заменено", "завершено",
 })
 LIFECYCLE_STATUSES = INACTIVE_STATUSES | {"active"}
 
@@ -76,29 +80,122 @@ _TYPED_REL_LINE_RE = re.compile(
 _WIKILINK_TARGET_RE = re.compile(r"\[\[([^\]|#^\r\n]+)")
 _REVIEW_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 
+_FOLDER_PREFIX_RE = re.compile(r"^(?:\[?\d+(?:[.\-]\d+)*\]?[\s._\-–—]+)+")
+_INBOX_FOLDER_NAMES = frozenset({
+    "inbox", "posteingang", "boite de reception", "boîte de réception",
+    "bandeja", "bandeja de entrada", "входящие", "インボックス", "收件箱",
+})
+_BOARD_FOLDER_NAMES = frozenset({"boards", "tableros", "pizarras", "panolar", "доски", "ボード", "看板"})
+_DASHBOARD_FOLDER_NAMES = frozenset({"dashboards", "panos", "tableaux", "панели"})
+_LOG_FOLDER_NAMES = frozenset({"logs", "daily", "dev logs", "daily notes", "tagesnotizen", "journal", "diario", "дневник", "日報"})
+
 _FOLDER_ROLE_MAP = {
-    "projects": "project",
-    "areas": "area",
-    "concepts": "concept",
-    "decisions": "decision",
-    "preferences": "preference",
-    "troubleshooting": "troubleshooting",
-    "issues": "troubleshooting",
-    "people": "person",
-    "persons": "person",
-    "kisiler": "person",
-    "kişiler": "person",
-    "insanlar": "person",
-    "goals": "goal",
-    "research": "research",
-    "boards": "task-board",
-    "dashboards": "dashboard",
+    "projects": "project", "project": "project", "projeler": "project", "projekte": "project",
+    "projets": "project", "proyectos": "project", "проекты": "project", "プロジェクト": "project", "项目": "project",
+    "areas": "area", "area": "area", "alanlar": "area", "bereiche": "area",
+    "domaines": "area", "áreas": "area", "области": "area", "エリア": "area", "领域": "area",
+    "concepts": "concept", "concept": "concept", "kavramlar": "concept", "konzepte": "concept",
+    "conceptos": "concept", "концепции": "concept", "概念": "concept",
+    "decisions": "decision", "decision": "decision", "kararlar": "decision", "entscheidungen": "decision",
+    "décisions": "decision", "decisiones": "decision", "решения": "decision", "決定": "decision", "决策": "decision", "adr": "decision", "adrs": "decision",
+    "preferences": "preference", "preference": "preference", "tercihler": "preference", "kurallar": "preference",
+    "präferenzen": "preference", "praeferenzen": "preference", "regeln": "preference",
+    "préférences": "preference", "preferencias": "preference", "предпочтения": "preference",
+    "troubleshooting": "troubleshooting", "issues": "troubleshooting", "sorunlar": "troubleshooting",
+    "fehlerbehebung": "troubleshooting", "problèmes": "troubleshooting", "problemes": "troubleshooting",
+    "problemas": "troubleshooting", "неполадки": "troubleshooting",
+    "people": "person", "persons": "person", "kisiler": "person", "kişiler": "person", "insanlar": "person",
+    "personen": "person", "personnes": "person", "personas": "person", "люди": "person", "人物": "person",
+    "goals": "goal", "hedefler": "goal", "ziele": "goal", "objectifs": "goal",
+    "objetivos": "goal", "цели": "goal", "目標": "goal",
+    "research": "research", "arastirma": "research", "araştırma": "research", "forschung": "research",
+    "recherche": "research", "investigación": "research", "investigacion": "research",
+    "исследования": "research", "研究": "research",
+    "boards": "task-board", "tableros": "task-board", "pizarras": "task-board", "доски": "task-board", "ボード": "task-board",
+    "dashboards": "dashboard", "panos": "dashboard", "tableaux": "dashboard", "панели": "dashboard",
     "entities": "concept",
-    "logs": "log",
-    "daily": "log",
-    "receipts": "receipt",
-    "sessions": "receipt",
+    "logs": "log", "daily": "log", "tagesnotizen": "log", "journal": "log", "diario": "log", "дневник": "log",
+    "receipts": "receipt", "sessions": "receipt",
 }
+
+
+def strip_folder_prefix(folder_name: str) -> str:
+    """Strip PARA / Johnny.Decimal leading numbers (`1-Projects`, `01 Projekte`, `10.01 Decisions`)."""
+    raw = _nfc(folder_name).strip()
+    stripped = _FOLDER_PREFIX_RE.sub("", raw).strip()
+    return stripped or raw
+
+
+def is_inbox_path(rel: str) -> bool:
+    """Return True when a note sits under any multilingual / numbered Inbox folder."""
+    norm = _nfc(rel).replace("\\", "/")
+    parts = PurePosixPath(norm).parts[:-1]
+    if not parts:
+        return False
+    first = _norm_key(strip_folder_prefix(parts[0]))
+    return first in _INBOX_FOLDER_NAMES
+
+
+def discover_vault_profile(vault: Path) -> Dict[str, object]:
+    """Read-only auto-discovery of a vault's existing folder layout & update headings (PARA/flat/Zettel/multilingual)."""
+    role_dirs: Dict[str, Counter] = {}
+    heading_counts: Counter = Counter()
+    update_heading_candidates = {
+        "updates": "Updates",
+        "güncellemeler": "Güncellemeler",
+        "guncellemeler": "Güncellemeler",
+        "änderungen": "Änderungen",
+        "aenderungen": "Änderungen",
+        "mises à jour": "Mises à jour",
+        "mises a jour": "Mises à jour",
+        "actualizaciones": "Actualizaciones",
+        "обновления": "Обновления",
+        "更新履歴": "更新履歴",
+    }
+    try:
+        root = vault.expanduser().resolve()
+    except OSError:
+        return {"role_folders": {}, "preferred_update_heading": "Updates"}
+
+    scanned = 0
+    for path in root.rglob("*.md"):
+        if scanned >= 400:
+            break
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        parts = PurePosixPath(rel).parts
+        if any(p.startswith(".") for p in parts):
+            continue
+        scanned += 1
+        if len(parts) >= 2 and not is_inbox_path(rel):
+            parent_dir = PurePosixPath(rel).parent.as_posix()
+            for part in reversed(parts[:-1]):
+                stripped = _norm_key(strip_folder_prefix(part))
+                mapped = _FOLDER_ROLE_MAP.get(stripped)
+                if mapped:
+                    role_dirs.setdefault(mapped, Counter())[parent_dir] += 1
+                    break
+        try:
+            snippet = path.read_text(encoding="utf-8", errors="ignore")[:4000]
+        except OSError:
+            continue
+        for h in extract_headings(snippet, max_headings=10):
+            hk = _norm_key(h)
+            if hk in update_heading_candidates:
+                heading_counts[update_heading_candidates[hk]] += 1
+
+    best_folders = {
+        role: counter.most_common(1)[0][0]
+        for role, counter in role_dirs.items()
+        if counter
+    }
+    preferred_update = heading_counts.most_common(1)[0][0] if heading_counts else "Updates"
+    return {
+        "role_folders": best_folders,
+        "preferred_update_heading": preferred_update,
+    }
 
 _ROLE_ALIASES = {
     "issue": "troubleshooting",
@@ -271,13 +368,15 @@ def classify_document_role(rel: str, text: str = "") -> str:
     """Infer backward-compatible canonical document role from frontmatter and folder path."""
     norm_rel = _nfc(rel).replace("\\", "/")
     low_rel = norm_rel.lower()
+    parts = list(PurePosixPath(norm_rel).parts[:-1])
+    stripped_parts = [_norm_key(strip_folder_prefix(p)) for p in parts]
     if low_rel.startswith("inbox/live-captures/"):
         return "capture"
-    if low_rel.startswith(("logs/", "daily/", "dev logs/")):
+    if stripped_parts and stripped_parts[0] in _LOG_FOLDER_NAMES:
         return "log"
-    if low_rel.startswith("boards/"):
+    if any(sp in _BOARD_FOLDER_NAMES for sp in stripped_parts):
         return "task-board"
-    if low_rel.startswith("dashboards/"):
+    if any(sp in _DASHBOARD_FOLDER_NAMES for sp in stripped_parts):
         return "dashboard"
 
     fm = parse_frontmatter_scalars(text) if text else {}
@@ -294,11 +393,11 @@ def classify_document_role(rel: str, text: str = "") -> str:
                 continue
             return mapped
 
-    parts = [p.lower() for p in PurePosixPath(norm_rel).parts[:-1]]
     for part in reversed(parts):
-        if part in _FOLDER_ROLE_MAP:
-            return _FOLDER_ROLE_MAP[part]
-        k = _norm_key(part)
+        raw_low = part.lower()
+        if raw_low in _FOLDER_ROLE_MAP:
+            return _FOLDER_ROLE_MAP[raw_low]
+        k = _norm_key(strip_folder_prefix(part))
         if k in _FOLDER_ROLE_MAP:
             return _FOLDER_ROLE_MAP[k]
 

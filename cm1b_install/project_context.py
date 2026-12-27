@@ -10,12 +10,16 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from payload.mcp.project_bindings import (
+    NOTE_FEEDBACK_FLAGS,
     add_binding,
     bindings_path,
     build_project_context,
+    clear_note_feedback,
     format_session_orientation,
     list_bindings,
+    list_note_feedback,
     preview_legacy_migration,
+    record_note_feedback,
     refresh_project_map,
     remove_binding,
     resolve_workspace,
@@ -23,13 +27,17 @@ from payload.mcp.project_bindings import (
 from payload.mcp import knowledge_schema, vault_ops
 
 __all__ = [
+    "NOTE_FEEDBACK_FLAGS",
     "add_binding",
     "bindings_path",
     "build_project_context",
     "canonical_project_choices",
+    "clear_note_feedback",
     "format_session_orientation",
     "list_bindings",
+    "list_note_feedback",
     "preview_legacy_migration",
+    "record_note_feedback",
     "refresh_project_map",
     "remove_binding",
     "resolve_workspace",
@@ -97,6 +105,18 @@ def main(argv: list[str] | None = None) -> int:
     p_map.add_argument("--project", required=True, help="Vault project path or canonical title")
     p_map.add_argument("--dry-run", action="store_true", help="Preview map without writing")
 
+    p_flag = sub.add_parser("flag-note", help="Record a private quality flag on a vault note")
+    p_flag.add_argument("--note", required=True, help="Relative vault note path")
+    p_flag.add_argument("--flag", required=True, choices=NOTE_FEEDBACK_FLAGS, help="Structured quality flag")
+    p_flag.add_argument("--reason", default="", help="Optional short explanation")
+
+    p_lfb = sub.add_parser("list-feedback", help="List recorded quality feedback flags")
+    p_lfb.add_argument("--note", default="", help="Optional relative note path filter")
+
+    p_cfb = sub.add_parser("clear-feedback", help="Clear recorded quality feedback flags for a note")
+    p_cfb.add_argument("--note", required=True, help="Relative vault note path")
+    p_cfb.add_argument("--flag", default="", help="Optional specific flag to clear")
+
     args = parser.parse_args(argv)
     if args.session_start or args.cmd == "session-start":
         ws = args.workspace or ""
@@ -124,6 +144,12 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.cmd == "legacy-preview":
         out = preview_legacy_migration(args.vault, args.workspace, state_root=args.state_root)
+    elif args.cmd == "flag-note":
+        out = record_note_feedback(args.vault, args.note, args.flag, note=args.reason, state_root=args.state_root)
+    elif args.cmd == "list-feedback":
+        out = {"entries": list_note_feedback(args.vault, note_path=args.note, state_root=args.state_root)}
+    elif args.cmd == "clear-feedback":
+        out = clear_note_feedback(args.vault, args.note, flag=args.flag, state_root=args.state_root)
     else:
         out = refresh_project_map(args.vault, args.project, dry_run=args.dry_run)
     print(json.dumps(out, ensure_ascii=False, indent=2))

@@ -65,15 +65,24 @@ SECRET_PATTERNS = (
 )
 
 _OPT_OUT_RE = re.compile(
-    r"\b(?:"
-    r"(?:do not|don t|dont|never) (?:save|store|record|remember|log|persist)"
-    r"|off the record"
-    r"|keep (?:it|this|that) private"
-    r"|aramizda kalsin"
-    r"|(?:bunu|sunu|bu bilgiyi|bu mesaji|bunu da) (?:kaydetme|not alma|saklama|hafizaya alma)(?:yin)?"
-    r"|aklinda tutma"
-    r"|kaydetme(?:yin)?(?: lutfen)?$"
-    r")\b"
+    r"(?:"
+    r"\b(?:do not|don t|dont|never) (?:save|store|record|remember|log|persist)\b"
+    r"|\boff the record\b"
+    r"|\bkeep (?:it|this|that) private\b"
+    r"|\baramizda kalsin\b"
+    r"|\b(?:bunu|sunu|bu bilgiyi|bu mesaji|bunu da) (?:kaydetme|not alma|saklama|hafizaya alma)(?:yin)?\b"
+    r"|\baklinda tutma\b"
+    r"|\bkaydetme(?:yin)?(?: lutfen)?$"
+    r"|\b(?:bitte )?nicht (?:speichern|merken|notieren|aufzeichnen)\b"
+    r"|\bvertraulich(?: behalten)?\b"
+    r"|\bne (?:pas |l )?(?:enregistrer|sauvegarder|noter|memoriser)\b"
+    r"|\bne sauvegarde pas\b"
+    r"|\bno (?:guardes|guardar|anotes|registres|almacenes)\b"
+    r"|\bentre nosotros\b"
+    r"|не\s+(?:сохраняй|записывай|запоминай)"
+    r"|保存しないで|記録しないで|メモしないで"
+    r")",
+    re.IGNORECASE,
 )
 
 _WORD_RE = re.compile(r"[a-z0-9]+", re.ASCII)
@@ -180,14 +189,16 @@ def redact_records(records: list[dict]) -> tuple[list[dict], int]:
 
 
 def explicit_opt_out(records: list[dict]) -> bool:
-    """Gate 2: honor explicit user privacy / do-not-save instructions (TR + EN)."""
+    """Gate 2: honor explicit user privacy / do-not-save instructions across EN/TR/DE/FR/ES/RU/JA."""
     for row in records:
         if row.get("role") != "user":
             continue
         text = str(row.get("content") or "").strip()
         if not text:
             continue
-        if "[kaydetme]" in text.casefold():
+        if "[kaydetme]" in text.casefold() or "[no-save]" in text.casefold():
+            return True
+        if _OPT_OUT_RE.search(text):
             return True
         words = " ".join(_norm_words(text))
         if _OPT_OUT_RE.search(words):
@@ -819,17 +830,25 @@ def _proposal_overlaps_entity(proposal: dict, target_rel: str, eidx: dict) -> bo
     return len(shared) >= needed
 
 
-def _choose_update_heading(existing_content: str) -> str:
-    """Reuse an existing Updates/Güncellemeler H2 when present; otherwise default cleanly to Updates."""
+def _choose_update_heading(existing_content: str, *, default_heading: str = "Updates") -> str:
+    """Reuse an existing multilingual Updates H2 when present; otherwise use vault profile default."""
     _, body, _ = vault_ops._split_frontmatter(existing_content)
     counts = vault_ops._h2_counts(body)
-    if counts.get("güncellemeler", 0) == 1:
-        return "Güncellemeler"
-    if counts.get("guncellemeler", 0) == 1:
-        return "Guncellemeler"
-    if counts.get("updates", 0) == 1:
-        return "Updates"
-    return "Updates"
+    for key, label in (
+        ("güncellemeler", "Güncellemeler"),
+        ("guncellemeler", "Guncellemeler"),
+        ("änderungen", "Änderungen"),
+        ("aenderungen", "Aenderungen"),
+        ("mises à jour", "Mises à jour"),
+        ("mises a jour", "Mises a jour"),
+        ("actualizaciones", "Actualizaciones"),
+        ("обновления", "Обновления"),
+        ("更新履歴", "更新履歴"),
+        ("updates", "Updates"),
+    ):
+        if counts.get(key, 0) == 1:
+            return label
+    return default_heading or "Updates"
 
 
 def _resolve_proposal_plan(

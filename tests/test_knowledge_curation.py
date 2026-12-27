@@ -2011,6 +2011,129 @@ class Phase5AIntegrityTests(unittest.TestCase):
         self.assertTrue(map_prev.get("would_update"), map_prev)
         self.assertIn("cm1b:map:start", map_prev.get("diff_preview", ""))
 
+    def test_phase5c_global_multilingual_unicode_para_and_negative_title_guard(self) -> None:
+        # 1. CJK & Cyrillic entity keys NEVER collide to shared ASCII tokens ("東京 API" != "北京 API")!
+        self.assertNotEqual(vault_ops._entity_key("東京 API 設計"), vault_ops._entity_key("北京 API 設計"))
+        self.assertIn("東京", vault_ops._entity_key("東京 API 設計"))
+        self.assertIn("проект", vault_ops._entity_key("Проект Аврора"))
+
+        # 2. PARA & Johnny.Decimal & multilingual folder roles + auto-discovered Vault Profile
+        self.assertEqual(knowledge_schema.classify_document_role("01 Projekte/Solar.md"), "project")
+        self.assertEqual(knowledge_schema.classify_document_role("10.02 Entscheidungen/Auth.md"), "decision")
+        self.assertEqual(knowledge_schema.classify_document_role("Tableros/Kanban.md"), "task-board")
+        self.assertTrue(knowledge_schema.is_inbox_path("00-Inbox/draft.md"))
+        self.assertTrue(knowledge_schema.is_inbox_path("Posteingang/note.md"))
+
+        de_vault = self.root / "de-para-vault"
+        _write(de_vault / "01 Projekte/Nordstern.md", "---\ntitle: Nordstern\ntype: project\nstatus: active\n---\n\n## Änderungen\n\nInitial.\n")
+        _write(de_vault / "02 Entscheidungen/Datenbank.md", "---\ntitle: Datenbank\ntype: decision\nstatus: active\nproject: \"[[Nordstern]]\"\n---\n\nPostgres.\n")
+        _write(
+            de_vault / "Inbox/automatic-notes/Nordstern Cache.md",
+            "---\ntitle: Nordstern Cache\ntype: decision\nstatus: active\nproject: \"[[Nordstern]]\"\n---\n\nRedis.\n",
+        )
+        prof = knowledge_schema.discover_vault_profile(de_vault)
+        self.assertEqual(prof["role_folders"].get("decision"), "02 Entscheidungen")
+        self.assertEqual(prof["preferred_update_heading"], "Änderungen")
+
+        # Gardener promotion respects German PARA vault's real `02 Entscheidungen/` folder!
+        de_plan = wiki_gardener.plan_garden(
+            de_vault, mode="quick", include_promotions=True, force_rescan=True, state_root=self.state,
+        )
+        de_promos = [o for o in de_plan["operations"] if o["action"] == "promote_note"]
+        self.assertEqual(len(de_promos), 1, de_plan["operations"])
+        self.assertEqual(de_promos[0]["target_path"], "02 Entscheidungen/Nordstern Cache.md")
+
+        # 3. Multilingual opt-out detection (DE/FR/ES/RU/JA)
+        for phrase in (
+            "Bitte nicht speichern.",
+            "Ne pas enregistrer cette discussion.",
+            "Por favor no guardes esto.",
+            "Не сохраняй это в заметки.",
+            "これは保存しないでください。",
+        ):
+            self.assertTrue(am.explicit_opt_out([{"role": "user", "content": phrase}]), phrase)
+
+        # 4. Negative / comparative title guard: NEVER auto-parent "Atlas App is not involved..." or "Alternatives to Atlas App"!
+        for bad_title in (
+            "Atlas App is not involved in billing",
+            "Alternatives to Atlas App",
+            "Atlas App yerine Postgres",
+        ):
+            prep = knowledge_router.prepare_write(
+                self.vault, f"{bad_title} discussion.", title=bad_title, note_type="decision", state_root=self.state,
+            )
+            self.assertIsNone(prep["recommendation"].get("parent_path"), (bad_title, prep["recommendation"]))
+
+    def test_phase5c_session_hooks_quality_feedback_and_crash_matrix(self) -> None:
+        from cm1b_install import session_hooks
+
+        # 1. Native optional SessionStart hook install / status / uninstall (preserving user hooks!)
+        fake_home = self.root / "fake-home"
+        claude_cfg = fake_home / ".claude/settings.json"
+        _write(claude_cfg, json.dumps({"hooks": {"SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "echo user-hook"}]}]}}))
+        self.assertFalse(session_hooks.session_hook_status("claude-code", home=fake_home)["installed"])
+        inst = session_hooks.install_session_hook("claude-code", self.vault, home=fake_home)
+        self.assertTrue(inst["installed"])
+        self.assertTrue(session_hooks.session_hook_status("claude-code", home=fake_home)["installed"])
+        saved_cfg = json.loads(claude_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved_cfg["hooks"]["SessionStart"]), 2)
+        uninst = session_hooks.uninstall_session_hook("claude-code", home=fake_home)
+        self.assertTrue(uninst["removed"])
+        after_cfg = json.loads(claude_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(len(after_cfg["hooks"]["SessionStart"]), 1)
+        self.assertIn("user-hook", json.dumps(after_cfg))
+
+        # 2. Vault-external note quality feedback loop surfaced in project_context & prepare_write!
+        dec_path = "wiki/decisions/Release schedule.md"
+        project_bindings.record_note_feedback(
+            self.vault, dec_path, "outdated", note="Replaced by Q4 roadmap", state_root=self.state,
+        )
+        ctx = project_bindings.build_project_context(
+            self.vault, project="wiki/projects/Atlas App.md", state_root=self.state,
+        )
+        self.assertEqual(len(ctx["flagged_notes"]), 1, ctx)
+        self.assertEqual(ctx["flagged_notes"][0]["flag"], "outdated")
+        self.assertIn("Quality warnings", ctx["context_brief"])
+        prep = knowledge_router.prepare_write(
+            self.vault, "Release schedule notes", title="Release schedule", state_root=self.state,
+        )
+        rel_card = next((c for c in prep["candidates"] if c["path"] == dec_path), None)
+        self.assertIsNotNone(rel_card)
+        self.assertTrue(rel_card.get("quality_feedback"), rel_card)
+        clr = project_bindings.clear_note_feedback(self.vault, dec_path, state_root=self.state)
+        self.assertEqual(clr["removed"], 1)
+
+        # 3. Crash recovery matrix: genuinely unwritten preallocated step (committed=False + matching before_sha)
+        note_rel = "Inbox/automatic-notes/Atlas Unwritten Check.md"
+        _write(self.vault / note_rel, "---\ntitle: Atlas Unwritten Check\ntype: note\nstatus: active\n---\n\nUnwritten.\n")
+        orig_bytes = (self.vault / note_rel).read_bytes()
+        before_sha = vault_ops._write_history.digest(orig_bytes)
+        gdir = wiki_gardener._gardener_dir(self.vault, self.state)
+        bpath = gdir / "garden-batches.json"
+        bstore = wiki_gardener._load_json(bpath, {"version": 1, "batches": []})
+        bstore["batches"].insert(0, {
+            "batch_id": "batch-unwritten-crash",
+            "plan_id": "none",
+            "status": "in_progress",
+            "operations": [{
+                "op_id": "op-unwritten",
+                "source_path": note_rel,
+                "target_path": "wiki/projects/Atlas App.md",
+                "action": "set_parent",
+                "undo_operation": "0" * 32,
+                "source_before_sha": before_sha,
+                "noop": False,
+                "undo_status": "pending",
+                "committed": False,
+            }],
+        })
+        wiki_gardener._save_json(bpath, bstore)
+        dry_unw = wiki_gardener.undo_garden_batch(self.vault, "batch-unwritten-crash", apply=False, state_root=self.state)
+        self.assertFalse(dry_unw.get("reconcile_required"), dry_unw)
+        real_unw = wiki_gardener.undo_garden_batch(self.vault, "batch-unwritten-crash", apply=True, state_root=self.state)
+        self.assertEqual(real_unw["status"], "undone", real_unw)
+        self.assertEqual((self.vault / note_rel).read_bytes(), orig_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

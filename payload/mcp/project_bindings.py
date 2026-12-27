@@ -99,6 +99,109 @@ def _assert_safe_private_path(path: Path, *forbidden_roots: Path) -> None:
             continue
 
 
+NOTE_FEEDBACK_FLAGS = (
+    "wrong",
+    "outdated",
+    "reversed",
+    "wrong_project",
+    "misleading_relation",
+    "authoritative",
+)
+
+
+def note_feedback_path(vault: Path, *, state_root: Optional[Path] = None) -> Path:
+    """Vault-scoped private note quality feedback store outside the vault and repos (Phase 5C)."""
+    return bindings_path(vault, state_root=state_root).with_name("note-feedback.json")
+
+
+def list_note_feedback(
+    vault: Path,
+    *,
+    note_path: str = "",
+    state_root: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    path = note_feedback_path(vault, state_root=state_root)
+    if not path.exists():
+        return []
+    info = path.lstat()
+    if vault_ops._linked(info):
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    rows = [dict(r) for r in (data.get("entries") or []) if isinstance(r, dict)]
+    if note_path and note_path.strip():
+        nk = vault_ops._link_key(note_path.strip())
+        rows = [r for r in rows if vault_ops._link_key(str(r.get("note_path") or "")) == nk]
+    return rows
+
+
+def record_note_feedback(
+    vault: Path,
+    note_path: str,
+    flag: str,
+    *,
+    note: str = "",
+    state_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Record a structured quality flag (`wrong`, `outdated`, `reversed`, `wrong_project`, `misleading_relation`, `authoritative`)."""
+    vault = vault.expanduser().resolve(strict=True)
+    clean_flag = str(flag or "").strip().lower()
+    if clean_flag not in NOTE_FEEDBACK_FLAGS:
+        raise ValueError(f"unsupported feedback flag: {flag}; expected one of {NOTE_FEEDBACK_FLAGS}")
+    clean_path = str(note_path or "").strip().replace("\\", "/")
+    if not clean_path:
+        raise ValueError("note_path is required")
+    fb_path = note_feedback_path(vault, state_root=state_root)
+    _assert_safe_private_path(fb_path, vault)
+    fb_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    entry = {
+        "note_path": clean_path,
+        "flag": clean_flag,
+        "note": _clean_brief_text(note, 180),
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    with file_lock(fb_path.with_suffix(".lock"), timeout=10.0):
+        existing = list_note_feedback(vault, state_root=state_root)
+        nk = vault_ops._link_key(clean_path)
+        kept = [
+            r for r in existing
+            if not (vault_ops._link_key(str(r.get("note_path") or "")) == nk and r.get("flag") == clean_flag)
+        ]
+        kept.append(entry)
+        _write_registry(fb_path, {"version": 1, "entries": kept[-300:]})
+    return entry
+
+
+def clear_note_feedback(
+    vault: Path,
+    note_path: str,
+    *,
+    flag: str = "",
+    state_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Clear stored quality feedback flags for one note (or one specific flag)."""
+    fb_path = note_feedback_path(vault, state_root=state_root)
+    if not fb_path.exists():
+        return {"removed": 0, "remaining": 0}
+    nk = vault_ops._link_key(str(note_path or "").strip())
+    clean_flag = str(flag or "").strip().lower()
+    with file_lock(fb_path.with_suffix(".lock"), timeout=10.0):
+        before = list_note_feedback(vault, state_root=state_root)
+        after = [
+            r for r in before
+            if not (
+                vault_ops._link_key(str(r.get("note_path") or "")) == nk
+                and (not clean_flag or r.get("flag") == clean_flag)
+            )
+        ]
+        removed = len(before) - len(after)
+        if removed:
+            _write_registry(fb_path, {"version": 1, "entries": after})
+        return {"removed": removed, "remaining": len(after)}
+
+
 def bindings_path(vault: Path, *, state_root: Optional[Path] = None) -> Path:
     """Return the vault-scoped private bindings registry path outside the vault and repos."""
     resolved = vault.expanduser().resolve()
@@ -761,6 +864,19 @@ def build_project_context(
         children = _collect_project_children(vault, resolved_rel, eidx)
         pending_count = _pending_draft_count(vault)
 
+        # Phase 5C: Surface note/source quality feedback warnings for project hub and linked notes!
+        all_fb = list_note_feedback(vault, state_root=state_root)
+        relevant_keys = {vault_ops._link_key(resolved_rel)} | {
+            vault_ops._link_key(item["path"])
+            for group in ("active_decisions", "recent_captured_decisions", "rules_and_preferences", "related_notes")
+            for item in children[group]
+        }
+        flagged_notes = [
+            fb for fb in all_fb
+            if vault_ops._link_key(str(fb.get("note_path") or "")) in relevant_keys
+            and fb.get("flag") != "authoritative"
+        ][-6:]
+
         # Render compact bounded Markdown brief (untrusted vault data framing).
         lines = [
             f"# Project Context: {title} ({resolved_rel})",
@@ -768,6 +884,10 @@ def build_project_context(
         ]
         if summary:
             lines.append(f"Summary: {summary}")
+        if flagged_notes:
+            lines.append("Quality warnings (do not rely blindly on flagged notes):")
+            for fn in flagged_notes[:4]:
+                lines.append(f"- [{fn['flag']}] {fn['note_path']}" + (f": {fn['note']}" if fn.get("note") else ""))
         if children["active_decisions"]:
             lines.append("Active decisions:")
             for d in children["active_decisions"][:6]:
@@ -819,6 +939,7 @@ def build_project_context(
             "related_notes": children["related_notes"][:(5 if compact else 12)],
             "protected_boards": children["protected_boards"][:(3 if compact else 4)],
             "due_reviews": children["due_reviews"][:(3 if compact else 6)],
+            "flagged_notes": flagged_notes[:(4 if compact else 8)],
             "pending_review_count": pending_count,
             "context_brief": brief,
         }

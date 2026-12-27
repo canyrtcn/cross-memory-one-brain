@@ -54,6 +54,7 @@ cm1b_install/maintenance_scheduler.py
 cm1b_install/maintenance_windows.ps1
 cm1b_install/project_context.py
 cm1b_install/review.py
+cm1b_install/session_hooks.py
 cm1b_install/setup_cli.py
 cm1b_install/verify_installation.py
 cm1b_install/wiki_gardener.py

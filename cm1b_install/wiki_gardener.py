@@ -1065,6 +1065,8 @@ def _plan_promotion_or_consolidation(
     src: dict,
     s_text: str,
     eidx: dict,
+    *,
+    vault_profile: dict | None = None,
 ) -> dict | None:
     """Propose review-gated promote_note or consolidate_note for mature Inbox/automatic-notes/* items."""
     s_path = src["path"]
@@ -1086,8 +1088,11 @@ def _plan_promotion_or_consolidation(
                 "rationale": f"Automatic Inbox note duplicates canonical '{tgt}'; consolidate distinct facts and mark merged.",
             }
     # Otherwise, if the automatic note already has a canonical owner and target canonical slot is free -> promote_note!
+    # Phase 5C: Honor vault's auto-discovered canonical folder layout (e.g. `1-Projects/`, `Entscheidungen/`)!
     if src.get("has_home"):
-        dest_dir = _PROMOTION_FOLDERS[s_role]
+        profile = vault_profile if vault_profile is not None else knowledge_schema.discover_vault_profile(vault)
+        role_folders = profile.get("role_folders") if isinstance(profile, dict) else {}
+        dest_dir = (role_folders or {}).get(s_role) or _PROMOTION_FOLDERS[s_role]
         dest_path = f"{dest_dir}/{PurePosixPath(s_path).name}"
         dest_file = vault_ops._resolve_in_vault(vault, dest_path)
         if dest_file is not None and not dest_file.exists():
@@ -1379,6 +1384,7 @@ def plan_garden(
         # Phase 5B: Decoupled promotion & consolidation scan across ALL active Inbox/automatic-notes/*
         # (including already-owned notes skipped by orphan-only packets!).
         if include_promotions:
+            vprofile = knowledge_schema.discover_vault_profile(vault)
             for nf in sorted(vault_ops._scan_notes(vault), key=lambda x: x.relative):
                 rel = nf.relative
                 if not rel.lower().startswith("inbox/automatic-notes/"):
@@ -1398,7 +1404,7 @@ def plan_garden(
                     "sha": _note_sha(str(s_text)),
                     "has_home": bool(eidx["graph"].owners.get(rel)),
                 }
-                pc = _plan_promotion_or_consolidation(vault, src_info, str(s_text), eidx)
+                pc = _plan_promotion_or_consolidation(vault, src_info, str(s_text), eidx, vault_profile=vprofile)
                 if not pc:
                     continue
                 act = pc["action"]
