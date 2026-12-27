@@ -572,16 +572,31 @@ def save_gardener_preferences(
     return read_gardener_preferences(vault, state_root=state_root)
 
 
+def _format_link_for_eidx(target_path: str, stem_counts: dict, eidx: dict | None = None) -> str:
+    """Format an unambiguous wikilink matching vault_ops.update_note (handles both stem & alias collisions)."""
+    noext = target_path[:-3] if target_path.lower().endswith(".md") else target_path
+    stem = noext.rsplit("/", 1)[-1]
+    graph = (eidx or {}).get("graph")
+    if graph is not None:
+        try:
+            if len(graph.resolve(stem)) > 1:
+                return f"[[{noext}|{stem}]]"
+        except Exception:
+            pass
+    return vault_ops.format_canonical_link(target_path, stem_counts=stem_counts)
+
+
 def _compute_conflict_repair_transform(
     before: str,
     target_path: str,
     stem_counts: dict,
     *,
     today: str,
+    eidx: dict | None = None,
 ) -> tuple[str, bool, str | None]:
     """Fence-aware demotion of an invalid structural `project:`/`parent:`/`part_of` pointing at `target_path`."""
     norm_before = before.replace("\r\n", "\n").replace("\r", "\n")
-    target_link = vault_ops.format_canonical_link(target_path, stem_counts=stem_counts)
+    target_link = _format_link_for_eidx(target_path, stem_counts, eidx)
     tgt_k = knowledge_schema._link_key(target_path)
     tgt_stem_k = knowledge_schema._link_key(PurePosixPath(target_path).stem)
     stem_unique = stem_counts.get(tgt_stem_k, 1) <= 1
@@ -645,13 +660,14 @@ def _compute_op_transform(
     stem_counts: dict,
     *,
     today: str,
+    eidx: dict | None = None,
 ) -> tuple[str, bool, str | None]:
     """Single pure transform shared by diff preview AND post-apply output verification.
 
     Returns `(after_norm_lf, changed, error)`.
     """
     norm_before = before.replace("\r\n", "\n").replace("\r", "\n")
-    link = vault_ops.format_canonical_link(target_path, stem_counts=stem_counts)
+    link = _format_link_for_eidx(target_path, stem_counts, eidx)
     fm_lines, body, _ = vault_ops._split_frontmatter(norm_before)
     existing_fm = knowledge_schema.parse_frontmatter_scalars(norm_before)
     fields: dict[str, str] = {}
@@ -684,7 +700,7 @@ def _compute_op_transform(
         except ValueError as exc:
             return norm_before, False, str(exc)
     elif action == "repair_conflict":
-        return _compute_conflict_repair_transform(norm_before, target_path, stem_counts, today=today)
+        return _compute_conflict_repair_transform(norm_before, target_path, stem_counts, today=today, eidx=eidx)
     else:
         return norm_before, False, f"unsupported_action:{action}"
 
@@ -823,9 +839,17 @@ def _compute_consolidation_plan(
     src_blocks = _extract_consolidatable_blocks(source_text)
     tgt_blocks = _extract_consolidatable_blocks(target_text)
     tgt_keys = {_block_dedup_key(b) for b in tgt_blocks}
+    tgt_link_key = knowledge_schema._link_key(target_link)
+    tgt_stem_key = knowledge_schema._link_key(target_link.strip("[]").split("|", 1)[0].rsplit("/", 1)[-1])
     new_blocks: list[str] = []
     seen_new: set[tuple[str, str]] = set()
     for blk in src_blocks:
+        # Skip standalone bare self-link bullets (`- [[Target]]`) copied from a source note's `## Related` section.
+        self_m = re.fullmatch(r"[-*+]\s+(\[\[[^\[\]\r\n]+\]\])", blk.strip())
+        if self_m:
+            lk = knowledge_schema._link_key(self_m.group(1))
+            if lk and lk in (tgt_link_key, tgt_stem_key):
+                continue
         k = _block_dedup_key(blk)
         if not k[1] or k in tgt_keys or k in seen_new:
             continue
@@ -887,7 +911,7 @@ def _build_preview_for_op(
         tb = vault_ops._read_safe(tf) if tf else None
         if not sb or not tb or getattr(sb, "read_truncated", False) or getattr(tb, "read_truncated", False):
             return "", ""
-        tlink = vault_ops.format_canonical_link(target_path, stem_counts=eidx.get("stem_counts", {}))
+        tlink = _format_link_for_eidx(target_path, eidx.get("stem_counts", {}), eidx)
         _, _, tgt_after, src_after = _compute_consolidation_plan(str(sb), str(tb), tlink, today=today)
         diff_t = list(difflib.unified_diff(
             str(tb).replace("\r\n", "\n").splitlines(), tgt_after.splitlines(),
@@ -906,7 +930,7 @@ def _build_preview_for_op(
     if not before or getattr(before, "read_truncated", False):
         return "", ""
     after, changed, err = _compute_op_transform(
-        before, action, target_path, verb, eidx.get("stem_counts", {}), today=today,
+        before, action, target_path, verb, eidx.get("stem_counts", {}), today=today, eidx=eidx,
     )
     if err or not changed:
         return "", ""
@@ -944,7 +968,7 @@ def preview_combined_source_diff(
         if act in ("promote_note", "consolidate_note"):
             continue
         nxt, changed, err = _compute_op_transform(
-            cur, act, op["target_path"], op.get("verb") or "", stem_counts, today=day,
+            cur, act, op["target_path"], op.get("verb") or "", stem_counts, today=day, eidx=eidx,
         )
         if err:
             return "", ""
@@ -1568,7 +1592,7 @@ def plan_garden(
                     "target_path": tpath,
                     "target_title": pc["target_title"],
                     "target_rev": t_rev,
-                    "target_link": f"[[{PurePosixPath(tpath).stem}]]",
+                    "target_link": _format_link_for_eidx(tpath, eidx.get("stem_counts", {}), eidx),
                     "verb": pc["verb"],
                     "evidence": src_info["title"],
                     "rationale": pc["rationale"],
@@ -2218,7 +2242,7 @@ def apply_garden_plan(
                                     res = {"error": "consolidate_target_unreadable", "written": False}
                                 else:
                                     tgt_rev_expected = pinned_tgt_rev or vault_ops._text_rev(str(tgt_txt_live))
-                                    tlink = op.get("target_link") or f"[[{PurePosixPath(op['target_path']).stem}]]"
+                                    tlink = op.get("target_link") or _format_link_for_eidx(op["target_path"], eidx.get("stem_counts", {}), eidx)
                                     new_blocks, tgt_heading, _, _ = _compute_consolidation_plan(
                                         str(live_txt), str(tgt_txt_live), tlink, today=datetime.now().strftime("%Y-%m-%d"),
                                     )
@@ -2286,7 +2310,7 @@ def apply_garden_plan(
                             elif action == "repair_conflict":
                                 after_txt, changed_flag, err_msg = _compute_conflict_repair_transform(
                                     str(live_txt), op["target_path"], eidx.get("stem_counts", {}),
-                                    today=datetime.now().strftime("%Y-%m-%d"),
+                                    today=datetime.now().strftime("%Y-%m-%d"), eidx=eidx,
                                 )
                                 if err_msg:
                                     res = {"error": err_msg, "written": False}

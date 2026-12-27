@@ -2417,6 +2417,47 @@ class AstraFinalAuditRegressionTests(unittest.TestCase):
             after_undo = {p.relative_to(self.vault).as_posix(): p.read_bytes() for p in self.vault.rglob("*.md")}
             self.assertEqual(before_snap, after_undo)
 
+    def test_gardener_same_stem_consolidation_self_link_and_alias_preview_match(self):
+        """Astra edge-case regressions: unambiguous same-stem merged_into, no self-link bullet, alias-collision preview match."""
+        _write(
+            self.vault / "wiki/decisions/Atlas Retry Rule.md",
+            "---\ntitle: Atlas Retry Rule\ntype: decision\nstatus: active\n---\n\n- Existing retry limit is 3.\n",
+        )
+        _write(
+            self.vault / "Inbox/automatic-notes/Atlas Retry Rule.md",
+            "---\ntitle: Atlas Retry Rule\ntype: decision\nstatus: active\n---\n\n"
+            "- New backoff jitter is 200ms.\n\n## Related\n\n- [[Atlas Retry Rule]]\n",
+        )
+        _write(
+            self.vault / "wiki/concepts/Ops Policy.md",
+            "---\ntitle: Ops Policy\ntype: concept\nstatus: active\n---\n\nPrimary policy.\n",
+        )
+        _write(
+            self.vault / "wiki/concepts/Shadow.md",
+            "---\ntitle: Shadow\ntype: concept\nstatus: active\naliases:\n  - Ops Policy\n---\n\nAlias collider.\n",
+        )
+        with vault_ops.bind_vault(self.vault):
+            vault_ops.invalidate_entity_index(self.vault)
+            eidx = vault_ops.build_entity_index(self.vault)
+            # 1. Alias collision link format matches vault_ops.update_note!
+            self.assertEqual(
+                wiki_gardener._format_link_for_eidx("wiki/concepts/Ops Policy.md", eidx["stem_counts"], eidx),
+                "[[wiki/concepts/Ops Policy|Ops Policy]]",
+            )
+            # 2. Same-stem consolidation writes unambiguous path-qualified merged_into AND skips self-link bullet!
+            plan = wiki_gardener.plan_garden(
+                self.vault, mode="quick", include_promotions=True, force_rescan=True, state_root=self.state,
+            )
+            cons = next(o for o in plan["operations"] if o["action"] == "consolidate_note")
+            self.assertEqual(cons["target_link"], "[[wiki/decisions/Atlas Retry Rule|Atlas Retry Rule]]")
+            app = wiki_gardener.apply_garden_plan(self.vault, plan["plan_id"], state_root=self.state)
+            self.assertEqual(app["errors"], [], app)
+            src_after = (self.vault / "Inbox/automatic-notes/Atlas Retry Rule.md").read_text(encoding="utf-8")
+            tgt_after = (self.vault / "wiki/decisions/Atlas Retry Rule.md").read_text(encoding="utf-8")
+            self.assertIn('merged_into: "[[wiki/decisions/Atlas Retry Rule|Atlas Retry Rule]]"', src_after)
+            self.assertIn("- New backoff jitter is 200ms.", tgt_after)
+            self.assertNotIn("- [[Atlas Retry Rule]]", tgt_after)
+
 
 if __name__ == "__main__":
     unittest.main()
