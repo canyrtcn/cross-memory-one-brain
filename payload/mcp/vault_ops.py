@@ -3013,10 +3013,17 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Option
     if expected_replacements > 1 and not _normalize_rev(expected_rev):
         return {"error": "expected_rev is required for multiple replacements"}
     old_text = old_text.replace("\r\n", "\n").replace("\r", "\n")
+    new_text_norm = new_text.replace("\r\n", "\n").replace("\r", "\n")
     count = text.count(old_text)
     if count != expected_replacements:
         wanted = "once" if expected_replacements == 1 else f"{expected_replacements} times"
         return {"error": f"old_text must match exactly {wanted}; found {count} matches"}
+    projected_chars = len(text) + count * (len(new_text_norm) - len(old_text))
+    if projected_chars > _MAX_FILE_BYTES:
+        return {
+            "error": f"replacement would exceed max editable note size ({_MAX_FILE_BYTES} chars)",
+            "written": False,
+        }
     with _vault_lock(vault):
         if not _unchanged_since(target, text):
             return {"error": f"{rel} {_NOTE_CHANGED_HINT}"}
@@ -3028,7 +3035,12 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Option
             if cur_rev != exp:
                 return {"error": f"stale revision: {rel} changed since it was read — re-read and retry",
                         "rev": cur_rev}
-        replaced = text.replace(old_text, new_text.replace("\r\n", "\n").replace("\r", "\n"), count)
+        replaced = text.replace(old_text, new_text_norm, count)
+        if len(replaced) > _MAX_FILE_BYTES:
+            return {
+                "error": f"replacement would exceed max editable note size ({_MAX_FILE_BYTES} chars)",
+                "written": False,
+            }
         if _live_capture:
             if not exp or text != old_text or not _is_live_capture_path(rel):
                 return {"blocked": True, "written": False}

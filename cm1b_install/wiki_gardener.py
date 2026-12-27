@@ -572,37 +572,72 @@ def save_gardener_preferences(
     return read_gardener_preferences(vault, state_root=state_root)
 
 
-def _format_link_for_eidx(target_path: str, stem_counts: dict, eidx: dict | None = None) -> str:
-    """Format an unambiguous wikilink matching vault_ops.update_note (handles both stem & alias collisions)."""
+def _format_link_for_eidx(
+    target_path: str,
+    stem_counts: dict,
+    eidx: dict | None = None,
+    *,
+    source_path: str = "",
+) -> str:
+    """Format an unambiguous wikilink matching vault_ops.update_note (handles stem, root-level, and alias collisions, P1-03)."""
     noext = target_path[:-3] if target_path.lower().endswith(".md") else target_path
     stem = noext.rsplit("/", 1)[-1]
+    ambiguous = bool(stem_counts and stem_counts.get(vault_ops._link_key(stem), 0) > 1)
     graph = (eidx or {}).get("graph")
-    if graph is not None:
+    if graph is not None and not ambiguous:
         try:
-            if len(graph.resolve(stem)) > 1:
-                return f"[[{noext}|{stem}]]"
+            resolved = graph.resolve(stem, source_path or None)
+            if len(resolved) > 1 or (resolved and target_path not in resolved):
+                ambiguous = True
         except Exception:
             pass
+    if ambiguous:
+        if "/" in noext:
+            return f"[[{noext}|{stem}]]"
+        qual = vault_ops._qualified_move_link(noext, source_path) if source_path else f"./{noext}"
+        return f"[[{qual}|{stem}]]"
     return vault_ops.format_canonical_link(target_path, stem_counts=stem_counts)
+
+
+def _owners_conflict_for_consolidation(src_path: str, tgt_path: str, eidx: dict) -> bool:
+    """True when source and target have conflicting ownership — comparing project owners independently of shared areas (P1-01)."""
+    graph = eidx["graph"]
+    src_owners = set(graph.owners.get(src_path, ()))
+    tgt_owners = set(graph.owners.get(tgt_path, ()))
+    if not src_owners or not tgt_owners:
+        return False
+    src_projects = {o for o in src_owners if graph.documents.get(o) and graph.documents[o].role == "project"}
+    tgt_projects = {o for o in tgt_owners if graph.documents.get(o) and graph.documents[o].role == "project"}
+    if src_projects and tgt_projects and not (src_projects & tgt_projects):
+        return True
+    return not bool(src_owners & tgt_owners)
 
 
 def _compute_conflict_repair_transform(
     before: str,
-    target_path: str,
+    target_path: str | list[str],
     stem_counts: dict,
     *,
     today: str,
     eidx: dict | None = None,
+    source_path: str = "",
 ) -> tuple[str, bool, str | None]:
-    """Fence-aware demotion of an invalid structural `project:`/`parent:`/`part_of` pointing at `target_path`."""
+    """Fence-aware demotion of one or more invalid structural `project:`/`parent:`/`part_of` links pointing at `target_path`(s)."""
     norm_before = before.replace("\r\n", "\n").replace("\r", "\n")
-    target_link = _format_link_for_eidx(target_path, stem_counts, eidx)
-    tgt_k = knowledge_schema._link_key(target_path)
-    tgt_stem_k = knowledge_schema._link_key(PurePosixPath(target_path).stem)
-    stem_unique = stem_counts.get(tgt_stem_k, 1) <= 1
+    targets = [target_path] if isinstance(target_path, str) else list(target_path)
+    target_specs = []
+    for tp in targets:
+        tlink = _format_link_for_eidx(tp, stem_counts, eidx, source_path=source_path)
+        tk = knowledge_schema._link_key(tp)
+        tsk = knowledge_schema._link_key(PurePosixPath(tp).stem)
+        s_uniq = stem_counts.get(tsk, 1) <= 1
+        target_specs.append((tp, tlink, tk, tsk, s_uniq))
     fm_lines, body, had_fm = vault_ops._split_frontmatter(norm_before)
 
-    # Remove ONLY top-level (zero-indent) scalar `project:` / `parent:` frontmatter lines matching target_path!
+    def _matches_any(vk: str) -> bool:
+        return bool(vk and any(vk == tk or (s_uniq and vk == tsk) for _, _, tk, tsk, s_uniq in target_specs))
+
+    # Remove ONLY top-level (zero-indent) scalar `project:` / `parent:` frontmatter lines matching target_path(s)!
     new_fm_lines: list[str] = []
     removed_invalid = False
     for ln in fm_lines:
@@ -610,8 +645,7 @@ def _compute_conflict_repair_transform(
             m = re.match(r"""^['"]?(project|parent)['"]?\s*:\s*(.*)$""", ln.strip(), re.IGNORECASE)
             if m:
                 raw_v = m.group(2).strip().strip("\"'")
-                vk = knowledge_schema._link_key(raw_v)
-                if vk and (vk == tgt_k or (stem_unique and vk == tgt_stem_k)):
+                if _matches_any(knowledge_schema._link_key(raw_v)):
                     removed_invalid = True
                     continue
         new_fm_lines.append(ln)
@@ -623,11 +657,9 @@ def _compute_conflict_repair_transform(
     for idx, ln in enumerate(body_lines):
         if idx in visible_idxs:
             pm = re.match(r"^[ \t]*[-*+][ \t]+part_of[ \t]+(\[\[[^\[\]\r\n]+\]\])[ \t]*$", ln, re.IGNORECASE)
-            if pm:
-                pk = knowledge_schema._link_key(pm.group(1))
-                if pk and (pk == tgt_k or (stem_unique and pk == tgt_stem_k)):
-                    removed_invalid = True
-                    continue
+            if pm and _matches_any(knowledge_schema._link_key(pm.group(1))):
+                removed_invalid = True
+                continue
         new_body_lines.append(ln)
 
     if not removed_invalid:
@@ -637,7 +669,9 @@ def _compute_conflict_repair_transform(
     if body.endswith("\n"):
         cleaned_body += "\n"
     try:
-        merged_body, _ = knowledge_schema.merge_managed_relations(cleaned_body, [("relates_to", target_link)])
+        merged_body, _ = knowledge_schema.merge_managed_relations(
+            cleaned_body, [("relates_to", tlink) for _, tlink, _, _, _ in target_specs],
+        )
     except ValueError as exc:
         return norm_before, False, str(exc)
 
@@ -840,16 +874,25 @@ def _compute_consolidation_plan(
     tgt_blocks = _extract_consolidatable_blocks(target_text)
     tgt_keys = {_block_dedup_key(b) for b in tgt_blocks}
     tgt_link_key = knowledge_schema._link_key(target_link)
-    tgt_stem_key = knowledge_schema._link_key(target_link.strip("[]").split("|", 1)[0].rsplit("/", 1)[-1])
+    tgt_raw_inner = target_link.strip("[]").split("|", 1)[0]
+    tgt_stem = tgt_raw_inner.rsplit("/", 1)[-1]
+    tgt_stem_key = knowledge_schema._link_key(tgt_stem)
     new_blocks: list[str] = []
     seen_new: set[tuple[str, str]] = set()
     for blk in src_blocks:
-        # Skip standalone bare self-link bullets (`- [[Target]]`) copied from a source note's `## Related` section.
-        self_m = re.fullmatch(r"[-*+]\s+(\[\[[^\[\]\r\n]+\]\])", blk.strip())
+        # P1-04: Skip ONLY genuinely redundant bare self-link bullets (`- [[Target]]` or `- [[path/Target|Target]]`).
+        # NEVER drop anchored (`#section`, `#^block`) or meaningfully aliased (`[[Target|Custom label]]`) links!
+        self_m = re.fullmatch(r"[-*+]\s+\[\[([^\[\]\r\n]+)\]\]", blk.strip())
         if self_m:
-            lk = knowledge_schema._link_key(self_m.group(1))
-            if lk and lk in (tgt_link_key, tgt_stem_key):
-                continue
+            inner = self_m.group(1)
+            if "#" not in inner:
+                left, sep, disp = inner.partition("|")
+                disp_clean = disp.strip()
+                has_custom_alias = bool(sep and disp_clean and vault_ops._fold(disp_clean) != vault_ops._fold(tgt_stem))
+                if not has_custom_alias:
+                    lk = knowledge_schema._link_key(left)
+                    if lk and lk in (tgt_link_key, tgt_stem_key):
+                        continue
         k = _block_dedup_key(blk)
         if not k[1] or k in tgt_keys or k in seen_new:
             continue
@@ -911,7 +954,7 @@ def _build_preview_for_op(
         tb = vault_ops._read_safe(tf) if tf else None
         if not sb or not tb or getattr(sb, "read_truncated", False) or getattr(tb, "read_truncated", False):
             return "", ""
-        tlink = _format_link_for_eidx(target_path, eidx.get("stem_counts", {}), eidx)
+        tlink = _format_link_for_eidx(target_path, eidx.get("stem_counts", {}), eidx, source_path=source_path)
         _, _, tgt_after, src_after = _compute_consolidation_plan(str(sb), str(tb), tlink, today=today)
         diff_t = list(difflib.unified_diff(
             str(tb).replace("\r\n", "\n").splitlines(), tgt_after.splitlines(),
@@ -1226,9 +1269,7 @@ def _plan_promotion_or_consolidation(
     if exact.get("status") == "unique" and exact.get("path") and exact["path"] != s_path:
         tgt = exact["path"]
         tgt_role = eidx.get("note_roles", {}).get(tgt) or (eidx["by_path"].get(tgt) or {}).get("role") or "note"
-        src_owners = set(eidx["graph"].owners.get(s_path, ()))
-        tgt_owners = set(eidx["graph"].owners.get(tgt, ()))
-        owners_conflict = bool(src_owners and tgt_owners and not (src_owners & tgt_owners))
+        owners_conflict = _owners_conflict_for_consolidation(s_path, tgt, eidx)
         if (tgt not in eidx["external_managed_paths"]
                 and eidx["graph"].statuses.get(tgt) == "active"
                 and not owners_conflict
@@ -1592,7 +1633,7 @@ def plan_garden(
                     "target_path": tpath,
                     "target_title": pc["target_title"],
                     "target_rev": t_rev,
-                    "target_link": _format_link_for_eidx(tpath, eidx.get("stem_counts", {}), eidx),
+                    "target_link": _format_link_for_eidx(tpath, eidx.get("stem_counts", {}), eidx, source_path=rel),
                     "verb": pc["verb"],
                     "evidence": src_info["title"],
                     "rationale": pc["rationale"],
@@ -2092,6 +2133,9 @@ def apply_garden_plan(
                             "expected_rev": pinned_target_rev, "actual_rev": actual_tgt_rev, "role": "target",
                         })
                         continue
+                if op["action"] == "consolidate_note" and _owners_conflict_for_consolidation(src_path, op["target_path"], eidx):
+                    preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": "cross_project_consolidation_conflict"})
+                    continue
                 if op["target_path"] in eidx["external_managed_paths"] and (
                         op["action"] in ("set_parent", "supersede", "consolidate_note")
                         or op.get("verb") in knowledge_schema.STRUCTURAL_VERBS):
@@ -2107,6 +2151,36 @@ def apply_garden_plan(
                         preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": "supersession_cycle_detected"})
                         continue
                     batch_supersedes.setdefault(src_path, set()).add(op["target_path"])
+
+            # P1-02: Simulate selected in-place ops per source and verify against approved preview hash BEFORE any write!
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            plan_inplace_ids_by_src: dict[str, set[str]] = {}
+            for p_op in (plan.get("operations") or ()):
+                if p_op.get("action") not in ("promote_note", "consolidate_note"):
+                    plan_inplace_ids_by_src.setdefault(p_op["source_path"], set()).add(p_op["op_id"])
+            selected_inplace_by_src: dict[str, list[dict]] = {}
+            for op in selected:
+                if op["action"] not in ("promote_note", "consolidate_note"):
+                    selected_inplace_by_src.setdefault(op["source_path"], []).append(op)
+            expected_final_sha_by_src: dict[str, str] = {}
+            if not stale and not preflight_errors:
+                for spath, sops in selected_inplace_by_src.items():
+                    _, sim_sha = preview_combined_source_diff(vault, spath, sops, eidx, today=today_str)
+                    if sim_sha:
+                        expected_final_sha_by_src[spath] = sim_sha
+                        if all(o.get("plan_date") == today_str for o in sops):
+                            sel_ids_for_src = {o["op_id"] for o in sops}
+                            approved_sha = ""
+                            if len(sops) > 1 and sel_ids_for_src == plan_inplace_ids_by_src.get(spath, set()):
+                                approved_sha = sops[0].get("combined_expected_after_sha") or ""
+                            elif len(sops) == 1:
+                                approved_sha = sops[0].get("expected_after_sha") or ""
+                            if approved_sha and sim_sha != approved_sha:
+                                preflight_errors.append({
+                                    "op_id": sops[0]["op_id"],
+                                    "path": spath,
+                                    "error": "approved_preview_diverged",
+                                })
 
             if stale or preflight_errors:
                 return {
@@ -2165,10 +2239,32 @@ def apply_garden_plan(
 
             try:
                 try:
+                    # P2-02: Group multiple selected `repair_conflict` ops per source into one atomic transform.
+                    repair_targets_by_src: dict[str, list[str]] = {}
+                    for op in selected:
+                        if op["action"] == "repair_conflict":
+                            repair_targets_by_src.setdefault(op["source_path"], []).append(op["target_path"])
+                    repaired_sources_done: set[str] = set()
+                    last_inplace_op_id_by_src: dict[str, str] = {}
+                    for spath, sops in selected_inplace_by_src.items():
+                        seen_rep = False
+                        exec_sops = []
+                        for o in sops:
+                            if o["action"] == "repair_conflict":
+                                if seen_rep:
+                                    continue
+                                seen_rep = True
+                            exec_sops.append(o)
+                        if exec_sops:
+                            last_inplace_op_id_by_src[spath] = exec_sops[-1]["op_id"]
+
                     for op in selected:
                         src_path = op["source_path"]
                         exp_rev = latest_rev_by_path.get(src_path, op["source_rev"])
                         action = op["action"]
+                        if action == "repair_conflict" and src_path in repaired_sources_done:
+                            # Already applied atomically in the combined multi-repair step for this source.
+                            continue
                         # H8: Re-verify BOTH source rev AND pinned target rev inside the transaction!
                         live_file = vault_ops._resolve_in_vault(vault, src_path)
                         live_txt = vault_ops._read_safe(live_file) if live_file else None
@@ -2234,60 +2330,87 @@ def apply_garden_plan(
                                 )
                                 if res.get("moved") and not res.get("error"):
                                     res = {**res, "written": True, "verified": True, "rev": res.get("rev") or "moved"}
+                                    # P2-02: Refresh latest_rev_by_path for any other note rewritten by move_note backlink updates!
+                                    for litem in (res.get("links_updated") or ()):
+                                        lpath = litem.get("path") if isinstance(litem, dict) else ""
+                                        if lpath and lpath != op["target_path"]:
+                                            lf = vault_ops._resolve_in_vault(vault, lpath)
+                                            lt = vault_ops._read_safe(lf) if lf else None
+                                            if lt is not None and not getattr(lt, "read_truncated", False):
+                                                latest_rev_by_path[lpath] = vault_ops._text_rev(str(lt))
                             elif action == "consolidate_note":
-                                # H8 + H9: Block-preserving merge with strict target rev pinning and zero loss!
+                                # H8 + H9 + P1-03: Block-preserving merge with fresh unique target link & strict target rev pinning!
+                                live_eidx = vault_ops.build_entity_index(vault)
                                 tgt_file_live = vault_ops._resolve_in_vault(vault, op["target_path"])
                                 tgt_txt_live = vault_ops._read_safe(tgt_file_live) if tgt_file_live else None
                                 if tgt_txt_live is None or getattr(tgt_txt_live, "read_truncated", False):
                                     res = {"error": "consolidate_target_unreadable", "written": False}
+                                elif _owners_conflict_for_consolidation(src_path, op["target_path"], live_eidx):
+                                    res = {"error": "cross_project_consolidation_conflict", "written": False}
                                 else:
                                     tgt_rev_expected = pinned_tgt_rev or vault_ops._text_rev(str(tgt_txt_live))
-                                    tlink = op.get("target_link") or _format_link_for_eidx(op["target_path"], eidx.get("stem_counts", {}), eidx)
-                                    new_blocks, tgt_heading, _, _ = _compute_consolidation_plan(
-                                        str(live_txt), str(tgt_txt_live), tlink, today=datetime.now().strftime("%Y-%m-%d"),
+                                    tlink = _format_link_for_eidx(
+                                        op["target_path"], live_eidx.get("stem_counts", {}), live_eidx, source_path=src_path,
                                     )
-                                    if new_blocks:
-                                        res_tgt = vault_ops.update_note(
-                                            op["target_path"],
-                                            append="\n\n".join(new_blocks),
-                                            heading=tgt_heading,
-                                            expected_rev=tgt_rev_expected,
-                                            protect_external=True,
-                                        )
+                                    resolved_t = live_eidx["graph"].resolve(tlink, src_path)
+                                    if resolved_t != {op["target_path"]}:
+                                        res = {"error": f"ambiguous_consolidation_target_link:{tlink}", "written": False}
                                     else:
-                                        res_tgt = {"noop": True, "written": False}
-                                    if res_tgt.get("error"):
-                                        res = res_tgt
-                                    else:
-                                        # Verify zero unique blocks remain unmerged before marking source `status: merged`!
-                                        tgt_after_txt = vault_ops._read_safe(tgt_file_live) if tgt_file_live else None
-                                        leftover_blocks, _, _, _ = _compute_consolidation_plan(
-                                            str(live_txt), str(tgt_after_txt or ""), tlink, today=datetime.now().strftime("%Y-%m-%d"),
+                                        new_blocks, tgt_heading, _, _ = _compute_consolidation_plan(
+                                            str(live_txt), str(tgt_txt_live), tlink, today=datetime.now().strftime("%Y-%m-%d"),
                                         )
-                                        if leftover_blocks:
-                                            res = {"error": f"consolidation_incomplete:{len(leftover_blocks)}_blocks_unmerged", "written": False}
-                                        elif res_tgt.get("written") and res_tgt.get("rev"):
-                                            step_rec["undo_operation"] = res_tgt.get("undo_operation") or pre_uid
-                                            step_rec["committed"] = True
-                                            latest_rev_by_path[op["target_path"]] = res_tgt["rev"]
-                                            pre_uid_src = uuid4().hex
-                                            src_step = {
-                                                "op_id": op["op_id"] + ":mark_merged",
-                                                "source_path": src_path,
-                                                "target_path": op["target_path"],
-                                                "action": "consolidate_mark_merged",
-                                                "undo_operation": pre_uid_src,
-                                                "source_before_sha": src_before_sha,
-                                                "noop": False,
-                                                "undo_status": "pending",
-                                                "committed": False,
-                                            }
-                                            applied_records.append(src_step)
-                                            step_rec = src_step
-                                            pre_uid = pre_uid_src
-                                            batch_record["operations"] = list(applied_records)
-                                            _save_json(batches_path, {"version": 1, "batches": batches[:30]})
-                                            with wh.preallocate_operation(pre_uid_src):
+                                        if new_blocks:
+                                            res_tgt = vault_ops.update_note(
+                                                op["target_path"],
+                                                append="\n\n".join(new_blocks),
+                                                heading=tgt_heading,
+                                                expected_rev=tgt_rev_expected,
+                                                protect_external=True,
+                                            )
+                                        else:
+                                            res_tgt = {"noop": True, "written": False}
+                                        if res_tgt.get("error"):
+                                            res = res_tgt
+                                        else:
+                                            # Verify zero unique blocks remain unmerged before marking source `status: merged`!
+                                            tgt_after_txt = vault_ops._read_safe(tgt_file_live) if tgt_file_live else None
+                                            leftover_blocks, _, _, _ = _compute_consolidation_plan(
+                                                str(live_txt), str(tgt_after_txt or ""), tlink, today=datetime.now().strftime("%Y-%m-%d"),
+                                            )
+                                            if leftover_blocks:
+                                                res = {"error": f"consolidation_incomplete:{len(leftover_blocks)}_blocks_unmerged", "written": False}
+                                            elif res_tgt.get("written") and res_tgt.get("rev"):
+                                                step_rec["undo_operation"] = res_tgt.get("undo_operation") or pre_uid
+                                                step_rec["committed"] = True
+                                                latest_rev_by_path[op["target_path"]] = res_tgt["rev"]
+                                                pre_uid_src = uuid4().hex
+                                                src_step = {
+                                                    "op_id": op["op_id"] + ":mark_merged",
+                                                    "source_path": src_path,
+                                                    "target_path": op["target_path"],
+                                                    "action": "consolidate_mark_merged",
+                                                    "undo_operation": pre_uid_src,
+                                                    "source_before_sha": src_before_sha,
+                                                    "noop": False,
+                                                    "undo_status": "pending",
+                                                    "committed": False,
+                                                }
+                                                applied_records.append(src_step)
+                                                step_rec = src_step
+                                                pre_uid = pre_uid_src
+                                                batch_record["operations"] = list(applied_records)
+                                                _save_json(batches_path, {"version": 1, "batches": batches[:30]})
+                                                with wh.preallocate_operation(pre_uid_src):
+                                                    res = vault_ops.update_note(
+                                                        src_path,
+                                                        set_fields={
+                                                            "status": "merged",
+                                                            "merged_into": tlink,
+                                                        },
+                                                        expected_rev=exp_rev,
+                                                        protect_external=True,
+                                                    )
+                                            else:
                                                 res = vault_ops.update_note(
                                                     src_path,
                                                     set_fields={
@@ -2297,20 +2420,11 @@ def apply_garden_plan(
                                                     expected_rev=exp_rev,
                                                     protect_external=True,
                                                 )
-                                        else:
-                                            res = vault_ops.update_note(
-                                                src_path,
-                                                set_fields={
-                                                    "status": "merged",
-                                                    "merged_into": tlink,
-                                                },
-                                                expected_rev=exp_rev,
-                                                protect_external=True,
-                                            )
                             elif action == "repair_conflict":
+                                all_targets = repair_targets_by_src.get(src_path) or [op["target_path"]]
                                 after_txt, changed_flag, err_msg = _compute_conflict_repair_transform(
-                                    str(live_txt), op["target_path"], eidx.get("stem_counts", {}),
-                                    today=datetime.now().strftime("%Y-%m-%d"), eidx=eidx,
+                                    str(live_txt), all_targets, eidx.get("stem_counts", {}),
+                                    today=datetime.now().strftime("%Y-%m-%d"), eidx=eidx, source_path=src_path,
                                 )
                                 if err_msg:
                                     res = {"error": err_msg, "written": False}
@@ -2320,6 +2434,8 @@ def apply_garden_plan(
                                     res = vault_ops.replace_text(
                                         src_path, str(live_txt), after_txt, expected_rev=exp_rev, protect_external=True,
                                     )
+                                    if res.get("written") and not res.get("error"):
+                                        repaired_sources_done.add(src_path)
                             else:
                                 applied_records.pop()
                                 apply_errors.append({"op_id": op["op_id"], "error": f"unsupported_action:{action}"})
@@ -2329,13 +2445,15 @@ def apply_garden_plan(
                             (res.get("written") and res.get("rev") and res.get("verified") is not False and not res.get("error"))
                             or res.get("noop")
                         )
-                        if verified_ok and res.get("written") and op.get("expected_after_sha") and src_path not in latest_rev_by_path:
-                            if op.get("plan_date") == datetime.now().strftime("%Y-%m-%d"):
+                        # P1-02: Verify final on-disk content hash after the last in-place op for a source (single OR combined!).
+                        if verified_ok and res.get("written") and op["op_id"] == last_inplace_op_id_by_src.get(src_path):
+                            exp_final = expected_final_sha_by_src.get(src_path)
+                            if exp_final:
                                 chk_file = vault_ops._resolve_in_vault(vault, src_path)
                                 chk_txt = vault_ops._read_safe(chk_file) if chk_file else None
                                 if chk_txt is not None and not getattr(chk_txt, "read_truncated", False):
                                     actual_sha = _note_sha(str(chk_txt).replace("\r\n", "\n").replace("\r", "\n"))
-                                    if actual_sha != op["expected_after_sha"]:
+                                    if actual_sha != exp_final:
                                         verified_ok = False
                                         res = {**res, "error": "applied output diverged from approved preview hash"}
                         if verified_ok:
@@ -2390,9 +2508,21 @@ def apply_garden_plan(
                         "rollback_errors": rb_errs,
                     }
 
-                # All operations verified cleanly — finalize plan, fingerprints, and batch receipt.
+                # All operations verified cleanly — finalize plan, partial-approval staleness (P2-01), fingerprints, and batch receipt.
+                selected_op_ids = {op["op_id"] for op in selected}
+                mutated_sources = {op["source_path"] for op in selected}
+                sources_with_unfinished: set[str] = set()
+                for p_op in (plan.get("operations") or ()):
+                    if p_op.get("op_id") in selected_op_ids:
+                        p_op["status"] = "applied"
+                    elif p_op.get("status") == "pending" and p_op.get("source_path") in mutated_sources:
+                        p_op["status"] = "stale_after_partial_apply"
+                        sources_with_unfinished.add(p_op["source_path"])
                 for op in selected:
-                    op["status"] = "applied"
+                    if op["source_path"] in sources_with_unfinished:
+                        # Keep source eligible for the next normal rescan when dependent ops remain unapplied!
+                        fps.pop(vault_ops._link_key(op["source_path"]), None)
+                        continue
                     src_file = vault_ops._resolve_in_vault(vault, op["source_path"])
                     if src_file is not None:
                         updated_text = vault_ops._read_safe(src_file) or ""
@@ -2401,6 +2531,8 @@ def apply_garden_plan(
                 if all(o.get("status") != "pending" for o in plan.get("operations") or ()):
                     plan["status"] = "applied"
                 batch_record["status"] = "applied"
+                batch_record["applied_operations"] = len(selected)
+                batch_record["applied_writes"] = len(applied_records)
                 _save_json(plans_path, {"version": 1, "plans": plans})
                 state["fingerprints"] = fps
                 _save_json(state_path, state)
@@ -2411,7 +2543,9 @@ def apply_garden_plan(
     return {
         "plan_id": plan_id,
         "batch_id": batch_id,
-        "applied": len(applied_records),
+        "applied": len(selected),
+        "applied_operations": len(selected),
+        "applied_writes": len(applied_records),
         "operations": applied_records,
         "errors": [],
     }

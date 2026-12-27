@@ -2458,6 +2458,142 @@ class AstraFinalAuditRegressionTests(unittest.TestCase):
             self.assertIn("- New backoff jitter is 200ms.", tgt_after)
             self.assertNotIn("- [[Atlas Retry Rule]]", tgt_after)
 
+    def test_astra_release_gate_all_p0_p1_p2_regressions(self):
+        """Covers ALL Astra FIX-FIRST release-gate items: P0-01, P1-01..P1-05, P2-01..P2-04."""
+        from cm1b_install import archive_maintenance as am
+
+        # P0-01: Multilingual opt-out must block ALL Astra repros BEFORE any provider extraction!
+        for phrase in (
+            "Please do not save this. Atlas uses port 9000.",
+            "Don't ever save this. Atlas uses port 9000.",
+            "Please do not put this in memory. Atlas uses port 9000.",
+            "Bunu hafızaya kaydetme. Atlas pazartesi yayımlanacak.",
+            "Ne l’enregistre pas. Atlas utilise le port 9000.",
+        ):
+            with self.subTest(opt_out=phrase):
+                self.assertTrue(am.explicit_opt_out([{"role": "user", "content": phrase}]), phrase)
+
+        # P1-05: Cross-subject compound clauses & attached measurement units must be rejected!
+        for turn, bad_fact in (
+            ("Atlas uses port 9000 and Orion uses port 8080.", "Atlas uses port 8080"),
+            ("Atlas uses port 9000, Orion uses port 8080.", "Atlas uses port 8080"),
+            ("Atlas releases Monday and Orion releases Friday.", "Atlas releases Friday"),
+            ("Atlas timeout is 30ms. Orion timeout is 80ms.", "Atlas timeout is 80ms"),
+        ):
+            with self.subTest(swap=turn):
+                valid, rej = am.validate_proposals(
+                    [{"title": "Swap Check", "type": "note", "facts": [bad_fact]}],
+                    [{"role": "user", "content": turn}],
+                )
+                self.assertEqual(valid, [], f"Should reject {bad_fact} from {turn}")
+        # Valid single-subject facts in compound clauses still pass!
+        ok_valid, _ = am.validate_proposals(
+            [{"title": "Valid Check", "type": "note", "facts": ["Atlas uses port 9000"]}],
+            [{"role": "user", "content": "Atlas uses port 9000 and Orion uses port 8080."}],
+        )
+        self.assertEqual(len(ok_valid), 1)
+
+        # P1-01: Shared secondary area (`Engineering`) MUST NOT allow cross-project consolidation!
+        _write(self.vault / "wiki/projects/Project Alpha.md", "---\ntitle: Project Alpha\ntype: project\nstatus: active\n---\n\nAlpha.\n")
+        _write(self.vault / "wiki/projects/Project Beta.md", "---\ntitle: Project Beta\ntype: project\nstatus: active\n---\n\nBeta.\n")
+        _write(self.vault / "wiki/areas/Engineering.md", "---\ntitle: Engineering\ntype: area\nstatus: active\n---\n\nEng.\n")
+        _write(
+            self.vault / "wiki/decisions/Release schedule.md",
+            "---\ntitle: Release schedule\ntype: decision\nstatus: active\nproject: \"[[Project Alpha]]\"\nparent: \"[[Engineering]]\"\n---\n\nAlpha ships Saturday.\n",
+        )
+        _write(
+            self.vault / "Inbox/automatic-notes/Release schedule.md",
+            "---\ntitle: Release schedule\ntype: decision\nstatus: active\nproject: \"[[Project Beta]]\"\nparent: \"[[Engineering]]\"\n---\n\nBeta ships on Tuesday.\n",
+        )
+        with vault_ops.bind_vault(self.vault):
+            vault_ops.invalidate_entity_index(self.vault)
+            p_x = wiki_gardener.plan_garden(self.vault, mode="quick", include_promotions=True, force_rescan=True, state_root=self.state)
+            self.assertFalse(any(o["action"] == "consolidate_note" and o["target_path"] == "wiki/decisions/Release schedule.md" for o in p_x["operations"]))
+
+        # P1-03: Root-level same-stem consolidation must write uniquely resolving relative `merged_into`!
+        _write(self.vault / "Root Rule.md", "---\ntitle: Root Rule\ntype: decision\nstatus: active\n---\n\n- Canonical root rule.\n")
+        _write(
+            self.vault / "Inbox/automatic-notes/Root Rule.md",
+            "---\ntitle: Root Rule\ntype: decision\nstatus: active\n---\n\n- Extra detail.\n\n- [[Root Rule#Rates|EU rate 19%]]\n",
+        )
+        with vault_ops.bind_vault(self.vault):
+            vault_ops.invalidate_entity_index(self.vault)
+            p_r = wiki_gardener.plan_garden(self.vault, mode="quick", include_promotions=True, force_rescan=True, state_root=self.state)
+            c_op = next(o for o in p_r["operations"] if o["action"] == "consolidate_note" and o["target_path"] == "Root Rule.md")
+            app_r = wiki_gardener.apply_garden_plan(self.vault, p_r["plan_id"], op_ids=[c_op["op_id"]], state_root=self.state)
+            self.assertEqual(app_r["errors"], [], app_r)
+            # P2-04: Logical ops = 1, physical writes = 2!
+            self.assertEqual(app_r["applied_operations"], 1)
+            self.assertEqual(app_r["applied_writes"], 2)
+            # P1-03: merged_into resolves uniquely to Root Rule.md!
+            vault_ops.invalidate_entity_index(self.vault)
+            src_fm = knowledge_schema.parse_frontmatter_scalars((self.vault / "Inbox/automatic-notes/Root Rule.md").read_text(encoding="utf-8"))
+            self.assertEqual(vault_ops.build_entity_index(self.vault)["graph"].resolve(src_fm["merged_into"], "Inbox/automatic-notes/Root Rule.md"), {"Root Rule.md"})
+            # P1-04: Meaningful anchored & aliased link `- [[Root Rule#Rates|EU rate 19%]]` preserved!
+            self.assertIn("[[Root Rule#Rates|EU rate 19%]]", (self.vault / "Root Rule.md").read_text(encoding="utf-8"))
+
+        # P1-02: Combined preview hash catches post-plan alias collision BEFORE mutating disk!
+        _write(self.vault / "wiki/decisions/Bad Parent.md", "---\ntitle: Bad Parent\ntype: decision\nstatus: active\n---\n\nBad.\n")
+        _write(self.vault / "wiki/concepts/Backup Tools.md", "---\ntitle: Backup Tools\ntype: concept\nstatus: active\n---\n\nTools.\n")
+        _write(
+            self.vault / "Inbox/automatic-notes/Preview Guard Note.md",
+            "---\ntitle: Preview Guard Note\ntype: decision\nstatus: active\nproject: \"[[Bad Parent]]\"\n---\n\nUses Backup Tools.\n",
+        )
+        with vault_ops.bind_vault(self.vault):
+            vault_ops.invalidate_entity_index(self.vault)
+            p_g = wiki_gardener.plan_garden(self.vault, mode="quick", include_conflict_repairs=True, force_rescan=True, state_root=self.state)
+            rep_op = next(o for o in p_g["operations"] if o["source_path"] == "Inbox/automatic-notes/Preview Guard Note.md" and o["action"] == "repair_conflict")
+            # Inject an approved add_relation targeting Backup Tools and compute combined_expected_after_sha!
+            eidx_pre = vault_ops.build_entity_index(self.vault)
+            t_bt = (self.vault / "wiki/concepts/Backup Tools.md").read_text(encoding="utf-8")
+            rel_op = {
+                "op_id": "op-p102-rel", "packet_id": "pkt-test", "topic_label": "Backup Tools", "status": "pending",
+                "action": "add_relation", "source_path": "Inbox/automatic-notes/Preview Guard Note.md",
+                "source_title": "Preview Guard Note", "source_role": "decision",
+                "source_rev": rep_op["source_rev"], "source_sha": rep_op["source_sha"],
+                "target_path": "wiki/concepts/Backup Tools.md", "target_title": "Backup Tools",
+                "target_rev": vault_ops._text_rev(t_bt), "target_link": "[[Backup Tools]]",
+                "verb": "relates_to", "evidence": "Uses Backup Tools.", "rationale": "Test.",
+                "rejection_sig": "sig-p102-rel", "expected_after_sha": "", "plan_date": rep_op["plan_date"],
+                "diff_preview": "+relates_to [[Backup Tools]]",
+            }
+            cdiff, csha = wiki_gardener.preview_combined_source_diff(
+                self.vault, "Inbox/automatic-notes/Preview Guard Note.md", [rep_op, rel_op], eidx_pre, today=rep_op["plan_date"],
+            )
+            rep_op["combined_source_diff"] = rel_op["combined_source_diff"] = cdiff
+            rep_op["combined_expected_after_sha"] = rel_op["combined_expected_after_sha"] = csha
+            pfile = wiki_gardener._gardener_dir(self.vault, self.state) / "garden-plans.json"
+            pstore = json.loads(pfile.read_text(encoding="utf-8"))
+            for pl in pstore["plans"]:
+                if pl["plan_id"] == p_g["plan_id"]:
+                    pl["operations"] = [rep_op, rel_op]
+            pfile.write_text(json.dumps(pstore), encoding="utf-8")
+            # Introduce alias collision AFTER planning, leaving source & target unchanged!
+            _write(self.vault / "wiki/concepts/Shadow Tools.md", "---\ntitle: Shadow Tools\ntype: concept\nstatus: active\naliases:\n  - Backup Tools\n---\n\nShadow.\n")
+            vault_ops.invalidate_entity_index(self.vault)
+            orig_pgn = (self.vault / "Inbox/automatic-notes/Preview Guard Note.md").read_bytes()
+            div_res = wiki_gardener.apply_garden_plan(self.vault, p_g["plan_id"], state_root=self.state)
+            self.assertEqual(div_res["applied"], 0, div_res)
+            self.assertTrue(any("approved_preview_diverged" in str(e) for e in div_res.get("errors", [])), div_res)
+            self.assertEqual((self.vault / "Inbox/automatic-notes/Preview Guard Note.md").read_bytes(), orig_pgn)
+            # Remove alias collision and test P2-01 partial approval (repair only -> remaining rel marked stale & source rescannable!)
+            (self.vault / "wiki/concepts/Shadow Tools.md").unlink()
+            vault_ops.invalidate_entity_index(self.vault)
+            part_res = wiki_gardener.apply_garden_plan(self.vault, p_g["plan_id"], op_ids=[rep_op["op_id"]], state_root=self.state)
+            self.assertEqual(part_res["errors"], [], part_res)
+            pstore_after = json.loads(pfile.read_text(encoding="utf-8"))
+            pl_after = next(pl for pl in pstore_after["plans"] if pl["plan_id"] == p_g["plan_id"])
+            rel_after = next(o for o in pl_after["operations"] if o["op_id"] == "op-p102-rel")
+            self.assertEqual(rel_after["status"], "stale_after_partial_apply")
+
+        # P2-03: Counted replacement must refuse projected expansion past _MAX_FILE_BYTES!
+        _write(self.vault / "wiki/notes/Big Expand.md", "---\ntitle: Big Expand\ntype: note\n---\n\n" + ("X\n" * 2000))
+        with vault_ops.bind_vault(self.vault):
+            rev_big = vault_ops.read_note("wiki/notes/Big Expand.md")["rev"]
+            big_res = vault_ops.replace_text("wiki/notes/Big Expand.md", "X\n", "Y" * 2000 + "\n", expected_rev=rev_big, expected_replacements=2000)
+            self.assertIn("error", big_res)
+            self.assertIn("max editable note size", big_res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,23 +66,24 @@ SECRET_PATTERNS = (
 
 _OPT_OUT_RE = re.compile(
     r"(?:"
-    r"\b(?:do not|don'?t|don t|dont|never)\s+(?:save|store|record|remember|log|persist|add|keep|write)(?:\s+(?:this|that|it))?(?:\s+(?:to|in|into)\s+(?:memory|vault|notes|obsidian))?\b"
+    r"\b(?:do not|don'?t|don t|dont|never)\s+(?:(?:ever|please|really|just)\s+)?(?:save|store|record|remember|log|persist|add|keep|write|put|place|commit)(?:\s+(?:this|that|it|anything|any of (?:this|that)))?(?:\s+(?:to|in|into)\s+(?:my\s+|your\s+|the\s+)?(?:memory|vault|notes|obsidian|brain))?\b"
     r"|\boff the record\b"
     r"|\bkeep (?:it|this|that) private\b"
     r"|\baramizda kalsin\b"
-    r"|\b(?:bunu|sunu|bu bilgiyi|bu mesaji|bunu da)\s+(?:kaydetme|not alma|saklama|hafizaya alma|ekleme)(?:yin)?\b"
+    r"|\b(?:bunu|sunu|bu bilgiyi|bu mesaji|bunu da)\s+(?:(?:hafizaya|hafizana|kasaya|notlara|obsidian'?a|oraya|buraya|sakin|kesinlikle|asla|hic|lutfen)\s+){0,3}(?:kaydetme|not alma|saklama|hafizaya alma|ekleme|yazma)(?:yin)?\b"
+    r"|\b(?:hafizaya|hafizana|kasaya|notlara)\s+(?:kaydetme|ekleme|yazma|alma)(?:yin)?\b"
     r"|\baklinda tutma\b"
-    r"|\bkaydetme(?:yin)?(?: lutfen)?$"
-    r"|\b(?:bitte\s+)?nicht\s+(?:speichern|merken|notieren|aufzeichnen)\b"
-    r"|\b(?:bitte\s+)?(?:speichere|merke|notiere)\s+(?:das|dies|es)\s+nicht\b"
+    r"|\bkaydetme(?:yin)?(?:\s+lutfen)?(?=[.!?,;:\n]|$)"
+    r"|\b(?:bitte\s+)?nicht(?:\s+(?:in\s+(?:den\s+)?speicher|im\s+gedaechtnis))?\s+(?:speichern|merken|notieren|aufzeichnen|ablegen)\b"
+    r"|\b(?:bitte\s+)?(?:speichere|merke|notiere)\s+(?:dir\s+)?(?:das|dies|es)(?:\s+bitte)?\s+nicht\b"
     r"|\bvertraulich(?:\s+behalten)?\b"
-    r"|\bne\s+(?:pas\s+|le\s+|la\s+|l'?\s*)?(?:enregistrer|sauvegarder|noter|m[eé]moriser|memoriser)\b"
-    r"|\bne\s+(?:m[eé]morise|memorise|sauvegarde|enregistre|note)\s+pas\b"
-    r"|\bno\s+(?:lo\s+|la\s+|esto\s+)?(?:guardes|guardar|anotes|registres|almacenes|recuerdes)\b"
+    r"|\bne\s+(?:pas\s+|le\s+|la\s+|les\s+|l'?\s*|me\s+|m'?\s*)?(?:enregistrer|sauvegarder|noter|m[eé]moriser|memoriser|garder)\b"
+    r"|\bne\s+(?:le\s+|la\s+|les\s+|l'?\s*|me\s+|m'?\s*)?(?:m[eé]morise|memorise|sauvegarde|enregistre|note|garde)\s+(?:pas|jamais)\b"
+    r"|\bn['’]enregistre\s+(?:pas|jamais)\b"
+    r"|\bno\s+(?:lo\s+|la\s+|esto\s+)?(?:guardes|guardar|anotes|registres|almacenes|recuerdes|pongas)(?:\s+(?:esto|eso|lo))?(?:\s+en\s+(?:la\s+)?memoria)?\b"
     r"|\bentre nosotros\b"
-    r"|не\s+(?:сохраняй|записывай|запоминай)"
-    r"|\bn['’]enregistre\s+pas\b|\bne\s+(?:le|la)\s+(?:note|m[eé]morise|sauvegarde)\s+pas\b"
-    r"|保存しないで|記録しないで|メモしないで|記憶しないで"
+    r"|не\s+(?:сохраняй|записывай|запоминай|добавляй)"
+    r"|保存しないで|記録しないで|メモしないで|記憶しないで|メモリに入れないで"
     r")",
     re.IGNORECASE,
 )
@@ -287,7 +288,19 @@ _DAY_CANONICAL = {
     "saturday": "sat", "cumartesi": "sat", "samstag": "sat", "samedi": "sat", "sabado": "sat",
     "sunday": "sun", "pazar": "sun", "sonntag": "sun", "dimanche": "sun", "domingo": "sun",
 }
-_NUMERIC_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\d{4}-\d{2}-\d{2}|v?\d+(?:\.\d+)+|\d+(?:[.,]\d+)?%?)(?![A-Za-z0-9_])", re.IGNORECASE)
+_MEASUREMENT_UNITS = (
+    r"(?:ms|us|ns|s|sec|secs|min|mins|hr|hrs|h|d|kb|mb|gb|tb|kib|mib|gib|b|"
+    r"hz|khz|mhz|ghz|px|pt|em|rem|fps|bps|kbps|mbps|gbps|w|kw|v|a|ma|mah|"
+    r"mm|cm|m|km|mg|g|kg|ml|l|%)"
+)
+_NUMERIC_LITERAL_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])(?:\d{{4}}-\d{{2}}-\d{{2}}|v?\d+(?:\.\d+)+|\d+(?:[.,]\d+)?(?:{_MEASUREMENT_UNITS})?)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_COMPOUND_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:\s*,\s*|\s+(?:and|but|while|whereas|ve|ama|und|aber|et|mais|y|pero|и|но)\s+|、)",
+    re.IGNORECASE,
+)
 _USER_CONFIRM_RE = re.compile(
     r"\b(?:"
     r"yes|yeah|yep|ok|okay|sure|agreed|confirmed|sounds\s+good|go\s+ahead|let'?s\s+do|use\s+that|do\s+that|approved"
@@ -361,16 +374,31 @@ def _polarity_contradicts(fact: str, source_turns: list[str]) -> bool:
     return all(_has_negation(cl) != fact_neg for cl in best_clauses)
 
 
-def _value_contradicts(fact: str, source_turns: list[str]) -> bool:
-    """Detect clause-scoped day-of-week, ISO-date, version, or numeric value mismatches (H2).
+def _split_local_clauses(text: str) -> list[str]:
+    """Split a turn into sentence and multi-subject sub-clauses without breaking lists like `9000 and 9001`."""
+    out: list[str] = []
+    for sentence in re.split(r"[\n!?;؟？。！]+|\.(?!\d)", text or ""):
+        sentence = sentence.strip()
+        if len(sentence) < 6:
+            continue
+        parts = [p.strip() for p in _COMPOUND_CLAUSE_SPLIT_RE.split(sentence) if p.strip()]
+        if len(parts) > 1 and all(len(_norm_words(p)) >= 2 and (_extract_numeric_literals(p) or _extract_days(p)) for p in parts):
+            out.extend(p for p in parts if len(p) >= 6)
+        else:
+            out.append(sentence)
+    return out
 
-    Compares against the best-matching subject clause(s) — NOT the whole transcript — so
-    `Atlas uses port 9000. Orion uses port 8080.` properly rejects `Atlas uses port 8080.`!
+
+def _value_contradicts(fact: str, source_turns: list[str]) -> bool:
+    """Detect clause-scoped day-of-week, ISO-date, version, or numeric/measurement value mismatches (H2, P1-05).
+
+    Compares against the best-matching local subject clause(s) — NOT the whole transcript — so
+    `Atlas uses port 9000 and Orion uses port 8080.` properly rejects `Atlas uses port 8080.`!
     """
     fact_tokens = _anchor_tokens(fact)
     if not fact_tokens or not source_turns:
         return False
-    # Exclude pure numeric/day tokens when locating the subject clause so a swapped value doesn't pull in the wrong subject!
+    # Exclude pure numeric/measurement/day tokens when locating the subject clause so a swapped value doesn't pull in the wrong subject!
     fact_nums = _extract_numeric_literals(fact)
     fact_days = _extract_days(fact)
     if not fact_nums and not fact_days:
@@ -380,10 +408,7 @@ def _value_contradicts(fact: str, source_turns: list[str]) -> bool:
     best_overlap = 0
     best_clauses: list[str] = []
     for turn in source_turns:
-        for clause in re.split(r"[\n!?;؟？。！]+|\.(?!\d)", turn):
-            clause = clause.strip()
-            if len(clause) < 6:
-                continue
+        for clause in _split_local_clauses(turn):
             ov = len(search_tokens & _anchor_tokens(clause))
             if ov <= 0:
                 continue
@@ -399,7 +424,7 @@ def _value_contradicts(fact: str, source_turns: list[str]) -> bool:
         matched_days = set().union(*(_extract_days(cl) for cl in best_clauses))
         if not fact_days.issubset(matched_days):
             return True
-    # 2. Clause-scoped date / version / numeric mismatch (e.g. Atlas 9000 vs Orion 8080 -> Atlas 8080 REJECTED!)
+    # 2. Clause-scoped date / version / numeric / measurement mismatch (e.g. 30ms vs 80ms -> REJECTED!)
     if fact_nums:
         matched_nums = set().union(*(_extract_numeric_literals(cl) for cl in best_clauses))
         if not fact_nums.issubset(matched_nums):
