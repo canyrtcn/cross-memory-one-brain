@@ -5482,24 +5482,32 @@ def resolve_exact_entity(
                 return set(), {ke.path}
             return set(), set()
         prim: set = set()
+        acro_prim: set = set()
         weak: set = set()
         for cpath in key_to_paths.get(k, ()):
             meta = by_path.get(cpath)
             if meta is None:
                 continue
             if k in _canonical_primary_keys(meta):
-                is_short_acro = (k in (meta.get("acronyms") or ()) and len(k) <= 4 and k.isalpha()
-                                 and k != _entity_key(meta.get("stem") or "") and k != _entity_key(meta.get("title") or ""))
+                is_acro_only = (
+                    k in (meta.get("acronyms") or ())
+                    and k != _entity_key(meta.get("stem") or "")
+                    and k != _entity_key(meta.get("title") or "")
+                )
+                is_short_acro = is_acro_only and len(k) <= 4 and k.isalpha()
                 stem_ex = _exact_entity_form(meta.get("stem") or "")
                 title_ex = _exact_entity_form(meta.get("title") or "")
                 ref_ex = stem_ex if _entity_key(meta.get("stem") or "") == k else (title_ex if _entity_key(meta.get("title") or "") == k else k)
                 if not _surface_ok_for_acronym(raw, k, ref_ex, is_short_acro):
                     continue
                 prim.add(cpath)
+                if is_acro_only:
+                    acro_prim.add(cpath)
             else:
                 weak.add(cpath)
-        # Include any non-excluded colliding note stem (e.g. Inbox/MAP.md) so exact lookup stays ambiguous!
-        if prim:
+        # When lookup matched ONLY via an acronym (not a canonical note's own stem/title), any non-excluded
+        # file whose literal stem equals that acronym (e.g. Inbox/MAP.md) makes the lookup strictly ambiguous!
+        if acro_prim:
             stem_colliders = {
                 p for p in idx.get("all_note_stems", {}).get(_link_key(k), set())
                 if p not in prim and (not exclude_cf or _link_key(p) != exclude_cf)

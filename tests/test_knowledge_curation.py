@@ -2899,7 +2899,8 @@ class AstraFinalAuditRegressionTests(unittest.TestCase):
             self.assertIsNone(body_prep["recommendation"].get("parent_path"))
             self.assertTrue(body_prep["recommendation"].get("requires_review"))
 
-            # Stem collision (`Inbox/MAP.md`) suppresses unique key and forces review for BOTH `MAP sync` AND exact `MAP`!
+            # Stem collision (`Inbox/MAP.md`) suppresses unique acronym key and forces review for BOTH `MAP sync` AND exact `MAP`,
+            # while a literal canonical stem ("Deploy Policy") colliding only with an Inbox draft still enforces cross-project isolation!
             _write(self.vault / "Inbox/MAP.md", "---\ntitle: MAP\ntype: note\n---\n\nUnrelated scratch note.\n")
             vault_ops.invalidate_entity_index(self.vault)
             eidx_col = vault_ops.build_entity_index(self.vault)
@@ -2909,6 +2910,20 @@ class AstraFinalAuditRegressionTests(unittest.TestCase):
             col_exact = knowledge_router.prepare_write(self.vault, "MAP overview notes.", title="MAP", note_type="note", eidx=eidx_col, track_usage=False)
             self.assertNotEqual(col_exact["recommendation"].get("action"), "update", col_exact["recommendation"])
             (self.vault / "Inbox/MAP.md").unlink()
+            _write(self.vault / "wiki/projects/IsoAlpha.md", "---\ntitle: IsoAlpha\ntype: project\nstatus: active\n---\n\nAlpha.\n")
+            _write(self.vault / "wiki/projects/IsoBeta.md", "---\ntitle: IsoBeta\ntype: project\nstatus: active\n---\n\nBeta.\n")
+            _write(self.vault / "wiki/decisions/Iso Schedule.md", "---\ntitle: Iso Schedule\ntype: decision\nstatus: active\nproject: \"[[IsoAlpha]]\"\n---\n\nAlpha ships Monday.\n")
+            _write(self.vault / "Inbox/automatic-notes/Iso Schedule.md", "---\ntitle: Iso Schedule\ntype: decision\nstatus: active\nproject: \"[[IsoBeta]]\"\n---\n\nBeta ships Tuesday.\n")
+            vault_ops.invalidate_entity_index(self.vault)
+            eidx_iso = vault_ops.build_entity_index(self.vault)
+            iso_prep = knowledge_router.prepare_write(
+                self.vault, "Beta ships Friday.", title="Iso Schedule", note_type="decision",
+                project_hint="wiki/projects/IsoBeta.md", eidx=eidx_iso, track_usage=False,
+            )
+            self.assertEqual(iso_prep["recommendation"].get("action"), "review", iso_prep["recommendation"])
+            self.assertEqual(iso_prep["recommendation"].get("reason"), "cross_project_exact_title_conflict")
+            for tmp_rel in ("wiki/projects/IsoAlpha.md", "wiki/projects/IsoBeta.md", "wiki/decisions/Iso Schedule.md", "Inbox/automatic-notes/Iso Schedule.md"):
+                (self.vault / tmp_rel).unlink()
             vault_ops.invalidate_entity_index(self.vault)
             eidx = vault_ops.build_entity_index(self.vault)
 
