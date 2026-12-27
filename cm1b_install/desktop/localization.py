@@ -629,7 +629,26 @@ TURKISH = {
     "Resuming Wiki Gardener recovery…": "Wiki Gardener kurtarması sürdürülüyor…",
     "Could not complete Wiki Gardener recovery.": "Wiki Gardener kurtarması tamamlanamadı.",
     "Quick scan (local)": "Hızlı tarama (yerel)",
+    "Smart review (AI — Recommended)": "Akıllı inceleme (YZ — Önerilen)",
+    "Full semantic review (AI — Advanced)": "Tam anlamsal inceleme (YZ — Gelişmiş)",
     "Review ambiguous notes (AI)": "Belirsiz notları incele (YZ)",
+    "Confirm AI vault scan": "YZ kasa taramasını onayla",
+    "Wiki Gardener will send bounded note excerpts (up to 10 topic packets) to {provider} / {model} ({locality}) for review. "
+    "No vault notes are modified until you inspect and approve the plan.\n\nContinue?":
+        "Wiki Gardener inceleme için sınırlı not alıntılarını (en fazla 10 konu paketi) {provider} / {model} ({locality}) sağlayıcısına gönderecek. "
+        "Siz planı inceleyip onaylayana kadar kasadaki hiçbir not değiştirilmez.\n\nDevam edilsin mi?",
+    "Checking Wiki Gardener plans…": "Wiki Gardener planları kontrol ediliyor…",
+    "Could not load Wiki Gardener plans.": "Wiki Gardener planları yüklenemedi.",
+    "Wrong project": "Yanlış proje",
+    "Mention only": "Yalnızca bahsedilmiş",
+    "Person mismatch": "Kişi eşleşme hatası",
+    "External board": "Harici pano",
+    "Already covered": "Zaten kapsanmış",
+    "Keep standalone": "Bağımsız bırak",
+    "Map preview: {project}": "Harita önizlemesi: {project}",
+    "Project map for {project} is already up to date ({count} linked notes).":
+        "{project} proje haritası zaten güncel ({count} bağlı not).",
+    "Close": "Kapat",
     "Apply this plan": "Bu planı uygula",
     "Plan": "Plan",
     "Source": "Kaynak",

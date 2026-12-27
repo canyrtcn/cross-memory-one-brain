@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import copy
 from datetime import date, datetime, timezone
+import difflib
 import hashlib
 import importlib.util as _importlib_util
 import json
@@ -923,17 +924,26 @@ def refresh_project_map(
         if not changed:
             return {"path": proj_rel, "updated": False, "noop": True,
                     "children": len(children["map_children"]), "written": False}
+        new_norm = ("---\n" + "\n".join(fm_lines).strip("\n") + "\n---\n\n" + new_body.lstrip("\n")) if had_fm else new_body
         if dry_run:
+            diff_lines = list(difflib.unified_diff(
+                norm_full.splitlines(),
+                new_norm.splitlines(),
+                fromfile=f"a/{proj_rel}",
+                tofile=f"b/{proj_rel}",
+                n=2,
+                lineterm="",
+            ))
             return {
                 "path": proj_rel,
                 "dry_run": True,
                 "would_update": True,
                 "children": len(children["map_children"]),
                 "map_block": map_block,
+                "diff_preview": "\n".join(diff_lines[:100]),
                 "written": False,
             }
 
-        new_norm = ("---\n" + "\n".join(fm_lines).strip("\n") + "\n---\n\n" + new_body.lstrip("\n")) if had_fm else new_body
         res = vault_ops.replace_text(proj_rel, content, new_norm, expected_rev=rev, protect_external=True)
         res["children"] = len(children["map_children"])
         return res

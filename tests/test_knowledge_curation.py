@@ -1953,6 +1953,64 @@ class Phase5AIntegrityTests(unittest.TestCase):
         # M27: Strict JSON envelope budget respected!
         self.assertLessEqual(len(json.dumps(ctx, ensure_ascii=False)), 1600)
 
+    def test_phase5b_decoupled_promotions_conflict_repair_auto_mode_and_map_diff(self) -> None:
+        # 1. Owned Inbox decision surfaces for promotion EVEN with include_existing_linked=False!
+        owned_inbox = "Inbox/automatic-notes/Atlas Retry Rule.md"
+        _write(
+            self.vault / owned_inbox,
+            "---\ntitle: Atlas Retry Rule\ntype: decision\nstatus: active\nproject: \"[[Atlas App]]\"\n---\n\nRetry 3 times.\n",
+        )
+        # 2. Existing decision -> decision invalid parent conflict gets repaired via `repair_conflict` and undone byte-for-byte!
+        parent_dec = "wiki/decisions/Base Approval Rule.md"
+        bad_child = "wiki/decisions/Sub Approval Rule.md"
+        _write(self.vault / parent_dec, "---\ntitle: Base Approval Rule\ntype: decision\nstatus: active\nproject: \"[[Atlas App]]\"\n---\n\nBase rule.\n")
+        _write(self.vault / bad_child, "---\ntitle: Sub Approval Rule\ntype: decision\nstatus: active\nproject: \"[[Base Approval Rule]]\"\n---\n\nSub rule.\n")
+        orig_bad = (self.vault / bad_child).read_bytes()
+        vault_ops.invalidate_entity_index()
+
+        plan = wiki_gardener.plan_garden(
+            self.vault, mode="quick", include_existing_linked=False, include_promotions=True,
+            include_conflict_repairs=True, force_rescan=True, state_root=self.state,
+        )
+        promo_ops = [o for o in plan["operations"] if o["action"] == "promote_note" and o["source_path"] == owned_inbox]
+        repair_ops = [o for o in plan["operations"] if o["action"] == "repair_conflict" and o["source_path"] == bad_child]
+        self.assertEqual(len(promo_ops), 1, plan["operations"])
+        self.assertEqual(len(repair_ops), 1, plan["operations"])
+        self.assertIn("-project:", repair_ops[0]["diff_preview"])
+        self.assertIn("relates_to", repair_ops[0]["diff_preview"])
+
+        # Apply conflict repair -> ownership_conflicts drops to 0; undo restores exact bytes!
+        applied = wiki_gardener.apply_garden_plan(
+            self.vault, plan["plan_id"], op_ids=[repair_ops[0]["op_id"]], state_root=self.state,
+        )
+        self.assertEqual(applied["applied"], 1, applied)
+        vault_ops.invalidate_entity_index()
+        self.assertEqual(vault_ops.vault_health()["curation"]["ownership_conflicts"]["count"], 0)
+        repaired_txt = (self.vault / bad_child).read_text(encoding="utf-8")
+        self.assertIn("- relates_to [[Base Approval Rule]]", repaired_txt)
+        undone = wiki_gardener.undo_garden_batch(self.vault, applied["batch_id"], apply=True, state_root=self.state)
+        self.assertFalse(undone.get("error"), undone)
+        self.assertEqual((self.vault / bad_child).read_bytes(), orig_bad)
+
+        # 3. `mode="auto"` defaults to quick before consent; uses remembered mode after explicit consent!
+        sel = ProviderSelection(provider="ollama", model="qwen3:8b")
+        with patch.object(wiki_gardener, "text_reply", side_effect=AssertionError("auto without consent must stay quick")):
+            auto_pre = wiki_gardener.plan_garden(self.vault, selection=sel, mode="auto", dry_run=True, state_root=self.state)
+        self.assertEqual(auto_pre["mode"], "deterministic")
+        wiki_gardener.save_gardener_preferences(
+            self.vault, mode="ambiguous", ai_consented=True, provider="ollama", model="qwen3:8b", state_root=self.state,
+        )
+        prefs = wiki_gardener.read_gardener_preferences(self.vault, state_root=self.state)
+        self.assertEqual(prefs["mode"], "ambiguous")
+        self.assertTrue(prefs["ai_consented"])
+
+        # 4. CLI non-zero exit code on missing plan / error (L2) and real map diff preview (M34)!
+        rc_err = wiki_gardener.main(["--vault", str(self.vault), "--state-root", str(self.state), "--apply", "nonexistent-plan"])
+        self.assertEqual(rc_err, 1)
+        map_prev = project_bindings.refresh_project_map(self.vault, "wiki/projects/Atlas App.md", dry_run=True)
+        self.assertTrue(map_prev.get("would_update"), map_prev)
+        self.assertIn("cm1b:map:start", map_prev.get("diff_preview", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

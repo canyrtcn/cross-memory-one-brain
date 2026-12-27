@@ -636,6 +636,44 @@ class ProjectBindingsPanel:
                     break
         self.render()
 
+    def _show_map_diff_dialog(self, proj: str, res: dict) -> None:
+        """Show the actual managed project map diff preview before writing (M34-M35)."""
+        if res.get("error"):
+            self.app.notice_text(str(res["error"]), error=True)
+            return
+        if res.get("noop"):
+            self.app.notice_text(
+                self.app.t("Project map for {project} is already up to date ({count} linked notes).",
+                           project=Path(proj).stem, count=res.get("children", 0))
+            )
+            return
+        px = self.app.px
+        win = tk.Toplevel(self.app.root)
+        win.title(self.app.t("Map preview: {project}", project=Path(proj).stem))
+        win.configure(background=PAPER, padx=px(14), pady=px(12))
+        win.transient(self.app.root)
+        win.columnconfigure(0, weight=1)
+        win.rowconfigure(1, weight=1)
+        self.app.label(
+            win,
+            self.app.t("Map preview for {project}: {count} linked notes.", project=Path(proj).stem, count=res.get("children", 0)),
+            size=11, bold=True, background=PAPER,
+        ).grid(row=0, column=0, sticky="w", pady=(0, px(8)))
+        txt = tk.Text(win, wrap="word", font=(self.app.family, 10), background=CARD, foreground=INK,
+                      relief="flat", padx=px(10), pady=px(8))
+        txt.grid(row=1, column=0, sticky="nsew")
+        txt.insert("1.0", res.get("diff_preview") or res.get("map_block") or "")
+        txt.configure(state="disabled")
+        scr = ttk.Scrollbar(win, orient="vertical", command=txt.yview)
+        scr.grid(row=1, column=1, sticky="ns")
+        txt.configure(yscrollcommand=scr.set)
+        ttk.Button(win, text=self.app.t("Close"), command=win.destroy, style="Quiet.TButton").grid(
+            row=2, column=0, columnspan=2, sticky="e", pady=(px(8), 0))
+        win.geometry(f"{px(640)}x{px(400)}")
+        self.app.notice_text(
+            self.app.t("Map preview for {project}: {count} linked notes.", project=Path(proj).stem, count=res.get("children", 0))
+        )
+
     def preview_selected_map(self) -> None:
         vault = self.vault
         if vault is None or self.app.busy:
@@ -646,11 +684,7 @@ class ProjectBindingsPanel:
             return
         self.app.run(
             lambda: project_context.refresh_project_map(vault, proj, dry_run=True),
-            lambda res: self.app.notice_text(
-                self.app.t("Map preview for {project}: {count} linked notes.", project=Path(proj).stem, count=res.get("children", 0))
-                if not res.get("error") else str(res["error"]),
-                error=bool(res.get("error")),
-            ),
+            lambda res: self._show_map_diff_dialog(proj, res),
             "Previewing managed project map…",
             "Could not preview managed project map.",
         )
