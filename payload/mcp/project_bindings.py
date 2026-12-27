@@ -157,14 +157,38 @@ def _normalize_workspace_dir(workspace: str | Path) -> Path:
     return resolved
 
 
-def _detect_git_common_key(workspace: Path) -> Optional[str]:
+def _detect_git_repo_info(workspace: Path) -> Tuple[Optional[str], str, Optional[Path]]:
+    """Return `(common_key, repo_relative_subpath, common_dir)` for a workspace inside a Git repo/worktree."""
     if project_git is None:
-        return None
+        return None, "", None
     try:
         repo = project_git.Repository.detect(workspace)
-        return repo.common_key()
+        try:
+            rel = workspace.resolve().relative_to(repo.root.resolve()).as_posix()
+            subpath = "" if rel in ("", ".") else rel
+        except ValueError:
+            subpath = ""
+        return repo.common_key(), subpath, getattr(repo, "common", None)
     except Exception:
-        return None
+        return None, "", None
+
+
+def _detect_git_common_key(workspace: Path) -> Optional[str]:
+    key, _, _ = _detect_git_repo_info(workspace)
+    return key
+
+
+def _subpath_matches(bound_subpath: str, current_subpath: str) -> bool:
+    """True if current_subpath inside a worktree falls inside bound_subpath (monorepo isolation, M15)."""
+    b = bound_subpath.strip("/")
+    c = current_subpath.strip("/")
+    if not b:
+        return True
+    if os.name == "nt":
+        b_cmp, c_cmp = b.casefold(), c.casefold()
+    else:
+        b_cmp, c_cmp = b, c
+    return c_cmp == b_cmp or c_cmp.startswith(b_cmp + "/")
 
 
 def _norm_path_for_prefix(p: Path) -> Path:
@@ -208,7 +232,7 @@ def add_binding(
             raise ValueError("Cannot bind to a non-canonical project role")
 
     ws_norm = os.path.normcase(str(ws))
-    git_key = _detect_git_common_key(ws) if include_worktrees else None
+    git_key, repo_subpath, _ = _detect_git_repo_info(ws) if include_worktrees else (None, "", None)
     bid = hashlib.sha256(f"{ws_norm}\0{vault_ops._link_key(proj_rel)}".encode("utf-8")).hexdigest()[:12]
     record = {
         "id": bid,
@@ -218,6 +242,7 @@ def add_binding(
         "project_role": role,
         "include_worktrees": bool(include_worktrees),
         "git_common_key": git_key,
+        "repo_subpath": repo_subpath,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -269,13 +294,32 @@ def remove_binding(
         return {"removed": removed, "remaining": len(after)}
 
 
+def _target_eligibility_error(vault: Path, proj_rel: str, eidx: Dict[str, Any]) -> Optional[str]:
+    """Re-validate that a bound target remains an active canonical non-external home (M16)."""
+    if not proj_rel:
+        return "missing_project_path"
+    target = vault_ops._resolve_in_vault(vault, proj_rel)
+    if target is None or not target.is_file():
+        return "bound_project_missing"
+    if proj_rel in eidx.get("external_managed_paths", frozenset()):
+        return "bound_project_external_managed"
+    status = eidx["graph"].statuses.get(proj_rel)
+    if status != "active":
+        return f"bound_project_inactive:{status or 'unknown'}"
+    role = eidx.get("note_roles", {}).get(proj_rel) or ""
+    if knowledge_schema is not None and role and role not in knowledge_schema.CANONICAL_HOME_ROLES:
+        return f"bound_project_non_canonical_role:{role}"
+    return None
+
+
 def resolve_workspace(
     vault: Path,
     workspace: str | Path,
     *,
     state_root: Optional[Path] = None,
+    validate_target: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """Resolve a workspace path to its bound canonical project via longest ancestor or Git common dir."""
+    """Resolve a workspace path to its bound canonical project via longest ancestor or monorepo-safe Git worktree."""
     if not workspace or not str(workspace).strip():
         return None
     try:
@@ -286,6 +330,7 @@ def resolve_workspace(
     if not bindings:
         return None
 
+    matched: Optional[Dict[str, Any]] = None
     ws_cmp = _norm_path_for_prefix(ws)
     best_ancestor: Optional[Tuple[int, Dict[str, Any]]] = None
     for b in bindings:
@@ -304,19 +349,98 @@ def resolve_workspace(
         except ValueError:
             continue
     if best_ancestor is not None:
-        return best_ancestor[1]
+        matched = best_ancestor[1]
+    else:
+        git_key, ws_subpath, _ = _detect_git_repo_info(ws)
+        if git_key:
+            wt_candidates: List[Tuple[int, Dict[str, Any]]] = []
+            for b in bindings:
+                if not b.get("include_worktrees", True) or b.get("git_common_key") != git_key:
+                    continue
+                b_sub = str(b.get("repo_subpath") or "")
+                # Fallback for legacy bindings saved before repo_subpath existed: infer subpath if original dir exists.
+                if not b_sub and b.get("workspace_path"):
+                    try:
+                        _, inferred_sub, _ = _detect_git_repo_info(Path(b["workspace_path"]))
+                        b_sub = inferred_sub
+                    except Exception:
+                        b_sub = ""
+                if _subpath_matches(b_sub, ws_subpath):
+                    depth = len([seg for seg in b_sub.strip("/").split("/") if seg]) if b_sub.strip("/") else 0
+                    wt_candidates.append((depth, {**b, "match_type": "git_worktree"}))
+            if wt_candidates:
+                max_depth = max(d for d, _ in wt_candidates)
+                best_wt = [item for d, item in wt_candidates if d == max_depth]
+                unique_projects = {str(item.get("project_path") or "") for item in best_wt}
+                if len(unique_projects) == 1:
+                    matched = best_wt[0]
 
-    git_key = _detect_git_common_key(ws)
-    if git_key:
-        wt_matches = [
-            b for b in bindings
-            if b.get("include_worktrees", True) and b.get("git_common_key") == git_key
-        ]
-        # Reject ambiguous worktree matches pointing to different vault projects instead of picking by list order.
-        unique_projects = {str(b.get("project_path") or "") for b in wt_matches}
-        if len(unique_projects) == 1 and wt_matches:
-            return {**wt_matches[0], "match_type": "git_worktree"}
-    return None
+    if matched is None:
+        return None
+    if validate_target:
+        with _bound_vault(vault):
+            eidx = vault_ops.build_entity_index(vault)
+            err = _target_eligibility_error(vault, str(matched.get("project_path") or ""), eidx)
+            if err is not None:
+                return None
+    return matched
+
+
+def preview_legacy_migration(
+    vault: Path,
+    workspace: str | Path,
+    *,
+    state_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read-only inspection uniting legacy `<git_common_dir>/cm1b-project.json` with canonical `project_bindings`."""
+    vault = vault.expanduser().resolve(strict=True)
+    try:
+        ws = _normalize_workspace_dir(workspace)
+    except (OSError, ValueError) as exc:
+        return {"legacy_found": False, "error": str(exc)}
+    git_key, repo_subpath, common_dir = _detect_git_repo_info(ws)
+    canonical = resolve_workspace(vault, ws, state_root=state_root)
+    if common_dir is None:
+        return {
+            "legacy_found": False,
+            "workspace": str(ws),
+            "canonical_binding": canonical,
+            "migration_action": "none",
+        }
+    legacy_file = common_dir / "cm1b-project.json"
+    if not legacy_file.is_file():
+        return {
+            "legacy_found": False,
+            "workspace": str(ws),
+            "git_common_key": git_key,
+            "repo_subpath": repo_subpath,
+            "canonical_binding": canonical,
+            "migration_action": "none",
+        }
+    try:
+        legacy_meta = json.loads(legacy_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {
+            "legacy_found": True,
+            "legacy_corrupt": True,
+            "canonical_binding": canonical,
+            "migration_action": "inspect_legacy_file",
+        }
+    legacy_id = str(legacy_meta.get("project_id") or "")
+    legacy_memory = f"wiki/projects/{legacy_id}/memory.md" if legacy_id else ""
+    return {
+        "legacy_found": True,
+        "legacy_project_id": legacy_id,
+        "legacy_memory_path": legacy_memory,
+        "legacy_memory_exists": bool(legacy_memory and (vault / legacy_memory).is_file()),
+        "canonical_binding": canonical,
+        "read_only_preview": True,
+        "migration_action": (
+            "keep_git_checkpoint_capability_under_canonical_binding"
+            if canonical
+            else "bind_workspace_to_canonical_project_note"
+        ),
+    }
 
 
 def _clean_brief_text(text: str, max_chars: int = 200) -> str:
@@ -361,8 +485,15 @@ def _opening_summary(text: str, max_chars: int = 240) -> str:
     return _clean_brief_text(" ".join(parts), max_chars=max_chars)
 
 
+_PROJECT_CHILDREN_CACHE: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+
+
 def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any]) -> Dict[str, Any]:
     """Deterministically collect all active child/linked notes and protected boards for a canonical project."""
+    cache_key = (os.path.normcase(str(vault.resolve())), project_rel, id(eidx))
+    cached = _PROJECT_CHILDREN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     proj_key = vault_ops._link_key(project_rel)
     proj_stem = PurePosixPath(project_rel).stem
     proj_stem_first = (vault_ops._entity_key(proj_stem).split() or [""])[0]
@@ -489,7 +620,7 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
         else:
             related.append(entry)
 
-    return {
+    result_bundle = {
         "active_decisions": decisions,
         "recent_captured_decisions": recent_captured_decisions,
         "rules_and_preferences": preferences,
@@ -498,6 +629,10 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
         "due_reviews": sorted(due_reviews, key=lambda r: (r["review_at"], r["path"])),
         "map_children": map_children,
     }
+    if len(_PROJECT_CHILDREN_CACHE) > 24:
+        _PROJECT_CHILDREN_CACHE.clear()
+    _PROJECT_CHILDREN_CACHE[cache_key] = result_bundle
+    return result_bundle
 
 
 def _pending_draft_count(vault: Path) -> int:
@@ -525,6 +660,7 @@ def build_project_context(
     workspace: str = "",
     project: str = "",
     max_chars: int = 1500,
+    compact: bool = True,
     state_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Return a compact, deterministic, read-only project brief (~250-400 tokens, 0 LLM calls)."""
@@ -536,28 +672,34 @@ def build_project_context(
         resolved_rel: Optional[str] = None
         resolution_source = "unassigned"
         binding_info: Optional[Dict[str, Any]] = None
+        invalid_reason: Optional[str] = None
 
         if project and project.strip():
             cand_rel, err = vault_ops._resolve_vault_note_ref(vault, project.strip(), eidx)
-            if (not err and cand_rel and cand_rel not in eidx["external_managed_paths"]
-                    and eidx["graph"].statuses.get(cand_rel) == "active"):
-                resolved_rel = cand_rel
-                resolution_source = "explicit_project"
+            if not err and cand_rel:
+                elig_err = _target_eligibility_error(vault, cand_rel, eidx)
+                if elig_err is None:
+                    resolved_rel = cand_rel
+                    resolution_source = "explicit_project"
+                else:
+                    invalid_reason = elig_err
 
         if resolved_rel is None and workspace and workspace.strip():
-            binding_info = resolve_workspace(vault, workspace.strip(), state_root=state_root)
-            if binding_info and binding_info.get("project_path"):
-                cand_rel = str(binding_info["project_path"])
-                target = vault_ops._resolve_in_vault(vault, cand_rel)
-                if (target is not None and target.is_file() and cand_rel not in eidx["external_managed_paths"]
-                        and eidx["graph"].statuses.get(cand_rel) == "active"):
+            raw_binding = resolve_workspace(vault, workspace.strip(), state_root=state_root, validate_target=False)
+            if raw_binding and raw_binding.get("project_path"):
+                cand_rel = str(raw_binding["project_path"])
+                elig_err = _target_eligibility_error(vault, cand_rel, eidx)
+                if elig_err is None:
+                    binding_info = raw_binding
                     resolved_rel = cand_rel
-                    resolution_source = f"workspace_binding:{binding_info.get('match_type', 'exact')}"
+                    resolution_source = f"workspace_binding:{raw_binding.get('match_type', 'exact')}"
+                else:
+                    invalid_reason = elig_err
 
         if resolved_rel is None:
-            return {
+            out_unbound: Dict[str, Any] = {
                 "bound": False,
-                "resolution_source": "unassigned",
+                "resolution_source": "binding_invalid" if invalid_reason else "unassigned",
                 "project": None,
                 "active_decisions": [],
                 "recent_captured_decisions": [],
@@ -568,6 +710,9 @@ def build_project_context(
                 "pending_review_count": _pending_draft_count(vault),
                 "context_brief": "",
             }
+            if invalid_reason:
+                out_unbound["binding_invalid_reason"] = invalid_reason
+            return out_unbound
 
         target = vault_ops._resolve_in_vault(vault, resolved_rel)
         proj_text = vault_ops._read_safe(target) if target else ""
@@ -627,7 +772,7 @@ def build_project_context(
         if len(brief) > max_chars:
             brief = brief[:max_chars - 1].rstrip() + "…"
 
-        return {
+        result_payload = {
             "bound": True,
             "resolution_source": resolution_source,
             "binding_id": binding_info.get("id") if binding_info else None,
@@ -641,15 +786,60 @@ def build_project_context(
                 "summary": summary,
             },
             "supersession_conflicts": eidx["graph"].diagnostics(verb="supersedes"),
-            "active_decisions": children["active_decisions"][:8],
-            "recent_captured_decisions": children["recent_captured_decisions"][:6],
-            "rules_and_preferences": children["rules_and_preferences"][:6],
-            "related_notes": children["related_notes"][:12],
-            "protected_boards": children["protected_boards"][:4],
-            "due_reviews": children["due_reviews"][:6],
+            "active_decisions": children["active_decisions"][:(5 if compact else 8)],
+            "recent_captured_decisions": children["recent_captured_decisions"][:(3 if compact else 6)],
+            "rules_and_preferences": children["rules_and_preferences"][:(4 if compact else 6)],
+            "related_notes": children["related_notes"][:(5 if compact else 12)],
+            "protected_boards": children["protected_boards"][:(3 if compact else 4)],
+            "due_reviews": children["due_reviews"][:(3 if compact else 6)],
             "pending_review_count": pending_count,
             "context_brief": brief,
         }
+        # Enforce bounded total MCP JSON envelope when compact=True (Section 5.5).
+        if compact:
+            envelope_budget = max(max_chars * 2, 1600)
+            if len(json.dumps(result_payload, ensure_ascii=False)) > envelope_budget:
+                for key_name in ("related_notes", "recent_captured_decisions", "rules_and_preferences", "active_decisions"):
+                    for item in result_payload[key_name]:
+                        if "summary" in item:
+                            item["summary"] = _clean_brief_text(item["summary"], 64)
+            if len(json.dumps(result_payload, ensure_ascii=False)) > envelope_budget:
+                result_payload["related_notes"] = result_payload["related_notes"][:3]
+                result_payload["context_brief"] = brief[:max(320, max_chars // 2)].rstrip() + "…"
+        return result_payload
+
+
+def format_session_orientation(
+    vault: Path,
+    workspace: str | Path,
+    *,
+    fmt: str = "text",
+    max_chars: int = 1200,
+    state_root: Optional[Path] = None,
+) -> str:
+    """Emit a fast, read-only, zero-repo-file session-start project orientation brief (Win/macOS/Linux)."""
+    ctx = build_project_context(
+        vault, workspace=str(workspace or ""), max_chars=max_chars, compact=True, state_root=state_root,
+    )
+    legacy = preview_legacy_migration(vault, workspace, state_root=state_root) if workspace else {"legacy_found": False}
+    if fmt == "json":
+        return json.dumps({**ctx, "legacy_project_memory": legacy}, ensure_ascii=False, indent=2)
+    if not ctx.get("bound"):
+        return ""
+    proj = ctx["project"]
+    cue = (
+        f"Routing cue: Pass project_ref=\"{proj['path']}\" on obsidian_capture and call "
+        "obsidian_prepare_write before creating new durable notes."
+    )
+    parts = [ctx["context_brief"]]
+    if legacy.get("legacy_found") and legacy.get("legacy_memory_path"):
+        parts.append(f"Legacy Git checkpoint memory detected (read-only): {legacy['legacy_memory_path']}")
+    parts.append(cue)
+    combined = "\n".join(p for p in parts if p)
+    if len(combined) > max_chars:
+        budget = max(200, max_chars - len(cue) - 4)
+        combined = ctx["context_brief"][:budget].rstrip() + "…\n" + cue
+    return combined
 
 
 def refresh_project_map(

@@ -13,7 +13,9 @@ from payload.mcp.project_bindings import (
     add_binding,
     bindings_path,
     build_project_context,
+    format_session_orientation,
     list_bindings,
+    preview_legacy_migration,
     refresh_project_map,
     remove_binding,
     resolve_workspace,
@@ -25,7 +27,9 @@ __all__ = [
     "bindings_path",
     "build_project_context",
     "canonical_project_choices",
+    "format_session_orientation",
     "list_bindings",
+    "preview_legacy_migration",
     "refresh_project_map",
     "remove_binding",
     "resolve_workspace",
@@ -59,7 +63,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="CM1B Project Context Bindings & Managed Maps")
     parser.add_argument("--vault", required=True, type=Path, help="Obsidian vault directory")
     parser.add_argument("--state-root", type=Path, default=None, help="Override CM1B private state root")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    parser.add_argument("--session-start", action="store_true",
+                        help="Emit a compact read-only session-start project orientation brief for --workspace")
+    parser.add_argument("--workspace", default="", help="Workspace directory path (used with --session-start)")
+    parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format for --session-start")
+    parser.add_argument("--max-chars", type=int, default=1200, help="Orientation character limit for --session-start")
+    sub = parser.add_subparsers(dest="cmd", required=False)
 
     p_bind = sub.add_parser("bind", help="Bind a local workspace directory to a vault project note")
     p_bind.add_argument("--workspace", required=True, help="Absolute local workspace directory")
@@ -76,11 +85,29 @@ def main(argv: list[str] | None = None) -> int:
     p_ctx.add_argument("--project", default="", help="Explicit vault project path or title")
     p_ctx.add_argument("--max-chars", type=int, default=1500, help="Context brief character limit")
 
+    p_orient = sub.add_parser("session-start", help="Emit bounded session-start orientation for a workspace")
+    p_orient.add_argument("--workspace", required=True, help="Workspace directory path")
+    p_orient.add_argument("--format", choices=("text", "json"), default="text", help="Output format")
+    p_orient.add_argument("--max-chars", type=int, default=1200, help="Orientation character limit")
+
+    p_legacy = sub.add_parser("legacy-preview", help="Read-only migration preview for legacy Git project memory")
+    p_legacy.add_argument("--workspace", required=True, help="Workspace directory path")
+
     p_map = sub.add_parser("refresh-map", help="Regenerate <!-- cm1b:map:start/end --> on a canonical project note")
     p_map.add_argument("--project", required=True, help="Vault project path or canonical title")
     p_map.add_argument("--dry-run", action="store_true", help="Preview map without writing")
 
     args = parser.parse_args(argv)
+    if args.session_start or args.cmd == "session-start":
+        ws = args.workspace or ""
+        text = format_session_orientation(
+            args.vault, ws, fmt=args.format, max_chars=args.max_chars, state_root=args.state_root,
+        )
+        if text:
+            print(text)
+        return 0
+    if not args.cmd:
+        parser.error("specify a subcommand or --session-start")
     if args.cmd == "bind":
         out = add_binding(
             args.vault, args.workspace, args.project,
@@ -95,6 +122,8 @@ def main(argv: list[str] | None = None) -> int:
             args.vault, workspace=args.workspace, project=args.project,
             max_chars=args.max_chars, state_root=args.state_root,
         )
+    elif args.cmd == "legacy-preview":
+        out = preview_legacy_migration(args.vault, args.workspace, state_root=args.state_root)
     else:
         out = refresh_project_map(args.vault, args.project, dry_run=args.dry_run)
     print(json.dumps(out, ensure_ascii=False, indent=2))

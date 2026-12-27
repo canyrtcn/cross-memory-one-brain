@@ -58,14 +58,44 @@ async def smoke(exe: str, server: Path, root: Path, env: dict[str, str]) -> None
     note = {"title": "Temporary test note", "content": f"- {content}",
             "aliases": [alias], "path": path}
 
+    EXPECTED_TOOLS = {
+        "obsidian_search", "obsidian_read_note", "obsidian_save_note", "obsidian_update_note",
+        "obsidian_replace_text", "obsidian_capture", "obsidian_move_note", "obsidian_backlinks",
+        "obsidian_validate_note", "obsidian_vault_health", "obsidian_list_skills", "obsidian_get_skill",
+        "obsidian_undo_operation", "obsidian_prepare_write", "obsidian_project_context",
+    }
+    EXPECTED_RO_TOOLS = {
+        "obsidian_search", "obsidian_read_note", "obsidian_backlinks", "obsidian_validate_note",
+        "obsidian_vault_health", "obsidian_list_skills", "obsidian_get_skill",
+        "obsidian_prepare_write", "obsidian_project_context",
+    }
+
     with anyio.fail_after(45):
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
             await client.initialize()
-            tools = {tool.name for tool in (await client.list_tools()).tools}
-            check(set(setup.CORE_MCP_TOOLS) <= tools,
-                  f"MCP stdio tools ({len(tools)})")
+            listed = (await client.list_tools()).tools
+            tools_by_name = {tool.name: tool for tool in listed}
+            tools = set(tools_by_name)
+            save_props = (tools_by_name.get("obsidian_save_note").inputSchema or {}).get("properties", {}) if "obsidian_save_note" in tools_by_name else {}
+            cap_props = (tools_by_name.get("obsidian_capture").inputSchema or {}).get("properties", {}) if "obsidian_capture" in tools_by_name else {}
+            schema_ok = (
+                EXPECTED_TOOLS <= tools
+                and len(tools) >= 15
+                and {"project", "relations"} <= set(save_props)
+                and "project_ref" in cap_props
+            )
+            check(schema_ok, f"MCP stdio tools ({len(tools)})", "missing v1.31 curation tools or schema fields")
             saved = await call_tool(client, "obsidian_save_note", note)
             check(saved.get("saved") == path, "save_note wrote to the test vault")
+
+        ro_params = StdioServerParameters(
+            command=exe, args=["-B", str(server), "--vault", str(vault)],
+            env={**env, "OBSIDIAN_READ_ONLY": "1"},
+        )
+        async with stdio_client(ro_params) as (reader, writer), ClientSession(reader, writer) as client:
+            await client.initialize()
+            ro_tools = {tool.name for tool in (await client.list_tools()).tools}
+            check(ro_tools == EXPECTED_RO_TOOLS, f"MCP read-only tools ({len(ro_tools)})", f"got {sorted(ro_tools)}")
 
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
             await client.initialize()
