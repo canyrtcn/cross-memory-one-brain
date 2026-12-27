@@ -296,6 +296,25 @@ After disconnecting clients and stopping any scheduled jobs, close their session
 | No semantic results | Text search is available immediately. Semantic search needs a compatible existing index and a reachable embedding endpoint. Set `OBSIDIAN_SEARCH_SEMANTIC=0` in the server's environment for text-only search. |
 | Write or lock error | Check permissions on the vault and lock location. Retry on a local filesystem with support for locking, atomic replacement, and hard links. [Platform support](docs/platform-support.md) |
 
+## Note protection and graph health
+
+CM1B treats `boards/`, `dashboards/`, and notes marked as generated or externally managed as read-only. To protect additional notes, run this command from the checkout to locate the optional per-vault settings file outside the vault.
+
+```text
+uv run --locked python -B -c "from pathlib import Path; from payload.mcp.vault_ops import protection_path; print(protection_path(Path('VAULT_PATH')))"
+```
+
+Create the parent directory if needed and save a UTF-8 JSON object at that path. Both lists use vault-relative paths. The settings apply on the next write. Invalid settings block writes until corrected.
+
+```json
+{
+  "protected_folders": ["Imported/"],
+  "protected_documents": ["wiki/Status Panel.md"]
+}
+```
+
+Check `obsidian_vault_health` under `curation` for unresolved structural links, ownership conflicts, and supersession conflicts. Only a resolved, compatible parent counts toward decision ownership. An active successor can supersede a decision. Missing status defaults to active for older notes. Conflicting claims and cycles leave active decisions visible for review.
+
 ## Data and backups
 
 - A connected client can read and write Markdown in the selected vault. Connect clients you trust, and keep credentials outside the vault and source tree. Keep machine-specific MCP settings out of shared commits.

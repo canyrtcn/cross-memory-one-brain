@@ -7,11 +7,13 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import date
+import json
+from types import MappingProxyType
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import unicodedata
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Literal, NamedTuple, Optional, Tuple, get_args
 
 
 DOCUMENT_ROLES = (
@@ -36,24 +38,30 @@ CANONICAL_HOME_ROLES = frozenset({"project", "area", "concept", "goal"})
 PROTECTED_EXTERNAL_ROLES = frozenset({"task-board", "dashboard", "receipt", "log"})
 INBOX_TRANSIENT_ROLES = frozenset({"capture", "receipt"})
 
-RELATION_VERBS = (
-    "part_of",
-    "applies_to",
-    "uses",
-    "fixes",
-    "supersedes",
-    "relates_to",
-)
+CANONICAL_ENTITY_ROLES = CANONICAL_HOME_ROLES | {"person", "decision", "preference", "research", "troubleshooting"}
+RelationVerb = Literal["part_of", "uses", "supersedes", "depends_on", "relates_to", "derived_from"]
+RELATION_VERBS = get_args(RelationVerb)
 RELATION_VERB_SET = frozenset(RELATION_VERBS)
+READABLE_VERBS = RELATION_VERB_SET | {"applies_to", "fixes"}
+STRUCTURAL_VERBS = frozenset({"part_of", "supersedes"})
 
-LIFECYCLE_STATUSES = frozenset({
-    "draft", "active", "superseded", "merged", "rejected", "archived",
-    "done", "retired", "deprecated", "obsolete", "declined", "cancelled", "closed", "parked", "inactive",
+UNCONFIRMED_STATUSES = frozenset({"draft", "proposed", "pending-review", "declined", "rejected"})
+INACTIVE_STATUSES = UNCONFIRMED_STATUSES | frozenset({
+    "superseded", "merged", "archived", "retired", "done", "deprecated", "obsolete",
+    "cancelled", "closed", "parked", "inactive",
+    "kapandi", "kapanmis", "bitti", "tamamlandi", "tamamlanmis",
+    "iptal", "arsiv", "arsivlendi", "gecersiz", "eskidi",
 })
-INACTIVE_STATUSES = frozenset({
-    "superseded", "merged", "rejected", "archived", "retired",
-    "deprecated", "obsolete", "declined", "cancelled", "closed", "parked", "inactive",
-})
+LIFECYCLE_STATUSES = INACTIVE_STATUSES | {"active"}
+
+
+def effective_status(status: str = "", *, superseded: bool = False) -> str:
+    """Legacy notes without a status are active. Unknown labels never approve a successor."""
+    value = (status or "").strip().casefold() or "active"
+    if value == "active" and superseded:
+        return "superseded"
+    return value
+
 
 RELATIONS_START = "<!-- cm1b:relations:start -->"
 RELATIONS_END = "<!-- cm1b:relations:end -->"
@@ -61,9 +69,9 @@ MAP_START = "<!-- cm1b:map:start -->"
 MAP_END = "<!-- cm1b:map:end -->"
 
 _FM_SPLIT_END_RE = re.compile(r"\n---[ \t]*(?:\n|$)")
-_FM_SCALAR_RE = re.compile(r"^([A-Za-z0-9_-]+):[ \t]*(.*?)[ \t]*$")
+_FM_SCALAR_RE = re.compile(r"""^(['"]?)([A-Za-z0-9_-]+)\1[ \t]*:[ \t]*(.*?)[ \t]*$""")
 _TYPED_REL_LINE_RE = re.compile(
-    r"^[ \t]*[-*+][ \t]+([a-z_]+)[ \t]+(\[\[[^\[\]\r\n]+\]\])(?:[ \t]*(?:\([^)\r\n]*\)|—.*|-.*))?[ \t]*$"
+    r"^[ \t]*[-*+][ \t]+([a-z_]+)[ \t]+(\[\[[^\[\]\r\n]+\]\](?:[ \t]*,?[ \t]*\[\[[^\[\]\r\n]+\]\])*)"
 )
 _WIKILINK_TARGET_RE = re.compile(r"\[\[([^\]|#^\r\n]+)")
 _REVIEW_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
@@ -84,6 +92,8 @@ _FOLDER_ROLE_MAP = {
     "goals": "goal",
     "research": "research",
     "boards": "task-board",
+    "dashboards": "dashboard",
+    "entities": "concept",
     "logs": "log",
     "daily": "log",
     "receipts": "receipt",
@@ -133,7 +143,7 @@ def _link_key(link: str) -> str:
 
 
 def split_frontmatter(text: str) -> Tuple[List[str], str, bool]:
-    norm = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    norm = (text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if norm.startswith("---\n"):
         m = _FM_SPLIT_END_RE.search(norm, 3)
         if m:
@@ -164,58 +174,96 @@ def _strip_yaml_inline_comment(raw: str) -> str:
     return raw.strip()
 
 
+def _scalar(raw: str) -> str:
+    if raw.startswith('"'):
+        try:
+            value = json.loads(raw)
+            if isinstance(value, str):
+                return value
+        except ValueError:
+            pass
+    if len(raw) >= 2 and raw[0] == raw[-1] == "'":
+        return raw[1:-1].replace("''", "'")
+    return raw
+
+
+def _fields(lines):
+    for line in lines:
+        match = _FM_SCALAR_RE.fullmatch(line)
+        if match:
+            yield match[2].lower(), _strip_yaml_inline_comment(match[3])
+
+
 def parse_frontmatter_scalars(text: str) -> Dict[str, str]:
-    """Extract simple scalar frontmatter fields safely with quote-aware comment handling."""
-    fm_lines, _, had_fm = split_frontmatter(text)
-    if not had_fm:
-        return {}
-    out: Dict[str, str] = {}
-    for line in fm_lines:
-        if line.startswith((" ", "\t", "-")):
-            continue
-        m = _FM_SCALAR_RE.match(line)
-        if not m:
-            continue
-        key = m.group(1).lower()
-        raw = _strip_yaml_inline_comment(m.group(2).strip())
-        if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
-            raw = raw[1:-1].replace('\\"', '"')
-        elif raw.startswith("'") and raw.endswith("'") and len(raw) >= 2:
-            raw = raw[1:-1]
-        if raw:
-            out[key] = raw
-    return out
+    lines, _, _ = split_frontmatter(text)
+    return {key: _scalar(raw) for key, raw in _fields(lines) if raw}
+
+
+class ProtectionPolicy(NamedTuple):
+    folders: tuple[str, ...] = ()
+    documents: frozenset[str] = frozenset()
+
+
+def protection_policy(data: dict) -> ProtectionPolicy:
+    """Parse optional vault-relative paths. Invalid configuration must never disable protection."""
+    if not isinstance(data, dict) or set(data) - {"protected_folders", "protected_documents"}:
+        raise ValueError("invalid external protection settings")
+
+    def paths(key):
+        values = data.get(key, [])
+        if not isinstance(values, list):
+            raise ValueError(f"invalid {key}")
+        for value in values:
+            name = _nfc(value).strip().replace("\\", "/").casefold().rstrip("/") if isinstance(value, str) else ""
+            if ":" in name or any(p in ("", ".", "..") for p in name.split("/")):
+                raise ValueError(f"invalid vault-relative path in {key}")
+            yield name
+
+    return ProtectionPolicy(tuple(sorted(p + "/" for p in paths("protected_folders"))),
+                            frozenset(paths("protected_documents")))
 
 
 _EXPLICIT_FALSE_VALUES = frozenset({"false", "no", "0", "off"})
+_PROTECTION_KEYS = {"kanban-plugin", "cm1b_external_managed", "generated"}
+_PROTECTION_HINT = re.compile(r"""(?:^|[,{?\s])['"]?(?:kanban-plugin|cm1b_external_managed|generated|kind|type)['"]?\s*:""", re.I)
 
 
-def is_external_managed(rel: str, text: str) -> bool:
-    """Return True for notes managed by external apps or plugins (task boards, kanban, generated files).
-
-    Fails closed on ambiguous protection markers (e.g. `cm1b_external_managed:` with
-    any non-false value, or any `kanban-plugin:` declaration).
-    """
-    norm_rel = _nfc(rel).replace("\\", "/")
-    low_rel = norm_rel.lower()
-    if low_rel.startswith("boards/"):
+def is_external_managed(rel: str, text: str, policy: ProtectionPolicy = ProtectionPolicy()) -> bool:
+    """Fail closed on empty, nested, duplicate or unsupported protection declarations."""
+    path = _nfc(rel).replace("\\", "/").casefold()
+    if path.startswith(("boards/", "dashboards/", *policy.folders)) or path in policy.documents:
         return True
-    fm = parse_frontmatter_scalars(text)
-    kb_val = fm.get("kanban-plugin", "").lower()
-    if kb_val and kb_val not in _EXPLICIT_FALSE_VALUES:
+    lines, _, closed = split_frontmatter(text)
+    if not closed and "kanban-plugin: board" in text[:1000].lower():
         return True
-    if "cm1b_external_managed" in fm:
-        if fm["cm1b_external_managed"].lower() not in _EXPLICIT_FALSE_VALUES:
+    if not closed and text.lstrip("\ufeff").startswith("---"):
+        lines = text.splitlines()[1:]
+    seen = set()
+    for line in lines:
+        raw_line = _strip_yaml_inline_comment(line)
+        if not _PROTECTION_HINT.search(raw_line):
+            continue
+        m = _FM_SCALAR_RE.fullmatch(raw_line)
+        if not m or not closed:
             return True
-    if fm.get("generated", "").lower() in ("true", "yes", "1"):
-        return True
-    declared = _ROLE_ALIASES.get(fm.get("kind", "").lower(), fm.get("kind", "").lower())
-    if not declared:
-        declared = _ROLE_ALIASES.get(fm.get("type", "").lower(), fm.get("type", "").lower())
-    if declared in ("task-board", "dashboard"):
-        return True
-    if "kanban-plugin: board" in (text or "")[:1000].lower():
-        return True
+        key = m[2].lower()
+        if key not in _PROTECTION_KEYS | {"kind", "type"}:
+            # Flow mappings/merges cannot safely be interpreted as scalars.
+            if m[3].startswith(("{", "&", "*")):
+                return True
+            continue
+        raw = m[3].strip()
+        value = _scalar(raw).strip().casefold()
+        if key in seen or not value or key == "kanban-plugin":
+            return True
+        seen.add(key)
+        if key in _PROTECTION_KEYS:
+            if value not in _EXPLICIT_FALSE_VALUES:
+                return True
+        elif value.startswith(("[", "{", "!", "&", "*", "|", ">", "'", '"')) or (
+            _ROLE_ALIASES.get(value, value) in ("task-board", "dashboard")
+        ):
+            return True
     return False
 
 
@@ -229,9 +277,11 @@ def classify_document_role(rel: str, text: str = "") -> str:
         return "log"
     if low_rel.startswith("boards/"):
         return "task-board"
+    if low_rel.startswith("dashboards/"):
+        return "dashboard"
 
     fm = parse_frontmatter_scalars(text) if text else {}
-    if fm.get("kanban-plugin", "").lower() == "board":
+    if "kanban-plugin" in fm:
         return "task-board"
     for field in ("kind", "type"):
         val = fm.get(field, "").strip().lower()
@@ -241,7 +291,7 @@ def classify_document_role(rel: str, text: str = "") -> str:
         if mapped in DOCUMENT_ROLES:
             if mapped == "note":
                 # Allow specialized folders (e.g. wiki/preferences/) to refine generic `type: note`.
-                break
+                continue
             return mapped
 
     parts = [p.lower() for p in PurePosixPath(norm_rel).parts[:-1]]
@@ -297,10 +347,13 @@ def validate_relation(
         return True, "ok"
     if t_role == "person" and v in _PERSON_BLOCKED_VERBS:
         return False, f"person_target_forbids:{v}"
-    if v == "fixes" and t_role not in ("troubleshooting", "project", "concept", "note"):
-        return False, f"incompatible_fixes_target:{t_role}"
-    if v == "supersedes" and t_role in ("person", "task-board", "dashboard", "log"):
-        return False, f"incompatible_supersedes_target:{t_role}"
+    if v == "supersedes":
+        if t_role in ("person", "task-board", "dashboard", "log", "receipt") or s_role in (
+            "person", "task-board", "dashboard", "log", "receipt"
+        ):
+            return False, f"incompatible_supersedes_role:{s_role}->{t_role}"
+        if t_role == "decision" and s_role != "decision":
+            return False, f"incompatible_supersedes_role:{s_role}->{t_role}"
     return True, "ok"
 
 
@@ -351,95 +404,106 @@ def would_create_parent_cycle(
     return False
 
 
-def parse_relations(text: str) -> List[Tuple[str, str]]:
-    """Extract normalized `(verb, raw_wikilink_target)` relations from frontmatter + body."""
-    found: List[Tuple[str, str]] = []
-    seen: set[Tuple[str, str]] = set()
-
-    def _add(verb: str, target: str) -> None:
-        clean = target.strip()
-        if not clean:
-            return
-        key = (verb, _link_key(clean))
-        if key not in seen:
-            seen.add(key)
-            found.append((verb, clean))
-
-    fm = parse_frontmatter_scalars(text)
-    for field, verb in (("project", "part_of"), ("parent", "part_of"), ("supersedes", "supersedes")):
-        raw = fm.get(field, "")
-        if not raw:
-            continue
-        matches = _WIKILINK_TARGET_RE.findall(raw)
-        if matches:
-            for m in matches:
-                _add(verb, m)
-        elif field == "project":
-            _add(verb, raw)
-
-    _, body, _ = split_frontmatter(text)
-    in_fence = False
-    for line in body.splitlines():
-        s = line.strip()
-        if s.startswith(("```", "~~~")):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        m = _TYPED_REL_LINE_RE.match(line)
-        if m:
-            verb = m.group(1).lower()
-            if verb in RELATION_VERB_SET:
-                t_match = _WIKILINK_TARGET_RE.search(m.group(2))
-                if t_match:
-                    _add(verb, t_match.group(1))
-    return found
-
-
 _FENCE_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 
 
-def _find_managed_block_lines(
-    raw_lines: List[str],
-    start_marker: str,
-    end_marker: str,
-) -> Optional[Tuple[int, int]]:
-    """Find a unique, balanced, standalone, unfenced managed marker block `(start_idx, end_idx)`.
+def markdown_lines(lines: Iterable[str], *, require_closed: bool = False, in_comment=None):
+    """Yield (index, line) outside matching Markdown fences, preserving source offsets."""
+    marker = ""
+    for idx, line in enumerate(lines):
+        m = _FENCE_LINE_RE.match(line)
+        if marker:
+            if m and m[1].startswith(marker) and not line[m.end():].strip():
+                marker = ""
+        elif m and not (in_comment and in_comment()) and (m[1][0] == "~" or "`" not in line[m.end():]):
+            marker = m[1]
+        else:
+            yield idx, line
+    if marker and require_closed:
+        raise ValueError("unclosed code fence: refusing to append")
 
-    Returns `None` if neither marker appears outside code fences.
-    Raises `ValueError("malformed_managed_block")` if markers are duplicated, nested,
-    inverted, or unpaired (fail-closed so user prose can never be deleted).
-    """
-    starts: List[int] = []
-    ends: List[int] = []
-    fence_char = ""
-    fence_len = 0
-    for idx, line in enumerate(raw_lines):
-        mf = _FENCE_LINE_RE.match(line)
-        if fence_char:
-            if mf and mf.group(1)[0] == fence_char and len(mf.group(1)) >= fence_len and not line[mf.end():].strip():
-                fence_char, fence_len = "", 0
+
+def _list_values(raw: str):
+    if raw.startswith("[") and raw.endswith("]") and not raw.startswith("[["):
+        # Flat YAML flow lists, including quoted strings with embedded commas.
+        items = re.findall(r""""(?:\\.|[^"\\])*"|'(?:''|[^'])*'|\[\[.*?\]\]|[^,\s][^,]*""", raw[1:-1])
+        return [_scalar(item.strip()) for item in items]
+    return [_scalar(raw)] if raw else []
+
+
+def frontmatter_values(lines: list[str], keys: set[str]):
+    """Read every declaration, including unindented and indented YAML block lists."""
+    collecting = ""
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if mf:
-            mk = mf.group(1)
-            if mk[0] == "~" or "`" not in line[mf.end():]:
-                fence_char, fence_len = mk[0], len(mk)
+        if collecting:
+            item = re.match(r"^\s*-\s+(.+)", line)
+            if item:
+                yield collecting, _scalar(_strip_yaml_inline_comment(item[1]))
                 continue
-        stripped = line.strip()
-        if stripped == start_marker:
-            starts.append(idx)
-        elif stripped == end_marker:
-            ends.append(idx)
-        elif start_marker in stripped or end_marker in stripped:
-            raise ValueError(f"malformed_managed_block: inline marker on line {idx + 1}")
-    if not starts and not ends:
-        return None
-    if len(starts) == 1 and len(ends) == 1 and starts[0] < ends[0]:
-        return starts[0], ends[0]
-    raise ValueError(
-        f"malformed_managed_block: expected 1 balanced pair of {start_marker}/{end_marker}, "
-        f"found {len(starts)} start(s) and {len(ends)} end(s)"
-    )
+        collecting = ""
+        m = _FM_SCALAR_RE.match(line)
+        if m and m[2].lower() in keys:
+            key = m[2].lower()
+            raw = _strip_yaml_inline_comment(m[3])
+            if not raw:
+                collecting = key
+            for value in _list_values(raw):
+                yield key, value
+
+
+def parse_relations(text: str) -> List[Tuple[str, str]]:
+    """Read structural metadata and typed bullets, including legacy read-only verbs."""
+    lines, body, _ = split_frontmatter(text)
+    found = {}
+
+    def add(verb, value):
+        for raw in _WIKILINK_TARGET_RE.findall(value) or [value]:
+            if raw.strip():
+                found.setdefault((verb, _link_key(raw)), (verb, raw.strip()))
+
+    for field, value in frontmatter_values(lines, {"project", "parent", "supersedes"}):
+        add("supersedes" if field == "supersedes" else "part_of", value)
+    comment_end = ""
+    for _, line in markdown_lines(body.splitlines(), in_comment=lambda: bool(comment_end)):
+        if comment_end:
+            if comment_end in line:
+                comment_end = ""
+            continue
+        stripped = line.lstrip()
+        for opening, closing in (("<!--", "-->"), ("%%", "%%")):
+            if stripped.startswith(opening) and closing not in stripped[len(opening):]:
+                comment_end = closing
+                break
+        match = _TYPED_REL_LINE_RE.match(line)
+        if match and match[1] in READABLE_VERBS:
+            add(match[1], match[2])
+    return list(found.values())
+
+
+def managed_blocks(lines: List[str], *, require_closed: bool = False) -> dict[str, tuple[int, int]]:
+    """Validate both marker types together, before replacing either range."""
+    pairs = {RELATIONS_START: RELATIONS_END, MAP_START: MAP_END}
+    markers = {*pairs, *pairs.values()}
+    spans = {}
+    current = None
+    for idx, line in markdown_lines(lines, require_closed=require_closed):
+        token = line.strip()
+        if token in pairs and current is None and token not in spans:
+            current, start = token, idx
+        elif current and token == pairs[current]:
+            spans[current] = (start, idx)
+            current = None
+        elif any(marker in token for marker in markers):
+            raise ValueError(f"malformed_managed_block: unexpected marker on line {idx + 1}")
+        elif current == RELATIONS_START:
+            bullet = re.match(r"^[-*+]\s+([A-Za-z0-9_-]+)\s+\[\[", token)
+            if bullet and bullet[1] not in READABLE_VERBS:
+                raise ValueError(f"invalid relation verb: {bullet[1]}")
+    if current:
+        raise ValueError(f"malformed_managed_block: missing {pairs[current]}")
+    return spans
 
 
 def strip_managed_map(text: str) -> str:
@@ -447,7 +511,7 @@ def strip_managed_map(text: str) -> str:
     norm = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     raw_lines = norm.split("\n")
     try:
-        span = _find_managed_block_lines(raw_lines, MAP_START, MAP_END)
+        span = managed_blocks(raw_lines).get(MAP_START)
     except ValueError:
         return norm
     if span is None:
@@ -491,7 +555,7 @@ def merge_managed_relations(
 
     existing_keys = {(v, _link_key(t)) for v, t in parse_relations(norm_body)}
     raw_lines = norm_body.split("\n")
-    span = _find_managed_block_lines(raw_lines, RELATIONS_START, RELATIONS_END)
+    span = managed_blocks(raw_lines, require_closed=True).get(RELATIONS_START)
 
     if span is not None:
         s_idx, e_idx = span
@@ -521,42 +585,12 @@ def merge_managed_relations(
 
     managed = RELATIONS_START + "\n" + "\n".join(new_lines) + "\n" + RELATIONS_END
     # Prefer appending inside an existing ## Related / ## Bağlantılar / ## Relations section if unique.
-    rel_heading_indices: List[int] = []
-    fence_char = ""
-    fence_len = 0
-    for idx, ln in enumerate(raw_lines):
-        mf = _FENCE_LINE_RE.match(ln)
-        if fence_char:
-            if mf and mf.group(1)[0] == fence_char and len(mf.group(1)) >= fence_len and not ln[mf.end():].strip():
-                fence_char, fence_len = "", 0
-            continue
-        if mf:
-            mk = mf.group(1)
-            if mk[0] == "~" or "`" not in ln[mf.end():]:
-                fence_char, fence_len = mk[0], len(mk)
-                continue
-        hm = re.match(r"^##[ \t]+(.+?)[ \t]*$", ln)
-        if hm and _norm_key(hm.group(1)) in ("related", "relations", "baglantilar", "bağlantılar", "ilgili"):
-            rel_heading_indices.append(idx)
-
-    if len(rel_heading_indices) == 1:
-        start_idx = rel_heading_indices[0]
-        end_idx = len(raw_lines)
-        f_ch, f_ln = "", 0
-        for idx in range(start_idx + 1, len(raw_lines)):
-            mf = _FENCE_LINE_RE.match(raw_lines[idx])
-            if f_ch:
-                if mf and mf.group(1)[0] == f_ch and len(mf.group(1)) >= f_ln and not raw_lines[idx][mf.end():].strip():
-                    f_ch, f_ln = "", 0
-                continue
-            if mf:
-                mk = mf.group(1)
-                if mk[0] == "~" or "`" not in raw_lines[idx][mf.end():]:
-                    f_ch, f_ln = mk[0], len(mk)
-                    continue
-            if re.match(r"^#{1,2}[ \t]+", raw_lines[idx]):
-                end_idx = idx
-                break
+    headings = [(idx, line) for idx, line in markdown_lines(raw_lines) if re.match(r"^#{1,2}[ \t]+", line)]
+    related = {_norm_key(name) for name in ("Related", "Relations", "Baglantilar", "Bağlantılar", "İlgili")}
+    matches = [idx for idx, line in headings if line.startswith("##") and _norm_key(line[2:]) in related]
+    if len(matches) == 1:
+        start_idx = matches[0]
+        end_idx = next((idx for idx, _ in headings if idx > start_idx), len(raw_lines))
         insert_at = end_idx
         while insert_at > start_idx + 1 and not raw_lines[insert_at - 1].strip():
             insert_at -= 1
@@ -620,7 +654,11 @@ def apply_managed_map(body: str, map_block: str, *, heading: str = "Related Note
     """
     norm = (body or "").replace("\r\n", "\n").replace("\r", "\n")
     raw_lines = norm.split("\n")
-    span = _find_managed_block_lines(raw_lines, MAP_START, MAP_END)
+    span = managed_blocks(raw_lines, require_closed=bool(map_block)).get(MAP_START)
+    if map_block:
+        replacement = map_block.splitlines()
+        if managed_blocks(replacement, require_closed=True) != {MAP_START: (0, len(replacement) - 1)}:
+            raise ValueError("malformed_managed_block: expected one map")
     if not map_block:
         if span is None:
             return norm, False
@@ -664,14 +702,7 @@ def extract_headings(text: str, *, max_headings: int = 10) -> List[str]:
     """Return top-level H2/H3 headings outside code fences for compact write-preparation context."""
     _, body, _ = split_frontmatter(text)
     out: List[str] = []
-    in_fence = False
-    for line in body.splitlines():
-        s = line.strip()
-        if s.startswith(("```", "~~~")):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
+    for _, line in markdown_lines(body.splitlines()):
         m = re.match(r"^#{2,3}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$", line)
         if m:
             h = m.group(1).strip()
@@ -680,6 +711,187 @@ def extract_headings(text: str, *, max_headings: int = 10) -> List[str]:
                 if len(out) >= max_headings:
                     break
     return out
+
+
+def link_targets(link, paths, names, source=None):
+    """Resolve a note reference without guessing between colliding physical files."""
+    key = _link_key(link)
+    if key.startswith(("./", "../")):
+        if source is None:
+            return set()
+        directory = _nfc(posixpath.dirname(source.replace("\\", "/"))).casefold()
+        return paths.get(posixpath.normpath(posixpath.join(directory, key)), set())
+    if "/" not in key:
+        return names.get(key, set())
+    exact = paths.get(key.removeprefix("/"))
+    if exact is not None or key.startswith("/"):
+        return exact or set()
+    return {rel for rel in names.get(key.rsplit("/", 1)[-1], ())
+            if _link_key(rel).endswith("/" + key)}
+
+
+class Document(NamedTuple):
+    role: str
+    external: bool
+    status: str
+    aliases: tuple[str, ...]
+    relations: tuple[tuple[str, str], ...]
+
+
+def document(rel: str, text: str, policy: ProtectionPolicy = ProtectionPolicy()) -> Document:
+    lines, _, _ = split_frontmatter(text)
+    aliases = tuple(value for _, value in frontmatter_values(lines, {"aliases", "alias"}) if value)
+    statuses = [_scalar(raw) for key, raw in _fields(lines) if key == "status"]
+    status = statuses[0] if len(statuses) == 1 and statuses[0].strip() else ("unknown" if statuses else "")
+    return Document(classify_document_role(rel, text), is_external_managed(rel, text, policy),
+                    effective_status(status), aliases, tuple(parse_relations(text)))
+
+
+def _cycle_members(adj):
+    """Iterative strongly connected components. A tail pointing into a cycle is not a member."""
+    visited, order, reverse = set(), [], {}
+    for source, targets in adj.items():
+        for target in targets:
+            reverse.setdefault(target, []).append(source)
+        stack = [(source, False)]
+        while stack:
+            node, finished = stack.pop()
+            if finished:
+                order.append(node)
+            elif node not in visited:
+                visited.add(node)
+                stack.append((node, True))
+                stack.extend((n, False) for n in adj.get(node, ()) if n not in visited)
+    cycles = set()
+    for root in reversed(order):
+        if root not in visited:
+            continue
+        component, pending = set(), [root]
+        while pending:
+            node = pending.pop()
+            if node in visited:
+                visited.remove(node)
+                component.add(node)
+                pending.extend(reverse.get(node, ()))
+        if len(component) > 1 or root in adj.get(root, ()):
+            cycles.update(component)
+    return cycles
+
+
+class GraphIssue(NamedTuple):
+    source: str
+    verb: str
+    target: str
+    reason: str
+
+
+def _frozen_sets(values):
+    return MappingProxyType({key: frozenset(items) for key, items in values.items()})
+
+
+class DocumentGraph:
+    """A text-free snapshot shared by write validation, curation and lifecycle readers."""
+
+    def __init__(self, documents: dict[str, Document]):
+        self.documents = MappingProxyType(documents)
+        paths, names = {}, {}
+        for path, doc in documents.items():
+            key = _link_key(path)
+            paths.setdefault(key, set()).add(path)
+            names.setdefault(key.rsplit("/", 1)[-1], set()).add(path)
+            for alias in doc.aliases:
+                names.setdefault(_link_key(alias), set()).add(path)
+        self.paths, self.names = _frozen_sets(paths), _frozen_sets(names)
+        issues, edges = [], {}
+        parents, successors = {}, {}
+        valid_parents, claims = {}, {}
+        conflicts = set()
+        for src, doc in documents.items():
+            for verb, ref in doc.relations:
+                if verb not in STRUCTURAL_VERBS:
+                    continue
+                matches = self.resolve(ref, src)
+                if len(matches) != 1:
+                    issues.append(GraphIssue(src, verb, ref, "ambiguous" if matches else "unresolved"))
+                    if verb == "supersedes":
+                        conflicts.add(src)
+                        conflicts.update(matches)
+                    continue
+                dst, = matches
+                edges[src, verb, ref] = dst
+                target = documents[dst]
+                adj = parents if verb == "part_of" else successors
+                adj.setdefault(src, set()).add(dst)
+                ok, reason = validate_relation(doc.role, target.role, verb, target_external_managed=target.external)
+                if src == dst:
+                    ok, reason = False, "self parent cycle" if verb == "part_of" else "self-supersession"
+                if not ok or doc.external:
+                    issues.append(GraphIssue(src, verb, dst, reason if not ok else "external_managed_source"))
+                    if verb == "supersedes":
+                        conflicts.add(src)
+                    continue
+                if verb == "part_of":
+                    valid_parents.setdefault(src, set()).add(dst)
+                elif doc.status == "active":
+                    claims.setdefault(dst, set()).add(src)
+
+        for verb, adj in (("part_of", parents), ("supersedes", successors)):
+            cycles = _cycle_members(adj)
+            for node in sorted(cycles):
+                if node not in adj[node]:
+                    issues.append(GraphIssue(node, verb, min(adj[node] & cycles),
+                                             "parent cycle" if verb == "part_of" else "supersession cycle"))
+            if verb == "supersedes":
+                conflicts.update(cycles)
+            else:
+                for node in cycles:
+                    valid_parents.pop(node, None)
+
+        suppressed = {}
+        for dst, sources in claims.items():
+            if len(sources) > 1:
+                issues.extend(GraphIssue(src, "supersedes", dst, "multiple active successors")
+                              for src in sorted(sources))
+                conflicts.add(dst)
+        for dst, sources in claims.items():
+            if dst not in conflicts and sources.isdisjoint(conflicts):
+                suppressed[dst] = next(iter(sources))
+        self.superseded_by = MappingProxyType(suppressed)
+        self.statuses = MappingProxyType({
+            rel: effective_status(doc.status, superseded=rel in suppressed) for rel, doc in documents.items()
+        })
+        for src, targets in valid_parents.items():
+            for target in tuple(targets):
+                if self.statuses[target] != "active":
+                    targets.remove(target)
+                    issues.append(GraphIssue(src, "part_of", target, "inactive parent"))
+        self.parents = _frozen_sets(parents)
+        self.owners = _frozen_sets(valid_parents)
+        self.supersedes = _frozen_sets(successors)
+        self.edges = MappingProxyType(edges)
+        self.issues = tuple(sorted(issues))
+        self.unresolved_parents = frozenset(issue.source for issue in issues if issue.verb == "part_of"
+                                            and issue.reason in {"ambiguous", "unresolved"})
+
+    def incomplete_ancestry(self, path: str) -> bool:
+        """Unknown parent edges in this branch make a cycle check inconclusive."""
+        stack, visited = [path], set()
+        while stack:
+            node = stack.pop()
+            if node in self.unresolved_parents:
+                return True
+            if node not in visited:
+                visited.add(node)
+                stack.extend(self.parents.get(node, ()))
+        return False
+
+    def resolve(self, ref: str, source: str = ""):
+        return link_targets(ref, self.paths, self.names, source)
+
+    def diagnostics(self, *, verb=None, unresolved=False) -> dict:
+        matches = [issue for issue in self.issues if (not verb or issue.verb == verb)
+                   and (not unresolved or issue.reason in {"ambiguous", "unresolved"})]
+        return {"count": len(matches), "sample": [issue._asdict() for issue in matches[:10]]}
 
 
 def compute_curation_metrics(
@@ -691,9 +903,12 @@ def compute_curation_metrics(
     is_hub_fn: Callable[[str], bool],
     read_fn: Callable[[Path], Optional[str]],
     today_iso: Optional[str] = None,
+    graph: Optional[DocumentGraph] = None,
 ) -> Dict[str, object]:
     """Compute semantic Second Brain curation metrics alongside legacy graph stats."""
     today = today_iso or date.today().isoformat()
+    if graph is None:
+        graph = DocumentGraph({rel: document(rel, read_fn(vault / rel) or "") for rel, _, _ in note_rows})
     role_counts: Counter = Counter()
     non_hub_total = 0
     covered_total = 0
@@ -715,19 +930,19 @@ def compute_curation_metrics(
         role = classify_document_role(rel, text)
         role_counts[role] += 1
         fm = parse_frontmatter_scalars(text)
-        ext_managed = is_external_managed(rel, text)
+        ext_managed = rel in graph.documents and graph.documents[rel].external
         if ext_managed:
             protected_docs.append(rel)
 
         has_peer = bool(out_peer.get(rel) or in_peer.get(rel))
-        has_explicit_home = bool(fm.get("parent") or fm.get("project"))
+        has_explicit_home = bool(graph.owners.get(rel))
         is_root_home = role in ("project", "area", "goal", "person") and not rel.lower().startswith("inbox/")
-        if has_peer or has_explicit_home or is_root_home:
+        if has_explicit_home or (is_root_home and not ext_managed):
             covered_total += 1
 
         if role == "decision":
             decision_total += 1
-            if has_peer or has_explicit_home:
+            if has_explicit_home:
                 decision_owned += 1
             elif len(unowned_decisions) < 10:
                 unowned_decisions.append(rel)
@@ -745,12 +960,14 @@ def compute_curation_metrics(
         review_raw = fm.get("review_at", "")
         if review_raw:
             dm = _REVIEW_DATE_RE.search(review_raw)
-            status_val = fm.get("status", "").lower()
-            if dm and dm.group(1) <= today and status_val not in INACTIVE_STATUSES:
+            if dm and dm.group(1) <= today and graph.statuses.get(rel) == "active":
                 due_reviews.append({"path": rel, "review_at": dm.group(1)})
 
     due_reviews.sort(key=lambda row: (row["review_at"], row["path"]))
     return {
+        "unresolved_structural_links": graph.diagnostics(unresolved=True),
+        "ownership_conflicts": graph.diagnostics(verb="part_of"),
+        "supersession_conflicts": graph.diagnostics(verb="supersedes"),
         "canonical_coverage_pct": round(100.0 * covered_total / max(1, non_hub_total), 1),
         "decision_ownership_pct": round(100.0 * decision_owned / max(1, decision_total), 1) if decision_total else 100.0,
         "decisions": {

@@ -938,5 +938,285 @@ class KnowledgeCurationTests(unittest.TestCase):
             wiki_gardener._load_json(bad_json, {"version": 1, "plans": []}, strict=True, schema={"plans": list})
 
 
+class GraphIntegrityTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory(prefix="cm1b-graph-")
+        self.addCleanup(tmp.cleanup)
+        self.vault = Path(tmp.name) / "vault"
+        self.vault.mkdir()
+        self.state = self.vault.parent / "state"
+        for context in (vault_ops.bind_vault(self.vault),
+                        patch.object(vault_ops, "cm1b_state_root", return_value=self.state),
+                        patch.dict(os.environ, {"LOCALAPPDATA": str(self.vault.parent), "OBSIDIAN_BOOKKEEPING": "0"})):
+            context.__enter__()
+            self.addCleanup(context.__exit__, None, None, None)
+        self.addCleanup(vault_ops.invalidate_entity_index)
+        self.home = self.put("wiki/projects/Alpha.MD", "type: project\naliases: [First Home]")
+
+    def put(self, path, fields, body="Body"):
+        _write(self.vault / path, f"---\n{fields}\n---\n\n{body}\n")
+        return path
+
+    def active(self):
+        ctx = project_bindings.build_project_context(self.vault, project=self.home, state_root=self.state)
+        return {row["path"] for row in ctx["active_decisions"]}
+
+    def test_raw_edges_rejected_by_all_writers_before_any_effect(self):
+        self.put("Pinlist.md", "kanban-plugin: board")
+        self.put("Profile.md", "kind: person\ntype: note")
+        self.put("Dormant.md", "type: project\nstatus: retired")
+        source = self.put("Entry.md", "type: decision")
+        original = (self.vault / source).read_bytes()
+        for edge in ("part_of [[Pinlist]]", "part_of [[Missing]]", "part_of [[Profile]]",
+                     "part_of [[Dormant]]", "supersedes [[Pinlist]]", "supersedes [[Missing]]",
+                     "supersedes [[Profile]]"):
+            with self.subTest(edge=edge):
+                body = "New information.\n\n- " + edge
+                results = [
+                    vault_ops.save_note("Next", body, path="Next.md", note_type="decision", allow_duplicate=True),
+                    vault_ops.update_note(source, append=body),
+                    vault_ops.replace_text(source, "Body", body),
+                ]
+                for result in results:
+                    self.assertIn("error", result)
+                    self.assertFalse(result.get("written"), result)
+                self.assertFalse((self.vault / "Next.md").exists())
+                self.assertEqual((self.vault / source).read_bytes(), original)
+                broken = self.put("Prior.md", "type: decision", body)
+                self.assertIn("error", vault_ops.move_note(broken, "Moved.md"))
+                self.assertTrue((self.vault / broken).exists())
+                self.assertFalse((self.vault / "Moved.md").exists())
+        self.assertIn("error", vault_ops.update_note(source, project=self.home, set_fields={"type": "log"}))
+        self.assertIn("error", vault_ops.replace_text(source, "type: decision", "type: decision\nparent: Profile"))
+
+    def test_source_aware_multihop_and_multi_parent_cycle(self):
+        self.put("wiki/projects/Other.md", "type: project")
+        mid = self.put("wiki/projects/Middle.md", "type: project\nparent: Other",
+                       "- part_of [[./Leaf|leaf]]")
+        for field in ('parent: "[[./Alpha]]"', 'project: "[[../projects/Alpha#Overview|home]]"',
+                      'parent: "[[projects/Alpha]]"', "parent: Alpha", "parent: First Home",
+                      "parent:\n  - Other\n  - '[[Alpha]]'", 'parent: ["Other", "First Home"]'):
+            with self.subTest(field=field):
+                leaf = self.put("wiki/projects/Leaf.md", "type: project\n" + field)
+                index = vault_ops.build_entity_index(self.vault)
+                self.assertIn(self.home, index["parent_graph"][leaf])
+                self.assertEqual(len(index["parent_graph"][mid]), 2)
+                result = vault_ops.update_note(self.home, project="./Middle")
+                self.assertIn("cycle", result["error"])
+                self.assertIn("cycle", vault_ops.update_note(self.home, append="- part_of [[Middle]]")["error"])
+
+    def test_new_note_and_rename_revalidate_inbound_edges(self):
+        self.put("Beta.md", "type: project\nparent: Gamma")
+        res = vault_ops.save_note("Gamma", "Release file", path="Gamma.md", project="Beta",
+                                  allow_duplicate=True, note_type="project")
+        self.assertIn("cycle", res["error"])
+        self.assertFalse((self.vault / "Gamma.md").exists())
+        child = self.put("wiki/projects/Child.md", "type: decision\nparent: '[[./Alpha]]'")
+        moved = vault_ops.move_note(child, "wiki/decisions/Child.md")
+        self.assertNotIn("error", moved)
+        self.assertIn("[[wiki/projects/Alpha]]", (self.vault / moved["destination"]).read_text(encoding="utf-8"))
+        self.assertIn("error", vault_ops.update_note(self.home, set_fields={"type": "person"}))
+        self.assertIn("error", vault_ops.save_note("Alpha", "Other source", path="other/Alpha.md",
+                                                  note_type="project", allow_duplicate=True,
+                                                  set_fields={"parent": "Alpha"}))
+
+    def test_uncertain_ancestry_blocks_only_dependent_ownership(self):
+        broken = self.put("Fork.md", "type: project\nparent: Missing")
+        self.put("Branch.md", "type: project\nparent: Fork")
+        self.assertIn("error", vault_ops.update_note(self.home, project="Branch"))
+        result = vault_ops.save_note("Independent", "Unrelated decision", note_type="decision",
+                                     path="Independent.md", project=self.home)
+        self.assertTrue(result["written"], result)
+        self.assertTrue(vault_ops.update_note(broken, set_fields={"parent": "Alpha"})["written"])
+        self.assertIn("cycle", vault_ops.update_note(self.home, project="Branch")["error"])
+
+    def test_successor_approval_and_router_evidence(self):
+        old = self.put("Previous Route.md", "type: decision\nproject: Alpha")
+        candidate = vault_ops.save_note(
+            "Next Route", "Replace Previous Route after approval.\n\n- supersedes [[Previous Route]]",
+            note_type="decision", path="New.md", project=self.home,
+            set_fields={"status": "proposed"}, allow_duplicate=True,
+        )
+        self.assertTrue(candidate["written"], candidate)
+        self.assertEqual(self.active(), {old})
+        result = vault_ops.update_note("New.md", set_fields={"status": "active"}, expected_rev=candidate["rev"])
+        self.assertTrue(result["written"], result)
+        self.assertEqual(self.active(), {"New.md"})
+        source = self.put("Review.md", "type: decision", "Unrelated work for next month.")
+        verdict = knowledge_router.validate_routing_proposal(
+            self.vault, {"action": "supersede", "target": "C1", "evidence": "Unrelated work for next month."},
+            {"C1": {"path": "New.md", "role": "decision"}}, "Unrelated work for next month.",
+            source_rel=source, source_role="decision", require_evidence=True,
+        )
+        self.assertIn("supersession_evidence_missing_target", verdict["errors"])
+
+    def test_conflicts_do_not_erase_active_decisions(self):
+        fields = "type: decision\nproject: Alpha\nstatus: active"
+        a = self.put("A.md", fields + "\nsupersedes: B")
+        b = self.put("B.md", fields, "- supersedes [[A]]")
+        self.assertEqual(self.active(), {a, b})
+        conflicts = vault_ops.vault_health()["curation"]["supersession_conflicts"]
+        self.assertEqual(conflicts["count"], 2)
+        self.assertEqual({issue["reason"] for issue in conflicts["sample"]}, {"supersession cycle"})
+        self.put(a, fields)
+        self.assertEqual(self.active(), {b})
+        self.assertIn("cycle", vault_ops.update_note(a, relations=[{"verb": "supersedes", "target": b}])["error"])
+        self.assertIn("cycle", vault_ops.replace_text(a, "Body", "- supersedes [[B]]")["error"])
+        self.assertIn("self", vault_ops.update_note(a, append="- supersedes [[A]]")["error"])
+        self.put(b, fields + "\nsupersedes: B")
+        self.assertEqual(self.active(), {a, b})
+        self.assertEqual(vault_ops.vault_health()["curation"]["supersession_conflicts"]["count"], 1)
+        other = self.put("elsewhere/A.md", fields)
+        self.put(b, fields + "\nsupersedes: '[[A]]'")
+        self.assertEqual(self.active(), {a, other, b})
+        self.assertIn("ambiguous", vault_ops.vault_health()["curation"]["supersession_conflicts"]["sample"][0]["reason"])
+        self.assertIn("error", vault_ops.update_note(other, set_fields={"supersedes": "A"}))
+
+    def test_successor_must_be_active_across_all_readers(self):
+        fields = "type: decision\nproject: Alpha\nreview_at: 2001-01-01"
+        old = self.put("Old.md", fields)
+        for status in ("retired", "merged", "deprecated", "done", "proposed", "draft", "archived",
+                       "superseded", "rejected", "declined", "pending-review", "unknown", "active"):
+            with self.subTest(status=status):
+                new = self.put("New.md", fields + f"\nstatus: {status}\nsupersedes: '[[Old]]'")
+                active = new if status == "active" else old
+                self.assertEqual(self.active(), {active})
+                idx = vault_ops.build_entity_index(self.vault)
+                for rel in (old, new):
+                    card = knowledge_router._note_metadata_card(self.vault, rel, source_role="note",
+                                                                eidx=idx, match_reasons=[])
+                    self.assertEqual(card["can_update"], rel == active)
+                health = vault_ops.vault_health()["curation"]
+                self.assertEqual([row["path"] for row in health["due_reviews"]["sample"]], [active])
+                inv = wiki_gardener.scan_inventory(self.vault, state_root=self.state)
+                self.assertEqual([row["path"] for row in inv["due_reviews"]], [active])
+        self.put("Third.md", fields + "\nsupersedes: Old")
+        self.assertIn(old, self.active())
+        self.assertTrue(vault_ops.vault_health()["curation"]["supersession_conflicts"]["count"])
+
+    def test_ownership_requires_resolved_compatible_home(self):
+        self.put("Board.md", "type: dashboard")
+        self.put("Person.md", "kind: person\ntype: note")
+        self.put("Peer.md", "type: decision", "See [[Alpha]]")
+        self.put("Unknown.md", "type: decision\nproject: No Such Project")
+        self.put("Invalid.md", "type: decision\nparent: Person")
+        self.put("External.md", "type: decision\nproject: Board")
+        self.put("Valid.md", "type: decision", "- part_of [[First Home]]")
+        self.put("Second.md", "type: decision\nparent:\n  - Alpha")
+        cur = vault_ops.vault_health()["curation"]
+        self.assertEqual(cur["decisions"]["total"], 6)
+        self.assertEqual(cur["decisions"]["owned"], 2)
+        self.assertEqual(cur["unresolved_structural_links"]["count"], 1)
+        self.assertEqual(cur["unresolved_structural_links"]["sample"][0]["source"], "Unknown.md")
+        self.assertEqual(wiki_gardener.scan_inventory(self.vault, state_root=self.state)["counts"]["unowned_decisions"], 4)
+
+    def test_protection_headers_destinations_and_bookkeeping(self):
+        for header in ('"cm1b_external_managed": true', "cm1b_external_managed:", "kanban-plugin:",
+                       "kanban-plugin:\n  style: board", "kind: note\ntype: dashboard",
+                       "'generated': &flag false", "cm1b_external_managed: true\ncm1b_external_managed: false",
+                       'type: ["dashboard"]', '{"cm1b_external_managed": true}'):
+            with self.subTest(header=header):
+                path = self.put("Board.md", header)
+                self.assertIn("error", vault_ops.update_note(path, append="unauthorized"))
+                self.assertIn("error", vault_ops.replace_text(path, "Body", "unauthorized"))
+                self.assertIn("error", vault_ops.move_note(path, "Elsewhere.md"))
+        self.assertFalse(knowledge_schema.is_external_managed("ok.md", "---\ncm1b_external_managed: false # ok\n---\n"))
+        for path in ("boards/New.md", "DASHBOARDS/New.md"):
+            self.assertIn("error", vault_ops.save_note("New", "Body", path=path))
+            self.assertIn("error", vault_ops.move_note(self.home, path))
+            self.assertFalse((self.vault / path).exists())
+        self.assertIn("error", vault_ops.update_note(self.home, set_fields={"generated": "true"}))
+        for path in ("index.md", "log.md"):
+            self.put(path, "generated: true", "Keep this")
+        with self.assertRaises(ValueError):
+            vault_ops._add_index_entry(self.vault, self.home, "summary")
+        with self.assertRaises(ValueError):
+            vault_ops._append_log_line(self.vault, "test", "description")
+        for path in ("index.md", "log.md"):
+            self.assertTrue((self.vault / path).read_text(encoding="utf-8").endswith("Keep this\n"))
+
+    def test_private_protection_settings_invalidate_cached_graph(self):
+        self.assertIn(self.home, vault_ops.build_entity_index(self.vault)["by_path"])
+        settings = vault_ops.protection_path(self.vault)
+        self.assertFalse(settings.is_relative_to(self.vault))
+        _write(settings, json.dumps({"protected_folders": ["Custom/"], "protected_documents": [self.home]}))
+        self.assertNotIn(self.home, vault_ops.build_entity_index(self.vault)["by_path"])
+        self.assertIn("error", vault_ops.update_note(self.home, append="edit"))
+        self.assertIn("error", vault_ops.save_note("Test", "Unique body", path="custom/private.md"))
+        self.assertIn("error", vault_ops.save_note("Test", "Unique body", project=self.home))
+        _write(settings, "{")
+        self.assertIn("error", vault_ops.save_note("Test", "Unique body", path="Test.md"))
+
+    def test_schema_role_eligibility_and_uppercase_extension(self):
+        person = self.put("wiki/concepts/CamelCase.md", "kind: person\ntype: note")
+        area = self.put("wiki/areas/Studio Space.MD", "type: area")
+        pref = self.put("wiki/preferences/UI Layout.md", "type: preference")
+        idx = vault_ops.build_entity_index(self.vault)
+        self.assertTrue(idx["by_path"][person]["is_person"])
+        self.assertFalse(any(r["path"] == person and r["persistable"] for r in
+                             vault_ops.discover_related_notes(self.vault, "Overview", "CamelCase needs attention.")))
+        self.assertIn(area, idx["by_path"])
+        self.assertIn(pref, idx["by_path"])
+        self.assertIn(area, {row["path"] for row in project_context.canonical_project_choices(self.vault)})
+
+    def test_fence_aware_managed_sections_and_legacy_relations(self):
+        ks = knowledge_schema
+        fence = "~" * 4
+        code = fence + "md\n~~~\n" + chr(96) * 3 + "\n## Fake\n- supersedes [[Ghost]]\n"
+        for change in (lambda text: ks.merge_managed_relations(text, [("uses", "[[Alpha]]")]),
+                       lambda text: ks.apply_managed_map(text, ks.render_managed_map([("note", "[[Alpha]]")]))):
+            for text in (code, "\n".join((ks.MAP_START, ks.RELATIONS_START, ks.RELATIONS_END, ks.MAP_END)),
+                         "\n".join((ks.RELATIONS_START, ks.MAP_START, ks.MAP_END, ks.RELATIONS_END))):
+                with self.assertRaises(ValueError):
+                    change(text)
+        path = self.put("Unclosed.md", "type: note", code)
+        self.assertIn("error", vault_ops.update_note(path, append="more"))
+        body = code + fence + "~\n## Bağlantılar\n- applies_to [[Alpha]]\n- fixes [[Beta]]"
+        self.assertEqual(ks.extract_headings(body), ["Bağlantılar"])
+        merged, count = ks.merge_managed_relations(body, [("depends_on", "[[Alpha]]"), ("derived_from", "[[Beta]]")])
+        self.assertEqual(count, 2)
+        self.assertNotIn("## Related", merged)
+        self.assertEqual([v for v, _ in ks.parse_relations(merged)], ["applies_to", "fixes", "depends_on", "derived_from"])
+
+    def test_closed_mcp_relations_and_review_action(self):
+        from pydantic import ValidationError
+        self.assertIs(knowledge_router.vault_ops, vault_ops)
+        self.assertIs(project_bindings.vault_ops, vault_ops)
+        prep = knowledge_router.prepare_write(self.vault, "Alpha work")
+        self.assertIn("review", prep["available_actions"])
+        self.assertTrue(knowledge_router.validate_routing_proposal(self.vault, {"action": "review"}, {}, "")["ok"])
+        for name, kwargs in (("obsidian_save_note", {"title": "Plan", "content": "New entry"}),
+                             ("obsidian_update_note", {"path": self.home})):
+            tool = server.mcp._tool_manager.get_tool(name)
+            schema = tool.parameters["$defs"]["Relation"]
+            self.assertFalse(schema["additionalProperties"])
+            self.assertEqual(schema["properties"]["verb"]["enum"], prep["allowed_relation_verbs"])
+            self.assertEqual(set(schema["required"]), {"verb", "target"})
+            for item in ({"verb": "uses"}, {"target": "Alpha"}, {"verb": "fixes", "target": "Alpha"},
+                         {"verb": "uses", "target": "Alpha", "extra": True}):
+                with self.assertRaises(ValidationError):
+                    tool.fn_metadata.arg_model.model_validate({**kwargs, "relations": [item]})
+
+        result = json.loads(server.obsidian_save_note(
+            "Recipe", "Use a verified input.", path="Recipe.md",
+            relations=[server.Relation(verb="derived_from", target=self.home)]))
+        self.assertTrue(result["written"], result)
+        self.assertIn("- derived_from [[Alpha]]", (self.vault / "Recipe.md").read_text(encoding="utf-8"))
+        result = vault_ops.replace_text("Recipe.md", "derived_from", "unsupported")
+        self.assertIn("invalid relation verb", result["error"])
+        self.assertIn("error", vault_ops.update_note("Recipe.md", append="- part_of [[Alpha]], [[Missing]]"))
+        self.assertIn("error", vault_ops.update_note("Recipe.md", append="- part_of [[Missing]] <!-- imported -->"))
+
+    def test_edit_preserves_bom_crlf_and_normalized_revision(self):
+        path = self.vault / "Encoded.md"
+        path.write_bytes(b"\xef\xbb\xbfOriginal\r\n")
+        update = vault_ops.update_note(path.name, append="Extra")
+        replace = vault_ops.replace_text(path.name, "Extra", "Final", expected_rev=update["rev"])
+        self.assertEqual(replace["rev"], vault_ops.read_note(path.name)["rev"])
+        data = path.read_bytes()
+        self.assertTrue(data.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
+
+
 if __name__ == "__main__":
     unittest.main()

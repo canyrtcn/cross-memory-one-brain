@@ -71,19 +71,14 @@ if _search_engine_path.is_file():
         _search_engine = None
 else:
     _search_engine = None
-_knowledge_schema_path = Path(__file__).with_name("knowledge_schema.py")
-if _knowledge_schema_path.is_file():
-    try:
-        _ks_spec = _history_importlib.spec_from_file_location(
-            "obsidian_knowledge_schema", _knowledge_schema_path)
-        _knowledge_schema = _history_importlib.module_from_spec(_ks_spec)
-        sys.modules["obsidian_knowledge_schema"] = _knowledge_schema
-        _ks_spec.loader.exec_module(_knowledge_schema)
-    except Exception:
-        sys.modules.pop("obsidian_knowledge_schema", None)
-        _knowledge_schema = None
+# Graph validation and external protection are required, including in file-based installs.
+if __package__:
+    from . import knowledge_schema as _knowledge_schema
 else:
-    _knowledge_schema = None
+    _ks_spec = _history_importlib.spec_from_file_location("knowledge_schema", Path(__file__).with_name("knowledge_schema.py"))
+    _knowledge_schema = _history_importlib.module_from_spec(_ks_spec)
+    sys.modules["knowledge_schema"] = _knowledge_schema
+    _ks_spec.loader.exec_module(_knowledge_schema)
 from typing import Any, Dict, List, NamedTuple, Optional
 
 _VAULT_ENV = "OBSIDIAN_VAULT_PATH"
@@ -428,20 +423,14 @@ _LOG_FOLDERS = {"logs", "daily", "dev logs"}
 # - a status fade: notes whose OWN metadata says they no longer hold
 #   (superseded/declined/archived/parked/on-hold...) step back
 # Demote notes with equivalent inactive statuses in Turkish.
-_STALE_STATUSES = {"superseded", "declined", "rejected", "archived", "obsolete",
-                   "kapandi", "kapanmis", "bitti", "tamamlandi", "tamamlanmis",
-                   "iptal", "arsiv", "arsivlendi", "gecersiz", "eskidi",
-                   "cancelled", "closed", "parked", "inactive", "done"}
-_STATUS_RE = re.compile(r"(?m)^status:\s*['\"]?([^\s'\"#]+)")
+_STALE_STATUSES = _knowledge_schema.INACTIVE_STATUSES
 # The supersedes REVERSE edge (fork-insights round 2, the local-first memory
 # fork): when ADR A declares `supersedes: "[[B]]"`, B should fade even if B's
 # own status was never updated - the exact "vault forgot to update the old
-# note" failure the freshness policy warns about. Checked within the candidate
-# set only (both notes compete on the same query), so it stays O(results).
-_SUPERSEDES_RE = re.compile(r"(?m)^supersedes:\s*(.+)$")
-_WIKILINK_TARGET_RE = re.compile(r"\[\[([^\]|#]+)")
+# note" failure the freshness policy warns about.
+_SUPERSEDES_RE = re.compile(r"""(?mi)^(?:['"]?supersedes['"]?\s*:|\s*[-*+]\s+supersedes\s+\[\[)""")
 _DATE_RE_FM = re.compile(r"(?m)^(?:updated|date):\s*['\"]?(\d{4})-(\d{2})-(\d{2})")
-_UNCONFIRMED_STATUSES = {"draft", "proposed", "pending-review", "declined", "rejected"}
+_UNCONFIRMED_STATUSES = _knowledge_schema.UNCONFIRMED_STATUSES
 _CURRENT_INTENT = {"current", "currently", "now", "today", "still", "latest", "actual",
                    "şimdi", "simdi", "güncel", "guncel", "hâlâ", "halen", "hala",
                    "bugün", "bugun", "artık", "artik"}
@@ -488,7 +477,7 @@ def _frontmatter_dates(frontmatter: str) -> Dict[str, str]:
 def _freshness_rerank(results, vault: Path, current_intent: bool, sources):
     """Rerank live candidates using their own frontmatter and unambiguous links."""
     readable = []
-    links = []
+    has_supersession = any("supersedes" in entry.low for entry in sources.values())
     for r in results:
         path = vault / r["path"]
         try:
@@ -504,28 +493,19 @@ def _freshness_rerank(results, vault: Path, current_intent: bool, sources):
         if entry.fingerprint is None and entry.text != scored_entry.text:
             continue
         readable.append((r, entry))
-        if _fold(entry.status) in _UNCONFIRMED_STATUSES:
-            continue
-        for line in _SUPERSEDES_RE.findall(entry.frontmatter):
-            for target in _WIKILINK_TARGET_RE.findall(line):
-                links.append((r["path"], target.strip().replace("\\", "/")))
 
     superseded_by = {}
-    if links:
-        full_paths: Dict[str, List[str]] = {}
-        stems: Dict[str, List[str]] = {}
-        for rel in dict.fromkeys([*sources, *(r["path"] for r, _ in readable)]):
-            full_paths.setdefault(rel.casefold(), []).append(rel)
-            stems.setdefault(PurePosixPath(rel).stem.casefold(), []).append(rel)
-        for successor, target in links:
-            if "/" in target:
-                path_key = target if target.casefold().endswith(".md") else target + ".md"
-                matches = full_paths.get(path_key.casefold(), [])
-            else:
-                stem = target[:-3] if target.casefold().endswith(".md") else target
-                matches = stems.get(stem.casefold(), [])
-            if len(matches) == 1 and matches[0] != successor:
-                superseded_by.setdefault(matches[0], successor)
+    if has_supersession:
+        try:
+            policy = _protection_policy(vault)
+        except ValueError:
+            # A broken private policy must not hide a search result.
+            pass
+        else:
+            graph = _knowledge_schema.DocumentGraph({
+                rel: _knowledge_schema.document(rel, entry.text, policy) for rel, entry in sources.items()
+            })
+            superseded_by = graph.superseded_by
 
     rescored = []
     for i, (r, entry) in enumerate(readable):
@@ -858,8 +838,7 @@ def _scan_entry(note: _NoteFile, vault: Path, *, verify_bytes: bool = False):
         weight *= _SEARCH_DEWEIGHT_FACTOR
     else:
         weight *= _type_weight(rel, frontmatter)
-    sm = _STATUS_RE.search(frontmatter)
-    status = sm.group(1) if sm else ""
+    status = _knowledge_schema.parse_frontmatter_scalars(text).get("status", "")
     if _fold(status) in _STALE_STATUSES:
         weight *= _STATUS_FADE
     # Include frontmatter aliases and the first heading in the title signal.
@@ -2130,7 +2109,9 @@ def _append_log_line(vault: Path, action: str, description: str) -> str:
         text = prefix + f"**{now.strftime('%H:%M')}** - {action} | {description}\n"
     else:
         text = previous + f"\n## [{day}] {action} | {description}\n"
-    if not _write_atomic(f, text):
+    _require_writable(vault, rel, previous, text)
+    _knowledge_schema.managed_blocks(previous.splitlines(), require_closed=True)
+    if not _write_atomic(f, _preserve_encoding(f, text)):
         raise OSError("log read-back mismatch; re-read before retrying")
     return rel
 
@@ -2148,6 +2129,8 @@ def _add_index_entry(vault: Path, rel: str, summary: str) -> str:
         return "root note; index.md entries are per folder, none added"
     folder = rel.rsplit("/", 1)[0]
     text = idx.read_text(encoding="utf-8-sig")
+    _require_writable(vault, "index.md", text)
+    _knowledge_schema.managed_blocks(text.splitlines(), require_closed=True)
     m = re.search(rf"^##\s+{re.escape(folder)}/?\s*$", text, re.M)
     # Existing catalog uses Turkish headings and the `Wiki - ...` family.
     names = {"projects": "projeler", "decisions": "kararlar", "concepts": "kavramlar",
@@ -2172,7 +2155,8 @@ def _add_index_entry(vault: Path, rel: str, summary: str) -> str:
         new = text[:at] + bullet + text[at:]
     else:
         new = text[:end].rstrip("\n") + "\n\n" + bullet + ("\n" if nxt else "") + text[end:]
-    if not _write_atomic(idx, new):
+    _require_writable(vault, "index.md", new)
+    if not _write_atomic(idx, _preserve_encoding(idx, new)):
         raise OSError("index.md read-back mismatch; entry was written but not verified")
     return f"index.md '## {folder}/' entry added"
 
@@ -2281,19 +2265,7 @@ def _h2_counts(note_body: str) -> Dict[str, int]:
 
     Validation and the write gate share the same count."""
     counts: Dict[str, int] = {}
-    fence_char = ""
-    fence_len = 0
-    for line in (note_body or "").splitlines():
-        mf = _FENCE_OPEN_LINE_RE.match(line)
-        if fence_char:
-            if mf and mf.group(1)[0] == fence_char and len(mf.group(1)) >= fence_len and not line[mf.end():].strip():
-                fence_char, fence_len = "", 0
-            continue
-        if mf:
-            mk = mf.group(1)
-            if mk[0] == "~" or "`" not in line[mf.end():]:
-                fence_char, fence_len = mk[0], len(mk)
-                continue
+    for _, line in _knowledge_schema.markdown_lines((note_body or "").splitlines()):
         m = _H2_LINE_RE.match(line.strip())
         if not m:
             continue
@@ -2307,19 +2279,7 @@ def _duplicate_h2_issues(note_body: str) -> List[str]:
     seen: Dict[str, str] = {}
     dups: List[str] = []
     reported: set = set()
-    fence_char = ""
-    fence_len = 0
-    for line in (note_body or "").splitlines():
-        mf = _FENCE_OPEN_LINE_RE.match(line)
-        if fence_char:
-            if mf and mf.group(1)[0] == fence_char and len(mf.group(1)) >= fence_len and not line[mf.end():].strip():
-                fence_char, fence_len = "", 0
-            continue
-        if mf:
-            mk = mf.group(1)
-            if mk[0] == "~" or "`" not in line[mf.end():]:
-                fence_char, fence_len = mk[0], len(mk)
-                continue
+    for _, line in _knowledge_schema.markdown_lines((note_body or "").splitlines()):
         m = _H2_LINE_RE.match(line.strip())
         if not m:
             continue
@@ -2705,9 +2665,10 @@ def save_note(
 
     rel = target.relative_to(vault).as_posix()
     try:
+        _require_writable(vault, rel, "")
         note_body = _prepare_note_content(content, summary)
     except ValueError as exc:
-        return {"error": str(exc)}
+        return {"error": str(exc), "written": False}
     fm_lines = [
         f"title: {json.dumps(title, ensure_ascii=False)}",
         f"type: {_yaml_scalar(note_type)}",
@@ -2727,75 +2688,23 @@ def save_note(
             for k, v in set_fields.items()
             if str(k).strip() and str(k).strip().lower() not in ("tags", "aliases")
         }
-    actual_type_pre = extra_fields.get("type", note_type)
-    source_role = (
-        _knowledge_schema.classify_document_role(rel, f"---\ntype: {actual_type_pre}\n---\n")
-        if _knowledge_schema is not None
-        else actual_type_pre
-    )
-    validated_project_link: Optional[str] = None
-    validated_rel_additions: List[tuple[str, str]] = []
-    # Route reserved ownership/lifecycle fields (`project`, `parent`, `supersedes`) through the
-    # same strict validator so `set_fields` can NEVER bypass external-managed or cycle checks.
-    sf_by_low = {k.lower(): (k, v) for k, v in extra_fields.items()}
-    sf_project = sf_by_low.get("project", ("", ""))[1]
-    sf_parent = sf_by_low.get("parent", ("", ""))[1]
-    sf_supersedes = sf_by_low.get("supersedes", ("", ""))[1]
-    def _same_note_ref(a: str, b: str) -> bool:
-        if _link_key(a) == _link_key(b):
-            return True
-        idx_c = build_entity_index(vault)
-        ra, _ = _resolve_vault_note_ref(vault, a, idx_c)
-        rb, _ = _resolve_vault_note_ref(vault, b, idx_c)
-        return bool(ra and rb and _link_key(ra) == _link_key(rb))
-
-    effective_project = project
-    if sf_project:
-        if effective_project and not _same_note_ref(str(effective_project), sf_project):
-            return {"error": "conflicting project parameter and set_fields['project']", "written": False}
-        effective_project = effective_project or sf_project
-    if sf_parent:
-        if effective_project and not _same_note_ref(str(effective_project), sf_parent):
-            return {"error": "conflicting project and set_fields['parent']", "written": False}
-        effective_project = effective_project or sf_parent
-    effective_relations = list(relations or [])
-    if sf_supersedes and not any(
-        isinstance(r, dict) and str(r.get("verb") or "").lower() == "supersedes"
-        for r in effective_relations
-    ):
-        effective_relations.append({"verb": "supersedes", "target": sf_supersedes})
-    if effective_project or effective_relations:
-        rel_res = _validate_and_format_curation_links(
-            vault, rel, source_role, project=effective_project,
-            relations=effective_relations or None,
-        )
-        if rel_res.get("error"):
-            return {"error": rel_res["error"], "written": False}
-        validated_project_link = rel_res.get("project_link")
-        validated_rel_additions = rel_res.get("relation_pairs", [])
-        if validated_project_link:
-            if "parent" in sf_by_low and "project" not in sf_by_low and not project:
-                extra_fields[sf_by_low["parent"][0]] = validated_project_link
-            else:
-                extra_fields[sf_by_low.get("project", ("project", ""))[0]] = validated_project_link
-        if rel_res.get("supersedes_link"):
-            extra_fields[sf_by_low.get("supersedes", ("supersedes", ""))[0]] = rel_res["supersedes_link"]
+    try:
+        validated_rel_additions = _format_curation_links(vault, rel, extra_fields, project, relations)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc), "written": False}
     if extra_fields:
         try:
             fm_lines = _apply_fields(fm_lines, extra_fields)
         except ValueError as exc:
             return {"error": str(exc), "written": False}
-    if validated_rel_additions and _knowledge_schema is not None:
-        # Only emit managed body relations for explicitly passed `relations` (not synthetic sf_supersedes-only).
-        body_rel_additions = validated_rel_additions if relations else []
-        if body_rel_additions:
-            skip_parents = [v for k, v in extra_fields.items() if k.lower() in ("project", "parent")]
-            try:
-                note_body, _ = _knowledge_schema.merge_managed_relations(
-                    note_body, body_rel_additions, skip_part_of_targets=skip_parents,
-                )
-            except ValueError as exc:
-                return {"error": str(exc), "written": False}
+    if validated_rel_additions:
+        skip_parents = [v for k, v in extra_fields.items() if k.lower() in ("project", "parent")]
+        try:
+            note_body, _ = _knowledge_schema.merge_managed_relations(
+                note_body, validated_rel_additions, skip_part_of_targets=skip_parents,
+            )
+        except ValueError as exc:
+            return {"error": str(exc), "written": False}
     body = "---\n" + "\n".join(fm_lines) + "\n---\n\n" + note_body
     # B7: the filename is date + slug, so a second save with the same title on
     # the same day used to overwrite the first with no error and no backup.
@@ -2830,7 +2739,7 @@ def save_note(
             return gate
         if review_similar and gate.get("candidates"):
             return {"blocked": True, "written": False, "duplicate_candidates": gate["candidates"]}
-        refusal = _refuse_if_invalid(rel, body)
+        refusal = _validate_final_document(vault, rel, body) or _refuse_if_invalid(rel, body)
         if refusal:
             return refusal
         try:
@@ -2922,73 +2831,25 @@ def update_note(
     if getattr(text, "read_truncated", False):
         return {"error": "refusing to update from truncated text", "read_truncated": True,
                 "written": False}
-    if protect_external and _knowledge_schema is not None and _knowledge_schema.is_external_managed(rel, text):
-        return {"error": f"refusing to update external-managed document: {rel}", "written": False}
+    try:
+        _require_writable(vault, rel, text)
+    except ValueError as exc:
+        return {"error": str(exc), "written": False}
     if not append and not set_fields and not aliases and not project and not relations:
         return {"error": "nothing to update: provide append, set_fields, aliases, project and/or relations"}
 
     fm_lines, body, _ = _split_frontmatter(text)
     fields = {str(k): str(v) for k, v in (set_fields or {}).items()
               if str(k).lower() not in ("tags", "aliases")}
-    validated_rel_additions: List[tuple[str, str]] = []
-    project_changed = False
-    existing_fm_pre = _knowledge_schema.parse_frontmatter_scalars(text) if _knowledge_schema is not None else {}
-    sf_by_low = {k.lower(): (k, v) for k, v in fields.items()}
-    sf_project = sf_by_low.get("project", ("", ""))[1]
-    sf_parent = sf_by_low.get("parent", ("", ""))[1]
-    sf_supersedes = sf_by_low.get("supersedes", ("", ""))[1]
-    def _same_note_ref(a: str, b: str) -> bool:
-        if _link_key(a) == _link_key(b):
-            return True
-        idx_c = build_entity_index(vault)
-        ra, _ = _resolve_vault_note_ref(vault, a, idx_c)
-        rb, _ = _resolve_vault_note_ref(vault, b, idx_c)
-        return bool(ra and rb and _link_key(ra) == _link_key(rb))
-
-    effective_project = project
-    if sf_project:
-        if effective_project and not _same_note_ref(str(effective_project), sf_project):
-            return {"error": "conflicting project parameter and set_fields['project']", "written": False}
-        effective_project = effective_project or sf_project
-    if sf_parent:
-        if effective_project and not _same_note_ref(str(effective_project), sf_parent):
-            return {"error": "conflicting project and set_fields['parent']", "written": False}
-        effective_project = effective_project or sf_parent
-    effective_relations = list(relations or [])
-    if sf_supersedes and not any(
-        isinstance(r, dict) and str(r.get("verb") or "").lower() == "supersedes"
-        for r in effective_relations
-    ):
-        effective_relations.append({"verb": "supersedes", "target": sf_supersedes})
-    if effective_project or effective_relations:
-        source_role = (
-            _knowledge_schema.classify_document_role(rel, text)
-            if _knowledge_schema is not None
-            else "note"
-        )
-        rel_res = _validate_and_format_curation_links(
-            vault, rel, source_role, project=effective_project,
-            relations=effective_relations or None,
-        )
-        if rel_res.get("error"):
-            return {"error": rel_res["error"], "written": False}
-        if rel_res.get("project_link"):
-            if "parent" in sf_by_low and "project" not in sf_by_low and not project:
-                pkey = sf_by_low["parent"][0]
-                if _link_key(rel_res["project_link"]) != _link_key(existing_fm_pre.get("parent", "")):
-                    project_changed = True
-                fields[pkey] = rel_res["project_link"]
-            else:
-                pkey = sf_by_low.get("project", ("project", ""))[0]
-                if _link_key(rel_res["project_link"]) != _link_key(existing_fm_pre.get("project", "")):
-                    project_changed = True
-                fields[pkey] = rel_res["project_link"]
-        if rel_res.get("supersedes_link"):
-            skey = sf_by_low.get("supersedes", ("supersedes", ""))[0]
-            if _link_key(rel_res["supersedes_link"]) != _link_key(existing_fm_pre.get("supersedes", "")):
-                project_changed = True
-            fields[skey] = rel_res["supersedes_link"]
-        validated_rel_additions = rel_res.get("relation_pairs", []) if relations else []
+    try:
+        validated_rel_additions = _format_curation_links(vault, rel, fields, project, relations)
+        if append:
+            _knowledge_schema.managed_blocks(body.splitlines(), require_closed=True)
+    except (OSError, ValueError) as exc:
+        return {"error": str(exc), "written": False}
+    existing_fm_pre = _knowledge_schema.parse_frontmatter_scalars(text)
+    project_changed = any(v != existing_fm_pre.get(k.lower()) for k, v in fields.items()
+                          if k.lower() in {"project", "parent", "supersedes"})
     fields.setdefault("updated", datetime.now().strftime("%Y-%m-%d"))
     try:
         fm_lines = _apply_fields(fm_lines, fields)
@@ -3010,13 +2871,6 @@ def update_note(
                 rest.append(line)
             fm_lines = rest + ["aliases:", *("  - " + json.dumps(a, ensure_ascii=False) for a in merged)]
 
-    eol = "\n"
-    try:
-        with target.open("rb") as _fh:
-            if b"\r\n" in _fh.read(8192):
-                eol = "\r\n"
-    except OSError:
-        pass
     norm_body = body.replace("\r\n", "\n").replace("\r", "\n")
     new_body = norm_body
     append_present = False
@@ -3042,7 +2896,7 @@ def update_note(
                 new_body = tail + f"\n\n{section}\n"
 
     relations_added = 0
-    if validated_rel_additions and _knowledge_schema is not None:
+    if validated_rel_additions:
         existing_fm = _knowledge_schema.parse_frontmatter_scalars(text)
         skip_parents = [
             v for v in (
@@ -3059,7 +2913,6 @@ def update_note(
 
     norm_fm = "\n".join(line.rstrip("\r") for line in fm_lines).strip("\n")
     out_norm = "---\n" + norm_fm + "\n---\n\n" + new_body.lstrip("\n")
-    out_text = out_norm.replace("\n", eol) if eol != "\n" else out_norm
     with _vault_lock(vault):
         if not _unchanged_since(target, text):
             return {"error": f"{rel} {_NOTE_CHANGED_HINT}"}
@@ -3085,10 +2938,10 @@ def update_note(
         refusal = _refuse_if_invalid(rel, out_norm, previous_text=text)
         if refusal:
             return refusal
-        edge_err = _check_new_structural_edges(vault, rel, text, out_norm)
-        if edge_err:
-            return {"error": edge_err, "written": False}
-        verified = _write_atomic(target, out_text)
+        refusal = _validate_final_document(vault, rel, out_norm, previous=text)
+        if refusal:
+            return refusal
+        verified = _write_atomic(target, _preserve_encoding(target, out_norm))
         if not verified:
             return _unverified_write(rel)
         out: Dict[str, Any] = {"updated": rel, "set": sorted(fields.keys()), "appended": bool(append),
@@ -3143,8 +2996,10 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Option
     if getattr(text, "read_truncated", False):
         return {"error": "refusing to replace from truncated text", "read_truncated": True,
                 "written": False}
-    if protect_external and _knowledge_schema is not None and _knowledge_schema.is_external_managed(rel, text):
-        return {"error": f"refusing to modify external-managed document: {rel}", "written": False}
+    try:
+        _require_writable(vault, rel, text)
+    except ValueError as exc:
+        return {"error": str(exc), "written": False}
     count = text.count(old_text)
     if count != 1:
         return {"error": f"old_text must match exactly once; found {count} matches"}
@@ -3159,7 +3014,7 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Option
             if cur_rev != exp:
                 return {"error": f"stale revision: {rel} changed since it was read — re-read and retry",
                         "rev": cur_rev}
-        replaced = text.replace(old_text, new_text, 1)
+        replaced = text.replace(old_text, new_text.replace("\r\n", "\n").replace("\r", "\n"), 1)
         if _live_capture:
             if not exp or text != old_text or not _is_live_capture_path(rel):
                 return {"blocked": True, "written": False}
@@ -3171,10 +3026,10 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Option
         refusal = _refuse_if_invalid(rel, replaced, previous_text=text)
         if refusal:
             return refusal
-        edge_err = _check_new_structural_edges(vault, rel, text, replaced)
-        if edge_err:
-            return {"error": edge_err, "written": False}
-        verified = _write_atomic(target, replaced)
+        refusal = _validate_final_document(vault, rel, replaced, previous=text)
+        if refusal:
+            return refusal
+        verified = _write_atomic(target, _preserve_encoding(target, replaced))
         if not verified:
             return _unverified_write(rel)
         result: Dict[str, Any] = {"updated": rel, "replacements": 1, "rev": _text_rev(replaced)}
@@ -3196,35 +3051,24 @@ _MOVE_LINK_RE = re.compile(r"\[\[([^\[\]\n]+)\]\]")
 _MOVE_CODE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.S)
 
 
-def _rewrite_links_for_move(vault: Path, old_rel: str, new_rel: str, *, progress=None):
-    """Rewrite wikilinks that point at a note just moved (H10).
-
-    Returns (changed, failed). Rules:
-    - Code fences and inline code are never touched.
-    - Protected dirs (raw/, templates/, _trash/ ...) and .excalidraw.md are skipped.
-    - Only links with a unique target are rewritten. Qualified links follow the
-      new path, and relative links in a moved note keep their original target.
-    - Anchors (#Heading), aliases (|text) and table escapes (\\|alias) survive.
-    - The moved note itself is scanned too (self-links); only the old path is skipped.
-    """
+def _plan_move_links(vault, old_rel, new_rel, *, after_move=False):
+    """Render repairs against original identities before creating the destination."""
     new_noext = new_rel[:-3]
     new_stem = new_noext.rsplit("/", 1)[-1]
-    entries = sorted(vault.rglob("*.md"))
+    entries = sorted(_scan_notes(vault, strict=True), key=lambda n: n.relative)
     paths, names = {}, {}
-    for path in entries:
-        relative = path.relative_to(vault).as_posix()
-        _index_link_note(old_rel if relative == new_rel else relative, paths, names)
+    policy = _protection_policy(vault)
+    for entry in entries:
+        relative = entry.relative
+        _index_link_note(old_rel if relative == new_rel else relative, paths, names,
+                         _frontmatter_aliases(_read_safe(entry.path, limit=8000) or ""))
     new_stem_collision = bool(names.get(_link_key(new_rel).rsplit("/", 1)[-1], set()) - {old_rel})
     changed_folder = posixpath.dirname(old_rel) != posixpath.dirname(new_rel)
 
-    # Keep completed work visible even if the remaining traversal raises.
-    changed, failed = (progress["links_updated"], progress["failed_links"]) if progress is not None else ([], [])
-    for candidate in entries:
-        try:
-            rel = candidate.relative_to(vault).as_posix()
-        except ValueError:
-            continue
-        if rel == old_rel:
+    changes, failed = {}, []
+    for entry in entries:
+        candidate, rel = entry.path, entry.relative
+        if after_move and rel == old_rel:
             continue
         if _resolve_in_vault(vault, rel) is None:
             failed.append(rel)
@@ -3241,11 +3085,12 @@ def _rewrite_links_for_move(vault: Path, old_rel: str, new_rel: str, *, progress
         except (OSError, UnicodeDecodeError):
             failed.append(rel)
             continue
-        if _knowledge_schema is not None and _knowledge_schema.is_external_managed(rel, text):
+        if _knowledge_schema.is_external_managed(rel, text, policy):
             continue
-
         hits = [0]
         original_rel = old_rel if rel == new_rel else rel
+        if rel == old_rel:
+            rel = new_rel
 
         def _sub(m):
             inner = m.group(1)
@@ -3277,25 +3122,41 @@ def _rewrite_links_for_move(vault: Path, old_rel: str, new_rel: str, *, progress
             return ("[[" + replacement + anchor + ("\\" if escaped else "")
                     + (alias_sep + alias if alias_sep else "") + "]]")
 
-        segments = _MOVE_CODE_RE.split(text)
-        for idx in range(0, len(segments), 2):
-            segments[idx] = _MOVE_LINK_RE.sub(_sub, segments[idx])
-        new_text = "".join(segments)
+        lines = text.splitlines(keepends=True)
+        for i, line in _knowledge_schema.markdown_lines(lines):
+            segments = _MOVE_CODE_RE.split(line)
+            for idx in range(0, len(segments), 2):
+                segments[idx] = _MOVE_LINK_RE.sub(_sub, segments[idx])
+            lines[i] = "".join(segments)
+        new_text = "".join(lines)
         if hits[0] and new_text != text:
-            try:
-                if not _unchanged_since(candidate, text):
-                    failed.append(rel)
-                    continue
-                if not _write_atomic(candidate, new_text):
-                    failed.append(rel)
-                    continue
-            except OSError:
+            changes[rel] = (text, new_text, hits[0])
+    return changes, failed
+
+
+def _rewrite_links_for_move(vault: Path, old_rel: str, new_rel: str, *, progress=None, plan=None):
+    """Apply only the preflighted edits whose source revisions still match."""
+    changed, failed = (progress["links_updated"], progress["failed_links"]) if progress is not None else ([], [])
+    if plan is None:
+        plan, skipped = _plan_move_links(vault, old_rel, new_rel, after_move=True)
+        failed.extend(skipped)
+    for rel, (text, new_text, hits) in plan.items():
+        try:
+            candidate = _resolve_in_vault(vault, rel)
+            _require_writable(vault, rel, text, new_text)
+            if candidate is None or not _unchanged_since(candidate, text):
                 failed.append(rel)
                 continue
-            except Exception:
+            if not _write_atomic(candidate, _preserve_encoding(candidate, new_text)):
                 failed.append(rel)
-                raise
-            changed.append({"path": rel, "links": hits[0]})
+                continue
+        except (OSError, ValueError):
+            failed.append(rel)
+            continue
+        except Exception:
+            failed.append(rel)
+            raise
+        changed.append({"path": rel, "links": hits})
     return changed, failed
 
 
@@ -3323,21 +3184,19 @@ def move_note(source: str, destination: str, *, expected_rev: Optional[str] = No
     with _vault_lock(vault):
         if not src.is_file():
             return {"error": f"not found: {source}"}
-        if protect_external and _knowledge_schema is not None:
-            src_full = _read_safe(src)
-            if src_full is None or getattr(src_full, "read_truncated", False):
-                return {"error": "could not read full source to verify external-managed status", "source_removed": False}
-            if _knowledge_schema.is_external_managed(src.relative_to(vault).as_posix(), str(src_full)):
-                return {"error": f"refusing to move external-managed document: {source}", "source_removed": False}
+        old_rel = src.relative_to(vault).as_posix()
+        new_rel = dst.relative_to(vault).as_posix()
+        source_text = _read_safe(src)
+        if source_text is None or getattr(source_text, "read_truncated", False):
+            return {"error": "could not read full source to verify move", "source_removed": False}
+        try:
+            _require_writable(vault, old_rel, source_text)
+            _require_writable(vault, new_rel, source_text)
+        except ValueError as exc:
+            return {"error": str(exc), "source_removed": False, "written": False}
         exp = _normalize_rev(expected_rev)
         if exp:
-            source_text = _read_safe(src)
-            if source_text is None:
-                return {"error": "could not read source to verify revision", "source_removed": False}
-            if getattr(source_text, "read_truncated", False):
-                return {"error": "cannot verify revision from truncated text", "read_truncated": True,
-                        "source_removed": False}
-            cur_rev = _text_rev(source_text or "")
+            cur_rev = _text_rev(source_text)
             if not cur_rev:
                 return {"error": f"could not read {source} to verify revision"}
             if cur_rev != exp:
@@ -3346,6 +3205,12 @@ def move_note(source: str, destination: str, *, expected_rev: Optional[str] = No
         if dst.exists():
             return {"error": f"destination already exists: {destination}"}
         try:
+            plan, skipped = _plan_move_links(vault, old_rel, new_rel)
+            _, final_text, moved_hits = plan.pop(new_rel, (None, source_text, 0))
+            refusal = _validate_final_document(vault, new_rel, final_text, previous=source_text,
+                                                moved_from=old_rel, rewrites=plan)
+            if refusal:
+                return {**refusal, "source_removed": False}
             dst.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             # A parent that is an existing file raises FileExistsError, an ancestor
@@ -3361,11 +3226,10 @@ def move_note(source: str, destination: str, *, expected_rev: Optional[str] = No
         # source still holds what was copied; on any failure the half-made
         # destination is removed only if it is still the file this call created.
         try:
-            data = src.read_bytes()
-            if exp:
-                copied_text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
-                if _text_rev(copied_text) != exp:
-                    return {"error": "source changed before copy; re-read and retry", "source_removed": False}
+            original_data = src.read_bytes()
+            if original_data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n") != source_text:
+                return {"error": "source changed before copy; re-read and retry", "source_removed": False}
+            data = _preserve_encoding(src, final_text).encode("utf-8") if moved_hits else original_data
         except (OSError, UnicodeError) as exc:
             return {"error": f"could not read source: {exc}"}
         try:
@@ -3403,7 +3267,7 @@ def move_note(source: str, destination: str, *, expected_rev: Optional[str] = No
                 chunks.append(chunk)
             if b"".join(chunks) != data:
                 raise OSError("destination did not read back identical to the source")
-            if src.read_bytes() != data:
+            if src.read_bytes() != original_data:
                 raise OSError("source changed during the move; it was left in place")
         except OSError as exc:
             # While our descriptor is open its inode cannot be freed, so no other
@@ -3430,7 +3294,7 @@ def move_note(source: str, destination: str, *, expected_rev: Optional[str] = No
         except OSError:
             pass
         try:
-            if src.read_bytes() != data:
+            if src.read_bytes() != original_data:
                 raise OSError("source changed before removal; original was retained")
             _write_history.before_write(src, None)
             src.unlink()
@@ -3442,15 +3306,12 @@ def move_note(source: str, destination: str, *, expected_rev: Optional[str] = No
                 "destination_created": True, "source_removed": False, "partial": True,
                 "links_updated": [], "failed_links": [], "link_scan_complete": False,
             }
-        progress = {"links_updated": [], "failed_links": []}
+        progress = {"links_updated": [], "failed_links": skipped}
+        if moved_hits:
+            progress["links_updated"].append({"path": new_rel, "links": moved_hits})
         link_error = None
         try:
-            links, failed_links = _rewrite_links_for_move(
-                vault,
-                src.relative_to(vault).as_posix(),
-                dst.relative_to(vault).as_posix(),
-                progress=progress,
-            )
+            links, failed_links = _rewrite_links_for_move(vault, old_rel, new_rel, progress=progress, plan=plan)
         except Exception as exc:
             links, failed_links = progress["links_updated"], progress["failed_links"]
             link_error = f"{type(exc).__name__}: {exc}"
@@ -3565,35 +3426,14 @@ def validate_note(rel: str) -> Dict[str, Any]:
                 issues.append(f"unresolved wikilink: [[{link}]]")
             elif len(candidates) > 1:
                 ambiguous_links.append(link)
-    if _knowledge_schema is not None:
-        # Check managed relations block for unknown verbs and frontmatter project/parent pointing at external-managed docs.
-        r_start = note_body.find(_knowledge_schema.RELATIONS_START)
-        r_end = note_body.find(_knowledge_schema.RELATIONS_END, r_start) if r_start != -1 else -1
-        if r_start != -1 and r_end != -1:
-            block = note_body[r_start + len(_knowledge_schema.RELATIONS_START):r_end]
-            for bline in block.splitlines():
-                bm = re.match(r"^[ \t]*[-*+][ \t]+([A-Za-z0-9_-]+)[ \t]+\[\[", bline)
-                if bm and bm.group(1).lower() not in _knowledge_schema.RELATION_VERB_SET:
-                    issues.append(f"invalid relation verb: {bm.group(1)}")
-        fm_scalars = _knowledge_schema.parse_frontmatter_scalars(text)
-        for pfield in ("project", "parent"):
-            pval = fm_scalars.get(pfield, "")
-            if not pval:
-                continue
-            pm = _WIKILINK_TARGET_RE.search(pval)
-            raw_ref = pm.group(1).strip() if pm else pval.strip()
-            if raw_ref:
-                if not links:
-                    paths, names, _ = _link_inventory(vault)
-                cands = _link_targets(raw_ref, paths, names, rel)
-                if not cands:
-                    if not pm:
-                        issues.append(f"unresolved {pfield} reference: {raw_ref}")
-                elif len(cands) == 1:
-                    cpath = next(iter(cands))
-                    ctext = _read_safe(vault / cpath, limit=4_000) or ""
-                    if _knowledge_schema.is_external_managed(cpath, ctext):
-                        issues.append(f"{pfield} targets external-managed document: {cpath}")
+    try:
+        _knowledge_schema.managed_blocks(note_body.splitlines())
+        if _knowledge_schema.parse_relations(text):
+            for issue in build_entity_index(vault)["graph"].issues:
+                if issue.source == rel:
+                    issues.append(f"{issue.reason}: {issue.verb} {issue.target}")
+    except ValueError as exc:
+        issues.append(str(exc))
     _temporal = _temporal_scan(note_body)
     issues = list(dict.fromkeys(_structural_issues(rel, text) + issues))
     _result = {"path": rel, "ok": not issues, "issues": issues}
@@ -3740,15 +3580,14 @@ def vault_health() -> Dict[str, Any]:
         "ambiguous_links": ambiguous,
         "missing_frontmatter": {"count": len(missing_fm), "sample": missing_fm[:10]},
     }
-    if _knowledge_schema is not None:
-        try:
-            health["curation"] = _knowledge_schema.compute_curation_metrics(
-                vault, rows, peer_out, peer_in,
-                is_hub_fn=_is_graph_hub,
-                read_fn=lambda p: _read_safe(p, limit=16_000),
-            )
-        except Exception as exc:
-            health["curation"] = {"error": type(exc).__name__}
+    try:
+        index = build_entity_index(vault)
+        health["curation"] = _knowledge_schema.compute_curation_metrics(
+            vault, rows, peer_out, peer_in, is_hub_fn=_is_graph_hub, read_fn=_read_safe, graph=index["graph"],
+        )
+        health["curation"]["partial"] = index["partial"]
+    except (OSError, ValueError) as exc:
+        health["curation"] = {"error": str(exc)}
     return health
 
 
@@ -3774,7 +3613,7 @@ def list_skills() -> List[Dict[str, Any]]:
     if cmds is None or not cmds.is_dir():
         return []
     out: List[Dict[str, Any]] = []
-    for md in sorted(cmds.glob("*.md")):
+    for md in sorted(path for path in cmds.iterdir() if path.suffix.casefold() == ".md"):
         name = md.stem
         if name in _EXCLUDED_SKILLS:
             continue
@@ -3871,7 +3710,7 @@ def _scan_notes(vault: Path, *, strict: bool = False, folder: Optional[Path] = N
                     if entry.is_dir(follow_symlinks=False):
                         children.append((Path(entry.path), f"{prefix}{name}/"))
                         continue
-                    if not os.path.normcase(name).endswith(".md") or name.endswith(".excalidraw.md"):
+                    if not name.casefold().endswith(".md") or name.casefold().endswith(".excalidraw.md"):
                         continue
                     try:
                         # Windows DirEntry.stat can omit device/inode identity.
@@ -4095,6 +3934,17 @@ def _unverified_write(rel: str) -> Dict[str, Any]:
             "write_warning": "read-back sha256 mismatch after write; verify the note"}
 
 
+def _preserve_encoding(path: Path, text: str) -> str:
+    """Keep the original UTF-8 BOM and line ending on rewrites, using LF for revisions."""
+    if not path.exists():
+        return text
+    with path.open("rb") as stream:
+        prefix = stream.read(8192)
+    bom = "\ufeff" if prefix.startswith(codecs.BOM_UTF8) else ""
+    eol = "\r\n" if b"\r\n" in prefix else "\n"
+    return bom + text.lstrip("\ufeff").replace("\r\n", "\n").replace("\n", eol)
+
+
 def _write_atomic(path: Path, text: str, *, create_only: bool = False) -> bool:
     """Write via temp file + os.replace, preserving the target's mode.
 
@@ -4295,7 +4145,6 @@ def _slug(text: str) -> str:
 
 
 _WIKILINK_RE = re.compile(r"(!?)\[\[([^\]|#^\n]+)(?:[|#^][^\[\]\n]*)?\]\]")
-_FENCE_OPEN_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _ATTACHMENT_EXTS = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".heic", ".avif",
     ".pdf", ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".mp4", ".webm", ".mov", ".mkv",
@@ -4337,23 +4186,11 @@ def _strip_inline_code(line: str) -> str:
 def _strip_non_link_regions(text: str) -> str:
     """Single-pass line state machine stripping ```/~~~ fences FIRST, then %%comments%%, HTML comments, and inline code."""
     kept: List[str] = []
-    fence_char = ""
-    fence_len = 0
     in_obs_comment = False
     in_html_comment = False
-    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").splitlines():
-        m = _FENCE_OPEN_LINE_RE.match(raw_line)
-        if fence_char:
-            if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len and not raw_line[m.end():].strip():
-                fence_char = ""
-                fence_len = 0
-            continue
-        if not in_obs_comment and not in_html_comment and m:
-            marker = m.group(1)
-            if marker[0] == "~" or "`" not in raw_line[m.end():]:
-                fence_char = marker[0]
-                fence_len = len(marker)
-                continue
+    for _, raw_line in _knowledge_schema.markdown_lines(
+        text.splitlines(), in_comment=lambda: in_obs_comment or in_html_comment
+    ):
         line = _strip_inline_code(raw_line)
         # Process Obsidian %%...%% and HTML <!--...--> comments strictly outside code fences.
         cleaned_chars: List[str] = []
@@ -4426,21 +4263,7 @@ def _link_key(link: str) -> str:
     return _nfc(link.strip().replace("\\", "/")).casefold().removesuffix(".md")
 
 
-def _link_targets(link, paths, names, source=None):
-    key = _link_key(link)
-    if key.startswith(("./", "../")):
-        if source is None:
-            return set()
-        directory = _nfc(posixpath.dirname(source.replace("\\", "/"))).casefold()
-        return paths.get(posixpath.normpath(posixpath.join(directory, key)), set())
-    if "/" not in key:
-        return names.get(key, set())
-    exact = paths.get(key.removeprefix("/"))
-    if exact is not None or key.startswith("/"):
-        return exact or set()
-    return {rel for rel in names.get(key.rsplit("/", 1)[-1], ())
-            if _link_key(rel).endswith("/" + key)}
-
+_link_targets = _knowledge_schema.link_targets
 
 def _alias_text(value: str) -> str:
     value = value.strip()
@@ -4502,7 +4325,8 @@ def _link_inventory(vault: Path, *, with_links=False):
             break
         rel = md.relative_to(vault).as_posix()
         text = _read_safe(md, limit=_MAX_FILE_BYTES if with_links else 8_000) or ""
-        _index_link_note(rel, paths, names, _frontmatter_aliases(text[:8_000]))
+        fields, _, _ = _knowledge_schema.split_frontmatter(text)
+        _index_link_note(rel, paths, names, (value for _, value in _knowledge_schema.frontmatter_values(fields, {"aliases", "alias"})))
         if with_links:
             rows.append((rel, _wikilinks(text), text.lstrip().startswith("---")))
     return paths, names, rows
@@ -4539,12 +4363,12 @@ def _apply_fields(fm_lines: List[str], fields: Dict[str, str]) -> List[str]:
         raise ValueError("frontmatter field names must be single scalar keys")
     remaining = dict(fields)
     for i, line in enumerate(lines):
-        m = re.match(r"^([A-Za-z0-9_-]+):", line)
-        if m and m.group(1) in remaining:
-            key = m.group(1)
+        m = _knowledge_schema._FM_SCALAR_RE.match(line)
+        if m and m[2] in remaining:
+            key = m[2]
             if i + 1 < len(lines) and (lines[i + 1].startswith((" ", "\t", "- "))):
                 raise ValueError("refusing to replace a non-scalar frontmatter field")
-            lines[i] = f"{key}: {_yaml_scalar(remaining.pop(key))}"
+            lines[i] = f"{m[1]}{key}{m[1]}: {_yaml_scalar(remaining.pop(key))}"
     for k, v in remaining.items():
         lines.append(f"{k}: {_yaml_scalar(v)}")
     return lines
@@ -4558,14 +4382,6 @@ _GRAPH_HUB_ROOT_FILES = frozenset({
 _GRAPH_HUB_FOLDERS = frozenset({
     "logs", "daily", "dev logs", "templates", "raw", "günlük", "gunluk",
 })
-_CANONICAL_FOLDERS = frozenset({
-    "wiki/projects", "wiki/concepts", "wiki/decisions", "wiki/people",
-    "wiki/goals", "wiki/entities", "wiki/research",
-})
-_CANONICAL_TYPES = frozenset({
-    "project", "concept", "decision", "person", "goal", "entity", "company", "tool",
-})
-_PERSON_FOLDER_TAILS = frozenset({"people", "persons", "kişiler", "kisiler", "insanlar"})
 _TR_APOSTROPHE_SUFFIX_RE = re.compile(
     r"['’ʼ](?:nin|nın|nun|nün|in|ın|un|ün|den|dan|ten|tan|deki|daki|teki|taki|"
     r"nde|nda|nden|ndan|de|da|te|ta|ler|lar|dir|dır|dur|dür|tir|tır|tur|tür|"
@@ -4737,24 +4553,10 @@ def _merge_section_append(body: str, heading: str, append: str) -> Dict[str, Any
     matches: List[int] = []
     heading_levels: Dict[int, int] = {}
     protected_ranges: List[tuple[int, int]] = []
-    fence_char = ""
-    fence_len = 0
     in_obs_comment = False
     obs_start = -1
     managed_start = -1
-    for idx, line in enumerate(raw_lines):
-        m_fence = _FENCE_OPEN_LINE_RE.match(line)
-        if fence_char:
-            if m_fence and m_fence.group(1)[0] == fence_char and len(m_fence.group(1)) >= fence_len and not line[m_fence.end():].strip():
-                fence_char = ""
-                fence_len = 0
-            continue
-        if not in_obs_comment and m_fence:
-            marker = m_fence.group(1)
-            if marker[0] == "~" or "`" not in line[m_fence.end():]:
-                fence_char = marker[0]
-                fence_len = len(marker)
-                continue
+    for idx, line in _knowledge_schema.markdown_lines(raw_lines, in_comment=lambda: in_obs_comment):
         stripped = line.strip()
         if in_obs_comment:
             if "%%" in stripped:
@@ -4806,21 +4608,10 @@ def _merge_section_append(body: str, heading: str, append: str) -> Dict[str, Any
     section_slice = raw_lines[start_idx + 1:end_idx]
     # Collect existing top-level bullets strictly outside code fences and protected ranges.
     existing_bullets: set = set()
-    sf_char, sf_len = "", 0
-    for offset, ln in enumerate(section_slice):
+    for offset, ln in _knowledge_schema.markdown_lines(section_slice):
         abs_idx = start_idx + 1 + offset
         if any(a <= abs_idx < b for a, b in protected_ranges):
             continue
-        mf = _FENCE_OPEN_LINE_RE.match(ln)
-        if sf_char:
-            if mf and mf.group(1)[0] == sf_char and len(mf.group(1)) >= sf_len and not ln[mf.end():].strip():
-                sf_char, sf_len = "", 0
-            continue
-        if mf:
-            mk = mf.group(1)
-            if mk[0] == "~" or "`" not in ln[mf.end():]:
-                sf_char, sf_len = mk[0], len(mk)
-                continue
         bk = _top_bullet_dedup_key(ln)
         if bk is not None:
             existing_bullets.add(bk)
@@ -4835,22 +4626,13 @@ def _merge_section_append(body: str, heading: str, append: str) -> Dict[str, Any
     # skip its indented child lines too so children never reattach to the wrong parent.
     kept_lines: List[str] = []
     deduped = 0
-    in_f_char, in_f_len = "", 0
+    visible = {idx for idx, _ in _knowledge_schema.markdown_lines(incoming_lines)}
     skip_subtree = False
-    for ln in incoming_lines:
-        mf = _FENCE_OPEN_LINE_RE.match(ln)
-        if in_f_char:
-            kept_lines.append(ln)
-            if mf and mf.group(1)[0] == in_f_char and len(mf.group(1)) >= in_f_len and not ln[mf.end():].strip():
-                in_f_char, in_f_len = "", 0
-            continue
-        if mf:
+    for idx, ln in enumerate(incoming_lines):
+        if idx not in visible:
             skip_subtree = False
-            mk = mf.group(1)
-            if mk[0] == "~" or "`" not in ln[mf.end():]:
-                in_f_char, in_f_len = mk[0], len(mk)
-                kept_lines.append(ln)
-                continue
+            kept_lines.append(ln)
+            continue
         if skip_subtree:
             if ln.startswith((" ", "\t")) and ln.strip():
                 deduped += 1
@@ -4935,12 +4717,33 @@ def invalidate_entity_index(vault: Optional[Path] = None) -> None:
             _ENTITY_INDEX_CACHE.pop(_vault_cache_key(vault), None)
 
 
+def protection_path(vault: Path) -> Path:
+    """Vault-scoped sibling of the private project bindings registry."""
+    resolved = vault.resolve()
+    key = hashlib.sha256(os.path.normcase(str(resolved)).encode("utf-8")).hexdigest()[:24]
+    return cm1b_state_root() / "projects" / key / "protection.json"
+
+
+def _protection_policy(vault: Path):
+    path = protection_path(vault)
+    try:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return _knowledge_schema.ProtectionPolicy()
+        if path.resolve().is_relative_to(vault.resolve()) or any(_linked(p.lstat()) for p in (path, *path.parents)):
+            raise ValueError("unsafe protection path")
+        return _knowledge_schema.protection_policy(json.loads(path.read_text(encoding="utf-8-sig")))
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise ValueError("cannot verify external protection settings") from exc
+
+
 def _index_signature(notes: List[_NoteFile]) -> str:
     h = hashlib.blake2b(digest_size=16)
     h.update(_INDEX_SCHEMA.encode("ascii"))
     for n in sorted(notes, key=lambda item: item.relative):
-        rel_nfc = _nfc(n.relative)
-        h.update(f"{rel_nfc}\0{n.info.st_mtime_ns}\0{n.info.st_size}\n".encode("utf-8", "surrogatepass"))
+        st = n.info
+        h.update(f"{n.relative}\0{st.st_ino}\0{st.st_ctime_ns}\0{st.st_mtime_ns}\0{st.st_size}\n".encode("utf-8", "surrogatepass"))
     return h.hexdigest()
 
 
@@ -5046,7 +4849,8 @@ def build_entity_index(vault: Path) -> Dict[str, Any]:
     partial = len(all_notes) > _MAX_FILES_SCANNED
     notes = all_notes[:_MAX_FILES_SCANNED]
     vkey = _vault_cache_key(vault)
-    sig = _index_signature(notes)
+    policy = _protection_policy(vault)
+    sig = (_index_signature(notes), policy, partial)
     with _ENTITY_LOCK:
         cached = _ENTITY_INDEX_CACHE.get(vkey)
         if cached is not None and cached["sig"] == sig:
@@ -5059,7 +4863,7 @@ def build_entity_index(vault: Path) -> Dict[str, Any]:
             if cached is not None and cached["sig"] == sig:
                 _ENTITY_INDEX_CACHE.move_to_end(vkey)
                 return cached["data"]
-        data = _build_entity_index_uncached(vault, notes, partial)
+        data = _build_entity_index_uncached(vault, notes, partial, policy)
         with _ENTITY_LOCK:
             _ENTITY_INDEX_CACHE[vkey] = {"sig": sig, "data": data}
             _ENTITY_INDEX_CACHE.move_to_end(vkey)
@@ -5068,17 +4872,15 @@ def build_entity_index(vault: Path) -> Dict[str, Any]:
         return data
 
 
-def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: bool) -> MappingProxyType:
+def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: bool, policy) -> MappingProxyType:
     by_path: Dict[str, Dict[str, Any]] = {}
     raw_candidates: Dict[str, List[_EntityKeyEntry]] = {}
     stem_counts: Dict[str, int] = Counter()
     all_note_stems: Dict[str, set] = {}
-    rel_by_cf: Dict[str, str] = {}
+    documents = {}
     inbound_counts: Dict[str, int] = Counter()
     external_managed_paths: set = set()
     note_roles: Dict[str, str] = {}
-    parent_map: Dict[str, str] = {}
-    parent_graph: Dict[str, set] = {}
 
     # Pass 1: collect canonical entities and complete stem inventory.
     # Preserve raw physical relative paths (`note.relative`) for disk I/O across NFD/NFC hosts!
@@ -5089,34 +4891,29 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
         skey = _link_key(stem)
         stem_counts[skey] += 1
         all_note_stems.setdefault(skey, set()).add(rel)
-        rel_by_cf[_link_key(rel)] = rel
-        if rel.lower().startswith("inbox/live-captures/"):
-            continue
         entry = _scan_entry(note, vault)
         if entry is None:
+            partial = True
+            continue
+        text = _read_safe(note.path) if entry.text.read_truncated else entry.text
+        if text is None or getattr(text, "read_truncated", False):
+            partial = True
+            continue
+        doc = documents[rel] = _knowledge_schema.document(rel, text, policy)
+        note_roles[rel] = doc.role
+        if doc.external:
+            external_managed_paths.add(rel)
+        if rel.lower().startswith("inbox/live-captures/"):
             continue
         entries.append((rel, stem, entry))
-        if _knowledge_schema is not None:
-            doc_role = _knowledge_schema.classify_document_role(rel, entry.text)
-            note_roles[rel] = doc_role
-            if _knowledge_schema.is_external_managed(rel, entry.text):
-                external_managed_paths.add(rel)
-                continue
-        if _is_graph_hub(rel):
+        if doc.external or _is_graph_hub(rel):
             continue
         folder = posixpath.dirname(rel).lower()
-        folder_tail = _heading_key(folder.rsplit("/", 1)[-1]) if folder else ""
         tm = _FM_TYPE_ANCHORED_RE.search(entry.frontmatter)
         ntype = tm.group(1).lower() if tm else ""
-        is_canonical = (
-            folder in _CANONICAL_FOLDERS
-            or any(folder.startswith(cf + "/") for cf in _CANONICAL_FOLDERS)
-            or (folder.startswith("wiki") and ntype in _CANONICAL_TYPES)
-            or (not folder.startswith("inbox") and ntype in _CANONICAL_TYPES)
-        )
-        if not is_canonical:
+        if folder.startswith("inbox") or doc.role not in _knowledge_schema.CANONICAL_ENTITY_ROLES:
             continue
-        is_person = ntype == "person" or folder_tail in _PERSON_FOLDER_TAILS
+        is_person = doc.role == "person"
         fm_lines, body_only, _ = _split_frontmatter(entry.text)
         declared = next(
             (_alias_text(ln.partition(":")[2]) for ln in fm_lines if ln.lower().startswith("title:")),
@@ -5171,14 +4968,13 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
                 "path": rel,
                 "stem": stem,
                 "title": display_title,
-                "type": ntype or _folder_default_type(folder),
+                "type": "person" if is_person else ntype or _folder_default_type(folder),
                 "role": note_roles.get(rel, ntype or _folder_default_type(folder)),
                 "external_managed": rel in external_managed_paths,
                 "is_person": is_person,
                 "aliases": aliases,
                 "keys": tuple(ke.key for ke in per_note_keys.values() if ke.cls != "never"),
                 "strong_keys": tuple(ke.key for ke in per_note_keys.values() if ke.cls == "strong"),
-                "status": entry.status,
                 "inbound": 0,
             }
 
@@ -5204,24 +5000,8 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
     mentions_by_key: Dict[str, int] = Counter()
     linked_mentions_by_key: Dict[str, int] = Counter()
     total_non_hub = 0
+    graph = _knowledge_schema.DocumentGraph(documents)
     for rel, _, entry in entries:
-        if _knowledge_schema is not None:
-            # Record ALL structural ownership edges (`project:`, `parent:`, AND managed `part_of` relations)
-            # so cycle detection can never miss a reverse edge.
-            for verb, raw_t in _knowledge_schema.parse_relations(entry.text):
-                if verb != "part_of":
-                    continue
-                pkey = _link_key(raw_t)
-                if not pkey:
-                    continue
-                if "/" in pkey:
-                    pdest = rel_by_cf.get(pkey)
-                else:
-                    pmatch = all_note_stems.get(pkey, set())
-                    pdest = next(iter(pmatch)) if len(pmatch) == 1 else None
-                if pdest and pdest != rel:
-                    parent_map.setdefault(rel, pdest)
-                    parent_graph.setdefault(rel, set()).add(pdest)
         if _is_graph_hub(rel):
             continue
         total_non_hub += 1
@@ -5230,17 +5010,9 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
         manual_targets: set = set()
         for src_txt, dest_set in ((entry.text, all_targets), (manual_text, manual_targets)):
             for link in _wikilinks(src_txt):
-                lkey = _link_key(link)
-                if "/" in lkey:
-                    dst = rel_by_cf.get(lkey)
-                    if dst and dst != rel:
-                        dest_set.add(dst)
-                else:
-                    matches = all_note_stems.get(lkey, set())
-                    if len(matches) == 1:
-                        dst = next(iter(matches))
-                        if dst != rel:
-                            dest_set.add(dst)
+                matches = graph.resolve(link, rel)
+                if len(matches) == 1 and rel not in matches:
+                    dest_set.update(matches)
         for dst in all_targets:
             if dst in by_path:
                 inbound_counts[dst] += 1
@@ -5294,6 +5066,7 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
 
     frozen_by_path: Dict[str, MappingProxyType] = {}
     for rel, meta in by_path.items():
+        meta["status"] = graph.statuses[rel]
         meta["inbound"] = inbound_counts.get(rel, 0)
         frozen_by_path[rel] = MappingProxyType(meta)
 
@@ -5306,148 +5079,143 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
         "all_note_stems": MappingProxyType({k: frozenset(v) for k, v in all_note_stems.items()}),
         "external_managed_paths": frozenset(external_managed_paths),
         "note_roles": MappingProxyType(dict(note_roles)),
-        "parent_map": MappingProxyType(dict(parent_map)),
-        "parent_graph": MappingProxyType({k: frozenset(v) for k, v in parent_graph.items()}),
+        "graph": graph,
+        "parent_map": MappingProxyType({k: min(v) for k, v in graph.parents.items()}),
+        "parent_graph": graph.parents,
+        "supersession_graph": graph.supersedes,
         "max_ngram": max_ngram,
         "total_notes": total_non_hub,
         "partial": partial,
     })
 
 
-def _resolve_vault_note_ref(vault: Path, ref: str, eidx: Dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
-    """Resolve a path, stem, wikilink, or unique canonical title to a vault-relative `.md` path."""
+def _resolve_vault_note_ref(vault: Path, ref: str, eidx: Dict[str, Any], source_rel: str = ""):
+    """Resolve structural identities first, allowing unique display titles as input shorthand."""
     raw = (ref or "").strip()
-    if raw.startswith("[[") and raw.endswith("]]"):
-        raw = raw[2:-2]
-    raw = raw.partition("|")[0].partition("#")[0].partition("^")[0].strip().replace("\\", "/")
-    if not raw:
-        return None, "empty reference"
-    real_paths: Dict[str, set] = {}
-    real_names: Dict[str, set] = {}
-    for skey, rel_set in eidx["all_note_stems"].items():
-        real_names[skey] = set(rel_set)
-        for r in rel_set:
-            real_paths.setdefault(_link_key(r), set()).add(r)
-    cands = _link_targets(raw, real_paths, real_names)
+    cands = eidx["graph"].resolve(raw, source_rel)
     if len(cands) == 1:
         return next(iter(cands)), None
-    if len(cands) > 1:
-        # Prefer a non-external-managed canonical match only if exact path wasn't given; still report ambiguity if >1 canonical.
-        ext = eidx.get("external_managed_paths", frozenset())
-        non_ext = [c for c in sorted(cands) if c not in ext]
-        if len(non_ext) == 1:
-            return non_ext[0], None
+    if cands:
         return None, f"ambiguous target '{ref}': {', '.join(sorted(cands)[:4])}"
-    exact = resolve_exact_entity(vault, raw, eidx=eidx)
-    if exact.get("status") == "unique" and exact.get("path"):
-        return exact["path"], None
+    if "/" not in raw:
+        exact = resolve_exact_entity(vault, raw, eidx=eidx)
+        if exact.get("status") == "unique" and exact.get("path"):
+            return exact["path"], None
     return None, f"unresolved target note: {ref}"
 
 
-def _validate_and_format_curation_links(
-    vault: Path,
-    source_rel: str,
-    source_role: str,
-    *,
-    project: Optional[str] = None,
-    relations: Optional[List[Dict[str, str]]] = None,
-    existing_parent: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Validate optional `project` and typed `relations` against schema, external-managed guard, and parent cycles."""
+def _format_curation_links(vault, rel, fields, project, relations):
+    """Canonicalize parameter shorthand. The final document determines role and graph validity."""
+    keys = {k.lower(): k for k in fields}
+    if relations is not None and not isinstance(relations, list):
+        raise ValueError("relations must be a list of {verb, target} objects")
+    if not (project or relations or keys.keys() & {"project", "parent", "supersedes"}):
+        return []
+    index = build_entity_index(vault)
+    graph = index["graph"]
+
+    def formatted(ref):
+        path, error = _resolve_vault_note_ref(vault, ref, index, rel)
+        if error:
+            raise ValueError(error)
+        stem = PurePosixPath(path).stem
+        if graph.resolve(stem, rel) != {path}:
+            return f"[[{_qualified_move_link(path[:-3], rel)}|{stem}]]"
+        return f"[[{stem}]]"
+
+    for key in ("project", "parent", "supersedes"):
+        if key in keys and fields[keys[key]]:
+            fields[keys[key]] = formatted(fields[keys[key]])
+    if project:
+        value = formatted(project)
+        key = keys.get("project", "project")
+        if fields.get(key) and fields[key] != value:
+            raise ValueError("conflicting project parameter and set_fields['project']")
+        fields[key] = value
+
+    pairs = []
+    for item in relations or ():
+        if not isinstance(item, dict) or set(item) != {"verb", "target"}:
+            raise ValueError("each relation requires only 'verb' and 'target'")
+        verb, ref = item["verb"], item["target"]
+        if not isinstance(verb, str) or verb not in _knowledge_schema.RELATION_VERB_SET:
+            raise ValueError(f"unsupported relation verb: {verb}")
+        if not isinstance(ref, str) or not ref.strip():
+            raise ValueError("non-empty relation target required")
+        pairs.append((verb, formatted(ref)))
+    successors = {link for verb, link in pairs if verb == "supersedes"}
+    if len(successors) == 1 and "supersedes" not in keys:
+        fields["supersedes"] = next(iter(successors))
+    return pairs
+
+
+def _require_writable(vault, rel, *versions):
+    """Apply the same physical path and metadata policy to direct and incidental writes."""
     if _knowledge_schema is None:
-        return {"project_link": None, "relation_pairs": [], "supersedes_link": None}
-    eidx = build_entity_index(vault)
-    if eidx.get("partial"):
-        return {"error": "cannot validate structural ownership on a partial vault index", "written": False}
-    ext_paths = eidx.get("external_managed_paths", frozenset())
-    note_roles = eidx.get("note_roles", {})
-    parent_graph: Dict[str, set] = {
-        k: set(v) for k, v in (eidx.get("parent_graph") or {}).items()
-    }
-    stem_counts = eidx["stem_counts"]
+        raise ValueError("knowledge_schema unavailable")
+    policy = _protection_policy(vault)
+    if any(_knowledge_schema.is_external_managed(rel, text, policy) for text in versions):
+        raise ValueError(f"refusing to modify external-managed document: {rel}")
+    return policy
 
-    project_link: Optional[str] = None
-    supersedes_links: List[str] = []
-    relation_pairs: List[tuple[str, str]] = []
 
-    if project is not None and str(project).strip():
-        p_path, p_err = _resolve_vault_note_ref(vault, str(project), eidx)
-        if p_err or not p_path:
-            return {"error": f"invalid project: {p_err}"}
-        t_ext = p_path in ext_paths
-        t_role = note_roles.get(p_path) or _knowledge_schema.classify_document_role(
-            p_path, _read_safe(vault / p_path, limit=4_000) or "",
-        )
-        ok, reason = _knowledge_schema.validate_relation(
-            source_role, t_role, "part_of", target_external_managed=t_ext,
-        )
-        if not ok:
-            return {"error": f"invalid project target '{p_path}': {reason}"}
-        if _knowledge_schema.would_create_parent_cycle(source_rel, p_path, parent_graph):
-            return {"error": f"setting project '{p_path}' on '{source_rel}' would create a parent cycle"}
-        parent_graph.setdefault(source_rel, set()).add(p_path)
-        project_link = format_canonical_link(p_path, stem_counts=stem_counts)
-
-    if relations is not None:
-        if not isinstance(relations, list):
-            return {"error": "relations must be a list of {verb, target} objects"}
-        for item in relations:
-            if not isinstance(item, dict):
-                return {"error": "each relation must be an object with 'verb' and 'target'"}
-            verb = str(item.get("verb") or "").strip().lower()
-            raw_target = str(item.get("target") or "").strip()
-            if not verb or not raw_target:
-                return {"error": "each relation requires non-empty 'verb' and 'target'"}
-            t_path, t_err = _resolve_vault_note_ref(vault, raw_target, eidx)
-            if t_err or not t_path:
-                return {"error": f"invalid relation ({verb} -> {raw_target}): {t_err}"}
-            if _link_key(t_path) == _link_key(source_rel):
-                return {"error": f"self-relation is not allowed: {source_rel}"}
-            t_ext = t_path in ext_paths
-            t_role = note_roles.get(t_path) or _knowledge_schema.classify_document_role(
-                t_path, _read_safe(vault / t_path, limit=4_000) or "",
-            )
+def _validate_final_document(vault, rel, text, *, previous=None, moved_from=None, rewrites=None):
+    """Under the vault lock validate the rendered graph, including changed incoming identities."""
+    try:
+        policy = _require_writable(vault, rel, text)
+        if previous is not None:
+            _require_writable(vault, moved_from or rel, previous)
+        body = _knowledge_schema.split_frontmatter(text)[1]
+        _knowledge_schema.managed_blocks(body.splitlines())
+        doc = _knowledge_schema.document(rel, text, policy)
+        old = _knowledge_schema.document(moved_from or rel, previous, policy) if previous is not None else None
+        if not moved_from and not doc.relations and doc == old:
+            return None
+        index = build_entity_index(vault)
+        before = index["graph"]
+        if index["partial"] and (doc.relations or moved_from or doc.aliases):
+            raise ValueError("cannot validate structural links on a partial vault index")
+        docs = dict(before.documents)
+        if moved_from:
+            docs.pop(moved_from, None)
+        for path, (_, after, _) in (rewrites or {}).items():
+            _require_writable(vault, path, after)
+            docs[path] = _knowledge_schema.document(path, after, policy)
+        docs[rel] = doc
+        graph = _knowledge_schema.DocumentGraph(docs)
+        # Do not infer safe ancestry through missing or ambiguous edges.
+        new_parents = graph.parents.get(rel, frozenset()) - before.parents.get(moved_from or rel, frozenset())
+        if new_parents and graph.incomplete_ancestry(rel):
+            raise ValueError(f"unresolved or ambiguous parent chain for {rel}")
+        existing_issues = set(before.issues)
+        for issue in graph.issues:
+            if issue.source == rel or issue not in existing_issues:
+                raise ValueError(f"{issue.reason}: {issue.source} {issue.verb} {issue.target}")
+        for verb, ref in doc.relations:
+            if verb in _knowledge_schema.STRUCTURAL_VERBS or (old and (verb, ref) in old.relations):
+                continue
+            matches = graph.resolve(ref, rel)
+            if len(matches) != 1:
+                raise ValueError(f"ambiguous or unresolved relation: {ref}")
+            dst, = matches
+            if dst == rel:
+                raise ValueError(f"self-relation is not allowed: {rel}")
+            target = docs[dst]
             ok, reason = _knowledge_schema.validate_relation(
-                source_role, t_role, verb, target_external_managed=t_ext,
-            )
+                doc.role, target.role, verb, target_external_managed=target.external)
             if not ok:
-                return {"error": f"invalid relation ({verb} -> {t_path}): {reason}"}
-            if verb == "part_of":
-                if _knowledge_schema.would_create_parent_cycle(source_rel, t_path, parent_graph):
-                    return {"error": f"relation part_of '{t_path}' would create a parent cycle"}
-                parent_graph.setdefault(source_rel, set()).add(t_path)
-            link = format_canonical_link(t_path, stem_counts=stem_counts)
-            relation_pairs.append((verb, link))
-            if verb == "supersedes":
-                supersedes_links.append(link)
-
-    return {
-        "project_link": project_link,
-        "relation_pairs": relation_pairs,
-        "supersedes_link": supersedes_links[0] if len(supersedes_links) == 1 else None,
-    }
-
-
-def _check_new_structural_edges(vault: Path, source_rel: str, before_text: str, after_text: str) -> Optional[str]:
-    """Ensure raw append/replace edits cannot introduce new parent cycles or external-managed parents."""
-    if _knowledge_schema is None:
-        return None
-    old_edges = {(v, _link_key(t)) for v, t in _knowledge_schema.parse_relations(before_text) if v == "part_of"}
-    new_raw = [(v, t) for v, t in _knowledge_schema.parse_relations(after_text) if v == "part_of" and (v, _link_key(t)) not in old_edges]
-    if not new_raw:
-        return None
-    eidx = build_entity_index(vault)
-    ext_paths = eidx.get("external_managed_paths", frozenset())
-    parent_graph: Dict[str, set] = {k: set(v) for k, v in (eidx.get("parent_graph") or {}).items()}
-    for _, raw_t in new_raw:
-        t_path, _ = _resolve_vault_note_ref(vault, raw_t, eidx)
-        if not t_path:
-            continue
-        if t_path in ext_paths:
-            return f"cannot assign external-managed document '{t_path}' as structural parent"
-        if _knowledge_schema.would_create_parent_cycle(source_rel, t_path, parent_graph):
-            return f"structural ownership '{source_rel}' -> '{t_path}' would create a parent cycle"
-        parent_graph.setdefault(source_rel, set()).add(t_path)
+                raise ValueError(reason)
+        # A rename or alias edit must never silently retarget another document's edge.
+        for (source, verb, ref), target in before.edges.items():
+            if source == rel and not moved_from:
+                continue
+            src = rel if source == moved_from else source
+            dst = rel if target == moved_from else target
+            adj = graph.parents if verb == "part_of" else graph.supersedes
+            if dst not in adj.get(src, ()):
+                raise ValueError(f"would break structural link: {source} {verb} {ref}")
+    except (ValueError, OSError) as exc:
+        return {"error": str(exc), "written": False}
     return None
 
 
@@ -5588,7 +5356,7 @@ def discover_related_notes(
         if (ke is not None and ke.cls in ("strong", "title_only")
                 and ke.origin in ("stem", "title", "acronym", "optin")
                 and not _is_excluded(ke.path)):
-            is_stale = _fold(str(by_path[ke.path].get("status") or "")) in _STALE_STATUSES
+            is_stale = by_path[ke.path]["status"] != "active"
             scored[ke.path] = (1.0, "canonical_exact", ke, not is_stale)
         elif ke is None and tk and exclude_cf:
             # Only recover a stem-collision suppressed primary key (stem/title/acronym),
@@ -5599,7 +5367,7 @@ def discover_related_notes(
             ]
             if len(canon_cands) == 1:
                 cpath = canon_cands[0]
-                is_stale = _fold(str(by_path[cpath].get("status") or "")) in _STALE_STATUSES
+                is_stale = by_path[cpath]["status"] != "active"
                 synth_ke = _EntityKeyEntry(cpath, tk, "title", "strong", bool(by_path[cpath].get("is_person")), _exact_entity_form(title))
                 scored[cpath] = (1.0, "canonical_exact", synth_ke, not is_stale)
 
@@ -5629,7 +5397,7 @@ def discover_related_notes(
             if not eligible:
                 continue
             best_ke = eligible[0]
-            is_stale = _fold(by_path[cpath].get("status") or "") in _STALE_STATUSES
+            is_stale = by_path[cpath]["status"] != "active"
             scored[cpath] = (0.90 + min(0.05, 0.01 * len(eligible)), "canonical_parent", best_ke, not is_stale)
 
     # 3. Body matches — evaluated STRICTLY on the ACTUAL matched key's class, never another key of the target!
@@ -5640,7 +5408,7 @@ def discover_related_notes(
     for cpath, hit_entries in body_spans.items():
         if _is_excluded(cpath) or cpath in scored:
             continue
-        is_stale = _fold(by_path[cpath].get("status") or "") in _STALE_STATUSES
+        is_stale = by_path[cpath]["status"] != "active"
         strong_hits = [he for he in hit_entries if he.cls == "strong"]
         alias_hits = [he for he in hit_entries if he.cls == "alias_multi"]
         if strong_hits:
@@ -5767,7 +5535,7 @@ def verify_and_clean_wikilinks(
             exact_target = _exact_entity_form(clean_target)
             ke = unique_keys.get(ekey)
             if (ke is not None and not ke.is_person and ke.cls in ("strong", "alias_multi")
-                    and _fold(str(idx["by_path"][ke.path].get("status") or "")) not in _STALE_STATUSES
+                    and idx["by_path"][ke.path]["status"] == "active"
                     and (exact_target == ekey or exact_target == ke.exact_form)):
                 label = display.strip() if sep else clean_target
                 link = format_canonical_link(ke.path, display=label, stem_counts=stem_counts)
@@ -5782,26 +5550,12 @@ def verify_and_clean_wikilinks(
         return _WIKILINK_SPAN_RE.sub(_sub, seg)
 
     # Preserve fenced code blocks, inline code spans, %%comments%%, and HTML comments verbatim.
-    out_lines: List[str] = []
-    fence_char = ""
-    fence_len = 0
+    out_lines = text.splitlines(keepends=True)
     in_obs_comment = False
     in_html_comment = False
-    for line in text.splitlines(keepends=True):
-        m_fence = _FENCE_OPEN_LINE_RE.match(line)
-        if fence_char:
-            out_lines.append(line)
-            if m_fence and m_fence.group(1)[0] == fence_char and len(m_fence.group(1)) >= fence_len and not line[m_fence.end():].strip():
-                fence_char = ""
-                fence_len = 0
-            continue
-        if not in_obs_comment and not in_html_comment and m_fence:
-            marker = m_fence.group(1)
-            if marker[0] == "~" or "`" not in line[m_fence.end():]:
-                fence_char = marker[0]
-                fence_len = len(marker)
-                out_lines.append(line)
-                continue
+    for line_index, line in _knowledge_schema.markdown_lines(
+        out_lines, in_comment=lambda: in_obs_comment or in_html_comment
+    ):
         rebuilt: List[str] = []
         i, n = 0, len(line)
         plain_start = 0
@@ -5862,7 +5616,7 @@ def verify_and_clean_wikilinks(
             i += 1
         if plain_start < n:
             rebuilt.append(_replace_segment(line[plain_start:]))
-        out_lines.append("".join(rebuilt))
+        out_lines[line_index] = "".join(rebuilt)
     return "".join(out_lines), unwrapped
 
 

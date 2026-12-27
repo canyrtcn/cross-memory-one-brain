@@ -42,9 +42,9 @@ def canonical_project_choices(vault: Path) -> list[dict[str, str]]:
         if rel in ext or meta.get("external_managed"):
             continue
         role = str(meta.get("role") or meta.get("type") or "note")
-        if role not in ("project", "area", "goal", "concept"):
+        if role not in knowledge_schema.CANONICAL_HOME_ROLES:
             continue
-        if vault_ops._fold(str(meta.get("status") or "")) in vault_ops._STALE_STATUSES:
+        if knowledge_schema.effective_status(meta.get("status")) != "active":
             continue
         out.append({
             "path": rel,

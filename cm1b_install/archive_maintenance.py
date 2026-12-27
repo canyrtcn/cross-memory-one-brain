@@ -105,7 +105,7 @@ SYSTEM_PROMPT = (
     "decision or hardware/tool change replaces an older decision.\n"
     "- Use action='create' ONLY for a genuinely distinct project/concept/decision/preference/troubleshooting "
     "record; set 'project' to its primary canonical home ID if applicable, and attach typed 'relations' "
-    "using ONLY verbs [part_of, applies_to, uses, fixes, supersedes, relates_to] pointing at candidate IDs.\n"
+    "using ONLY verbs [part_of, uses, supersedes, depends_on, relates_to, derived_from] pointing at candidate IDs.\n"
     "- NEVER target X* [PROTECTED EXTERNAL-MANAGED] docs (such as kanban/task boards) for update or parent.\n"
     "- NEVER invent vault file paths or unverified [[wikilinks]]; deterministic code builds all links.\n\n"
     "Reply with STRICT JSON only (no markdown outside JSON) matching:\n"
@@ -113,7 +113,7 @@ SYSTEM_PROMPT = (
     '"title": "Short readable title", '
     '"type": "note|project|decision|concept|preference|troubleshooting|person|goal|research", '
     '"summary": "One short sentence", "facts": ["Concise factual bullet in the user language"], '
-    '"relations": [{"verb": "uses|applies_to|fixes|relates_to|supersedes|part_of", "target": "C1"}], '
+    '"relations": [{"verb": "part_of|uses|supersedes|depends_on|relates_to|derived_from", "target": "C1"}], '
     '"related": ["C1"], "aliases": []}]}\n'
     'If nothing durable remains, reply exactly: {"proposals": []}'
 )
@@ -649,7 +649,7 @@ def _resolve_proposal_plan(
     action = str(proposal.get("action") or "").strip().lower()
     llm_meta = by_path.get(llm_target) if llm_target else None
     llm_target_stale = bool(
-        llm_meta and vault_ops._fold(llm_meta.get("status") or "") in vault_ops._STALE_STATUSES
+        llm_meta and knowledge_schema.effective_status(llm_meta.get("status")) != "active"
     )
 
     # Guard: NEVER mutate or parent onto an external-managed file (kanban/task-board/dashboard).
@@ -681,7 +681,7 @@ def _resolve_proposal_plan(
     # 2. Title itself uniquely identifies an existing canonical entity (prevent duplicate creation)
     if action != "supersede" and exact_entity["status"] == "unique" and exact_path and exact_path not in ext_paths:
         exact_meta = by_path.get(exact_path)
-        if exact_meta and vault_ops._fold(exact_meta.get("status") or "") in vault_ops._STALE_STATUSES:
+        if exact_meta and knowledge_schema.effective_status(exact_meta.get("status")) != "active":
             return {"decision": "stage", "reason": "stale_canonical_target"}
         return {"decision": "update", "target": exact_path}
 
@@ -698,7 +698,7 @@ def _resolve_proposal_plan(
                     or hpath.lower().startswith("inbox/live-captures/")):
                 continue
             meta_st = (by_path.get(hpath) or {}).get("status") or h.get("status") or ""
-            if vault_ops._fold(str(meta_st)) in vault_ops._STALE_STATUSES:
+            if knowledge_schema.effective_status(meta_st) != "active":
                 continue
             stem = Path(hpath).stem
             if (
@@ -758,7 +758,7 @@ def _resolve_proposal_plan(
         nonlocal primary_parent
         if not rpath or rpath == target or rpath in ext_paths or rpath not in by_path:
             return
-        if vault_ops._fold(by_path[rpath].get("status") or "") in vault_ops._STALE_STATUSES:
+        if knowledge_schema.effective_status(by_path[rpath].get("status")) != "active":
             return
         if rpath not in ordered_paths:
             ordered_paths.append(rpath)
@@ -837,18 +837,7 @@ def _existing_bullet_keys(text: str) -> set[str]:
     """Collect normalized top-level bullet keys from existing note prose outside code fences."""
     _, body, _ = vault_ops._split_frontmatter(text)
     keys: set[str] = set()
-    f_char, f_len = "", 0
-    for ln in body.replace("\r\n", "\n").split("\n"):
-        mf = vault_ops._FENCE_OPEN_LINE_RE.match(ln)
-        if f_char:
-            if mf and mf.group(1)[0] == f_char and len(mf.group(1)) >= f_len and not ln[mf.end():].strip():
-                f_char, f_len = "", 0
-            continue
-        if mf:
-            mk = mf.group(1)
-            if mk[0] == "~" or "`" not in ln[mf.end():]:
-                f_char, f_len = mk[0], len(mk)
-                continue
+    for _, ln in knowledge_schema.markdown_lines(body.splitlines()):
         bk = vault_ops._top_bullet_dedup_key(ln)
         if bk is not None:
             keys.add(bk)
@@ -2373,8 +2362,8 @@ def relink_isolated_notes(
         eidx = vault_ops.build_entity_index(vault)
         paths, names, _ = vault_ops._link_inventory(vault, with_links=False)
         for note_file in notes:
-            rel = vault_ops._nfc(note_file.relative)
-            if prefix_cf and not rel.casefold().startswith(prefix_cf):
+            rel = note_file.relative
+            if prefix_cf and not vault_ops._nfc(rel).casefold().startswith(prefix_cf):
                 continue
             if vault_ops._is_graph_hub(rel):
                 continue

@@ -36,10 +36,13 @@ def _load_sibling(module_name: str, filename: str):
     return mod
 
 
-vault_ops = _load_sibling("vault_ops", "vault_ops.py") or _load_sibling("obsidian_vault_ops", "vault_ops.py")
-knowledge_schema = _load_sibling("obsidian_knowledge_schema", "knowledge_schema.py")
-knowledge_router = _load_sibling("obsidian_knowledge_router", "knowledge_router.py")
-project_git = _load_sibling("obsidian_project_git", "project_git.py")
+if __package__:
+    from . import knowledge_router, knowledge_schema, project_git, vault_ops
+else:
+    vault_ops = _load_sibling("vault_ops", "vault_ops.py")
+    knowledge_schema = vault_ops._knowledge_schema
+    knowledge_router = _load_sibling("knowledge_router", "knowledge_router.py")
+    project_git = _load_sibling("project_git", "project_git.py")
 
 _HERE = Path(__file__).resolve().parent
 _PLATFORM_DIR = _HERE.parent / "scripts"
@@ -50,7 +53,6 @@ if str(_PLATFORM_DIR) not in sys.path:
 from osb_platform import cm1b_state_root, file_lock  # noqa: E402
 
 _REVIEW_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
-_UNCONFIRMED_STATUSES = frozenset({"draft", "proposed", "pending-review", "declined", "rejected"})
 _PEM_COMPLETE_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.IGNORECASE,
@@ -197,15 +199,13 @@ def add_binding(
         ext_paths = eidx.get("external_managed_paths", frozenset())
         if proj_rel in ext_paths:
             raise ValueError(f"Cannot bind to external-managed document: {proj_rel}")
-        target = vault_ops._resolve_in_vault(vault, proj_rel)
-        text = vault_ops._read_safe(target, limit=8_000) if target else ""
-        if knowledge_schema is not None and knowledge_schema.is_external_managed(proj_rel, text or ""):
-            raise ValueError(f"Cannot bind to external-managed document: {proj_rel}")
+        if eidx["graph"].statuses.get(proj_rel) != "active":
+            raise ValueError("Cannot bind to an inactive document")
         meta = eidx.get("by_path", {}).get(proj_rel) or {}
         title = str(meta.get("title") or PurePosixPath(proj_rel).stem)
-        role = str(meta.get("role") or (
-            knowledge_schema.classify_document_role(proj_rel, text or "") if knowledge_schema else "project"
-        ))
+        role = eidx["note_roles"][proj_rel]
+        if role not in knowledge_schema.CANONICAL_HOME_ROLES:
+            raise ValueError("Cannot bind to a non-canonical project role")
 
     ws_norm = os.path.normcase(str(ws))
     git_key = _detect_git_common_key(ws) if include_worktrees else None
@@ -366,38 +366,23 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
     proj_key = vault_ops._link_key(project_rel)
     proj_stem = PurePosixPath(project_rel).stem
     proj_stem_first = (vault_ops._entity_key(proj_stem).split() or [""])[0]
-    paths, names, rows = vault_ops._link_inventory(vault, with_links=True)
+    graph = eidx["graph"]
     stem_counts = eidx.get("stem_counts", {})
     ext_paths = eidx.get("external_managed_paths", frozenset())
     today = date.today().isoformat()
 
-    # Collect reverse supersession map across vault so superseded decisions are excluded from active lists.
-    superseded_targets: Dict[str, str] = {}
-    note_texts: Dict[str, str] = {}
-    for rel, _, _ in rows:
+    note_texts = {}
+    for rel in graph.documents:
         if vault_ops._is_graph_hub(rel):
             continue
-        txt = vault_ops._read_safe(vault / rel, limit=24_000) or ""
-        if not txt:
-            continue
-        note_texts[rel] = txt
-        if knowledge_schema is not None:
-            fm = knowledge_schema.parse_frontmatter_scalars(txt)
-            if fm.get("status", "").lower() in ("draft", "rejected", "declined"):
-                continue
-            for verb, raw_t in knowledge_schema.parse_relations(txt):
-                if verb == "supersedes":
-                    cands = vault_ops._link_targets(raw_t, paths, names, rel)
-                    if len(cands) == 1:
-                        superseded_targets[next(iter(cands))] = rel
+        text = vault_ops._read_safe(vault / rel)
+        if text and not text.read_truncated:
+            note_texts[rel] = knowledge_schema.strip_managed_map(text)
 
-    # Outbound links directly from user-authored prose of the canonical project note
-    # (strictly excluding the generated <!-- cm1b:map:start/end --> block so removed children do not self-sustain!).
-    proj_text = note_texts.get(project_rel, "")
-    proj_authored = knowledge_schema.strip_managed_map(proj_text) if knowledge_schema is not None else proj_text
+    proj_authored = note_texts.get(project_rel, "")
     proj_out_targets: set[str] = set()
     for lnk in vault_ops._wikilinks(proj_authored):
-        cands = vault_ops._link_targets(lnk, paths, names, project_rel)
+        cands = graph.resolve(lnk, project_rel)
         if len(cands) == 1:
             proj_out_targets.add(next(iter(cands)))
 
@@ -416,23 +401,21 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
         )
         role = knowledge_schema.classify_document_role(rel, text) if knowledge_schema else "note"
         fm = knowledge_schema.parse_frontmatter_scalars(text) if knowledge_schema else {}
-        status = fm.get("status", "active").lower()
+        status = graph.statuses[rel]
         title = fm.get("title") or PurePosixPath(rel).stem
         link = vault_ops.format_canonical_link(rel, stem_counts=stem_counts)
 
         # Check explicit attachment to this project.
-        attached = False
-        if rel in proj_out_targets:
-            attached = True
-        else:
+        attached = rel in proj_out_targets or project_rel in graph.owners.get(rel, ())
+        if not attached:
             for lnk in vault_ops._wikilinks(text):
-                cands = vault_ops._link_targets(lnk, paths, names, rel)
+                cands = graph.resolve(lnk, rel)
                 if cands == {project_rel}:
                     attached = True
                     break
         if not attached and knowledge_schema is not None:
             for _, raw_t in knowledge_schema.parse_relations(text):
-                cands = vault_ops._link_targets(raw_t, paths, names, rel)
+                cands = graph.resolve(raw_t, rel)
                 if cands == {project_rel}:
                     attached = True
                     break
@@ -451,12 +434,7 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
         if not attached:
             continue
 
-        is_inactive = (
-            (status in knowledge_schema.INACTIVE_STATUSES if knowledge_schema else False)
-            or (status in _UNCONFIRMED_STATUSES)
-            or (rel in superseded_targets)
-        )
-        if is_inactive:
+        if status != "active":
             continue
 
         review_raw = fm.get("review_at", "")
@@ -529,7 +507,8 @@ def build_project_context(
 
         if project and project.strip():
             cand_rel, err = vault_ops._resolve_vault_note_ref(vault, project.strip(), eidx)
-            if not err and cand_rel and cand_rel not in eidx.get("external_managed_paths", frozenset()):
+            if (not err and cand_rel and cand_rel not in eidx["external_managed_paths"]
+                    and eidx["graph"].statuses.get(cand_rel) == "active"):
                 resolved_rel = cand_rel
                 resolution_source = "explicit_project"
 
@@ -538,7 +517,8 @@ def build_project_context(
             if binding_info and binding_info.get("project_path"):
                 cand_rel = str(binding_info["project_path"])
                 target = vault_ops._resolve_in_vault(vault, cand_rel)
-                if target is not None and target.is_file():
+                if (target is not None and target.is_file() and cand_rel not in eidx["external_managed_paths"]
+                        and eidx["graph"].statuses.get(cand_rel) == "active"):
                     resolved_rel = cand_rel
                     resolution_source = f"workspace_binding:{binding_info.get('match_type', 'exact')}"
 
@@ -557,8 +537,8 @@ def build_project_context(
             }
 
         target = vault_ops._resolve_in_vault(vault, resolved_rel)
-        proj_text = vault_ops._read_safe(target, limit=32_000) if target else ""
-        if not proj_text:
+        proj_text = vault_ops._read_safe(target) if target else ""
+        if not proj_text or proj_text.read_truncated:
             return {
                 "bound": False,
                 "resolution_source": "project_missing",
@@ -619,10 +599,11 @@ def build_project_context(
                 "title": title,
                 "link": link,
                 "role": role,
-                "status": fm.get("status", "active"),
+                "status": eidx["graph"].statuses[resolved_rel],
                 "rev": vault_ops._text_rev(proj_text),
                 "summary": summary,
             },
+            "supersession_conflicts": eidx["graph"].diagnostics(verb="supersedes"),
             "active_decisions": children["active_decisions"][:8],
             "rules_and_preferences": children["rules_and_preferences"][:6],
             "related_notes": children["related_notes"][:12],
@@ -650,6 +631,8 @@ def refresh_project_map(
             return {"error": f"could not resolve project: {err or project}", "written": False}
         if proj_rel in eidx.get("external_managed_paths", frozenset()):
             return {"error": f"refusing to edit external-managed document: {proj_rel}", "written": False}
+        if eidx["partial"] or eidx["graph"].statuses.get(proj_rel) != "active":
+            return {"error": "refusing to refresh an inactive project or partial graph", "written": False}
 
         target = vault_ops._resolve_in_vault(vault, proj_rel)
         if target is None or not target.is_file():
@@ -664,14 +647,6 @@ def refresh_project_map(
         rev = vault_ops._text_rev(content)
         if knowledge_schema.is_external_managed(proj_rel, content):
             return {"error": f"refusing to edit external-managed document: {proj_rel}", "written": False}
-
-        eol = "\n"
-        try:
-            with target.open("rb") as fh:
-                if b"\r\n" in fh.read(8192):
-                    eol = "\r\n"
-        except OSError:
-            pass
 
         children = _collect_project_children(vault, proj_rel, eidx)
         map_block = knowledge_schema.render_managed_map(children["map_children"])
@@ -696,7 +671,6 @@ def refresh_project_map(
             }
 
         new_norm = ("---\n" + "\n".join(fm_lines).strip("\n") + "\n---\n\n" + new_body.lstrip("\n")) if had_fm else new_body
-        new_full = new_norm.replace("\n", eol) if eol != "\n" else new_norm
-        res = vault_ops.replace_text(proj_rel, content, new_full, expected_rev=rev, protect_external=True)
+        res = vault_ops.replace_text(proj_rel, content, new_norm, expected_rev=rev, protect_external=True)
         res["children"] = len(children["map_children"])
         return res

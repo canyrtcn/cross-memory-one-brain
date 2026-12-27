@@ -57,13 +57,13 @@ GARDENER_SYSTEM_PROMPT = (
     "- NEVER propose deleting or auto-merging notes. Only propose non-destructive links, parent "
     "assignments, or supersession edges.\n"
     "- Standalone troubleshooting records (one-off errors/fixes) may stay standalone (`action: noop`).\n"
-    "- Allowed relation verbs ONLY: part_of, applies_to, uses, fixes, supersedes, relates_to.\n"
+    "- Allowed relation verbs ONLY: part_of, uses, supersedes, depends_on, relates_to, derived_from.\n"
     "- EVERY non-noop operation MUST include a short VERBATIM quote (`evidence`) copied directly "
     "from the corresponding source note (`S*`) excerpt justifying the connection.\n"
     "- NEVER invent paths; use ONLY exact `S*` and `C*` IDs from the packet.\n\n"
     "Reply with STRICT JSON:\n"
     '{"operations": [{"source": "S1", "action": "set_parent|add_relation|supersede|noop", '
-    '"target": "C1 or null", "verb": "part_of|applies_to|uses|fixes|supersedes|relates_to", '
+    '"target": "C1 or null", "verb": "part_of|uses|supersedes|depends_on|relates_to|derived_from", '
     '"evidence": "verbatim quote from S1", "rationale": "short reason"}]}'
 )
 
@@ -229,20 +229,20 @@ def scan_inventory(
             text = vault_ops._read_safe(nf.path, limit=32_000)
             if text is None or getattr(text, "read_truncated", False):
                 continue
-            ext_managed = knowledge_schema.is_external_managed(rel, text)
+            ext_managed = rel in eidx["external_managed_paths"]
             if ext_managed:
                 protected_docs.append(rel)
                 continue
 
             role = knowledge_schema.classify_document_role(rel, text)
             fm = knowledge_schema.parse_frontmatter_scalars(text)
-            status = fm.get("status", "active").lower()
+            status = eidx["graph"].statuses.get(rel)
             has_peer = bool(peer_out.get(rel) or peer_in.get(rel))
-            has_home = bool(fm.get("parent") or fm.get("project"))
+            has_home = bool(eidx["graph"].owners.get(rel))
             is_root_home = role in ("project", "area", "goal", "person") and not rel.lower().startswith("inbox/")
 
             rev_date = fm.get("review_at", "")
-            if rev_date and status not in knowledge_schema.INACTIVE_STATUSES:
+            if rev_date and status == "active":
                 dm = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", rev_date)
                 if dm and dm.group(1) <= today:
                     due_reviews.append({"path": rel, "review_at": dm.group(1)})
@@ -251,7 +251,7 @@ def scan_inventory(
             is_inbox = low_rel.startswith(("inbox/automatic-notes/", "inbox/live-captures/"))
             if is_inbox and not has_peer and not has_home:
                 inbox_backlog.append(rel)
-            if role == "decision" and not has_peer and not has_home:
+            if role == "decision" and not has_home:
                 unowned_decisions.append(rel)
             if not has_peer and not has_home and not is_root_home:
                 orphans.append(rel)
@@ -261,7 +261,7 @@ def scan_inventory(
             ) or (role == "decision" and not has_home)
             if not include_existing_linked and not needs_curation:
                 continue
-            if status in knowledge_schema.INACTIVE_STATUSES:
+            if status != "active":
                 continue
 
             sha = _note_sha(text)
@@ -374,6 +374,7 @@ def scan_inventory(
             },
             "orphans_sample": sorted(orphans)[:15],
             "unowned_decisions_sample": sorted(unowned_decisions)[:15],
+            "supersession_conflicts": eidx["graph"].diagnostics(verb="supersedes"),
             "inbox_backlog_sample": sorted(inbox_backlog)[:15],
             "protected_external": sorted(protected_docs),
             "due_reviews": sorted(due_reviews, key=lambda r: (r["review_at"], r["path"]))[:15],
@@ -559,9 +560,7 @@ def _deterministic_packet_ops(vault: Path, packet: dict, eidx: dict) -> list[dic
                         "rationale": f"Verified canonical project '{home['title']}' matched strongly via '{rel_hit['matched_key']}'.",
                     })
                 else:
-                    verb = "applies_to" if s_role in ("decision", "preference") else (
-                        "fixes" if s_role == "troubleshooting" else "relates_to"
-                    )
+                    verb = "relates_to"
                     ops.append({
                         "source": src["sid"],
                         "action": "add_relation",
@@ -659,6 +658,7 @@ def plan_garden(
             k: set(v) for k, v in (eidx.get("parent_graph") or {}).items()
         }
 
+        planned_supersedes = {k: set(v) for k, v in eidx["supersession_graph"].items()}
         for packet in inventory["packets"]:
             src_by_id = {s["sid"]: s for s in packet["sources"]}
             cand_map = {h["ref"]: h for h in packet["canonical_homes"]}
@@ -705,6 +705,10 @@ def plan_garden(
                     continue
 
                 verb = str(raw_op.get("verb") or ("part_of" if action == "set_parent" else "relates_to")).strip().lower()
+                if action == "supersede":
+                    verb = "supersedes"
+                elif action == "set_parent":
+                    verb = "part_of"
                 evidence = str(raw_op.get("evidence") or "").strip()
 
                 if action == "set_parent":
@@ -749,6 +753,14 @@ def plan_garden(
                         })
                         continue
 
+                if action == "supersede" or verb == "supersedes":
+                    if knowledge_schema.would_create_parent_cycle(src["path"], target_path, planned_supersedes):
+                        rejected_by_validator.append({
+                            "source": src["path"], "action": action, "target": target_path,
+                            "errors": ["batch_supersession_cycle_detected"],
+                        })
+                        continue
+
                 sig = _rejection_sig(src["path"], action, target_path, verb, src["sha"])
                 if sig in rejected_sigs:
                     rejected_by_validator.append({
@@ -763,6 +775,8 @@ def plan_garden(
                     continue
                 if action == "set_parent" or verb == "part_of":
                     planned_parent_graph.setdefault(src["path"], set()).add(target_path)
+                if action == "supersede" or verb == "supersedes":
+                    planned_supersedes.setdefault(src["path"], set()).add(target_path)
 
                 op_id = "op-" + hashlib.sha256(f"{plan_id}:{sig}".encode("utf-8")).hexdigest()[:10]
                 validated_ops.append({
@@ -985,6 +999,7 @@ def apply_garden_plan(
             batch_parent_graph: dict[str, set[str]] = {
                 k: set(v) for k, v in (eidx.get("parent_graph") or {}).items()
             }
+            batch_supersedes = {k: set(v) for k, v in eidx["supersession_graph"].items()}
             for op in selected:
                 src_path = op["source_path"]
                 op_sig = op.get("rejection_sig") or _rejection_sig(
@@ -1002,7 +1017,10 @@ def apply_garden_plan(
                 if cur_rev != op["source_rev"]:
                     stale.append({"op_id": op["op_id"], "path": src_path, "expected_rev": op["source_rev"], "actual_rev": cur_rev})
                     continue
-                if knowledge_schema.is_external_managed(src_path, str(src_text)):
+                if eidx["graph"].statuses.get(src_path) != "active" or eidx["graph"].statuses.get(op["target_path"]) != "active":
+                    preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": "inactive_endpoint"})
+                    continue
+                if src_path in eidx["external_managed_paths"]:
                     preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": "external_managed_source"})
                     continue
                 tgt_file = vault_ops._resolve_in_vault(vault, op["target_path"])
@@ -1019,7 +1037,8 @@ def apply_garden_plan(
                             "expected_rev": pinned_target_rev, "actual_rev": actual_tgt_rev, "role": "target",
                         })
                         continue
-                if knowledge_schema.is_external_managed(op["target_path"], str(tgt_text)) and op["action"] in ("set_parent", "supersede"):
+                if op["target_path"] in eidx["external_managed_paths"] and (
+                        op["action"] in ("set_parent", "supersede") or op.get("verb") in knowledge_schema.STRUCTURAL_VERBS):
                     preflight_errors.append({"op_id": op["op_id"], "path": op["target_path"], "error": "external_managed_target"})
                     continue
                 if op["action"] == "set_parent" or op.get("verb") == "part_of":
@@ -1027,6 +1046,11 @@ def apply_garden_plan(
                         preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": "parent_cycle_detected"})
                         continue
                     batch_parent_graph.setdefault(src_path, set()).add(op["target_path"])
+                if op["action"] == "supersede" or op.get("verb") == "supersedes":
+                    if knowledge_schema.would_create_parent_cycle(src_path, op["target_path"], batch_supersedes):
+                        preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": "supersession_cycle_detected"})
+                        continue
+                    batch_supersedes.setdefault(src_path, set()).add(op["target_path"])
 
             if stale or preflight_errors:
                 return {

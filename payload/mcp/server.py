@@ -46,10 +46,14 @@ from typing import Literal
 # launches us from.
 sys.path.insert(0, Path(__file__).parent.as_posix())
 
-import vault_ops  # noqa: E402
-import live_capture  # noqa: E402
-import knowledge_router  # noqa: E402
-import project_bindings  # noqa: E402
+if __package__:
+    from . import vault_ops, live_capture, knowledge_router, project_bindings
+else:
+    import vault_ops
+    import live_capture
+    import knowledge_router
+    import project_bindings
+from pydantic import BaseModel, ConfigDict, Field
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
 # Resolve CLI scope before building the MCP instructions for this connection.
@@ -72,6 +76,17 @@ if live_capture.enabled():
     instructions += "\n\n" + live_capture.instructions()
 mcp = FastMCP("obsidian-second-brain", instructions=None if READ_ONLY else instructions)
 
+
+
+class Relation(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    verb: vault_ops._knowledge_schema.RelationVerb
+    target: str = Field(min_length=1)
+
+
+def _relation_dicts(relations):
+    return [Relation.model_validate(item).model_dump() for item in relations] if relations else None
 
 
 def _closed_tool():
@@ -209,7 +224,7 @@ def obsidian_save_note(
     set_fields: dict[str, str] | None = None,
     aliases: list[str] | None = None,
     project: str | None = None,
-    relations: list[dict[str, str]] | None = None,
+    relations: list[Relation] | None = None,
     allow_duplicate: bool = False,
 ) -> str:
     """Save a new AI-first note.
@@ -218,8 +233,8 @@ def obsidian_save_note(
     project, concept, decision, or person note already exists for this topic,
     prefer `obsidian_update_note` with `expected_rev` over creating a
     disconnected note. When creating a standalone note, supply validated
-    `project` and/or typed `relations` (`part_of`, `applies_to`, `uses`,
-    `fixes`, `supersedes`, `relates_to`) or verified `[[wikilinks]]`.
+    `project` and/or typed `relations` (`part_of`, `uses`, `supersedes`,
+    `depends_on`, `relates_to`, `derived_from`) or verified `[[wikilinks]]`.
     Use `type`, never `note_type`. Unknown top-level arguments are refused.
     Review returned classification_warning, preamble_warning, related_notes,
     graph_hint, and fragmentation_warning without dropping facts.
@@ -253,7 +268,7 @@ def obsidian_save_note(
             set_fields=set_fields,
             aliases=aliases,
             project=project,
-            relations=relations,
+            relations=_relation_dicts(relations),
             allow_duplicate=allow_duplicate,
         )
     )
@@ -301,7 +316,7 @@ def obsidian_update_note(
     expected_rev: str | None = None,
     aliases: list[str] | None = None,
     project: str | None = None,
-    relations: list[dict[str, str]] | None = None,
+    relations: list[Relation] | None = None,
 ) -> str:
     """Guarded edit of an EXISTING vault note (curator mode).
 
@@ -337,7 +352,7 @@ def obsidian_update_note(
     return json.dumps(
         vault_ops.update_note(path, append=append, heading=heading,
                               set_fields=set_fields, expected_rev=expected_rev,
-                              aliases=aliases, project=project, relations=relations)
+                              aliases=aliases, project=project, relations=_relation_dicts(relations))
     )
 
 

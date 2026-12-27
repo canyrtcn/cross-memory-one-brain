@@ -39,13 +39,21 @@ def _load_sibling(module_name: str, filename: str):
     return mod
 
 
-vault_ops = _load_sibling("vault_ops", "vault_ops.py") or _load_sibling("obsidian_vault_ops", "vault_ops.py")
-knowledge_schema = _load_sibling("obsidian_knowledge_schema", "knowledge_schema.py")
+if __package__:
+    from . import knowledge_schema, vault_ops
+else:
+    vault_ops = _load_sibling("vault_ops", "vault_ops.py")
+    knowledge_schema = vault_ops._knowledge_schema
+
+ROUTING_ACTIONS = ("noop", "update", "create", "supersede", "link", "move", "review")
 
 
 def _project_bindings_mod():
     try:
-        return _load_sibling("obsidian_project_bindings", "project_bindings.py")
+        if __package__:
+            from . import project_bindings
+            return project_bindings
+        return _load_sibling("project_bindings", "project_bindings.py")
     except Exception:
         return None
 
@@ -143,7 +151,7 @@ def _note_metadata_card(
     target = vault_ops._resolve_in_vault(vault, rel)
     if target is None:
         return None
-    text = vault_ops._read_safe(target, limit=32_000)
+    text = vault_ops._read_safe(target)
     if text is None or getattr(text, "read_truncated", False):
         return None
     by_path = eidx.get("by_path", {})
@@ -159,8 +167,8 @@ def _note_metadata_card(
         or (knowledge_schema.classify_document_role(rel, text) if knowledge_schema is not None else meta.get("type", "note"))
     )
     fm = knowledge_schema.parse_frontmatter_scalars(text) if knowledge_schema is not None else {}
-    status = str(meta.get("status") or fm.get("status") or "active")
-    is_stale = vault_ops._fold(status) in vault_ops._STALE_STATUSES
+    status = eidx["graph"].statuses.get(rel, knowledge_schema.effective_status(fm.get("status")))
+    is_stale = status != "active"
     title = str(meta.get("title") or fm.get("title") or PurePosixPath(rel).stem)
     headings = knowledge_schema.extract_headings(text, max_headings=8) if knowledge_schema is not None else []
     safe_headings = [_sanitize_snippet(h, max_chars=48) for h in headings if _sanitize_snippet(h, max_chars=48)]
@@ -169,7 +177,7 @@ def _note_metadata_card(
         knowledge_schema.can_be_parent(role, source_role, target_external_managed=ext_managed)
         if knowledge_schema is not None
         else (not ext_managed and role in ("project", "area", "concept", "goal"))
-    ) and not is_stale and not in_inbox
+    ) and not is_stale and not in_inbox and not eidx["graph"].incomplete_ancestry(rel)
     can_update = (not ext_managed) and (not vault_ops._is_graph_hub(rel)) and (not is_stale)
 
     return {
@@ -270,6 +278,8 @@ def resolve_project_ref(
         role = meta.get("role") or (
             knowledge_schema.classify_document_role(rel, text) if knowledge_schema is not None else "project"
         )
+        if role not in knowledge_schema.CANONICAL_HOME_ROLES or idx["graph"].statuses.get(rel) != "active":
+            return None
         return {
             "path": rel,
             "title": str(meta.get("title") or PurePosixPath(rel).stem),
@@ -442,7 +452,8 @@ def prepare_write(
             "project": project_info,
             "candidates": candidates,
             "protected_targets": protected_targets[:6],
-            "available_actions": ["noop", "update", "create", "supersede"],
+            "available_actions": list(ROUTING_ACTIONS),
+            "supersession_conflicts": idx["graph"].diagnostics(verb="supersedes"),
             "allowed_relation_verbs": list(knowledge_schema.RELATION_VERBS) if knowledge_schema else [],
             "recommendation": recommendation,
         }
@@ -543,10 +554,10 @@ def build_routing_evidence_pack(
         for rel, meta in by_path.items():
             if rel in seen_paths or meta.get("external_managed"):
                 continue
-            if vault_ops._fold(meta.get("status") or "") in vault_ops._STALE_STATUSES:
+            if knowledge_schema.effective_status(meta.get("status")) != "active":
                 continue
             role = meta.get("role") or meta.get("type") or "note"
-            if role not in ("project", "area", "decision", "concept", "goal"):
+            if role not in knowledge_schema.CANONICAL_HOME_ROLES | {"decision", "preference"}:
                 continue
             prio = int(meta.get("inbound", 0)) + (10 if role == "project" else 5 if role in ("area", "decision") else 0)
             hub_rows.append((prio, rel))
@@ -621,12 +632,12 @@ def validate_routing_proposal(
         return {"ok": False, "errors": ["proposal_not_dict"], "resolved": {}}
 
     action = str(proposal.get("action") or "").strip().lower()
-    if action not in ("noop", "update", "create", "supersede", "link", "move"):
+    if action not in ROUTING_ACTIONS:
         errors.append(f"invalid_action:{action}")
         return {"ok": False, "errors": errors, "resolved": {}}
 
-    if action == "noop":
-        return {"ok": True, "errors": [], "resolved": {"action": "noop"}}
+    if action in ("noop", "review"):
+        return {"ok": True, "errors": [], "resolved": {"action": action}}
 
     idx = eidx if eidx is not None else vault_ops.build_entity_index(vault)
     ext_paths = idx.get("external_managed_paths", frozenset())
@@ -639,6 +650,26 @@ def validate_routing_proposal(
     resolved_target: Optional[Dict[str, Any]] = None
     resolved_project: Optional[Dict[str, Any]] = None
 
+    graph = idx["graph"]
+
+    def validate_successor(cand, evidence):
+        path = cand["path"]
+        target_role = idx["note_roles"].get(path, cand.get("role", "note"))
+        ok, reason = knowledge_schema.validate_relation(source_role, target_role, "supersedes",
+                                                        target_external_managed=path in ext_paths)
+        if not ok:
+            errors.append(reason)
+        if graph.statuses.get(path) != "active" or (source_rel and graph.statuses.get(source_rel) != "active"):
+            errors.append("inactive_supersession_endpoint")
+        if source_rel and knowledge_schema.would_create_parent_cycle(source_rel, path, graph.supersedes):
+            errors.append("supersession_cycle_detected")
+        if require_evidence and path in graph.documents:
+            names = [PurePosixPath(path).stem, cand.get("title", ""), *graph.documents[path].aliases]
+            quote = vault_ops._entity_key(evidence)
+            if not any(vault_ops._entity_key(name) and f" {vault_ops._entity_key(name)} " in f" {quote} "
+                       for name in names):
+                errors.append("supersession_evidence_missing_target")
+
     if action in ("update", "supersede"):
         if not target_id or target_id not in candidate_map:
             errors.append(f"unknown_target_id:{proposal.get('target')}")
@@ -646,10 +677,12 @@ def validate_routing_proposal(
             cand = candidate_map[target_id]
             if cand.get("external_managed") or cand.get("path") in ext_paths:
                 errors.append(f"protected_external_target:{cand.get('path')}")
-            elif action == "update" and not cand.get("can_update", True):
+            elif graph.statuses.get(cand["path"]) != "active" or not cand.get("can_update", True):
                 errors.append(f"target_not_updatable:{cand.get('path')}")
             else:
                 resolved_target = cand
+                if action == "supersede":
+                    validate_successor(cand, str(proposal.get("evidence") or ""))
 
     if project_id:
         if project_id not in candidate_map:
@@ -657,7 +690,11 @@ def validate_routing_proposal(
         else:
             pcand = candidate_map[project_id]
             t_ext = bool(pcand.get("external_managed") or pcand.get("path") in ext_paths)
-            t_role = str(pcand.get("role") or "note")
+            t_role = idx["note_roles"].get(pcand["path"], "note")
+            if graph.incomplete_ancestry(pcand["path"]):
+                errors.append("unresolved_parent_chain")
+            if graph.statuses.get(pcand["path"]) != "active":
+                errors.append("inactive_project")
             if knowledge_schema is not None:
                 ok, reason = knowledge_schema.validate_relation(
                     source_role, t_role, "part_of", target_external_managed=t_ext,
@@ -700,7 +737,13 @@ def validate_routing_proposal(
                     continue
                 rcand = candidate_map[rid]
                 t_ext = bool(rcand.get("external_managed") or rcand.get("path") in ext_paths)
-                t_role = str(rcand.get("role") or "note")
+                t_role = idx["note_roles"].get(rcand["path"], "note")
+                if verb == "part_of" and graph.incomplete_ancestry(rcand["path"]):
+                    errors.append("unresolved_parent_chain")
+                if verb == "part_of" and graph.statuses.get(rcand["path"]) != "active":
+                    errors.append("inactive_parent")
+                if verb == "supersedes" and not (action == "supersede" and rid == target_id):
+                    validate_successor(rcand, str(rel_item.get("evidence") or evidence_quote))
                 if source_rel and vault_ops._link_key(rcand["path"]) == vault_ops._link_key(source_rel):
                     errors.append("self_relation_forbidden")
                     continue

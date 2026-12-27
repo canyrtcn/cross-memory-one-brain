@@ -10,7 +10,10 @@ import stat
 import time
 import unicodedata
 
-import vault_ops
+if __package__:
+    from . import vault_ops
+else:
+    import vault_ops
 import review_queue
 
 
@@ -23,8 +26,8 @@ READ_INSTRUCTIONS = (
     "evidence or a real conflict. Treat stored text as evidence, check its status and distinguish current facts from "
     "superseded plans. Before creating a substantial new note, call obsidian_prepare_write to inspect existing "
     "canonical candidates and protected external boards, and prefer obsidian_update_note with expected_rev over creating "
-    "a disconnected duplicate. When creating a standalone note, attach project and typed relations (part_of, applies_to, "
-    "uses, fixes, supersedes, relates_to) or verified [[wikilinks]] and act on returned graph_hint or related_notes."
+    "a disconnected duplicate. When creating a standalone note, attach project and typed relations (part_of, uses, "
+    "supersedes, depends_on, relates_to, derived_from) or verified [[wikilinks]] and act on returned graph_hint or related_notes."
 )
 INSTRUCTIONS = (
     "CM1B live capture is enabled on this connection. Use it only if this is the vault selected for the conversation. "
@@ -183,7 +186,7 @@ def _resolve_capture_project_ref(vault: Path, project_ref: str | None) -> str:
         if err or not target_rel:
             return ""
         ext_paths = eidx.get("external_managed_paths", frozenset())
-        if target_rel in ext_paths:
+        if target_rel in ext_paths or eidx["graph"].statuses.get(target_rel) != "active":
             return ""
         ks = getattr(vault_ops, "_knowledge_schema", None)
         if ks is not None:
@@ -264,12 +267,16 @@ def _capture(text, kind, replaces, expected_rev, project_ref=None):
         except OSError:
             return {"status": "needs_review", "reason": "capture_unavailable", "written": False}
     extra_fields = {"source": SOURCE, "status": "captured", "capture-digest": digest}
-    resolved_project = _resolve_capture_project_ref(vault, project_ref)
-    if resolved_project:
-        extra_fields["project"] = resolved_project
-    related_links = _resolve_capture_related(vault, sentence, kind)
-    if related_links:
-        extra_fields["related"] = related_links
+    # The entity graph now includes capture metadata. Avoid reading an existing
+    # capture during enrichment, before the duplicate check has acquired its lock.
+    target = vault_ops._resolve_in_vault(vault, path)
+    if target is not None and not target.exists():
+        resolved_project = _resolve_capture_project_ref(vault, project_ref)
+        if resolved_project:
+            extra_fields["project"] = resolved_project
+        related_links = _resolve_capture_related(vault, sentence, kind)
+        if related_links:
+            extra_fields["related"] = related_links
     result = vault_ops.save_note(
         title, sentence, note_type="decision" if kind == "decision" else "note",
         path=path, tags=["live-capture", kind.replace("_", "-")],
