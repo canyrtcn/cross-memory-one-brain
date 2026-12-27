@@ -790,10 +790,14 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertIn(body, displayed)
         self.assertLess(displayed.index("Existing line 9."), displayed.index(body))
         self.assertEqual(len(panel.body.tag_ranges("addition")), 2)
-        self.invoke(panel.raw_button, "Raw Markdown")
+        def preview_label(short, full):
+            # The sidebar and display scale affect the available reader width.
+            return short if panel.reader.winfo_width() < self.app.px(465) else full
+
+        self.invoke(panel.raw_button, preview_label("Raw", "Raw Markdown"))
         self.assertEqual(panel.body.get("1.0", "end-1c"), resulting_note(panel.plan)[0])
         self.assertFalse(panel.body.tag_ranges("markup"))
-        self.invoke(panel.raw_button, "Clean preview")
+        self.invoke(panel.raw_button, preview_label("Clean", "Clean preview"))
         self.assertEqual(panel.body.get("1.0", "end"), displayed)
         self.window.geometry(f"{self.app.px(715)}x{self.app.px(635)}")
         self.app.change_language("tr")
@@ -807,7 +811,7 @@ class DesktopWindowTests(unittest.TestCase):
         self.wait()
         self.assertEqual(target.read_bytes(), existing.encode())
         self.assertTrue(panel.approve_button.instate(["!disabled"]))
-        self.invoke(panel.current_button, "Full current note")
+        self.invoke(panel.current_button, preview_label("Current", "Full current note"))
         self.assertEqual(panel.body.get("1.0", "end-1c"), existing)
         self.assertIn("Existing line 0.", panel.body.get("1.0", "end"))
         self.assertNotIn("Keep approval", panel.body.get("1.0", "end"))

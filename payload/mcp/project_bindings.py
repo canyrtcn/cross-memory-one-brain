@@ -19,7 +19,9 @@ from pathlib import Path, PurePosixPath
 import re
 import sys
 import tempfile
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
+from weakref import WeakValueDictionary
 
 
 def _load_sibling(module_name: str, filename: str):
@@ -112,6 +114,8 @@ NOTE_FEEDBACK_FLAGS = (
 
 POSITIVE_FLAGS = frozenset({"authoritative", "useful"})
 _USAGE_LIMIT = 2048
+_USAGE_LOCK_GUARD = Lock()
+_USAGE_LOCKS = WeakValueDictionary()
 
 
 def _identifier(value: str) -> str:
@@ -153,11 +157,16 @@ def record_surfacing(vault, paths, *, session="", state_root=None):
         keys = sorted({_usage_key(rel) for rel in paths if rel})
         if not keys:
             return
-        path = _usage_path(vault, state_root)
+        path = bindings_path(vault, state_root=state_root).with_name("surfacing.json")
         lock = path.with_suffix(".lock")
         _assert_safe_private_path(lock, vault)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with file_lock(lock, timeout=0.25):
+        # Queue local writers without spending the interprocess lock timeout on
+        # retry sleeps. On Windows even resolving the file can race os.replace.
+        with _USAGE_LOCK_GUARD:
+            local_lock = _USAGE_LOCKS.setdefault(lock, Lock())
+        with local_lock, file_lock(lock, timeout=0.25):
+            _assert_safe_private_path(path, vault)
             rows = _read_usage(path)
             now = datetime.now(timezone.utc).isoformat()
             for key in keys:
