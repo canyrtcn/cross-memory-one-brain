@@ -1644,6 +1644,10 @@ def plan_garden(
                     "diff_preview": diff_preview,
                 })
 
+        # Order operations safely: repair pre-existing structural conflicts FIRST, then in-place parent/relation edits,
+        # then consolidations, and file moves (`promote_note`) LAST so combined edits never collide with prior conflicts or moves.
+        validated_ops.sort(key=lambda op: _OP_EXECUTION_PHASE.get(op.get("action") or "", 2))
+
         # M1: Wire `preview_combined_source_diff` for sources with >1 validated op in the same plan!
         ops_by_src: dict[str, list[dict]] = {}
         for vop in validated_ops:
@@ -1776,6 +1780,14 @@ def dismiss_garden_operation(
 
 
 _UNFINISHED_BATCH_STATUSES = frozenset({"in_progress", "undo_in_progress", "reconcile_required"})
+_OP_EXECUTION_PHASE = {
+    "repair_conflict": 0,
+    "set_parent": 1,
+    "add_relation": 2,
+    "supersede": 2,
+    "consolidate_note": 3,
+    "promote_note": 4,
+}
 
 
 def _verify_batch_undo_chain(vault: Path, undo_ops_chronological: list[dict]) -> tuple[bool, str, list[str], list[str]]:
@@ -1976,6 +1988,7 @@ def apply_garden_plan(
             op for op in (plan.get("operations") or [])
             if op.get("status") == "pending" and (wanted_ids is None or op.get("op_id") in wanted_ids)
         ]
+        selected.sort(key=lambda op: _OP_EXECUTION_PHASE.get(op.get("action") or "", 2))
         if not selected:
             return {"plan_id": plan_id, "applied": 0, "stale": [], "errors": [], "batch_id": None}
 

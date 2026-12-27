@@ -2351,6 +2351,72 @@ class AstraFinalAuditRegressionTests(unittest.TestCase):
             with self.assertRaises(QuotaExhaustedError):
                 request_json("https://example.test")
 
+    def test_gardener_batch_runs_repair_conflict_before_add_relation_and_promote(self):
+        """Real-vault regression: repair_conflict must precede add_relation on the same note in one batch."""
+        _write(
+            self.vault / "wiki/decisions/Gateway Rule.md",
+            "---\ntitle: Gateway Rule\ntype: decision\nstatus: active\n---\n\nAlways confirm before restart.\n",
+        )
+        _write(
+            self.vault / "wiki/concepts/Ops Policy.md",
+            "---\ntitle: Ops Policy\ntype: concept\nstatus: active\n---\n\nOperational rules and constraints.\n",
+        )
+        _write(
+            self.vault / "Inbox/automatic-notes/Restart Confirm Note.md",
+            "---\ntitle: Restart Confirm Note\ntype: decision\nstatus: active\nproject: \"[[Gateway Rule]]\"\n---\n\n"
+            "Restart Confirm Note follows Ops Policy constraints before restarting services.\n",
+        )
+        before_snap = {p.relative_to(self.vault).as_posix(): p.read_bytes() for p in self.vault.rglob("*.md")}
+        with vault_ops.bind_vault(self.vault):
+            vault_ops.invalidate_entity_index(self.vault)
+            plan = wiki_gardener.plan_garden(
+                self.vault, mode="quick", include_promotions=True, include_conflict_repairs=True,
+                force_rescan=True, state_root=self.state,
+            )
+            ops_for_src = [o for o in plan["operations"] if o["source_path"] == "Inbox/automatic-notes/Restart Confirm Note.md"]
+            actions = [o["action"] for o in ops_for_src]
+            self.assertIn("repair_conflict", actions)
+            # Even if an LLM-style add_relation op is added to the same plan, phase ordering puts repair_conflict first!
+            if "add_relation" not in actions:
+                src_rev = ops_for_src[0]["source_rev"]
+                src_sha = ops_for_src[0]["source_sha"]
+                t_txt = (self.vault / "wiki/concepts/Ops Policy.md").read_text(encoding="utf-8")
+                plans_file = wiki_gardener._gardener_dir(self.vault, self.state) / "garden-plans.json"
+                pstore = json.loads(plans_file.read_text(encoding="utf-8"))
+                pstore["plans"][0]["operations"].insert(0, {
+                    "op_id": "op-synthetic-rel",
+                    "packet_id": "pkt-test",
+                    "topic_label": "Ops Policy",
+                    "status": "pending",
+                    "action": "add_relation",
+                    "source_path": "Inbox/automatic-notes/Restart Confirm Note.md",
+                    "source_title": "Restart Confirm Note",
+                    "source_role": "decision",
+                    "source_rev": src_rev,
+                    "source_sha": src_sha,
+                    "target_path": "wiki/concepts/Ops Policy.md",
+                    "target_title": "Ops Policy",
+                    "target_rev": vault_ops._text_rev(t_txt),
+                    "target_link": "[[Ops Policy]]",
+                    "verb": "relates_to",
+                    "evidence": "Ops Policy constraints",
+                    "rationale": "Related operational policy.",
+                    "rejection_sig": "sig-test-rel",
+                    "expected_after_sha": "",
+                    "plan_date": "2026-12-27",
+                    "diff_preview": "+relates_to [[Ops Policy]]",
+                })
+                plans_file.write_text(json.dumps(pstore), encoding="utf-8")
+            applied = wiki_gardener.apply_garden_plan(self.vault, plan["plan_id"], state_root=self.state)
+            self.assertEqual(applied["errors"], [], applied)
+            self.assertGreaterEqual(applied["applied"], 2, applied)
+            vault_ops.invalidate_entity_index(self.vault)
+            self.assertEqual(vault_ops.vault_health()["curation"]["ownership_conflicts"]["count"], 0)
+            undone = wiki_gardener.undo_garden_batch(self.vault, applied["batch_id"], apply=True, state_root=self.state)
+            self.assertFalse(undone.get("error"), undone)
+            after_undo = {p.relative_to(self.vault).as_posix(): p.read_bytes() for p in self.vault.rglob("*.md")}
+            self.assertEqual(before_snap, after_undo)
+
 
 if __name__ == "__main__":
     unittest.main()
