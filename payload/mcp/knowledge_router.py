@@ -14,6 +14,8 @@ Design invariants:
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import date
+import json
 import importlib.util as _importlib_util
 import os
 from pathlib import Path, PurePosixPath
@@ -169,6 +171,7 @@ def _note_metadata_card(
     fm = knowledge_schema.parse_frontmatter_scalars(text) if knowledge_schema is not None else {}
     status = eidx["graph"].statuses.get(rel, knowledge_schema.effective_status(fm.get("status")))
     is_stale = status != "active"
+    review = knowledge_schema.review_date(fm) if knowledge_schema else ""
     title = str(meta.get("title") or fm.get("title") or PurePosixPath(rel).stem)
     headings = knowledge_schema.extract_headings(text, max_headings=8) if knowledge_schema is not None else []
     safe_headings = [_sanitize_snippet(h, max_chars=48) for h in headings if _sanitize_snippet(h, max_chars=48)]
@@ -191,6 +194,7 @@ def _note_metadata_card(
         "role": role,
         "status": status,
         "stale": is_stale,
+        **({"review_after": review} if review else {}),
         "external_managed": ext_managed,
         "can_be_parent": can_parent,
         "can_update": can_update,
@@ -360,7 +364,7 @@ def resolve_project_ref(
             return None
         return {
             "path": rel,
-            "title": str(meta.get("title") or PurePosixPath(rel).stem),
+            "title": _sanitize_snippet(str(meta.get("title") or PurePosixPath(rel).stem), max_chars=96),
             "link": vault_ops.format_canonical_link(rel, stem_counts=stem_counts),
             "role": role,
             "source": source,
@@ -399,6 +403,8 @@ def prepare_write(
     exclude_path: str = "",
     limit: int = 6,
     semantic: bool = False,
+    session: str = "",
+    track_usage: bool = True,
     eidx: Optional[Dict[str, Any]] = None,
     state_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
@@ -519,33 +525,6 @@ def prepare_write(
         for idx_num, card in enumerate(candidates, start=1):
             card["ref"] = f"C{idx_num}"
 
-        # Phase 5C: Surface vault-external note quality feedback warnings directly on candidate cards!
-        pb = _project_bindings_mod()
-        if pb is not None and hasattr(pb, "list_note_feedback"):
-            try:
-                fb_rows = pb.list_note_feedback(vault, state_root=state_root)
-                if fb_rows:
-                    fb_by_key: Dict[str, List[Dict[str, Any]]] = {}
-                    for fbr in fb_rows:
-                        nk = vault_ops._link_key(str(fbr.get("note_path") or ""))
-                        if nk:
-                            fb_by_key.setdefault(nk, []).append({
-                                "flag": fbr.get("flag"),
-                                "note": fbr.get("note", ""),
-                                "at": fbr.get("at", ""),
-                            })
-                    for card in candidates:
-                        c_fb = fb_by_key.get(vault_ops._link_key(card["path"]))
-                        if c_fb:
-                            card["quality_feedback"] = c_fb[-3:]
-                            warn_flags = ", ".join(dict.fromkeys(str(x.get("flag") or "") for x in c_fb if x.get("flag") != "authoritative"))
-                            if warn_flags:
-                                card["quality_advisory"] = (
-                                    f"{card['title']} — flagged {warn_flags}. Verify before relying on it."
-                                )
-            except Exception:
-                pass
-
         # Compute shared deterministic placement decision.
         recommendation = decide_placement(
             title=title,
@@ -567,7 +546,25 @@ def prepare_write(
                     "source": "entity_match",
                 }
 
-        return {
+        pb = _project_bindings_mod() if track_usage else None
+        if pb is not None:
+            signals = pb.quality_signals(vault, state_root=state_root)
+            delivered = [*candidates, *protected_targets[:6]]
+            if project_info:
+                delivered.append(project_info)
+            for card in delivered:
+                signal = signals.get(pb._usage_key(card["path"]), {})
+                for field in ("surfaced_count", "last_surfaced_at", "quality_advisory"):
+                    if field in signal:
+                        card[field] = signal[field]
+                if signal.get("feedback"):
+                    card["quality_feedback"] = [{k: row.get(k, "") for k in ("flag", "note", "at")}
+                                                for row in signal["feedback"][-3:]]
+                if card.get("review_after") and card["review_after"] <= date.today().isoformat():
+                    due = f"Review due {card['review_after']}."
+                    card["quality_advisory"] = (card.get("quality_advisory", "") + " " + due).strip()
+
+        result = {
             "source_role": source_role,
             "project": project_info,
             "candidates": candidates,
@@ -577,6 +574,19 @@ def prepare_write(
             "allowed_relation_verbs": list(knowledge_schema.RELATION_VERBS) if knowledge_schema else [],
             "recommendation": recommendation,
         }
+        if pb is not None:
+            # Keep references intact. Omit optional detail first, never truncate an edit path.
+            if len(json.dumps(result)) > 32768:
+                result["detail_omitted"] = True
+                result["supersession_conflicts"]["sample"] = []
+                for card in delivered:
+                    for field in ("excerpt", "relevant_sections", "quality_feedback"):
+                        card.pop(field, None)
+                if len(json.dumps(result)) > 32768:
+                    return {"error": "Candidate metadata exceeds the response budget. Reduce limit or narrow the query.",
+                            "candidates": [], "protected_targets": [], "project": None}
+            pb.record_surfacing(vault, [c["path"] for c in delivered], session=session, state_root=state_root)
+        return result
 
 
 def decide_placement(
@@ -807,7 +817,7 @@ def build_routing_evidence_pack(
     with _bound_vault(vault):
         idx = eidx if eidx is not None else vault_ops.build_entity_index(vault)
         prep = prepare_write(
-            vault, query_text, title=title, workspace=workspace, limit=limit, eidx=idx, state_root=state_root,
+            vault, query_text, title=title, workspace=workspace, limit=limit, eidx=idx, state_root=state_root, track_usage=False,
         )
         candidates: List[Dict[str, Any]] = list(prep["candidates"])
         seen_paths = {c["path"] for c in candidates}

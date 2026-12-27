@@ -24,6 +24,8 @@ import tempfile
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from payload.scripts.review_queue import filesafe, ReviewError
+
 HOOK_MARKER = "cm1b-session-orientation"
 SUPPORTED_CLIENTS = ("claude-code", "codex")
 
@@ -52,7 +54,7 @@ def build_session_start_command(
     ]
     if os.name == "nt":
         def _win_q(arg: str) -> str:
-            if not arg or any(ch in arg for ch in ' \t"&|<>^'):
+            if not arg or any(ch in arg for ch in ' \t"&|<>^()'):
                 return '"' + arg.replace('"', '\\"') + '"'
             return arg
         return " ".join(_win_q(a) for a in argv)
@@ -80,7 +82,13 @@ def _is_cm1b_hook_cmd(item: object) -> bool:
     if item.get("cm1b_hook") == HOOK_MARKER:
         return True
     cmd = str(item.get("command") or "")
-    return "project_context.py" in cmd and "--session-start" in cmd
+    try:
+        args = [arg.strip('"') for arg in shlex.split(cmd, posix=os.name != "nt")]
+    except ValueError:
+        return False
+    return (len(args) >= 6 and args[1:3] == ["-B", "-Xutf8"]
+            and Path(args[3]).name == "project_context.py" and args[4] == "--vault"
+            and "--session-start" in args)
 
 
 def _strip_cm1b_from_entries(entries: list) -> tuple[list, bool]:
@@ -91,7 +99,7 @@ def _strip_cm1b_from_entries(entries: list) -> tuple[list, bool]:
         if not isinstance(entry, dict):
             out.append(entry)
             continue
-        if _is_cm1b_hook_cmd(entry):
+        if _is_cm1b_hook_cmd(entry) and not isinstance(entry.get("hooks"), list):
             removed_any = True
             continue
         sub_hooks = entry.get("hooks")
@@ -101,6 +109,7 @@ def _strip_cm1b_from_entries(entries: list) -> tuple[list, bool]:
                 removed_any = True
                 if kept_sub:
                     new_entry = dict(entry)
+                    new_entry.pop("cm1b_hook", None)
                     new_entry["hooks"] = kept_sub
                     out.append(new_entry)
                 continue
@@ -134,14 +143,21 @@ def _atomic_write_json(path: Path, data: dict) -> str:
 
 
 def _load_settings_json(path: Path) -> dict:
+    try:
+        filesafe(path)
+    except ReviewError as exc:
+        raise ValueError("redirected hook settings") from exc
     if not path.is_file():
         return {}
-    raw = path.read_text(encoding="utf-8").strip()
+    raw = path.read_text(encoding="utf-8-sig").strip()
     if not raw:
         return {}
     parsed = json.loads(raw)
     if not isinstance(parsed, dict):
         raise ValueError(f"expected JSON object in {path}")
+    hooks = parsed.get("hooks", {})
+    if not isinstance(hooks, dict) or not isinstance(hooks.get("SessionStart", []), list):
+        raise ValueError("invalid SessionStart settings")
     return parsed
 
 

@@ -75,6 +75,11 @@ def normalize_entry(kind: str, raw: dict, *, trigger: str | None = None) -> dict
         if isinstance(raw.get("duration_seconds"), (int, float))
         else _duration_seconds(started, finished),
     }
+    if kind in ("local_backup", "drive_backup"):
+        if type(raw.get("snapshot_fresh")) is bool:
+            entry["snapshot_fresh"] = raw["snapshot_fresh"]
+        if raw.get("snapshot_created_at"):
+            entry["snapshot_created_at"] = str(raw["snapshot_created_at"])[:40]
     if kind == "archive":
         for key in ("provider", "model", "effort", "report_profile", "report_path", "source_client", "write_mode"):
             if raw.get(key) not in (None, ""):
@@ -269,6 +274,16 @@ def _trim_summary(text: str, limit: int = 110) -> str:
     return f"{cut or clean[:limit - 1]}…"
 
 
+def _snapshot_label(entry, language):
+    tr = language == "tr"
+    fresh = entry.get("snapshot_fresh")
+    if fresh is True:
+        return "Çalışma anında güncel" if tr else "Fresh at run time"
+    if fresh is False:
+        return "Eski anlık görüntü" if tr else "Stale snapshot"
+    return "Güncellik bilinmiyor" if tr else "Freshness unknown"
+
+
 def short_summary(entry: dict, language: str = "en") -> str:
     tr = language == "tr"
     kind = entry.get("kind", "archive")
@@ -302,6 +317,8 @@ def short_summary(entry: dict, language: str = "en") -> str:
                 return f"{scanned} oturum · değişiklik yok" if tr else f"{scanned} scanned · no changes"
             return "Yeni sohbet yok" if tr else "No new sessions"
         return ", ".join(parts)
+    if kind in ("local_backup", "drive_backup") and status == "verified" and "snapshot_fresh" in entry:
+        return _snapshot_label(entry, language) + " · " + _fmt_time(entry.get("snapshot_created_at"), language)
     if kind == "local_backup":
         if status == "verified":
             return entry.get("archive") or ("Doğrulandı" if tr else "Verified ZIP")
@@ -309,7 +326,7 @@ def short_summary(entry: dict, language: str = "en") -> str:
     if kind == "drive_backup":
         if status == "verified":
             if entry.get("reused_existing"):
-                return "Zaten güncel (Drive)" if tr else "Already up to date"
+                return "Drive kopyası doğrulandı" if tr else "Existing Drive copy verified"
             return entry.get("archive") or ("Drive'a yüklendi" if tr else "Uploaded to Drive")
         return _trim_summary(entry.get("detail") or entry.get("error") or status)
     return status
@@ -350,6 +367,12 @@ def detail_segments(entry: dict, language: str = "en") -> list[tuple[str, str]]:
     out.append(((f"Başlangıç / Bitiş: " if tr else "Started / Finished: "), "label"))
     out.append((f"{_fmt_time(entry.get('started_at'), language)}  →  {_fmt_time(entry.get('finished_at'), language)}  "
                 f"({_fmt_duration(entry.get('duration_seconds'), language)})\n\n", "normal"))
+
+    if kind in ("local_backup", "drive_backup"):
+        timestamp = _fmt_time(entry.get("snapshot_created_at"), language)
+        label = "Yerel anlık görüntü" if tr else "Local snapshot"
+        out.append((f"{label} · {timestamp} · {_snapshot_label(entry, language)}\n",
+                    "err" if entry.get("snapshot_fresh") is False else "normal"))
 
     if kind == "archive":
         model_desc = " / ".join(p for p in (entry.get("provider"), entry.get("model")) if p)

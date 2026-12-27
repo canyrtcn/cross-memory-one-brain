@@ -36,7 +36,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cm1b_install.maintenance_providers import ProviderError, ProviderSelection, QuotaExhaustedError, text_reply
-from payload.mcp import knowledge_router, knowledge_schema, vault_ops
+from payload.mcp import knowledge_router, knowledge_schema, vault_ops, vault_triage
 from payload.scripts.osb_platform import cm1b_state_root, file_lock
 from payload.scripts.review_queue import read_private, replace_private
 
@@ -110,7 +110,7 @@ def _assert_safe_state_dir(directory: Path, vault: Path) -> None:
 def _gardener_dir(vault: Path, state_root: Path | None = None) -> Path:
     resolved = vault.expanduser().resolve()
     vhash = hashlib.sha256(os.path.normcase(str(resolved)).encode("utf-8")).hexdigest()[:24]
-    root = cm1b_state_root() if state_root is None else state_root.expanduser().resolve()
+    root = cm1b_state_root() if state_root is None else state_root.expanduser().absolute()
     gdir = root / "gardener" / vhash
     _assert_safe_state_dir(gdir, resolved)
     return gdir
@@ -209,24 +209,91 @@ def _distinctive_topic_key(title: str, body: str) -> str:
     return body_toks[0] if body_toks else ""
 
 
+def _scan_key(state):
+    return [state.get("scan_cursor", 0), state.get("fingerprints", {})]
+
+
+def _packet_notes(inventory):
+    for packet in inventory["packets"]:
+        for card in packet["sources"]:
+            yield card, 260
+        for card in packet["canonical_homes"]:
+            yield card, 160
+
+
+def prewarm_inventory(vault: Path, *, state_root=None) -> bool:
+    """Cache local inventory only. Never plan, advance a cursor, or store note excerpts."""
+    vault = vault.expanduser().resolve(strict=True)
+    path = vault_triage.cache_path(vault, state_root)
+    state_path = _gardener_dir(vault, state_root) / "gardener-state.json"
+    key = _scan_key(_load_json(state_path, {}))
+    previous = vault_triage.cached_inventory(vault, state_root)
+    if previous and previous["scan_key"] == key:
+        return True
+    before = vault_triage.fingerprint(vault)
+    with _bound_vault(vault):
+        metadata = vault_triage.scan_metadata(vault)
+        if metadata["partial"]:
+            return False
+        inventory = scan_inventory(vault, state_root=state_root, _cold=True)
+    inventory.pop("vault")
+    for card, _ in _packet_notes(inventory):
+        card.pop("excerpt", None)
+    data = {"fingerprint": before, "scan_key": key, "metadata": metadata, "inventory": inventory}
+    data["checksum"] = vault_triage._checksum(data)
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(payload) > vault_triage._CACHE_LIMIT:
+        return False
+    lock = path.with_suffix(".lock")
+    _assert_safe_state_dir(lock, vault)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with file_lock(lock, timeout=1):
+        if before != vault_triage.fingerprint(vault) or key != _scan_key(_load_json(state_path, {})):
+            return False
+        replace_private(path, payload)
+    return True
+
+
+def _warm_inventory(vault, state_root, state, max_packets):
+    cached = vault_triage.cached_inventory(vault, state_root)
+    if not cached or cached["scan_key"] != _scan_key(state):
+        return None
+    result = cached["inventory"]
+    result["vault"] = str(vault)
+    result["packets"] = result["packets"][:max_packets]
+    result["counts"]["packets"] = len(result["packets"])
+    for card, size in _packet_notes(result):
+        path = vault_ops._resolve_in_vault(vault, card["path"])
+        text = vault_ops._read_safe(path) if path else None
+        if text is None or text.read_truncated or vault_ops._text_rev(text) != (card.get("rev") or card.get("expected_rev")):
+            return None
+        card["excerpt"] = knowledge_router._extract_excerpt(text, max_chars=size)
+    return result
+
+
 def scan_inventory(
     vault: Path,
     *,
     include_existing_linked: bool = False,
     force_rescan: bool = False,
     max_packets: int = 12,
+    _cold: bool = False,
     state_root: Path | None = None,
 ) -> dict:
     """Stage G0 + G1: Read-only semantic vault inventory and bounded retrieval topic packets."""
     vault = vault.expanduser().resolve(strict=True)
     gdir = _gardener_dir(vault, state_root)
     state = _load_json(gdir / "gardener-state.json", {"version": 1, "fingerprints": {}, "rejected": {}})
+    if not (_cold or force_rescan or include_existing_linked) and 0 < max_packets <= 12:
+        cached = _warm_inventory(vault, state_root, state, max_packets)
+        if cached is not None:
+            return cached
     seen_fps: dict[str, str] = dict(state.get("fingerprints") or {})
 
     with _bound_vault(vault):
         eidx = vault_ops.build_entity_index(vault)
         peer_out, peer_in = _peer_link_sets(vault, eidx)
-        notes = list(vault_ops._scan_notes(vault))
+        notes = sorted(vault_ops._scan_notes(vault), key=lambda nf: (-nf.info.st_mtime_ns, nf.relative))
 
         orphans: list[str] = []
         unowned_decisions: list[str] = []
@@ -246,26 +313,27 @@ def scan_inventory(
             text = vault_ops._read_safe(nf.path)
             if text is None or getattr(text, "read_truncated", False):
                 continue
+            if rel not in eidx["graph"].documents:
+                continue
             ext_managed = rel in eidx["external_managed_paths"]
             if ext_managed:
                 protected_docs.append(rel)
                 continue
 
             role = knowledge_schema.classify_document_role(rel, text)
+            if role in knowledge_schema.PROTECTED_EXTERNAL_ROLES:
+                continue
             fm = knowledge_schema.parse_frontmatter_scalars(text)
             status = eidx["graph"].statuses.get(rel)
             has_peer = bool(peer_out.get(rel) or peer_in.get(rel))
             has_home = bool(eidx["graph"].owners.get(rel))
-            is_root_home = role in ("project", "area", "goal", "person") and not rel.lower().startswith("inbox/")
+            is_root_home = role in ("project", "area", "goal", "person") and not knowledge_schema.is_inbox_path(rel)
 
-            rev_date = fm.get("review_at", "")
-            if rev_date and status == "active":
-                dm = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", rev_date)
-                if dm and dm.group(1) <= today:
-                    due_reviews.append({"path": rel, "review_at": dm.group(1)})
+            rev_date = knowledge_schema.review_date(fm)
+            if rev_date and rev_date <= today and status == "active":
+                due_reviews.append({"path": rel, "review_at": rev_date})
 
-            low_rel = rel.lower()
-            is_inbox = low_rel.startswith(("inbox/automatic-notes/", "inbox/live-captures/"))
+            is_inbox = knowledge_schema.is_inbox_path(rel)
             if is_inbox and not has_peer and not has_home:
                 inbox_backlog.append(rel)
             if role == "decision" and not has_home:
@@ -317,7 +385,7 @@ def scan_inventory(
             _, body_only, _ = knowledge_schema.split_frontmatter(rec["text"])
             prep = knowledge_router.prepare_write(
                 vault, body_only[:2000], title=rec["title"], note_type=rec["role"],
-                exclude_path=rec["path"], limit=6, semantic=False, eidx=eidx,
+                exclude_path=rec["path"], limit=6, semantic=False, eidx=eidx, track_usage=False,
             )
             cands = [c for c in prep["candidates"] if c["path"] != rec["path"]]
             prots = list(prep.get("protected_targets") or [])
@@ -447,10 +515,10 @@ def read_gardener_preferences(
     if mode not in ("", "quick", "ambiguous", "semantic"):
         mode = ""
     saved_route = prefs.get("route") if isinstance(prefs.get("route"), list) else None
-    raw_consented = bool(prefs.get("ai_consented"))
+    raw_consented = prefs.get("ai_consented") is True
     route_matches = True
-    if selection is not None and raw_consented and saved_route is not None:
-        route_matches = (list(selection.route) == [str(x) for x in saved_route])
+    if selection is not None:
+        route_matches = list(selection.route) == saved_route
     ai_consented = raw_consented and route_matches
     effective_mode = mode or "quick"
     if effective_mode != "quick" and not ai_consented:
@@ -492,6 +560,10 @@ def save_gardener_preferences(
             prefs["provider"] = str(provider)
         if model is not None:
             prefs["model"] = str(model)
+        if route is None and ai_consented is True:
+            prefs.pop("route", None)
+        if route is not None and list(route) != prefs.get("route") and ai_consented is not True:
+            prefs["ai_consented"] = False
         if route is not None:
             prefs["route"] = [str(x) for x in route]
         prefs["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -774,6 +846,8 @@ def _compute_consolidation_plan(
         heading = "Actualizaciones"
     elif counts.get("обновления", 0) == 1:
         heading = "Обновления"
+    elif counts.get("更新履歴", 0) == 1:
+        heading = "更新履歴"
     else:
         heading = "Updates"
 
@@ -782,7 +856,9 @@ def _compute_consolidation_plan(
         append_txt = "\n\n".join(new_blocks)
         fm_t, body_t, _ = vault_ops._split_frontmatter(tgt_after)
         fm_t = vault_ops._apply_fields(fm_t, {"updated": today})
-        tgt_after = "---\n" + "\n".join(fm_t).strip("\n") + "\n---\n\n" + body_t.rstrip() + f"\n\n## {heading}\n\n{append_txt}\n"
+        merged = vault_ops._merge_section_append(body_t, heading, append_txt)
+        if "body" in merged:
+            tgt_after = "---\n" + "\n".join(fm_t).strip("\n") + "\n---\n\n" + merged["body"].lstrip("\n")
 
     src_norm = source_text.replace("\r\n", "\n").replace("\r", "\n")
     fm_s, body_s, _ = vault_ops._split_frontmatter(src_norm)

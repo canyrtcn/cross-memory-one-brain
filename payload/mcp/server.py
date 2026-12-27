@@ -47,12 +47,13 @@ from typing import Literal
 sys.path.insert(0, Path(__file__).parent.as_posix())
 
 if __package__:
-    from . import vault_ops, live_capture, knowledge_router, project_bindings
+    from . import vault_ops, live_capture, knowledge_router, project_bindings, vault_triage
 else:
     import vault_ops
     import live_capture
     import knowledge_router
     import project_bindings
+    import vault_triage
 from pydantic import BaseModel, ConfigDict, Field
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 
@@ -162,10 +163,11 @@ def obsidian_project_context(
     workspace: str = "",
     project: str = "",
     max_chars: int = 1500,
+    session: str = "",
 ) -> str:
     """Load compact active project context for a bound workspace directory or project note.
 
-    Read-only (zero LLM calls). Pass the current workspace directory path in
+    Vault read-only. Optional session IDs are hashed for private usage counts. Pass the current workspace directory path in
     `workspace` (resolved via CM1B's local vault-scoped binding registry,
     including Git worktrees) or pass an explicit vault project path/title in
     `project`. Returns active decisions (excluding superseded/archived ones),
@@ -178,7 +180,7 @@ def obsidian_project_context(
             vault_ops.resolve_vault(),
             workspace=workspace,
             project=project,
-            max_chars=max_chars,
+            max_chars=max_chars, session=session,
         )
     )
 
@@ -191,10 +193,11 @@ def obsidian_prepare_write(
     project_hint: str = "",
     workspace: str = "",
     limit: int = 6,
+    session: str = "",
 ) -> str:
     """Inspect existing canonical notes and protected external boards before writing.
 
-    Read-only preparation helper (zero LLM calls). Call this before creating a
+    Vault read-only. Optional session IDs are hashed for private usage counts. Call this before creating a
     substantial new note to see whether an existing canonical note should be
     updated (with its current expected_rev and headings), which canonical
     project/area/concept should be its parent, and which files are external-managed
@@ -208,7 +211,7 @@ def obsidian_prepare_write(
             note_type=type,
             project_hint=project_hint,
             workspace=workspace,
-            limit=limit,
+            limit=limit, session=session,
         )
     )
 
@@ -358,10 +361,12 @@ def obsidian_update_note(
 
 @_closed_tool()
 def obsidian_replace_text(path: str, old_text: str, new_text: str,
-                          expected_rev: str | None = None) -> str:
+                          expected_rev: str | None = None,
+                          expected_replacements: int = 1) -> str:
     """Guarded exact patch of an existing note.
 
-    The old block must occur exactly once. The operation is atomic and refuses
+    The old block must occur exactly once by default. For multiple matches pass
+    the exact expected_replacements and expected_rev. The operation refuses
     protected directories, path escapes, missing anchors, and ambiguous matches.
     `expected_rev` (from obsidian_read_note) refuses a write when the note moved
     on since that read.
@@ -372,7 +377,7 @@ def obsidian_replace_text(path: str, old_text: str, new_text: str,
     before retrying; do not repeat the write blindly.
     """
     return json.dumps(vault_ops.replace_text(path, old_text, new_text,
-                                             expected_rev=expected_rev))
+                                             expected_rev=expected_rev, expected_replacements=expected_replacements))
 
 
 @_closed_tool()
@@ -415,15 +420,19 @@ def obsidian_backlinks(target: str) -> str:
 
 
 @_closed_tool()
-def obsidian_vault_health() -> str:
+def obsidian_vault_health(triage: bool = False) -> str:
     """Check the structure and links of the Obsidian vault.
 
-    Returns counts plus capped samples of orphan notes (no links in or out),
+    With triage=true return a read-only review digest with priority notes,
+    inbox age, link issues, recent writes, undo availability, backups and hooks.
+    By default returns counts plus capped samples of orphan notes (no links in or out),
     wanted notes (a link exists but its target note does not yet - a wishlist,
     not an error), and notes with no frontmatter. Use to decide what to curate.
     `wanted_notes.count` and `missing_frontmatter.count` each reflect at most
     10 sampled entries; reaching 10 does not establish the vault-wide total.
     """
+    if triage:
+        return json.dumps(vault_triage.vault_triage(vault_ops.resolve_vault()))
     return json.dumps(vault_ops.vault_health())
 
 

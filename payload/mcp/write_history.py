@@ -133,12 +133,15 @@ def before_write(path, intended_bytes):
                   sort_keys=True).encode('utf-8'))
 
 
-def _load_operation(vault, operation):
+def _load_operation(vault, operation, *, max_bytes=None):
     V = _vault_ops_module()
     if len(operation) != 32 or any(c not in '0123456789abcdef' for c in operation):
         raise ValueError('invalid operation id')
     base = history_base(vault) / operation
-    state = json.loads((base / 'manifest.json').read_text(encoding='utf-8'))
+    manifest = base / 'manifest.json'
+    if any(V._linked(path.lstat()) for path in (manifest, base, base.parent)):
+        raise ValueError('redirected history entry')
+    state = json.loads(manifest.read_text(encoding='utf-8'))
     if Path(state['vault']).resolve() != vault.resolve():
         raise ValueError('history belongs to a different vault')
     # The same file can be changed twice during a move. Validate the full chain.
@@ -153,6 +156,15 @@ def _load_operation(vault, operation):
         image_name = e['image']
         if image_name is not None and (Path(image_name).name != image_name or not image_name.endswith('.before')):
             raise ValueError('unsafe before-image path')
+        if image_name is not None and V._linked((base / image_name).lstat()):
+            raise ValueError('redirected before-image')
+        if max_bytes is not None:
+            if image_name is not None:
+                max_bytes -= (base / image_name).stat().st_size
+            if p.exists():
+                max_bytes -= p.stat().st_size
+            if max_bytes < 0:
+                raise ValueError('history preview exceeds read limit')
         image = None if image_name is None else (base / image_name).read_bytes()
         if digest(image) != e['before']:
             raise ValueError('before-image checksum mismatch')

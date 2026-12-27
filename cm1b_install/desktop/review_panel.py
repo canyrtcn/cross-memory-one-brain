@@ -213,7 +213,7 @@ class GardenPlansDialog(tk.Toplevel):
         if self.vault is not None:
             try:
                 from cm1b_install import maintenance
-                sel = maintenance.read_archive_model(self.vault)
+                sel = None if self.sandbox else maintenance.read_archive_model(self.vault)
                 prefs = wiki_gardener.read_gardener_preferences(self.vault, selection=sel, state_root=self.state_root)
                 if prefs.get("explicit_mode") in self._mode_ids:
                     initial_mode = prefs["explicit_mode"] if (prefs["explicit_mode"] == "quick" or sel is not None) else "quick"
@@ -233,7 +233,7 @@ class GardenPlansDialog(tk.Toplevel):
         self.title(app.t("Wiki Gardener"))
         self.transient(panel.root)
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(2, weight=1)
+        self.digest = {}
 
         header = tk.Frame(self, background=PAPER)
         header.grid(row=0, column=0, sticky="ew")
@@ -258,8 +258,13 @@ class GardenPlansDialog(tk.Toplevel):
 
         app.label(self, variable=self.status_var, size=10, color=MUTED, background=PAPER).grid(
             row=1, column=0, sticky="w", pady=(px(4), px(2)))
-        app.label(self, variable=self.nudge_var, size=9, color=COPPER, background=PAPER).grid(
-            row=2, column=0, sticky="w", pady=(0, px(6)))
+        strip = tk.Frame(self, background=PAPER)
+        strip.grid(row=2, column=0, sticky="ew", pady=(0, px(6)))
+        strip.columnconfigure(0, weight=1)
+        app.label(strip, variable=self.nudge_var, size=9, color=COPPER, background=PAPER).grid(
+            row=0, column=0, sticky="w")
+        ttk.Button(strip, text=app.t("Vault triage"), command=self.show_triage, style="Quiet.TButton").grid(
+            row=0, column=1)
 
         self.rowconfigure(2, weight=0)
         self.rowconfigure(3, weight=1)
@@ -341,8 +346,9 @@ class GardenPlansDialog(tk.Toplevel):
         self.diff_view.insert("1.0", text)
         self.diff_view.configure(state="disabled")
 
-    def _load_snapshot(self, vault: Path, state_root: Path | None):
-        from payload.mcp import project_bindings, vault_ops
+    @staticmethod
+    def _load_snapshot(vault: Path, state_root: Path | None):
+        from payload.mcp.vault_triage import vault_triage
         plans = wiki_gardener.list_garden_plans(vault, state_root=state_root)
         all_batches = wiki_gardener.list_garden_batches(vault, state_root=state_root)
         # P1 Undo Last safety: check ONLY the newest applied batch — never silently jump to an older batch!
@@ -359,24 +365,62 @@ class GardenPlansDialog(tk.Toplevel):
             b for b in all_batches
             if b.get("status") in ("reconcile_required", "undo_in_progress", "in_progress")
         ]
-        # Rank 1 contextual review nudges (read-only, 0 vault mutations, 0 LLM calls).
-        nudges: dict[str, int] = {"due_reviews": 0, "quality_warnings": 0, "ownership_conflicts": 0}
         try:
-            with vault_ops.bind_vault(vault):
-                eidx = vault_ops.build_entity_index(vault)
-                nudges["ownership_conflicts"] = len(eidx["graph"].diagnostics(verb="part_of").get("sample") or ())
-            fb = project_bindings.list_note_feedback(vault, state_root=state_root)
-            nudges["quality_warnings"] = sum(1 for r in fb if r.get("flag") != "authoritative")
-            if plans:
-                nudges["due_reviews"] = int((plans[0].get("inventory_counts") or {}).get("due_reviews") or 0)
-        except Exception:
-            pass
-        return plans, undoable, latest_blocked, recovery, nudges
+            digest = vault_triage(vault, state_root=state_root, home=state_root)
+        except (OSError, ValueError, RuntimeError):
+            digest = {}
+        return plans, undoable, latest_blocked, recovery, digest
+
+    def show_triage(self):
+        if not self.digest:
+            return
+        self.op_list.selection_clear(0, "end")
+        self.show_selected()
+        self.apply_all_btn.configure(state="disabled")
+        t, data = self.app.t, self.digest
+        lines = [t("Vault triage")]
+        for key, label in (("reviews", "Review priority"), ("inbox", "Inbox"),
+                           ("broken_links", "Broken links"), ("orphans", "Isolated notes"),
+                           ("ownership_conflicts", "Ownership conflicts"),
+                           ("consolidation_candidates", "Possible duplicates")):
+            section = data[key]
+            lines.append(f"\n{t(label)} · {section['count']}")
+            for row in section["sample"]:
+                if isinstance(row, str):
+                    lines.append(row)
+                    continue
+                parts = [row.get("path") or row.get("source") or t("Pending Notes")]
+                parts.extend(str(row[k]) for k in ("other", "link", "target", "review_after", "created") if row.get(k))
+                parts.extend(row.get("flags", ()))
+                for field, label in (("age_days", "{count} days old"), ("days_since_edit", "{count} days since edit"),
+                                     ("overdue_days", "{count} days overdue")):
+                    if row.get(field):
+                        parts.append(t(label, count=row[field]))
+                if row.get("surfaced_count"):
+                    parts.append(t("Shown {count} times", count=row["surfaced_count"]))
+                lines.append(" · ".join(parts))
+        lines.append("\n" + t("Recent changes"))
+        for row in data["recent_writes"] or ():
+            status = t("Undo available") if row["rollback_available"] else t("Check history")
+            lines.append(f"{row['at'][:10]} · {', '.join(row.get('paths', []))} · {status}")
+            if row["rollback_available"]:
+                lines.append(row["operation"])
+        for key, label in (("local", "Local Vault Backup"), ("drive", "Google Drive Backup")):
+            backup = data["backups"][key]
+            lines.append(f"\n{t(label)} · {backup['status']} · {backup.get('snapshot_created_at', '')}")
+        if data["backups"]["drive_covers_local"] is False:
+            lines.append(t("Drive snapshot is older than the local backup."))
+        for client, status in data["session_start"].items():
+            lines.append(f"SessionStart · {client} · {status}")
+        self._set_diff("\n".join(lines))
 
     def _render_snapshot(self, snapshot) -> None:
         if not self.winfo_exists():
             return
-        self.plans, self.batches, self.latest_batch_blocked, self.recovery_batches, nudges = snapshot
+        self.plans, self.batches, self.latest_batch_blocked, self.recovery_batches, self.digest = snapshot
+        reviews = self.digest.get("reviews", {})
+        nudges = {"due_reviews": reviews.get("due"), "quality_warnings": reviews.get("flagged"),
+                  "ownership_conflicts": self.digest.get("ownership_conflicts", {}).get("count")}
         self.op_list.delete(0, "end")
         self.op_index.clear()
         keys: list[str] = []
@@ -422,8 +466,12 @@ class GardenPlansDialog(tk.Toplevel):
             nudge_parts.append(self.app.t("{count} notes with quality warnings", count=nudges["quality_warnings"]))
         if nudges.get("ownership_conflicts"):
             nudge_parts.append(self.app.t("{count} ownership conflicts", count=nudges["ownership_conflicts"]))
+        if reviews.get("sample"):
+            nudge_parts.append("→ " + reviews["sample"][0]["path"][:42])
+        if not self.digest or self.digest["partial"]:
+            nudge_parts.append(self.app.t("Incomplete scan"))
         self.nudge_var.set(" · ".join(nudge_parts))
-        self.undo_btn.configure(state="normal" if (self.batches and not self.sandbox) else "disabled")
+        self.undo_btn.configure(state="normal" if (self.batches and not self.sandbox and not self.recovery_batches) else "disabled")
         self.recover_btn.configure(state="normal" if (self.recovery_batches and not self.sandbox) else "disabled")
         self.inspect_conflict_btn.configure(state="normal" if self.recovery_batches else "disabled")
         self.apply_all_btn.configure(state="normal" if (pending and not self.sandbox and not self.recovery_batches) else "disabled")
@@ -443,13 +491,13 @@ class GardenPlansDialog(tk.Toplevel):
         if not self.app.busy:
             self.status_var.set(self.app.t("Checking Wiki Gardener plans…"))
             self.app.run(
-                lambda: self._load_snapshot(vault, state_root),
+                lambda: GardenPlansDialog._load_snapshot(vault, state_root),
                 self._render_snapshot,
                 "Checking Wiki Gardener plans…",
                 "Could not load Wiki Gardener plans.",
             )
         else:
-            self._render_snapshot(self._load_snapshot(vault, state_root))
+            self.after(100, self.reload)
 
     def _selected_entry(self):
         sel = self.op_list.curselection()
@@ -466,6 +514,7 @@ class GardenPlansDialog(tk.Toplevel):
             self.dismiss_btn.configure(state="disabled")
             self.apply_one_btn.configure(state="disabled")
             return
+        self.apply_all_btn.configure(state="normal" if not self.sandbox and not self.recovery_batches else "disabled")
         self.dismiss_btn.configure(state="normal" if not self.sandbox else "disabled")
         self.apply_one_btn.configure(state="normal" if (not self.sandbox and not self.recovery_batches) else "disabled")
         t = self.app.t
@@ -496,7 +545,7 @@ class GardenPlansDialog(tk.Toplevel):
         # Consent-aware Smart default: if AI mode requested & model configured, check route-bound consent BEFORE calling model!
         if mode in ("ambiguous", "semantic"):
             from cm1b_install import maintenance
-            sel = maintenance.read_archive_model(vault)
+            sel = None if sandbox else maintenance.read_archive_model(vault)
             if sel is None:
                 if mode == "ambiguous":
                     # Graceful automatic fallback to local Quick scan when no Maintenance Model is configured!
@@ -566,11 +615,12 @@ class GardenPlansDialog(tk.Toplevel):
             return
         vault, state_root, oid = self.vault, self.state_root, op["op_id"]
         reason = self._selected_reason_id()
+        reason_label = self.dismiss_reason_var.get()
 
         def done(_res):
             if self.winfo_exists():
                 self.reload()
-            self.app.notice_text(self.app.t("Proposal dismissed ({reason}).", reason=self.dismiss_reason_var.get()))
+            self.app.notice_text(self.app.t("Proposal dismissed ({reason}).", reason=reason_label))
 
         self.app.run(
             lambda: wiki_gardener.dismiss_garden_operation(
@@ -692,7 +742,7 @@ class GardenPlansDialog(tk.Toplevel):
         )
 
     def undo_last_batch(self) -> None:
-        if not self.batches or self.vault is None or self.app.busy or self.sandbox:
+        if not self.batches or self.recovery_batches or self.vault is None or self.app.busy or self.sandbox:
             return
         batch_id = self.batches[0]["batch_id"]
         vault, state_root = self.vault, self.state_root

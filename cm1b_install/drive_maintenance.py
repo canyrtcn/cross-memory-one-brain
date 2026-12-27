@@ -269,31 +269,26 @@ def manage(
         return _status(updated, vault, root, status)
 
 
-def _vault_latest_mtime(vault: Path) -> float:
-    """Return latest modification timestamp of non-hidden files in vault (for Drive snapshot freshness, P1)."""
-    latest = 0.0
-    for root_dir, dirs, files in os.walk(vault):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
-        for fname in files:
-            if fname.startswith("."):
-                continue
-            try:
-                mt = (Path(root_dir) / fname).stat().st_mtime
-                if mt > latest:
-                    latest = mt
-            except OSError:
-                continue
-    return latest
-
-
 def _archive_is_fresh(vault: Path, archive: Path | None) -> bool:
-    if archive is None or not archive.is_file():
+    """Use the backup's actual inclusion rules. Mtimes miss deletions and restored files."""
+    if archive is None or archive.is_symlink() or not archive.is_file():
         return False
-    try:
-        arch_mt = archive.stat().st_mtime
-    except OSError:
+    manifest = vault_backup._manifest_of(archive)
+    if not manifest or not vault_backup._belongs_to_vault(manifest):
         return False
-    return arch_mt >= _vault_latest_mtime(vault)
+    expected = manifest.get("files")
+    if not isinstance(expected, dict) or not expected:
+        return False
+    paths = vault_backup._files()
+    if len(paths) != len(expected):
+        return False
+    for path in paths:
+        meta = expected.get(path.relative_to(vault).as_posix())
+        if not isinstance(meta, dict) or path.stat().st_size != meta.get("bytes"):
+            return False
+        if vault_backup._sha_bytes(path.read_bytes()) != meta.get("sha256"):
+            return False
+    return True
 
 
 def run_now(vault: Path, *, dry_run: bool = False, state_root: Path | None = None,
@@ -306,67 +301,64 @@ def run_now(vault: Path, *, dry_run: bool = False, state_root: Path | None = Non
     started = datetime.now(timezone.utc).isoformat()
     receipt: dict = {"started_at": started, "folder_id": cfg["folder_id"], "dry_run": dry_run, "trigger": trigger}
     try:
-        vault_backup.VAULT = vault
-        vault_backup.DEST = maintenance.backup_folder(vault, state_root=state_root)
-        vault_backup.PROFILE_STATE = None
-        archive = vault_backup._last_good()
-        fresh = bool(archive is not None and _archive_is_fresh(vault, archive) and vault_backup.verify(archive))
-        if dry_run:
-            # P1: Never create a real local backup archive during dry_run!
-            planned_name = archive.name if archive is not None else f"vault-{datetime.now().strftime('%Y-%m-%d')}-preview.zip"
-            receipt.update(
-                status="dry_run",
-                exit_code=0,
-                archive=planned_name,
-                bytes=archive.stat().st_size if (archive is not None and archive.is_file()) else 0,
-                snapshot_fresh=fresh,
-                would_create_fresh_backup=not fresh,
-                snapshot_created_at=(
-                    datetime.fromtimestamp(archive.stat().st_mtime, tz=timezone.utc).isoformat()
-                    if (archive is not None and archive.is_file()) else ""
-                ),
-            )
-            receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
-            return receipt
+        destination = maintenance.backup_folder(vault, state_root=state_root)
+        with maintenance.backup_scope(vault, destination), redirect_stdout(StringIO()):
+            archive = vault_backup._last_good()
+            fresh = bool(archive is not None and _archive_is_fresh(vault, archive) and vault_backup.verify(archive))
+            if dry_run:
+                # P1: Never create a real local backup archive during dry_run!
+                planned_name = archive.name if archive is not None else f"vault-{datetime.now().strftime('%Y-%m-%d')}-preview.zip"
+                receipt.update(
+                    status="dry_run",
+                    exit_code=0,
+                    archive=planned_name,
+                    bytes=archive.stat().st_size if (archive is not None and archive.is_file()) else 0,
+                    snapshot_fresh=fresh,
+                    would_create_fresh_backup=not fresh,
+                    snapshot_created_at=(
+                        datetime.fromtimestamp(archive.stat().st_mtime, tz=timezone.utc).isoformat()
+                        if (archive is not None and archive.is_file()) else ""
+                    ),
+                )
+                receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
+                return receipt
 
-        if not fresh:
-            with redirect_stdout(StringIO()):
+            if not fresh:
                 archive, code = vault_backup.backup(include_profile_state=False)
-            if code != 0:
-                raise RuntimeError("Local backup could not be verified before Drive upload")
+                if code != 0 or not _archive_is_fresh(vault, archive):
+                    raise RuntimeError("Local backup could not be verified before Drive upload")
         size = archive.stat().st_size
         receipt["archive"] = archive.name
         receipt["bytes"] = size
         receipt["snapshot_created_at"] = datetime.fromtimestamp(archive.stat().st_mtime, tz=timezone.utc).isoformat()
         receipt["snapshot_fresh"] = True
-        if True:
-            identity = vault_backup.vault_id(vault)
-            checksum = vault_drive_backup.md5(archive)
-            svc = vault_drive_backup.drive(Path(cfg["token_file"]))
-            folder = svc.files().get(fileId=cfg["folder_id"], fields="id,mimeType,trashed,ownedByMe").execute()
-            if (folder.get("id") != cfg["folder_id"] or folder.get("trashed") is not False
-                    or folder.get("mimeType") != vault_drive_backup.FOLDER_MIME
-                    or folder.get("ownedByMe") is not True):
-                raise vault_drive_backup.VerificationError("Choose a valid Drive folder you own")
-            vault_drive_backup.check_private(svc, cfg["folder_id"], "Folder")
-            escaped = archive.name.replace("\\", "\\\\").replace("'", "\\'")
-            existing_q = f"{vault_drive_backup.backup_query(cfg['folder_id'], identity)} and name = '{escaped}'"
-            matches = svc.files().list(q=existing_q, fields="incompleteSearch,files(id)").execute()
-            if matches.get("incompleteSearch"):
-                raise vault_drive_backup.VerificationError("The Drive backup list is incomplete")
-            existing = matches.get("files", [])
-            if existing:
-                file_id = existing[0]["id"]
-                vault_drive_backup.verify_remote(svc, file_id, cfg["folder_id"], size, checksum)
-                already_uploaded = True
-            else:
-                file_id = vault_drive_backup.upload(svc, cfg["folder_id"], identity, archive, size, checksum)
-                already_uploaded = False
-            rotated = vault_drive_backup.rotate(svc, cfg["folder_id"], identity, int(cfg["keep"]))
-            receipt.update(
-                status="verified", file_id=file_id, rotated=rotated,
-                reused_existing=already_uploaded, exit_code=0,
-            )
+        identity = vault_backup.vault_id(vault)
+        checksum = vault_drive_backup.md5(archive)
+        svc = vault_drive_backup.drive(Path(cfg["token_file"]))
+        folder = svc.files().get(fileId=cfg["folder_id"], fields="id,mimeType,trashed,ownedByMe").execute()
+        if (folder.get("id") != cfg["folder_id"] or folder.get("trashed") is not False
+                or folder.get("mimeType") != vault_drive_backup.FOLDER_MIME
+                or folder.get("ownedByMe") is not True):
+            raise vault_drive_backup.VerificationError("Choose a valid Drive folder you own")
+        vault_drive_backup.check_private(svc, cfg["folder_id"], "Folder")
+        escaped = archive.name.replace("\\", "\\\\").replace("'", "\\'")
+        existing_q = f"{vault_drive_backup.backup_query(cfg['folder_id'], identity)} and name = '{escaped}'"
+        matches = svc.files().list(q=existing_q, fields="incompleteSearch,files(id)").execute()
+        if matches.get("incompleteSearch"):
+            raise vault_drive_backup.VerificationError("The Drive backup list is incomplete")
+        existing = matches.get("files", [])
+        if existing:
+            file_id = existing[0]["id"]
+            vault_drive_backup.verify_remote(svc, file_id, cfg["folder_id"], size, checksum)
+            already_uploaded = True
+        else:
+            file_id = vault_drive_backup.upload(svc, cfg["folder_id"], identity, archive, size, checksum)
+            already_uploaded = False
+        rotated = vault_drive_backup.rotate(svc, cfg["folder_id"], identity, int(cfg["keep"]))
+        receipt.update(
+            status="verified", file_id=file_id, rotated=rotated,
+            reused_existing=already_uploaded, exit_code=0,
+        )
     except (OSError, RuntimeError, ValueError, BadZipFile, SystemExit,
             vault_drive_backup.VerificationError, vault_drive_backup.CleanupError) as error:
         receipt.update(status="failed", error=type(error).__name__, detail=str(error)[:240], exit_code=1)

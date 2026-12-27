@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from io import StringIO
 import json
@@ -13,6 +13,7 @@ import re
 from sqlite3 import Error as SQLiteError
 import subprocess
 import sys
+from threading import Lock
 from uuid import uuid4
 from zipfile import BadZipFile
 
@@ -241,6 +242,22 @@ def _scope(vault: Path, state_root: Path | None = None) -> tuple[Path, str, Path
     if root.resolve() != root or root.is_relative_to(vault):
         raise ValueError("Schedule storage must be outside the vault and cannot be redirected")
     return vault, job_id, root
+
+
+_backup_lock = Lock()
+
+
+@contextmanager
+def backup_scope(vault, destination):
+    """Serialize the legacy script's module-scoped settings across Desktop jobs."""
+    with _backup_lock:
+        previous = {k: getattr(vault_backup, k, None) for k in ("VAULT", "DEST", "PROFILE_STATE")}
+        vault_backup.VAULT, vault_backup.DEST, vault_backup.PROFILE_STATE = vault, destination, None
+        try:
+            yield
+        finally:
+            for key, value in previous.items():
+                setattr(vault_backup, key, value)
 
 
 def backup_folder(vault: Path, *, state_root: Path | None = None) -> Path:
@@ -551,15 +568,16 @@ def execute(config: Path, owner: str) -> int:
         current = datetime.now(timezone.utc)
         receipt = {"started_at": current.isoformat()}
         try:
-            vault_backup.VAULT = vault
-            vault_backup.DEST = vault_backup.backup_destination(vault, root / "archives")
-            vault_backup.PROFILE_STATE = None
-            with redirect_stdout(StringIO()):
+            destination = vault_backup.backup_destination(vault, root / "archives")
+            with backup_scope(vault, destination), redirect_stdout(StringIO()):
                 archive, code = vault_backup.backup(include_profile_state=False)
             size_bytes = archive.stat().st_size if archive.is_file() else None
             receipt.update(status="verified" if code == 0 else "held", archive=archive.name, exit_code=code)
             if size_bytes is not None:
                 receipt["bytes"] = size_bytes
+                if code == 0:
+                    receipt["snapshot_created_at"] = datetime.fromtimestamp(archive.stat().st_mtime, timezone.utc).isoformat()
+                    receipt["snapshot_fresh"] = True
         except (OSError, RuntimeError, ValueError, BadZipFile) as error:
             code = 1
             receipt.update(status="failed", error=type(error).__name__, detail=str(error)[:240], exit_code=code)

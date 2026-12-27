@@ -54,7 +54,6 @@ if str(_PLATFORM_DIR) not in sys.path:
     sys.path.insert(0, str(_PLATFORM_DIR))
 from osb_platform import cm1b_state_root, file_lock  # noqa: E402
 
-_REVIEW_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _PEM_COMPLETE_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.IGNORECASE,
@@ -95,8 +94,8 @@ def _assert_safe_private_path(path: Path, *forbidden_roots: Path) -> None:
             r = root.expanduser().resolve()
             if resolved == r or resolved.is_relative_to(r):
                 raise ValueError("private state directory must stay outside the vault and repository")
-        except OSError:
-            continue
+        except OSError as exc:
+            raise ValueError("cannot verify private state location") from exc
 
 
 NOTE_FEEDBACK_FLAGS = (
@@ -106,7 +105,99 @@ NOTE_FEEDBACK_FLAGS = (
     "wrong_project",
     "misleading_relation",
     "authoritative",
+    "useful",
+    "duplicate",
 )
+
+
+POSITIVE_FLAGS = frozenset({"authoritative", "useful"})
+_USAGE_LIMIT = 2048
+
+
+def _identifier(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+
+
+def _usage_key(rel: str) -> str:
+    return _identifier(vault_ops._link_key(rel))
+
+
+def _usage_path(vault, state_root):
+    path = bindings_path(vault, state_root=state_root).with_name("surfacing.json")
+    _assert_safe_private_path(path, vault)
+    return path
+
+
+def _read_usage(path):
+    if not path.exists():
+        return {}
+    if path.stat().st_size > 512 * 1024:
+        raise ValueError("oversize usage store")
+    data = json.loads(path.read_bytes())
+    rows = data["notes"]
+    if data["version"] != 1 or not isinstance(rows, dict) or len(rows) > _USAGE_LIMIT:
+        raise ValueError("invalid usage store")
+    for key, row in rows.items():
+        if (not re.fullmatch("[a-f0-9]{32}", key) or not isinstance(row, dict)
+                or row.keys() - {"count", "last_surfaced_at", "session_hash"}
+                or type(row.get("count")) is not int or not 1 <= row["count"] <= 2**63
+                or not re.fullmatch(r"[0-9T:+.-]{19,35}", row["last_surfaced_at"])
+                or ("session_hash" in row and not re.fullmatch("[a-f0-9]{32}", row["session_hash"]))):
+            raise ValueError("invalid usage entry")
+    return rows
+
+
+def record_surfacing(vault, paths, *, session="", state_root=None):
+    """One count per distinct delivered note, never a query, excerpt or raw session ID."""
+    try:
+        keys = sorted({_usage_key(rel) for rel in paths if rel})
+        if not keys:
+            return
+        path = _usage_path(vault, state_root)
+        lock = path.with_suffix(".lock")
+        _assert_safe_private_path(lock, vault)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with file_lock(lock, timeout=0.25):
+            rows = _read_usage(path)
+            now = datetime.now(timezone.utc).isoformat()
+            for key in keys:
+                old = rows.pop(key, {})
+                row = {"count": min(old.get("count", 0) + 1, 2**63), "last_surfaced_at": now}
+                if session.strip():
+                    row["session_hash"] = _identifier(session.strip())
+                rows[key] = row
+            _write_registry(path, {"version": 1, "notes": dict(list(rows.items())[-_USAGE_LIMIT:])})
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError):
+        # Optional telemetry cannot block context delivery or overwrite damaged state.
+        return
+
+
+def quality_signals(vault, *, state_root=None):
+    """Join prior exposures and explicit ratings without affecting search or routing."""
+    try:
+        signals = {key: {"surfaced_count": row["count"], "last_surfaced_at": row["last_surfaced_at"]}
+                   for key, row in _read_usage(_usage_path(vault, state_root)).items()}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        signals = {}
+    try:
+        feedback = list_note_feedback(vault, state_root=state_root)
+    except (OSError, ValueError, RuntimeError):
+        feedback = []
+    for row in feedback:
+        item = signals.setdefault(_usage_key(row["note_path"]), {"surfaced_count": 0})
+        item.setdefault("feedback", []).append(row)
+    for item in signals.values():
+        flags = list(dict.fromkeys(x["flag"] for x in item.get("feedback", ())))
+        warnings = [flag for flag in flags if flag not in POSITIVE_FLAGS]
+        item["warnings"] = warnings
+        if flags:
+            msg = ", ".join(flags)
+            if item["surfaced_count"]:
+                msg += f" · surfaced {item['surfaced_count']}×"
+            if warnings:
+                msg += ". Verify before relying on it."
+            item["quality_advisory"] = msg
+    return signals
 
 
 def note_feedback_path(vault: Path, *, state_root: Optional[Path] = None) -> Path:
@@ -139,7 +230,11 @@ def list_note_feedback(
         if strict:
             raise ValueError("malformed note feedback store structure")
         return []
-    rows = [dict(r) for r in (data.get("entries") or []) if isinstance(r, dict)]
+    rows = [r for r in data["entries"] if isinstance(r, dict)
+            and isinstance(r.get("note_path"), str) and r["note_path"]
+            and r.get("flag") in NOTE_FEEDBACK_FLAGS and isinstance(r.get("note", ""), str)]
+    if strict and len(rows) != len(data["entries"]):
+        raise ValueError("malformed note feedback entry")
     if note_path and note_path.strip():
         nk = vault_ops._link_key(note_path.strip())
         rows = [r for r in rows if vault_ops._link_key(str(r.get("note_path") or "")) == nk]
@@ -152,16 +247,18 @@ def record_note_feedback(
     flag: str,
     *,
     note: str = "",
+    session: str = "",
     state_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Record a structured quality flag (`wrong`, `outdated`, `reversed`, `wrong_project`, `misleading_relation`, `authoritative`)."""
+    """Record a direct or session-attributed rating for a vault-relative note."""
     vault = vault.expanduser().resolve(strict=True)
     clean_flag = str(flag or "").strip().lower()
     if clean_flag not in NOTE_FEEDBACK_FLAGS:
         raise ValueError(f"unsupported feedback flag: {flag}; expected one of {NOTE_FEEDBACK_FLAGS}")
     clean_path = str(note_path or "").strip().replace("\\", "/")
-    if not clean_path:
-        raise ValueError("note_path is required")
+    if (not clean_path or len(clean_path) > 4096 or clean_path.startswith("/") or ":" in clean_path
+            or ".." in PurePosixPath(clean_path).parts or any(ord(ch) < 32 for ch in clean_path)):
+        raise ValueError("note_path must be vault-relative")
     fb_path = note_feedback_path(vault, state_root=state_root)
     _assert_safe_private_path(fb_path, vault)
     fb_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -171,12 +268,16 @@ def record_note_feedback(
         "note": _clean_brief_text(note, 180),
         "at": datetime.now(timezone.utc).isoformat(),
     }
+    if session.strip():
+        entry["session_hash"] = _identifier(session.strip())
+    _assert_safe_private_path(fb_path.with_suffix(".lock"), vault)
     with file_lock(fb_path.with_suffix(".lock"), timeout=10.0):
         existing = list_note_feedback(vault, strict=True, state_root=state_root)
         nk = vault_ops._link_key(clean_path)
         kept = [
             r for r in existing
-            if not (vault_ops._link_key(str(r.get("note_path") or "")) == nk and r.get("flag") == clean_flag)
+            if not (vault_ops._link_key(str(r.get("note_path") or "")) == nk and r.get("flag") == clean_flag
+                    and r.get("session_hash") == entry.get("session_hash"))
         ]
         kept.append(entry)
         _write_registry(fb_path, {"version": 1, "entries": kept[-300:]})
@@ -192,6 +293,8 @@ def clear_note_feedback(
 ) -> Dict[str, Any]:
     """Clear stored quality feedback flags for one note (or one specific flag)."""
     fb_path = note_feedback_path(vault, state_root=state_root)
+    _assert_safe_private_path(fb_path, vault)
+    _assert_safe_private_path(fb_path.with_suffix(".lock"), vault)
     if not fb_path.exists():
         return {"removed": 0, "remaining": 0}
     nk = vault_ops._link_key(str(note_path or "").strip())
@@ -215,7 +318,7 @@ def bindings_path(vault: Path, *, state_root: Optional[Path] = None) -> Path:
     """Return the vault-scoped private bindings registry path outside the vault and repos."""
     resolved = vault.expanduser().resolve()
     vhash = hashlib.sha256(os.path.normcase(str(resolved)).encode("utf-8")).hexdigest()[:24]
-    root = cm1b_state_root() if state_root is None else state_root.expanduser().resolve()
+    root = cm1b_state_root() if state_root is None else state_root.expanduser().absolute()
     target = root / "projects" / vhash / "bindings.json"
     _assert_safe_private_path(target, resolved)
     return target
@@ -271,16 +374,22 @@ def _normalize_workspace_dir(workspace: str | Path) -> Path:
     return resolved
 
 
-def _has_git_marker(workspace: Path) -> bool:
+def _has_git_marker(workspace: Path, common_keys=None) -> bool:
     """Fast local check so unbound non-Git workspaces never pay a `git` subprocess penalty."""
     if os.environ.get("GIT_DIR"):
         return True
     cur = workspace
     while True:
         try:
-            if (cur / ".git").exists():
+            marker = cur / ".git"
+            if marker.exists():
+                # Reject an unrelated ordinary checkout cheaply. Git still validates
+                # every positive match and handles worktree files and custom layouts.
+                if common_keys and marker.is_dir() and not (marker / "commondir").exists():
+                    key = hashlib.sha256(os.fsencode(os.path.normcase(str(marker.resolve())))).hexdigest()
+                    return key in common_keys
                 return True
-        except OSError:
+        except (OSError, RuntimeError):
             return False
         if cur.parent == cur:
             return False
@@ -454,7 +563,7 @@ def resolve_workspace(
         return None
     try:
         ws = _normalize_workspace_dir(workspace)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
     bindings = list_bindings(vault, state_root=state_root)
     if not bindings:
@@ -462,14 +571,20 @@ def resolve_workspace(
 
     matched: Optional[Dict[str, Any]] = None
     ws_cmp = _norm_path_for_prefix(ws)
+    common_keys = {b["git_common_key"] for b in bindings if b.get("include_worktrees", True)
+                   and isinstance(b.get("git_common_key"), str) and b["git_common_key"]}
     best_ancestor: Optional[Tuple[int, Dict[str, Any]]] = None
     for b in bindings:
         raw_bp = str(b.get("workspace_path") or "").strip()
         if not raw_bp:
             continue
         try:
-            bp_cmp = _norm_path_for_prefix(Path(raw_bp).expanduser().resolve())
-        except OSError:
+            # add_binding stores the resolved absolute directory. Never follow a
+            # subsequently redirected binding into an unrelated workspace.
+            bp_cmp = _norm_path_for_prefix(Path(raw_bp))
+            if not bp_cmp.is_absolute():
+                continue
+        except (OSError, ValueError):
             continue
         try:
             if ws_cmp == bp_cmp or ws_cmp.is_relative_to(bp_cmp):
@@ -480,7 +595,7 @@ def resolve_workspace(
             continue
     if best_ancestor is not None:
         matched = best_ancestor[1]
-    elif any(b.get("include_worktrees", True) and b.get("git_common_key") for b in bindings) and _has_git_marker(ws):
+    elif common_keys and _has_git_marker(ws, common_keys):
         git_key, ws_subpath, _ = _detect_git_repo_info(ws)
         if git_key:
             wt_candidates: List[Tuple[int, Dict[str, Any]]] = []
@@ -532,7 +647,7 @@ def preview_legacy_migration(
         ws = _normalize_workspace_dir(workspace)
     except (OSError, ValueError) as exc:
         return {"legacy_found": False, "error": str(exc)}
-    git_key, repo_subpath, common_dir = _detect_git_repo_info(ws)
+    git_key, repo_subpath, common_dir = _detect_git_repo_info(ws) if _has_git_marker(ws) else (None, "", None)
     canonical = resolve_workspace(vault, ws, state_root=state_root)
     if common_dir is None:
         return {
@@ -633,7 +748,8 @@ def _eidx_content_fingerprint(vault: Path, eidx: Dict[str, Any]) -> str:
     for rel in sorted(eidx["graph"].documents):
         try:
             st = (vault / rel).lstat()
-            parts.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+            external = rel in eidx["external_managed_paths"]
+            parts.append(f"{rel}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}:{external}")
         except OSError:
             parts.append(f"{rel}:missing")
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:24]
@@ -764,11 +880,9 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
         if not belongs_for_decision_or_rule and not explicit_rel_to_project:
             continue
 
-        review_raw = fm.get("review_at", "")
-        if review_raw:
-            dm = _REVIEW_DATE_RE.search(review_raw)
-            if dm and dm.group(1) <= today:
-                due_reviews.append({"path": rel, "title": title, "review_at": dm.group(1)})
+        review = knowledge_schema.review_date(fm)
+        if review and review <= today:
+            due_reviews.append({"path": rel, "title": title, "review_at": review})
 
         map_children.append((role, link))
         if role == "decision" and belongs_for_decision_or_rule:
@@ -793,23 +907,17 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
     return copy.deepcopy(result_bundle)
 
 
-def _pending_draft_count(vault: Path) -> int:
+def pending_drafts(vault: Path, state_root=None):
+    from review_queue import Queue
+    drafts = Queue(vault, root=state_root).read()["drafts"]
+    return [row for row in drafts.values() if row["status"] == "pending"]
+
+
+def _pending_draft_count(vault, state_root):
     try:
-        rq_mod = _load_sibling("review_queue", "review_queue.py")
-        if rq_mod is None:
-            rq_path = _PLATFORM_DIR / "review_queue.py"
-            if rq_path.is_file():
-                spec = _importlib_util.spec_from_file_location("cm1b_review_queue", rq_path)
-                if spec and spec.loader:
-                    rq_mod = _importlib_util.module_from_spec(spec)
-                    spec.loader.exec_module(rq_mod)
-        if rq_mod is not None:
-            q = rq_mod.Queue(vault)
-            drafts = (q.read().get("drafts") or {}).values()
-            return sum(1 for d in drafts if isinstance(d, dict) and d.get("status") == "pending")
+        return len(pending_drafts(vault, state_root))
     except Exception:
-        pass
-    return 0
+        return 0
 
 
 def build_project_context(
@@ -819,16 +927,18 @@ def build_project_context(
     project: str = "",
     max_chars: int = 1500,
     compact: bool = True,
+    session: str = "",
     state_root: Optional[Path] = None,
+    _defer_delivery: set | None = None,
 ) -> Dict[str, Any]:
     """Return a compact, deterministic, read-only project brief (~250-400 tokens, 0 LLM calls)."""
     vault = vault.expanduser().resolve(strict=True)
     max_chars = max(400, min(int(max_chars), 4000))
 
-    # M28 fast path: when resolving strictly by workspace, exit in <1ms without scanning the vault if unbound!
+    # Unbound hooks never need the vault index, draft queue or telemetry.
     pre_resolved_binding = None
-    if not (project and project.strip()) and workspace and workspace.strip():
-        pre_resolved_binding = resolve_workspace(vault, workspace.strip(), state_root=state_root, validate_target=False)
+    if not (project and project.strip()):
+        pre_resolved_binding = resolve_workspace(vault, (workspace or "").strip(), state_root=state_root, validate_target=False)
         if pre_resolved_binding is None:
             return {
                 "bound": False,
@@ -841,7 +951,7 @@ def build_project_context(
                 "protected_boards": [],
                 "due_reviews": [],
                 "flagged_notes": [],
-                "pending_review_count": _pending_draft_count(vault),
+                "pending_review_count": 0,
                 "context_brief": "",
             }
 
@@ -887,11 +997,11 @@ def build_project_context(
                 "related_notes": [],
                 "protected_boards": [],
                 "due_reviews": [],
-                "pending_review_count": _pending_draft_count(vault),
+                "pending_review_count": 0,
                 "context_brief": "",
             }
             if invalid_reason:
-                out_unbound["binding_invalid_reason"] = invalid_reason
+                out_unbound["binding_invalid_reason"] = invalid_reason[:96]
             return out_unbound
 
         target = vault_ops._resolve_in_vault(vault, resolved_rel)
@@ -900,7 +1010,7 @@ def build_project_context(
             return {
                 "bound": False,
                 "resolution_source": "project_missing",
-                "error": f"bound project note not found: {resolved_rel}",
+                "error": "bound project note not found",
                 "project": None,
                 "context_brief": "",
             }
@@ -912,24 +1022,33 @@ def build_project_context(
         summary = _opening_summary(proj_text, max_chars=260)
 
         children = _collect_project_children(vault, resolved_rel, eidx)
-        pending_count = _pending_draft_count(vault)
+        pending_count = _pending_draft_count(vault, state_root)
 
-        # Phase 5C: Surface note/source quality feedback warnings for project hub and linked notes!
-        all_fb = list_note_feedback(vault, state_root=state_root)
-        relevant_keys = {vault_ops._link_key(resolved_rel)} | {
-            vault_ops._link_key(item["path"])
-            for group in ("active_decisions", "recent_captured_decisions", "rules_and_preferences", "related_notes")
-            for item in children[group]
-        }
-        flagged_notes = [
-            {
-                **fb,
-                "advisory": f"{fb['note_path']} — flagged {fb['flag']}. Verify before relying on it.",
-            }
-            for fb in all_fb
-            if vault_ops._link_key(str(fb.get("note_path") or "")) in relevant_keys
-            and fb.get("flag") != "authoritative"
-        ][-6:]
+        signals = quality_signals(vault, state_root=state_root)
+        review = knowledge_schema.review_date(fm)
+        if review and review <= date.today().isoformat():
+            children["due_reviews"].append({"path": resolved_rel, "title": title, "review_at": review})
+        project_signal = signals.get(_usage_key(resolved_rel), {})
+        groups = ("active_decisions", "recent_captured_decisions", "rules_and_preferences",
+                  "related_notes", "protected_boards", "due_reviews")
+        relevant = {resolved_rel: project_signal}
+        for group in groups:
+            for item in children[group]:
+                signal = signals.get(_usage_key(item["path"]), {})
+                relevant[item["path"]] = signal
+                if signal.get("quality_advisory"):
+                    item["quality_advisory"] = signal["quality_advisory"]
+        flagged_notes = []
+        priority = sorted(relevant, key=lambda rel: (-relevant[rel].get("surfaced_count", 0), rel))
+        for rel in priority:
+            signal = relevant[rel]
+            if signal.get("warnings"):
+                latest = next(r for r in reversed(signal["feedback"]) if r["flag"] not in POSITIVE_FLAGS)
+                flagged_notes.append({**latest, "advisory": f"{rel} — flagged {signal['quality_advisory']}"})
+                if len(flagged_notes) == 6:
+                    break
+        children["due_reviews"].sort(key=lambda row: (
+            -relevant[row["path"]].get("surfaced_count", 0), row["review_at"], row["path"]))
 
         # Render compact bounded Markdown brief (untrusted vault data framing).
         lines = [
@@ -938,6 +1057,8 @@ def build_project_context(
         ]
         if summary:
             lines.append(f"Summary: {summary}")
+        if project_signal.get("quality_advisory") and not project_signal["warnings"]:
+            lines.append("Feedback: " + project_signal["quality_advisory"])
         if flagged_notes:
             lines.append("Quality warnings (verify before relying on flagged notes):")
             for fn in flagged_notes[:4]:
@@ -976,7 +1097,7 @@ def build_project_context(
         result_payload = {
             "bound": True,
             "resolution_source": resolution_source,
-            "binding_id": binding_info.get("id") if binding_info else None,
+            "binding_id": str(binding_info.get("id") or "")[:32] if binding_info else None,
             "project": {
                 "path": resolved_rel,
                 "title": title,
@@ -985,6 +1106,8 @@ def build_project_context(
                 "status": eidx["graph"].statuses[resolved_rel],
                 "rev": vault_ops._text_rev(proj_text),
                 "summary": summary,
+                **{k: project_signal[k] for k in ("quality_advisory", "surfaced_count", "last_surfaced_at")
+                   if k in project_signal},
             },
             "supersession_conflicts": eidx["graph"].diagnostics(verb="supersedes"),
             "active_decisions": children["active_decisions"][:(5 if compact else 8)],
@@ -1016,13 +1139,36 @@ def build_project_context(
             ):
                 while _env_size() > envelope_budget and result_payload[key_name]:
                     result_payload[key_name].pop()
-            if _env_size() > envelope_budget and result_payload["project"].get("summary"):
-                result_payload["project"]["summary"] = _clean_brief_text(result_payload["project"]["summary"], 80)
             if _env_size() > envelope_budget:
-                # Iteratively shrink context_brief accounting for multi-byte/escaped JSON length!
-                while _env_size() > envelope_budget and len(result_payload["context_brief"]) > 40:
-                    cut = max(40, len(result_payload["context_brief"]) // 2)
-                    result_payload["context_brief"] = result_payload["context_brief"][:cut].rstrip() + "…"
+                proj = result_payload["project"]
+                result_payload["supersession_conflicts"]["sample"] = []
+                proj["summary"] = ""
+                result_payload["context_brief"] = ""
+                for field in ("link", "title", "path"):
+                    if _env_size() + 24 <= envelope_budget:
+                        break
+                    # Never emit a truncated path that could point at a different note.
+                    proj[field] = ""
+                if not proj["path"]:
+                    result_payload["path_omitted"] = True
+                lo, hi = 0, max(0, len(brief) - 1)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    result_payload["context_brief"] = brief[:mid] + "…"
+                    if _env_size() <= envelope_budget:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                result_payload["context_brief"] = brief[:lo] + "…" if lo else ""
+        delivered = {result_payload["project"]["path"]}
+        delivered.update(item["path"] for group in groups for item in result_payload[group])
+        delivered.update(item["note_path"] for item in result_payload["flagged_notes"])
+        visible = result_payload["context_brief"]
+        delivered.update(rel for rel in relevant if f"({rel})" in visible or f"- {rel} — flagged" in visible)
+        if _defer_delivery is None:
+            record_surfacing(vault, delivered, session=session, state_root=state_root)
+        else:
+            _defer_delivery.update(delivered)
         return result_payload
 
 
@@ -1031,19 +1177,25 @@ def format_session_orientation(
     workspace: str | Path,
     *,
     fmt: str = "text",
+    session: str = "",
     max_chars: int = 1200,
     state_root: Optional[Path] = None,
 ) -> str:
     """Emit a fast, read-only, zero-repo-file session-start project orientation brief (Win/macOS/Linux)."""
+    delivered = set()
     ctx = build_project_context(
         vault, workspace=str(workspace or ""), max_chars=max_chars, compact=True, state_root=state_root,
+        session=session, _defer_delivery=delivered if fmt != "json" else None,
     )
-    legacy = preview_legacy_migration(vault, workspace, state_root=state_root) if workspace else {"legacy_found": False}
+    legacy = (preview_legacy_migration(vault, workspace, state_root=state_root)
+              if workspace and ctx.get("bound") else {"legacy_found": False})
     if fmt == "json":
         return json.dumps({**ctx, "legacy_project_memory": legacy}, ensure_ascii=False, indent=2)
     if not ctx.get("bound"):
         return ""
     proj = ctx["project"]
+    if not proj["path"]:
+        return ctx["context_brief"][:max_chars]
     cue = (
         f"Routing cue: Pass project_ref=\"{proj['path']}\" on obsidian_capture and call "
         "obsidian_prepare_write before creating new durable notes."
@@ -1056,6 +1208,10 @@ def format_session_orientation(
     if len(combined) > max_chars:
         budget = max(200, max_chars - len(cue) - 4)
         combined = ctx["context_brief"][:budget].rstrip() + "…\n" + cue
+    combined = combined[:max_chars]
+    visible = {rel for rel in delivered if rel and (
+        f"({rel})" in combined or f"- {rel} — flagged" in combined or f'project_ref="{rel}"' in combined)}
+    record_surfacing(vault, visible, session=session, state_root=state_root)
     return combined
 
 

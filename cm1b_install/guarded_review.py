@@ -590,9 +590,9 @@ def stop_provider(process: subprocess.Popen) -> None:
 
 
 @contextmanager
-def provider_job(process: subprocess.Popen, *, cancellable: bool):
-    """Own a Windows read worker's descendants as well as the stdio parent."""
-    if os.name != "nt" or not cancellable:
+def provider_job(process: subprocess.Popen):
+    """Every provider has a timeout, including calls without a cancellation event."""
+    if os.name != "nt":
         yield
         return
     job = None
@@ -633,7 +633,7 @@ def run_provider(command: list[str], profile: Path, excluded: set[str], timeout:
                 stdin=subprocess.DEVNULL, stdout=output, stderr=diagnostics,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 start_new_session=os.name != "nt",
-        ) as process, provider_job(process, cancellable=cancel is not None):
+        ) as process, provider_job(process):
             try:
                 deadline = monotonic() + timeout
                 while process.poll() is None:

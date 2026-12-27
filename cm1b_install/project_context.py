@@ -25,9 +25,11 @@ from payload.mcp.project_bindings import (
     resolve_workspace,
 )
 from payload.mcp import knowledge_schema, vault_ops
+from payload.mcp.vault_triage import vault_triage
 
 __all__ = [
     "NOTE_FEEDBACK_FLAGS",
+    "vault_triage",
     "add_binding",
     "bindings_path",
     "build_project_context",
@@ -93,7 +95,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ctx.add_argument("--project", default="", help="Explicit vault project path or title")
     p_ctx.add_argument("--max-chars", type=int, default=1500, help="Context brief character limit")
 
+    p_ctx.add_argument("--session", default="", help="Optional session ID (hashed locally)")
+    p_triage = sub.add_parser("triage", help="Read-only vault review and recent write digest")
+    p_triage.add_argument("--stale-days", type=int, default=180)
+
     p_orient = sub.add_parser("session-start", help="Emit bounded session-start orientation for a workspace")
+    p_orient.add_argument("--session", default="", help="Optional session ID (hashed locally)")
     p_orient.add_argument("--workspace", required=True, help="Workspace directory path")
     p_orient.add_argument("--format", choices=("text", "json"), default="text", help="Output format")
     p_orient.add_argument("--max-chars", type=int, default=1200, help="Orientation character limit")
@@ -108,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     p_flag = sub.add_parser("flag-note", help="Record a private quality flag on a vault note")
     p_flag.add_argument("--note", required=True, help="Relative vault note path")
     p_flag.add_argument("--flag", required=True, choices=NOTE_FEEDBACK_FLAGS, help="Structured quality flag")
+    p_flag.add_argument("--session", default="", help="Optional session ID (hashed locally)")
     p_flag.add_argument("--reason", default="", help="Optional short explanation")
 
     p_lfb = sub.add_parser("list-feedback", help="List recorded quality feedback flags")
@@ -127,6 +135,7 @@ def main(argv: list[str] | None = None) -> int:
             ws_abs = str(Path.cwd().resolve())
         text = format_session_orientation(
             args.vault, ws_abs, fmt=args.format, max_chars=args.max_chars, state_root=args.state_root,
+            session=getattr(args, "session", ""),
         )
         if text:
             print(text)
@@ -145,12 +154,14 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "context":
         out = build_project_context(
             args.vault, workspace=args.workspace, project=args.project,
-            max_chars=args.max_chars, state_root=args.state_root,
+            max_chars=args.max_chars, state_root=args.state_root, session=args.session,
         )
+    elif args.cmd == "triage":
+        out = vault_triage(args.vault, state_root=args.state_root, stale_days=args.stale_days)
     elif args.cmd == "legacy-preview":
         out = preview_legacy_migration(args.vault, args.workspace, state_root=args.state_root)
     elif args.cmd == "flag-note":
-        out = record_note_feedback(args.vault, args.note, args.flag, note=args.reason, state_root=args.state_root)
+        out = record_note_feedback(args.vault, args.note, args.flag, note=args.reason, session=args.session, state_root=args.state_root)
     elif args.cmd == "list-feedback":
         out = {"entries": list_note_feedback(args.vault, note_path=args.note, state_root=args.state_root)}
     elif args.cmd == "clear-feedback":

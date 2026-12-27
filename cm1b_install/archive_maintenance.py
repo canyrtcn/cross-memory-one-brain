@@ -81,6 +81,7 @@ _OPT_OUT_RE = re.compile(
     r"|\bno\s+(?:lo\s+|la\s+|esto\s+)?(?:guardes|guardar|anotes|registres|almacenes|recuerdes)\b"
     r"|\bentre nosotros\b"
     r"|не\s+(?:сохраняй|записывай|запоминай)"
+    r"|\bn['’]enregistre\s+pas\b|\bne\s+(?:le|la)\s+(?:note|m[eé]morise|sauvegarde)\s+pas\b"
     r"|保存しないで|記録しないで|メモしないで|記憶しないで"
     r")",
     re.IGNORECASE,
@@ -131,13 +132,13 @@ SYSTEM_PROMPT = (
 
 
 def _norm_words(text: str) -> tuple[str, ...]:
-    folded = vault_ops._fold(str(text or ""))
+    folded = vault_ops._fold(unicodedata.normalize("NFC", str(text or "")))
     spaced = _CJK_TOK_RE.sub(lambda m: f" {m.group(0)} ", folded)
     return tuple(_WORD_RE.findall(spaced))
 
 
 def _anchor_tokens(text: str) -> set[str]:
-    folded = vault_ops._fold(str(text or ""))
+    folded = vault_ops._fold(unicodedata.normalize("NFC", str(text or "")))
     out: set[str] = set()
     for run in _CJK_TOK_RE.findall(folded):
         if len(run) <= 2:
@@ -209,7 +210,8 @@ def explicit_opt_out(records: list[dict]) -> bool:
             continue
         if "[kaydetme]" in text.casefold() or "[no-save]" in text.casefold():
             return True
-        if _OPT_OUT_RE.search(text):
+        normalized = unicodedata.normalize("NFC", text).replace("’", "'")
+        if _OPT_OUT_RE.search(normalized):
             return True
         words = " ".join(_norm_words(text))
         if _OPT_OUT_RE.search(words):
@@ -285,7 +287,7 @@ _DAY_CANONICAL = {
     "saturday": "sat", "cumartesi": "sat", "samstag": "sat", "samedi": "sat", "sabado": "sat",
     "sunday": "sun", "pazar": "sun", "sonntag": "sun", "dimanche": "sun", "domingo": "sun",
 }
-_NUMERIC_LITERAL_RE = re.compile(r"\b(?:\d{4}-\d{2}-\d{2}|v?\d+(?:\.\d+)+|\d+(?:[.,]\d+)?%?)\b", re.IGNORECASE)
+_NUMERIC_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_])(?:\d{4}-\d{2}-\d{2}|v?\d+(?:\.\d+)+|\d+(?:[.,]\d+)?%?)(?![A-Za-z0-9_])", re.IGNORECASE)
 _USER_CONFIRM_RE = re.compile(
     r"\b(?:"
     r"yes|yeah|yep|ok|okay|sure|agreed|confirmed|sounds\s+good|go\s+ahead|let'?s\s+do|use\s+that|do\s+that|approved"
@@ -331,7 +333,7 @@ def _best_matching_clauses(fact: str, source_turns: list[str]) -> tuple[int, lis
     best_clauses: list[str] = []
     for turn in source_turns:
         # Never split decimals/versions like 3.14 or v1.31.0 on dots!
-        for clause in re.split(r"[\n!?;؟？]+|\.(?!\d)", turn):
+        for clause in re.split(r"[\n!?;؟？。！]+|\.(?!\d)", turn):
             clause = clause.strip()
             if len(clause) < 6:
                 continue
@@ -371,15 +373,14 @@ def _value_contradicts(fact: str, source_turns: list[str]) -> bool:
     # Exclude pure numeric/day tokens when locating the subject clause so a swapped value doesn't pull in the wrong subject!
     fact_nums = _extract_numeric_literals(fact)
     fact_days = _extract_days(fact)
-    subject_tokens = {
-        t for t in fact_tokens
-        if t not in fact_nums and t not in _DAY_CANONICAL
-    }
+    if not fact_nums and not fact_days:
+        return False
+    subject_tokens = _anchor_tokens(_NUMERIC_LITERAL_RE.sub(" ", fact)) - _DAY_CANONICAL.keys()
     search_tokens = subject_tokens if subject_tokens else fact_tokens
     best_overlap = 0
     best_clauses: list[str] = []
     for turn in source_turns:
-        for clause in re.split(r"[\n!?;؟？]+|\.(?!\d)", turn):
+        for clause in re.split(r"[\n!?;؟？。！]+|\.(?!\d)", turn):
             clause = clause.strip()
             if len(clause) < 6:
                 continue
@@ -396,12 +397,12 @@ def _value_contradicts(fact: str, source_turns: list[str]) -> bool:
     # 1. Clause-scoped day-of-week mismatch (e.g. Atlas Monday vs Orion Friday -> Atlas Friday REJECTED!)
     if fact_days:
         matched_days = set().union(*(_extract_days(cl) for cl in best_clauses))
-        if matched_days and not (fact_days & matched_days):
+        if not fact_days.issubset(matched_days):
             return True
     # 2. Clause-scoped date / version / numeric mismatch (e.g. Atlas 9000 vs Orion 8080 -> Atlas 8080 REJECTED!)
     if fact_nums:
         matched_nums = set().union(*(_extract_numeric_literals(cl) for cl in best_clauses))
-        if matched_nums and any(n not in matched_nums for n in fact_nums):
+        if not fact_nums.issubset(matched_nums):
             return True
     return False
 
@@ -410,7 +411,7 @@ def _non_question_clauses(text: str) -> str:
     """Keep declarative user clauses while excluding open questions (ASCII ?, full-width ？, Arabic ؟)."""
     kept: list[str] = []
     for raw_line in (text or "").splitlines():
-        for chunk in re.split(r"(?<=[.!?؟？])\s+", raw_line.strip()):
+        for chunk in re.split(r"(?<=[!?؟？。！])\s*|(?<=\.)\s+", raw_line.strip()):
             c = chunk.strip()
             if c and not c.endswith(("?", "？", "؟")):
                 kept.append(c)
@@ -428,22 +429,14 @@ def _confirmed_source_turns(records: list[dict]) -> list[str]:
             decl = _non_question_clauses(content)
             if decl:
                 turns.append(decl)
-        elif role == "assistant":
-            confirmed = False
-            for nxt in relevant[idx + 1:]:
-                if nxt.get("role") != "user":
-                    continue
-                u_txt = str(nxt.get("content") or "").strip()
-                u_fold = vault_ops._fold(u_txt)
-                if (u_txt
-                        and not any(q in u_txt for q in ("?", "？", "؟"))
-                        and not _has_negation(u_txt)
-                        and not _USER_DEFER_RE.search(u_fold)
-                        and _USER_CONFIRM_RE.search(u_fold)):
-                    confirmed = True
-                break
-            if confirmed:
-                turns.append(content)
+        elif idx + 1 < len(relevant) and relevant[idx + 1]["role"] == "user":
+            reply = str(relevant[idx + 1].get("content") or "").strip()
+            folded = vault_ops._fold(reply)
+            if (reply and not any(q in reply for q in ("?", "？", "؟"))
+                    and not _has_negation(reply)
+                    and not _USER_DEFER_RE.search(folded)
+                    and _USER_CONFIRM_RE.search(folded)):
+                turns.append(_non_question_clauses(content))
     return turns
 
 
@@ -523,7 +516,7 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
             fact_all_toks = _anchor_tokens(" ".join(clean_facts))
             ungrounded_sum_toks = {
                 t for t in sum_toks
-                if len(t) >= 4 and t not in vault_ops._STOPWORDS and t not in evidence_tokens and t not in fact_all_toks
+                if len(t) >= 3 and t not in vault_ops._STOPWORDS and t not in evidence_tokens and t not in fact_all_toks
             }
             if (contains_secret(summary) or len(summary) > 240
                     or ungrounded_sum_toks
@@ -662,7 +655,7 @@ def _read_session_records(profile: Path, sid: str, seen_from: dict, upto_id: int
     guard = "id > ?" if seen_from.get("id") is not None else "timestamp > ?"
     baseline = seen_from["id"] if seen_from.get("id") is not None else seen_from.get("timestamp", 0)
     db_path = profile / "state.db"
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         con.row_factory = sqlite3.Row
         rows = con.execute(
@@ -1484,6 +1477,19 @@ def _extract_with_provider(
         return parse_proposals(raw2)
 
 
+def _warm_after_success(vault, result, state_root=None):
+    if result.get("status") != "completed" or result.get("dry_run") or result.get("errors") or result.get("quota_exhausted"):
+        return
+    try:
+        from cm1b_install import maintenance, wiki_gardener
+        # The host scheduler passes its maintenance subdirectory, not the application root.
+        root = None if state_root is None or state_root == maintenance._state_root() else state_root
+        wiki_gardener.prewarm_inventory(vault, state_root=root)
+    except Exception:
+        # A disposable local cache must never turn a committed run into a failed one.
+        return
+
+
 def run_archive_maintenance(
     vault: Path,
     profile: Path,
@@ -1494,6 +1500,7 @@ def run_archive_maintenance(
     write_mode: str = "auto",
     dry_run: bool = False,
     receipt_path: Path | None = None,
+    _prewarm: bool = True,
 ) -> dict:
     """Scan unprocessed Hermes sessions and apply or stage validated durable facts."""
     vault = vault.expanduser().resolve(strict=True)
@@ -1528,7 +1535,7 @@ def run_archive_maintenance(
         "staged_notes": [],
         "errors": [],
     }
-    if not (profile / "state.db").is_file():
+    if not _ordinary_source(profile, profile / "state.db") or not (profile / "state.db").is_file():
         summary["status"] = "skipped_no_state_db"
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
         return summary
@@ -1539,7 +1546,7 @@ def run_archive_maintenance(
             # 100% read-only inspection: never mutates .work.json, cursor, or vault.
             seen = dedupe._load()
             summary["cursor_sessions"] = len(seen)
-            con = sqlite3.connect(f"file:{profile / 'state.db'}?mode=ro", uri=True)
+            con = sqlite3.connect((profile / "state.db").resolve().as_uri() + "?mode=ro", uri=True)
             try:
                 con.row_factory = sqlite3.Row
                 cutoff = float("-inf") if window_days == 0 else (
@@ -1650,6 +1657,8 @@ def run_archive_maintenance(
     summary["finished_at"] = datetime.now(timezone.utc).isoformat()
     if receipt_path is not None:
         replace_private(receipt_path, (json.dumps(summary, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    if _prewarm:
+        _warm_after_success(vault, summary)
     return summary
 
 
@@ -1877,7 +1886,7 @@ def run_all_profiles_maintenance(
                 vault, target_dir, selection,
                 window_days=window_days, limit=limit,
                 write_mode=write_mode, dry_run=dry_run,
-                receipt_path=None,
+                receipt_path=None, _prewarm=False,
             )
             res["profile_name"] = label
             runs.append(res)
@@ -1927,6 +1936,7 @@ def run_all_profiles_maintenance(
     if record_history and not dry_run:
         from cm1b_install.maintenance_history import record_run
         record_run(vault, "archive", agg, trigger=trigger, state_root=state_root)
+        _warm_after_success(vault, agg, state_root)
     return agg
 
 
@@ -1991,7 +2001,7 @@ def _stream_jsonl_conversation(
     last_by_role: dict[str, str] = {}
     max_line = after_line
     try:
-        fh = path.open("r", encoding="utf-8", errors="replace")
+        fh = path.open("r", encoding="utf-8-sig", errors="replace")
     except OSError:
         return [], max_line
     with fh:
@@ -2081,7 +2091,7 @@ def _read_openclaw_sqlite_sessions(
     cutoff = float("-inf") if window_days == 0 else (datetime.now(timezone.utc).timestamp() - window_days * 86400)
     out: list[tuple[str, int, list[dict]]] = []
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     except sqlite3.Error:
         return []
     try:
@@ -2163,11 +2173,29 @@ def _opencode_data_roots(base: Path, *, allow_env: bool = True) -> list[Path]:
     return out
 
 
+def _ordinary_source(root: Path, item: Path) -> bool:
+    """Reject redirected files and directories, including Windows reparse points."""
+    try:
+        current = item
+        while True:
+            if vault_ops._linked(current.lstat()):
+                return False
+            if current == root:
+                return item.resolve(strict=True).is_relative_to(root.resolve(strict=True))
+            if current == current.parent:
+                return False
+            current = current.parent
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _read_opencode_legacy_session(storage_dir: Path, session_dir: Path) -> list[dict]:
     """Read legacy OpenCode JSON storage (storage/message/<sid>/msg_*.json + storage/part/<mid>/prt_*.json)."""
     parts_root = storage_dir / "part"
     items: list[tuple[int, str, str, str]] = []
     for msg_file in sorted(session_dir.glob("*.json")):
+        if not _ordinary_source(storage_dir, msg_file):
+            continue
         try:
             msg = json.loads(msg_file.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
@@ -2178,11 +2206,18 @@ def _read_opencode_legacy_session(storage_dir: Path, session_dir: Path) -> list[
         if role not in ("user", "assistant"):
             continue
         mid = str(msg.get("id") or msg_file.stem)
-        created = int(((msg.get("time") or {}).get("created") if isinstance(msg.get("time"), dict) else 0) or 0)
+        if mid in (".", "..") or any(ch in mid for ch in "/\\:\x00"):
+            continue
+        try:
+            created = int((msg.get("time") or {}).get("created") or 0)
+        except (ValueError, AttributeError, TypeError, OverflowError):
+            continue
         texts: list[str] = []
         pdir = parts_root / mid
-        if pdir.is_dir():
+        if _ordinary_source(storage_dir, pdir) and pdir.is_dir():
             for pf in sorted(pdir.glob("*.json")):
+                if not _ordinary_source(storage_dir, pf):
+                    continue
                 try:
                     part = json.loads(pf.read_text(encoding="utf-8", errors="replace"))
                 except (OSError, ValueError):
@@ -2208,7 +2243,7 @@ def _read_opencode_db_sessions(
     cutoff_ms = float("-inf") if window_days == 0 else (datetime.now(timezone.utc).timestamp() - window_days * 86400) * 1000.0
     out: list[tuple[str, int, list[dict]]] = []
     try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     except sqlite3.Error:
         return []
     try:
@@ -2301,10 +2336,10 @@ def _discover_client_sessions(client_kind: str, *, home: Path | None = None, win
         legacy_found: list[tuple[float, str, Path]] = []
         for dr in _opencode_data_roots(base, allow_env=allow_env):
             msg_root = dr / "storage/message"
-            if not msg_root.is_dir():
+            if not _ordinary_source(dr, msg_root) or not msg_root.is_dir():
                 continue
             for ses_dir in sorted(msg_root.iterdir()):
-                if not ses_dir.is_dir():
+                if not _ordinary_source(msg_root, ses_dir) or not ses_dir.is_dir():
                     continue
                 try:
                     stat = ses_dir.stat()
@@ -2319,20 +2354,13 @@ def _discover_client_sessions(client_kind: str, *, home: Path | None = None, win
     found: list[tuple[float, str, Path]] = []
     seen_paths: set[Path] = set()
     for root_dir, glob_pat in patterns:
-        if not root_dir.is_dir():
-            continue
-        try:
-            resolved_root = root_dir.resolve()
-        except OSError:
+        if not _ordinary_source(root_dir, root_dir) or not root_dir.is_dir():
             continue
         for item in root_dir.glob(glob_pat):
             try:
-                # P0: Reject symlinks and verify resolved path remains strictly inside the authorized client session root!
-                if item.is_symlink():
+                if not _ordinary_source(root_dir, item):
                     continue
                 resolved = item.resolve()
-                if not resolved.is_relative_to(resolved_root):
-                    continue
                 if resolved in seen_paths or not resolved.is_file():
                     continue
                 stat = resolved.stat()
@@ -2375,6 +2403,7 @@ def run_client_archive_maintenance(
     limit: int = 20,
     write_mode: str = "auto",
     dry_run: bool = False,
+    _prewarm: bool = True,
 ) -> dict:
     """Scan unprocessed transcripts for a non-Hermes client (Codex, Claude Code, Antigravity, OpenCode, OpenClaw)."""
     vault = vault.expanduser().resolve(strict=True)
@@ -2440,6 +2469,8 @@ def run_client_archive_maintenance(
             if not agents_dir.is_dir():
                 continue
             for db_path in sorted(agents_dir.glob("*/agent/openclaw-agent.sqlite")):
+                if not _ordinary_source(agents_dir, db_path):
+                    continue
                 for sid, stamp, all_recs in _read_openclaw_sqlite_sessions(db_path, window_days=window_days):
                     if sid in seen_sids:
                         continue
@@ -2454,7 +2485,7 @@ def run_client_archive_maintenance(
         seen_sids: set[str] = set()
         for dr in _opencode_data_roots(base, allow_env=(home is None)):
             db_path = dr / "opencode.db"
-            if db_path.is_file():
+            if _ordinary_source(dr, db_path) and db_path.is_file():
                 for sid, updated_ms, all_recs in _read_opencode_db_sessions(db_path, window_days=window_days):
                     seen_sids.add(sid)
                     prev = cursor.get(sid)
@@ -2493,6 +2524,8 @@ def run_client_archive_maintenance(
     summary["eligible_count"] = len(pending_items)
     if not pending_items:
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
+        if _prewarm:
+            _warm_after_success(vault, summary, state_root)
         return summary
 
     queue = Queue(vault)
@@ -2582,6 +2615,8 @@ def run_client_archive_maintenance(
     if summary["errors"]:
         summary["status"] = "completed_with_errors"
     summary["finished_at"] = datetime.now(timezone.utc).isoformat()
+    if _prewarm:
+        _warm_after_success(vault, summary, state_root)
     return summary
 
 
@@ -2660,7 +2695,7 @@ def run_configured_maintenance(
         if quota_hit:
             break
         cres = run_client_archive_maintenance(
-            vault, client, selection, home=home, state_root=state_root,
+            vault, client, selection, home=home, state_root=state_root, _prewarm=False,
             window_days=window_days, limit=limit, write_mode=write_mode, dry_run=dry_run,
         )
         if client == "openclaw":
@@ -2710,6 +2745,7 @@ def run_configured_maintenance(
         _write_receipt_and_report(receipt_path, agg)
     if not dry_run:
         record_run(vault, "archive", agg, trigger=trigger, state_root=state_root)
+        _warm_after_success(vault, agg, state_root)
     return agg
 
 

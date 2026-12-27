@@ -79,6 +79,35 @@ class DesktopWindowTests(unittest.TestCase):
         self.wait()
         return panel
 
+    def test_gardener_review_digest_is_async_and_local(self):
+        import threading
+        from cm1b_install.desktop.review_panel import GardenPlansDialog
+        panel = self.open_review_fixture()
+        self.assertIsNotNone(panel.vault)
+        path = panel.vault / "Due.md"
+        path.write_text("---\nreview_after: 2000-01-01\n---\n[[Missing]]\n", encoding="utf-8")
+        before = path.read_bytes()
+        load = GardenPlansDialog._load_snapshot
+        threads = []
+
+        def snapshot(*args):
+            threads.append(threading.current_thread())
+            return load(*args)
+
+        with patch.object(GardenPlansDialog, "_load_snapshot", side_effect=snapshot), \
+                patch("cm1b_install.wiki_gardener.text_reply", side_effect=AssertionError):
+            panel.open_gardener()
+            self.wait()
+            dialog = panel.gardener_dialog
+            self.assertIn("Due.md", dialog.nudge_var.get())
+            dialog.show_triage()
+            self.assertIn("Missing", dialog.diff_view.get("1.0", "end"))
+            self.assertTrue(dialog.apply_all_btn.instate(["disabled"]))
+            self.assertTrue(threads)
+            self.assertNotIn(threading.current_thread(), threads)
+            dialog.close()
+        self.assertEqual(path.read_bytes(), before)
+
     def test_github_profile_opens_in_browser(self):
         self.assertTrue(self.app.github_button.cget("image"))
         with patch("cm1b_install.desktop.window.webbrowser.open_new_tab", return_value=True) as browser:

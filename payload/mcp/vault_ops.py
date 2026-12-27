@@ -2978,8 +2978,9 @@ def update_note(
 
 @_write_history.tracked
 def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Optional[str] = None,
-                 _live_capture: bool = False, protect_external: bool = True) -> Dict[str, Any]:
-    """Replace one exact, unique block in an existing note atomically.
+                 expected_replacements: int = 1, _live_capture: bool = False,
+                 protect_external: bool = True) -> Dict[str, Any]:
+    """Replace an exact count of non-overlapping matches atomically.
 
     This is the MCP equivalent of a guarded patch. Requiring an exact unique
     anchor prevents a stale Codex context from rewriting the wrong occurrence,
@@ -3007,9 +3008,15 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Option
         _require_writable(vault, rel, text)
     except ValueError as exc:
         return {"error": str(exc), "written": False}
+    if type(expected_replacements) is not int or expected_replacements < 1:
+        return {"error": "expected_replacements must be a positive integer"}
+    if expected_replacements > 1 and not _normalize_rev(expected_rev):
+        return {"error": "expected_rev is required for multiple replacements"}
+    old_text = old_text.replace("\r\n", "\n").replace("\r", "\n")
     count = text.count(old_text)
-    if count != 1:
-        return {"error": f"old_text must match exactly once; found {count} matches"}
+    if count != expected_replacements:
+        wanted = "once" if expected_replacements == 1 else f"{expected_replacements} times"
+        return {"error": f"old_text must match exactly {wanted}; found {count} matches"}
     with _vault_lock(vault):
         if not _unchanged_since(target, text):
             return {"error": f"{rel} {_NOTE_CHANGED_HINT}"}
@@ -3021,7 +3028,7 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Option
             if cur_rev != exp:
                 return {"error": f"stale revision: {rel} changed since it was read — re-read and retry",
                         "rev": cur_rev}
-        replaced = text.replace(old_text, new_text.replace("\r\n", "\n").replace("\r", "\n"), 1)
+        replaced = text.replace(old_text, new_text.replace("\r\n", "\n").replace("\r", "\n"), count)
         if _live_capture:
             if not exp or text != old_text or not _is_live_capture_path(rel):
                 return {"blocked": True, "written": False}
@@ -3039,7 +3046,7 @@ def replace_text(rel: str, old_text: str, new_text: str, *, expected_rev: Option
         verified = _write_atomic(target, _preserve_encoding(target, replaced))
         if not verified:
             return _unverified_write(rel)
-        result: Dict[str, Any] = {"updated": rel, "replacements": 1, "rev": _text_rev(replaced)}
+        result: Dict[str, Any] = {"updated": rel, "replacements": count, "rev": _text_rev(replaced)}
         result.update(_bookkeep(vault, "edit", rel, f"[[{rel[:-3]}]] text replaced", live_capture=_live_capture))
         _after = _read_safe(target) or ""
     _temporal = _temporal_scan(new_text)

@@ -76,8 +76,15 @@ class Repository:
             directories = [item for item in os.get_exec_path() if Path(item).is_absolute()]
             name = "git.exe" if os.name == "nt" else "git"
             if os.name == "nt":
-                exe = next((str(Path(folder) / name) for folder in directories
-                            if (Path(folder) / name).is_file()), None)
+                exe = None
+                for folder in directories:
+                    candidate = Path(folder) / name
+                    try:
+                        if candidate.is_file():
+                            exe = str(candidate)
+                            break
+                    except OSError:
+                        continue
             else:
                 exe = shutil.which(name, path=os.pathsep.join(directories)) if directories else None
             executable = Path(exe) if exe else None

@@ -96,6 +96,27 @@ Use the archive job's ID from the list. The Hermes dashboard shows the saved mod
 
 Codex, Claude Code and Antigravity can use the local daily backup schedule and opt-in [in-turn live capture](live-capture.md). Their historical conversation archives have their own storage and lifecycle. The portable backup schedule leaves them untouched.
 
+## Review a vault locally
+
+Open **Pending Notes → Wiki Gardener → Vault triage**, call **obsidian_vault_health** with **triage=true**, or run the CLI from the source directory.
+
+~~~text
+uv run --locked python -B -m cm1b_install.project_context --vault "VAULT_PATH" triage --stale-days 180
+uv run --locked python -B -m cm1b_install.project_context --vault "VAULT_PATH" flag-note --note "NOTE_PATH.md" --flag useful
+uv run --locked python -B -m cm1b_install.project_context --vault "VAULT_PATH" flag-note --note "NOTE_PATH.md" --flag outdated --session "SESSION_ID"
+uv run --locked python -B -m cm1b_install.project_context --vault "VAULT_PATH" clear-feedback --note "NOTE_PATH.md"
+~~~
+
+The digest reads the current vault, pending draft metadata, local backup and Drive receipts, and SessionStart settings. It reports capped samples and checks the five most recent write manifests. Use **obsidian_undo_operation** with the operation ID to preview a rollback. Only **apply=true** requests an actual undo. Eligibility can change after the preview.
+
+Set **review_after** or **review_at** to an ISO date. The earlier valid date wins. An undated note last edited at least 180 days ago is a review suggestion. Age alone never changes a note or its search rank. A partial scan may miss links and owners.
+
+Project context and write preparation retain local counts for up to 2,048 recently surfaced note identifiers. The store contains hashes, counts, and timestamps. The optional **session** argument is hashed. No prompt or transcript goes into the usage store. Direct feedback also works without a session. Feedback records include a vault-relative note path, rating, optional explanation, and date. Use **useful**, **wrong**, **outdated**, or **duplicate**. Existing quality flags remain supported. Background routing and inventory scans do not count as views.
+
+After successful archive maintenance, CM1B can cache local inventory and topic metadata in its private state directory. Opening Review rechecks file identities, modification times, sizes, protection settings, and the calendar date. The cache omits excerpts. A scan reloads them from the current notes. No model or plan is triggered by warming the cache.
+
+Maintenance History shows snapshot freshness at the time of each run. A later Drive verification can cover an earlier local snapshot. Older receipts without a freshness field show an unknown state.
+
 ## Vault access
 
 Set `OBSIDIAN_READ_ONLY=1` in a server connection's environment to expose only the nine read-only MCP tools. Remove the flag and reload the connection to restore ordinary capabilities. Keep personal vaults and team vaults on separate connections when they need different access. The [project folder search filter](project-memory.md) narrows retrieval results within a connection.

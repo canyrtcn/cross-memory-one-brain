@@ -10,6 +10,8 @@ from datetime import date
 import json
 from types import MappingProxyType
 from pathlib import Path, PurePosixPath
+import os
+import stat
 import posixpath
 import re
 import unicodedata
@@ -78,11 +80,10 @@ _TYPED_REL_LINE_RE = re.compile(
     r"^[ \t]*[-*+][ \t]+([a-z_]+)[ \t]+(\[\[[^\[\]\r\n]+\]\](?:[ \t]*,?[ \t]*\[\[[^\[\]\r\n]+\]\])*)"
 )
 _WIKILINK_TARGET_RE = re.compile(r"\[\[([^\]|#^\r\n]+)")
-_REVIEW_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 
 _FOLDER_PREFIX_RE = re.compile(r"^(?:\[?\d+(?:[.\-]\d+)*\]?[\s._\-–—]+)+")
 _INBOX_FOLDER_NAMES = frozenset({
-    "inbox", "posteingang", "boite de reception", "boîte de réception",
+    "inbox", "gelen kutusu", "posteingang", "boite de reception", "boîte de réception",
     "bandeja", "bandeja de entrada", "входящие", "インボックス", "收件箱",
 })
 _BOARD_FOLDER_NAMES = frozenset({"boards", "tableros", "pizarras", "panolar", "доски", "ボード", "看板"})
@@ -136,6 +137,36 @@ def is_inbox_path(rel: str) -> bool:
     return first in _INBOX_FOLDER_NAMES
 
 
+def review_date(fields: dict) -> str:
+    """Honor both review fields, choosing the earliest valid local calendar date."""
+    dates = []
+    for key in ("review_after", "review_at"):
+        value = fields.get(key, "")
+        if re.fullmatch(r"\d{4}-\d\d-\d\d(?:[T ].*)?", value):
+            try:
+                dates.append(date.fromisoformat(value[:10]).isoformat())
+            except ValueError:
+                pass
+    return min(dates, default="")
+
+
+def _profile_notes(root):
+    def ordinary(path):
+        try:
+            info = path.lstat()
+            linked = stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            return not linked and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
+        except OSError:
+            return False
+
+    for directory, dirs, files in os.walk(root):
+        parent = Path(directory)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and ordinary(parent / d))
+        for name in sorted(files):
+            if name.lower().endswith(".md") and ordinary(parent / name):
+                yield parent / name
+
+
 def discover_vault_profile(vault: Path) -> Dict[str, object]:
     """Read-only auto-discovery of a vault's existing folder layout & update headings (PARA/flat/Zettel/multilingual)."""
     role_dirs: Dict[str, Counter] = {}
@@ -159,7 +190,7 @@ def discover_vault_profile(vault: Path) -> Dict[str, object]:
 
     scanned = 0
     archive_names = frozenset({"archive", "archives", "arsiv", "archiv", "archivo", "архив"})
-    for path in sorted(root.rglob("*.md")):
+    for path in _profile_notes(root):
         if scanned >= 400:
             break
         try:
@@ -180,7 +211,7 @@ def discover_vault_profile(vault: Path) -> Dict[str, object]:
             if mapped and (len(parts) == 2 or _norm_key(strip_folder_prefix(parts[0])) in ("wiki", "knowledge", "notes", "vault")):
                 role_dirs.setdefault(mapped, Counter())[parent_dir] += 1
         try:
-            with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            with path.open("r", encoding="utf-8-sig", errors="ignore") as fh:
                 snippet = fh.read(4096)
         except OSError:
             continue
@@ -1071,11 +1102,9 @@ def compute_curation_metrics(
             if not has_peer and not has_explicit_home and not fm.get("related"):
                 inbox_capture_isolated += 1
 
-        review_raw = fm.get("review_at", "")
-        if review_raw:
-            dm = _REVIEW_DATE_RE.search(review_raw)
-            if dm and dm.group(1) <= today and graph.statuses.get(rel) == "active":
-                due_reviews.append({"path": rel, "review_at": dm.group(1)})
+        review = review_date(fm)
+        if review and review <= today and graph.statuses.get(rel) == "active":
+            due_reviews.append({"path": rel, "review_at": review})
 
     due_reviews.sort(key=lambda row: (row["review_at"], row["path"]))
     return {

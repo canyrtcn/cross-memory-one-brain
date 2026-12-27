@@ -105,6 +105,7 @@ payload/mcp/project_memory.py
 payload/mcp/search_engine.py
 payload/mcp/server.py
 payload/mcp/vault_ops.py
+payload/mcp/vault_triage.py
 payload/mcp/write_history.py
 payload/scripts/coverage_gate.py
 payload/scripts/osb_platform.py
@@ -140,6 +141,7 @@ tests/test_release_updates.py
 tests/test_search.py
 tests/test_search_engine.py
 tests/test_vault_maintenance.py
+tests/test_vault_triage.py
 tests/test_write_history.py
 tests/test_write_quality.py
 tests/test_writing_quality_benchmark.py
