@@ -240,11 +240,37 @@ def is_verbatim_echo(fact: str, user_turns: list[str]) -> bool:
 
 _NEGATION_RE = re.compile(
     r"\b(?:"
-    r"do\s+not|does\s+not|did\s+not|will\s+not|cannot|can\s+not|should\s+not|must\s+not"
-    r"|don'?t|doesn'?t|didn'?t|won'?t|can'?t|shouldn'?t|mustn'?t|never|no\s+longer"
+    r"not(?!\s+only\b)|is\s+not|are\s+not|was\s+not|were\s+not|has\s+not|have\s+not|had\s+not"
+    r"|do\s+not|does\s+not|did\s+not|will\s+not|cannot|can\s+not|should\s+not|must\s+not"
+    r"|isn'?t|aren'?t|wasn'?t|weren'?t|hasn'?t|haven'?t|hadn'?t|wouldn'?t|couldn'?t"
+    r"|don'?t|doesn'?t|didn'?t|won'?t|can'?t|shouldn'?t|mustn'?t|never|no\s+longer|without"
     r"|avoid|cancel(?:led|ed)?|stop(?:ped)?|disable[ds]?|refuse[ds]?|reject(?:ed)?|skip(?:ped)?"
-    r"|degil|olmaz|olmasin|yapma(?:yin)?|iptal|biraktik|vazgectik|istemiyorum|hayir|yasak"
+    r"|degil|yok|kapali|kapattik|devre\s+disi|olmaz|olmasin|yapma(?:yin)?|iptal|biraktik|vazgectik|istemiyorum|hayir|yasak"
     r"|yayinlama(?:yin)?|cikma(?:yin)?|cikartma(?:yin)?|kullanma(?:yin)?|etme(?:yin)?"
+    r"|nicht|kein(?:e[nmrs]?)?|niemals|deaktiviert"
+    r"|ne\s+\w+\s+pas|jamais|aucun(?:e)?|desactive[es]?"
+    r"|nunca|deshabilitado|desactivado|no\s+(?:esta|es|son|usar|habilitado|activado)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_DAY_CANONICAL = {
+    "monday": "mon", "pazartesi": "mon", "montag": "mon", "lundi": "mon", "lunes": "mon",
+    "tuesday": "tue", "sali": "tue", "dienstag": "tue", "mardi": "tue", "martes": "tue",
+    "wednesday": "wed", "carsamba": "wed", "mittwoch": "wed", "mercredi": "wed", "miercoles": "wed",
+    "thursday": "thu", "persembe": "thu", "donnerstag": "thu", "jeudi": "thu", "jueves": "thu",
+    "friday": "fri", "cuma": "fri", "freitag": "fri", "vendredi": "fri", "viernes": "fri",
+    "saturday": "sat", "cumartesi": "sat", "samstag": "sat", "samedi": "sat", "sabado": "sat",
+    "sunday": "sun", "pazar": "sun", "sonntag": "sun", "dimanche": "sun", "domingo": "sun",
+}
+_NUMERIC_LITERAL_RE = re.compile(r"\b(?:\d{4}-\d{2}-\d{2}|v?\d+(?:\.\d+)+|\d+(?:[.,]\d+)?%?)\b", re.IGNORECASE)
+_USER_CONFIRM_RE = re.compile(
+    r"\b(?:"
+    r"yes|yeah|yep|ok|okay|sure|agreed|confirmed|sounds\s+good|go\s+ahead|let'?s\s+do|use\s+that|do\s+that|approved"
+    r"|tamam|olur|onay(?:liyorum)?|evet|uygun|aynen|yapalim|gecelim|kullan(?:alim)?"
+    r"|ja|einverstanden|passt|genau"
+    r"|oui|d'?accord|parfait"
+    r"|si|de\s+acuerdo|perfecto"
     r")\b",
     re.IGNORECASE,
 )
@@ -254,12 +280,19 @@ def _has_negation(text: str) -> bool:
     return bool(_NEGATION_RE.search(vault_ops._fold(text)))
 
 
-def _polarity_contradicts(fact: str, source_turns: list[str]) -> bool:
-    """Detect direct polarity reversal between a source sentence and an extracted fact."""
+def _extract_days(text: str) -> set[str]:
+    words = _norm_words(text)
+    return {_DAY_CANONICAL[w] for w in words if w in _DAY_CANONICAL}
+
+
+def _extract_numeric_literals(text: str) -> set[str]:
+    return {m.group(0).lower().lstrip("v") for m in _NUMERIC_LITERAL_RE.finditer(text or "")}
+
+
+def _best_matching_clauses(fact: str, source_turns: list[str]) -> tuple[int, list[str]]:
     fact_tokens = _anchor_tokens(fact)
     if not fact_tokens:
-        return False
-    fact_neg = _has_negation(fact)
+        return 0, []
     best_overlap = 0
     best_clauses: list[str] = []
     for turn in source_turns:
@@ -275,14 +308,74 @@ def _polarity_contradicts(fact: str, source_turns: list[str]) -> bool:
                 best_clauses = [clause]
             elif ov == best_overlap:
                 best_clauses.append(clause)
-    if best_overlap < min(2, len(fact_tokens)):
+    return best_overlap, best_clauses
+
+
+def _polarity_contradicts(fact: str, source_turns: list[str]) -> bool:
+    """Detect direct polarity reversal between a source sentence and an extracted fact."""
+    fact_tokens = _anchor_tokens(fact)
+    if not fact_tokens:
         return False
+    best_overlap, best_clauses = _best_matching_clauses(fact, source_turns)
+    if best_overlap < min(2, len(fact_tokens)) or not best_clauses:
+        return False
+    fact_neg = _has_negation(fact)
     # If every best-matching source clause has the OPPOSITE polarity from the fact, flag contradiction!
     return all(_has_negation(cl) != fact_neg for cl in best_clauses)
 
 
+def _value_contradicts(fact: str, source_turns: list[str]) -> bool:
+    """Detect day-of-week, ISO-date, version, or numeric value mismatches against source clauses (H2)."""
+    fact_tokens = _anchor_tokens(fact)
+    if not fact_tokens or not source_turns:
+        return False
+    best_overlap, best_clauses = _best_matching_clauses(fact, source_turns)
+    if best_overlap < min(2, len(fact_tokens)) or not best_clauses:
+        return False
+    all_source_text = "\n".join(source_turns)
+    # 1. Day-of-week mismatch (e.g. "Atlas pazartesi yayımlanacak" vs "Atlas cuma yayımlanacak")
+    fact_days = _extract_days(fact)
+    if fact_days:
+        all_source_days = _extract_days(all_source_text)
+        clause_days = [d for cl in best_clauses for d in (_extract_days(cl),) if d]
+        if clause_days and not (fact_days & all_source_days):
+            return True
+    # 2. Explicit date / version / numeric mismatch (e.g. port 9000 vs 8080, 2026-12-30 vs 2026-12-27)
+    fact_nums = _extract_numeric_literals(fact)
+    if fact_nums:
+        all_source_nums = _extract_numeric_literals(all_source_text)
+        clause_nums = [n for cl in best_clauses for n in (_extract_numeric_literals(cl),) if n]
+        if clause_nums and any(n not in all_source_nums for n in fact_nums):
+            return True
+    return False
+
+
+def _confirmed_source_turns(records: list[dict]) -> list[str]:
+    """Return user turns plus ONLY assistant turns followed by an affirmative non-negated user confirmation (H2)."""
+    turns: list[str] = []
+    relevant = [r for r in records if r.get("role") in ("user", "assistant")]
+    for idx, row in enumerate(relevant):
+        role = str(row.get("role") or "")
+        content = str(row.get("content") or "")
+        if role == "user":
+            turns.append(content)
+        elif role == "assistant":
+            # Look ahead to the next user turn for explicit confirmation without negation.
+            confirmed = False
+            for nxt in relevant[idx + 1:]:
+                if nxt.get("role") != "user":
+                    continue
+                u_txt = str(nxt.get("content") or "").strip()
+                if u_txt and "?" not in u_txt and not _has_negation(u_txt) and _USER_CONFIRM_RE.search(vault_ops._fold(u_txt)):
+                    confirmed = True
+                break
+            if confirmed:
+                turns.append(content)
+    return turns
+
+
 def is_grounded(fact: str, evidence_tokens: set[str], source_turns: list[str] | None = None) -> bool:
-    """Verify proposed fact shares meaningful multi-anchor grounding without contradicting source polarity."""
+    """Verify proposed fact shares meaningful multi-anchor grounding without contradicting source polarity/values."""
     fact_tokens = _anchor_tokens(fact)
     if not fact_tokens or not evidence_tokens:
         return False
@@ -290,17 +383,20 @@ def is_grounded(fact: str, evidence_tokens: set[str], source_turns: list[str] | 
     min_required = 2 if len(fact_tokens) >= 2 else 1
     if len(shared) < min_required:
         return False
-    if source_turns and _polarity_contradicts(fact, source_turns):
+    if source_turns and (_polarity_contradicts(fact, source_turns) or _value_contradicts(fact, source_turns)):
         return False
     return True
 
 
 def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[list[dict], list[str]]:
-    """Gate 3: practical schema, echo, secret, and source-grounding filter."""
+    """Gate 3: practical schema, echo, secret, and user-confirmed source-grounding filter."""
     user_turns = [str(r.get("content") or "") for r in records if r.get("role") == "user"]
-    source_turns = [str(r.get("content") or "") for r in records if r.get("role") in ("user", "assistant")]
-    evidence_text = "\n".join(source_turns)
+    all_turns = [str(r.get("content") or "") for r in records if r.get("role") in ("user", "assistant")]
+    confirmed_turns = _confirmed_source_turns(records) if user_turns else all_turns
+    evidence_turns = confirmed_turns if confirmed_turns else all_turns
+    evidence_text = "\n".join(evidence_turns)
     evidence_tokens = _anchor_tokens(evidence_text)
+    all_evidence_tokens = _anchor_tokens("\n".join(all_turns))
     accepted: list[dict] = []
     rejected_reasons: list[str] = []
 
@@ -332,8 +428,17 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
             if is_verbatim_echo(fact, user_turns):
                 rejected_reasons.append("verbatim_echo")
                 continue
-            if not is_grounded(fact, evidence_tokens, source_turns):
-                rejected_reasons.append("polarity_contradiction" if _polarity_contradicts(fact, source_turns) else "ungrounded")
+            if _polarity_contradicts(fact, all_turns):
+                rejected_reasons.append("polarity_contradiction")
+                continue
+            if _value_contradicts(fact, all_turns):
+                rejected_reasons.append("value_contradiction")
+                continue
+            if not is_grounded(fact, evidence_tokens, evidence_turns):
+                if user_turns and is_grounded(fact, all_evidence_tokens, all_turns):
+                    rejected_reasons.append("assistant_unconfirmed")
+                else:
+                    rejected_reasons.append("ungrounded")
                 continue
             if fact not in clean_facts:
                 clean_facts.append(fact)
@@ -343,7 +448,14 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
             summary = ""
         raw_action = str(item.get("action") or "").strip().lower()
         action = raw_action if raw_action in ("update", "create", "supersede") else ""
-        target_id = _norm_cid(item.get("target"))
+        raw_target_val = item.get("target")
+        target_id = _norm_cid(raw_target_val)
+        raw_target_invalid = bool(
+            isinstance(raw_target_val, str)
+            and raw_target_val.strip()
+            and raw_target_val.strip().lower() not in ("null", "none")
+            and not target_id
+        )
         project_id = _norm_cid(item.get("project") or item.get("parent"))
         raw_related = item.get("related")
         related_ids: list[str] = []
@@ -381,6 +493,7 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
         accepted.append({
             "action": action,
             "target": target_id,
+            "raw_target_invalid": raw_target_invalid,
             "project": project_id,
             "title": title,
             "type": note_type,
@@ -574,7 +687,7 @@ _CATALOG_PREFIX = {
     "person": "E", "entity": "E", "company": "E", "tool": "E",
     "goal": "G", "research": "R",
 }
-_CID_RE = re.compile(r"\b([PCDEGRNX]\d{1,3})\b", re.IGNORECASE)
+_CID_RE = re.compile(r"([PCDEGRNX]\d{1,3})", re.IGNORECASE)
 _OVERLAP_GENERIC_TOKENS = frozenset({
     "project", "projects", "proje", "projesi", "notes", "note", "notlar",
     "update", "updates", "guncelleme", "guncellemeler", "plan", "meeting",
@@ -590,7 +703,13 @@ def _norm_cid(value) -> str:
     stripped = value.strip()
     if not stripped or stripped.lower() in ("null", "none"):
         return ""
-    m = _CID_RE.search(stripped)
+    # Accept exact ID ("C4"), bracketed ("[[P2]]"), or leading ID label ("C4 - Summary")
+    # ONLY when no conflicting second catalog ID appears in the string (M16).
+    unwrapped = re.sub(r"^[\[\]\"'\s]+|[\[\]\"'\s]+$", "", stripped)
+    all_ids = _CID_RE.findall(unwrapped)
+    if len({cid.upper() for cid in all_ids}) != 1:
+        return ""
+    m = re.match(r"^([PCDEGRNX]\d{1,3})(?:$|\s*[-:|]\s*)", unwrapped, re.IGNORECASE)
     return m.group(1).upper() if m else ""
 
 
@@ -757,8 +876,8 @@ def _resolve_proposal_plan(
         llm_meta and knowledge_schema.effective_status(llm_meta.get("status")) != "active"
     )
 
-    # H4: Explicit update/supersede referencing an unknown catalog ID (e.g. C99) MUST stage — never fall back to create!
-    if action in ("update", "supersede") and llm_target_id and not llm_target:
+    # H4 / M16: Explicit update/supersede referencing an unknown or malformed catalog ID MUST stage!
+    if action in ("update", "supersede") and (proposal.get("raw_target_invalid") or (llm_target_id and not llm_target)):
         return {"decision": "stage", "reason": "unknown_target_id"}
 
     # Guard: NEVER mutate or parent onto an external-managed file (kanban/task-board/dashboard).
@@ -769,8 +888,15 @@ def _resolve_proposal_plan(
     if llm_project and llm_project in ext_paths:
         llm_project = None
 
+    def _cross_project_conflict(candidate_target: str) -> bool:
+        """H1: Return True when proposal names project B but candidate_target belongs to project A."""
+        if not llm_project or candidate_target == llm_project:
+            return False
+        owners = set(idx["graph"].owners.get(candidate_target, ()))
+        return bool(owners and llm_project not in owners)
+
     def _update_enrichments(update_target: str) -> dict:
-        """Compute safe optional project/relations enrichments to preserve during archive update (M9)."""
+        """Compute safe optional project/relations enrichments to preserve during archive update (M9, H3)."""
         out: dict = {}
         tgt_role = note_roles.get(update_target) or (by_path.get(update_target) or {}).get("role") or "note"
         existing_owners = set(idx["graph"].owners.get(update_target, ()))
@@ -786,6 +912,9 @@ def _resolve_proposal_plan(
             if not isinstance(rel_spec, dict):
                 continue
             verb = str(rel_spec.get("verb") or "").strip().lower()
+            # H3: Never smuggle unverified `supersedes` through generic update enrichments!
+            if verb == "supersedes":
+                continue
             rpath = id_to_path.get(str(rel_spec.get("target") or "").strip())
             if not rpath or rpath == update_target or rpath not in by_path:
                 continue
@@ -803,6 +932,8 @@ def _resolve_proposal_plan(
     if llm_target and action == "update":
         if llm_target_stale:
             return {"decision": "stage", "reason": "stale_target"}
+        if _cross_project_conflict(llm_target):
+            return {"decision": "stage", "reason": "cross_project_target_conflict"}
         if exact_entity["status"] == "unique" and exact_path != llm_target:
             return {"decision": "stage", "reason": "target_conflict"}
         if exact_path == llm_target or _proposal_overlaps_entity(proposal, llm_target, idx):
@@ -814,6 +945,10 @@ def _resolve_proposal_plan(
     if action == "supersede":
         if not llm_target or llm_target in ext_paths or llm_target_stale:
             return {"decision": "stage", "reason": "unverified_supersede_target"}
+        t_role = note_roles.get(llm_target) or (by_path.get(llm_target) or {}).get("role") or "note"
+        ok_sup, _ = knowledge_schema.validate_relation(source_role, t_role, "supersedes", target_external_managed=False)
+        if not ok_sup:
+            return {"decision": "stage", "reason": "incompatible_supersede_role"}
         if not (exact_path == llm_target or _proposal_overlaps_entity(proposal, llm_target, idx)):
             return {"decision": "stage", "reason": "unrelated_supersede_target"}
 
@@ -822,6 +957,8 @@ def _resolve_proposal_plan(
         exact_meta = by_path.get(exact_path)
         if exact_meta and knowledge_schema.effective_status(exact_meta.get("status")) != "active":
             return {"decision": "stage", "reason": "stale_canonical_target"}
+        if _cross_project_conflict(exact_path):
+            return {"decision": "stage", "reason": "cross_project_target_conflict"}
         return {"decision": "update", "target": exact_path, **_update_enrichments(exact_path)}
 
     # 3. Non-canonical exact title/stem match via search (excluding hubs, external-managed, bookkeeping, live-captures, stale notes)
@@ -845,7 +982,16 @@ def _resolve_proposal_plan(
                 or (title_key and vault_ops._entity_key(stem) == title_key)
             ):
                 exact_hits.append(h)
+        if llm_project and len(exact_hits) > 1:
+            scoped = [
+                h for h in exact_hits
+                if h["path"] == llm_project or llm_project in idx["graph"].owners.get(h["path"], ())
+            ]
+            if len(scoped) == 1:
+                return {"decision": "update", "target": scoped[0]["path"], **_update_enrichments(scoped[0]["path"])}
         if len(exact_hits) == 1:
+            if _cross_project_conflict(exact_hits[0]["path"]):
+                return {"decision": "stage", "reason": "cross_project_target_conflict"}
             return {"decision": "update", "target": exact_hits[0]["path"], **_update_enrichments(exact_hits[0]["path"])}
         if len(exact_hits) > 1:
             return {"decision": "stage", "reason": "ambiguous_exact_matches"}

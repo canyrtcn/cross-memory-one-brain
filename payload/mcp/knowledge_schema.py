@@ -58,7 +58,7 @@ LIFECYCLE_STATUSES = INACTIVE_STATUSES | {"active"}
 def effective_status(status: str = "", *, superseded: bool = False) -> str:
     """Legacy notes without a status are active. Unknown labels never approve a successor."""
     value = (status or "").strip().casefold() or "active"
-    if value == "active" and superseded:
+    if value in ("active", "captured") and superseded:
         return "superseded"
     return value
 
@@ -353,6 +353,8 @@ def validate_relation(
         ):
             return False, f"incompatible_supersedes_role:{s_role}->{t_role}"
         if t_role == "decision" and s_role != "decision":
+            return False, f"incompatible_supersedes_role:{s_role}->{t_role}"
+        if t_role == "project" and s_role != "project":
             return False, f"incompatible_supersedes_role:{s_role}->{t_role}"
     return True, "ok"
 

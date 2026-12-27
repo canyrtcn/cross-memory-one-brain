@@ -1631,5 +1631,328 @@ class Stage3PlacementFeedbackAndConsolidationTests(unittest.TestCase):
                 sys.modules["vault_ops"] = saved_top
 
 
+class Phase5AIntegrityTests(unittest.TestCase):
+    """Regression suite for all 10 HIGH bugs (H1-H10) and core Medium fixes (M1-M30)."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.vault = self.root / "vault"
+        self.state = self.root / "state"
+        self.vault.mkdir()
+        self.state.mkdir()
+        self._orig_env = {k: os.environ.get(k) for k in ("OBSIDIAN_VAULT_PATH", "CM1B_STATE_ROOT")}
+        os.environ["OBSIDIAN_VAULT_PATH"] = str(self.vault)
+        os.environ["CM1B_STATE_ROOT"] = str(self.state)
+        self._vault_ctx = vault_ops.bind_vault(self.vault)
+        self._vault_ctx.__enter__()
+        vault_ops.invalidate_entity_index()
+
+        _write(self.vault / "wiki/projects/Atlas App.md", "---\ntitle: Atlas App\ntype: project\nstatus: active\n---\n\nAtlas main project.\n")
+        _write(self.vault / "wiki/projects/Boreal Engine.md", "---\ntitle: Boreal Engine\ntype: project\nstatus: active\n---\n\nBoreal core engine.\n")
+        _write(
+            self.vault / "wiki/decisions/Release schedule.md",
+            "---\ntitle: Release schedule\ntype: decision\nstatus: active\nproject: \"[[Atlas App]]\"\n---\n\nAtlas ships monthly.\n",
+        )
+        _write(
+            self.vault / "wiki/notes/Sprint Notes.md",
+            "---\ntitle: Sprint Notes\ntype: note\nstatus: active\nproject: \"[[Atlas App]]\"\n---\n\nAtlas sprint notes.\n",
+        )
+        vault_ops.invalidate_entity_index()
+
+    def tearDown(self) -> None:
+        self._vault_ctx.__exit__(None, None, None)
+        vault_ops.invalidate_entity_index()
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def test_h1_cross_project_exact_title_isolation(self) -> None:
+        # 1. Canonical entity owned by Atlas: prepare_write for Boreal MUST NOT silently route to Atlas!
+        prep = knowledge_router.prepare_write(
+            self.vault,
+            "Boreal Engine release schedule is quarterly.",
+            title="Release schedule",
+            note_type="decision",
+            project_hint="wiki/projects/Boreal Engine.md",
+            state_root=self.state,
+        )
+        self.assertEqual(prep["recommendation"]["action"], "review", prep["recommendation"])
+        self.assertEqual(prep["recommendation"]["reason"], "cross_project_exact_title_conflict")
+
+        # 2. Archive maintenance resolver MUST stage BOTH canonical (step 2) and non-canonical (step 3) cross-project collisions!
+        eidx = vault_ops.build_entity_index(self.vault)
+        for title_case, ntype in (("Release schedule", "decision"), ("Sprint Notes", "note")):
+            plan = am._resolve_proposal_plan(
+                self.vault,
+                {
+                    "action": "create",
+                    "target": "",
+                    "project": "C2",
+                    "title": title_case,
+                    "type": ntype,
+                    "facts": ["Boreal Engine ships quarterly"],
+                    "relations": [],
+                    "related": [],
+                    "aliases": [],
+                },
+                {"C1": "wiki/projects/Atlas App.md", "C2": "wiki/projects/Boreal Engine.md"},
+                eidx=eidx,
+            )
+            self.assertEqual(plan["decision"], "stage", (title_case, plan))
+            self.assertEqual(plan["reason"], "cross_project_target_conflict", (title_case, plan))
+
+    def test_h2_archive_grounding_negation_values_and_unconfirmed_assistant(self) -> None:
+        # 1. Standalone "is not" negation contradiction
+        recs_neg = [{"role": "user", "content": "Atlas sync is not enabled on Linux right now."}]
+        ok_neg, reasons_neg = am.validate_proposals(
+            [{"title": "Atlas sync", "type": "note", "facts": ["Atlas sync is enabled on Linux"]}],
+            recs_neg,
+        )
+        self.assertEqual(ok_neg, [])
+        self.assertIn("polarity_contradiction", reasons_neg)
+
+        # 2. Day-of-week & numeric value mismatch
+        recs_day = [{"role": "user", "content": "Atlas cuma yayimlanacak ve 8080 portunda calisacak."}]
+        ok_day, reasons_day = am.validate_proposals(
+            [{"title": "Atlas release", "type": "note", "facts": [
+                "Atlas pazartesi yayimlanacak",
+                "Atlas 9000 portunda calisacak",
+            ]}],
+            recs_day,
+        )
+        self.assertEqual(ok_day, [])
+        self.assertEqual(reasons_day.count("value_contradiction"), 2, reasons_day)
+
+        # 3. Assistant-only unconfirmed proposal rejected, confirmed proposal accepted
+        recs_unconf = [
+            {"role": "user", "content": "Which database should we consider for Boreal?"},
+            {"role": "assistant", "content": "You could try CockroachDB cluster for Boreal storage."},
+        ]
+        ok_u, reasons_u = am.validate_proposals(
+            [{"title": "Boreal DB", "type": "decision", "facts": ["Boreal uses CockroachDB cluster storage"]}],
+            recs_unconf,
+        )
+        self.assertEqual(ok_u, [])
+        self.assertIn("assistant_unconfirmed", reasons_u)
+
+        recs_conf = recs_unconf + [{"role": "user", "content": "Tamam onayliyorum, oyle yapalim."}]
+        ok_c, _ = am.validate_proposals(
+            [{"title": "Boreal DB", "type": "decision", "facts": ["Boreal uses CockroachDB cluster storage"]}],
+            recs_conf,
+        )
+        self.assertEqual(len(ok_c), 1)
+
+    def test_h3_supersedes_blocked_on_project_and_update_enrichments(self) -> None:
+        ok, reason = knowledge_schema.validate_relation("decision", "project", "supersedes")
+        self.assertFalse(ok)
+        self.assertIn("incompatible_supersedes_role", reason)
+
+        eidx = vault_ops.build_entity_index(self.vault)
+        plan = am._resolve_proposal_plan(
+            self.vault,
+            {
+                "action": "update",
+                "target": "C1",
+                "project": "",
+                "title": "Atlas App",
+                "type": "project",
+                "facts": ["Atlas App added metrics"],
+                "relations": [{"verb": "supersedes", "target": "C2"}],
+                "related": ["C2"],
+                "aliases": [],
+            },
+            {"C1": "wiki/projects/Atlas App.md", "C2": "wiki/projects/Boreal Engine.md"},
+            eidx=eidx,
+        )
+        self.assertEqual(plan["decision"], "update")
+        self.assertFalse(any(r["verb"] == "supersedes" for r in plan.get("typed_relations") or ()))
+
+    def test_h4_pending_review_preview_renders_routing_and_drops_on_redirect(self) -> None:
+        from cm1b_install import review as rev_mod
+
+        item = {
+            "title": "Atlas Caching",
+            "body": "- Use Redis for session cache.",
+            "source": {
+                "kind": "archive",
+                "routing": {
+                    "note_type": "decision",
+                    "action": "create",
+                    "project": "wiki/projects/Atlas App.md",
+                    "relations": [{"verb": "uses", "target": "wiki/projects/Boreal Engine.md"}],
+                    "candidate_revs": {"wiki/projects/Atlas App.md": "rev-1"},
+                },
+            },
+        }
+        key = "a" * 32
+        default_path = f"Inbox/review/{key[:8]} - Atlas Caching.md"
+        # Matching destination keeps routing AND renders it in resulting_note()!
+        eff_same = rev_mod._effective_routing(key, item, "new", default_path)
+        self.assertEqual(eff_same["project"], "wiki/projects/Atlas App.md")
+        md, _ = rev_mod.resulting_note(
+            rev_mod.Preview(key, item["title"], item["body"], "new", default_path, None, "tok", routing=eff_same),
+            today="2026-12-27",
+        )
+        self.assertIn("type: decision", md)
+        self.assertIn("[[Atlas App]]", md)
+        self.assertIn("- uses [[Boreal Engine]]", md)
+
+        # Redirecting destination to a different existing note drops stale project/relations!
+        eff_redir = rev_mod._effective_routing(key, item, "existing", "wiki/projects/Boreal Engine.md")
+        self.assertNotIn("project", eff_redir)
+        self.assertNotIn("relations", eff_redir)
+
+    def test_h5_quick_mode_never_calls_llm_even_with_selection(self) -> None:
+        from cm1b_install.maintenance_providers import ProviderSelection
+
+        _write(
+            self.vault / "Inbox/automatic-notes/Atlas Logging.md",
+            "---\ntitle: Atlas Logging\ntype: decision\nstatus: active\n---\n\nAtlas App uses structured JSON logs.\n",
+        )
+        vault_ops.invalidate_entity_index()
+        sel = ProviderSelection(provider="ollama", model="qwen3:8b")
+        with patch.object(wiki_gardener, "text_reply", side_effect=AssertionError("LLM must not be called in quick mode")):
+            plan = wiki_gardener.plan_garden(
+                self.vault, selection=sel, mode="quick", force_rescan=True, state_root=self.state,
+            )
+        self.assertEqual(plan["mode"], "deterministic")
+        self.assertEqual(plan["model_disclosure"]["packets_sent"], 0)
+
+    def test_h6_h7_missing_manifest_reconcile_dryrun_immutable_and_3state_crash_recovery(self) -> None:
+        note_rel = "Inbox/automatic-notes/Atlas Cache Policy.md"
+        _write(
+            self.vault / note_rel,
+            "---\ntitle: Atlas Cache Policy\ntype: decision\nstatus: active\n---\n\nAtlas App caches config for 60s.\n",
+        )
+        orig_bytes = (self.vault / note_rel).read_bytes()
+        vault_ops.invalidate_entity_index()
+
+        plan = wiki_gardener.plan_garden(self.vault, mode="quick", force_rescan=True, state_root=self.state)
+        self.assertEqual(len(plan["operations"]), 1, plan)
+        applied = wiki_gardener.apply_garden_plan(self.vault, plan["plan_id"], state_root=self.state)
+        self.assertEqual(applied["applied"], 1, applied)
+        batch_id = applied["batch_id"]
+        uid = applied["operations"][0]["undo_operation"]
+
+        # H7: Simulate crash right AFTER physical rollback succeeded but BEFORE garden-batches.json updated!
+        rb_phys = vault_ops._write_history.rollback(self.vault, uid, apply=True)
+        self.assertTrue(rb_phys.get("applied"), rb_phys)
+        self.assertEqual((self.vault / note_rel).read_bytes(), orig_bytes)
+
+        # Dry-run MUST report eligible without mutating garden-batches.json!
+        bpath = wiki_gardener._gardener_dir(self.vault, self.state) / "garden-batches.json"
+        bjson_before = bpath.read_bytes()
+        dry_u = wiki_gardener.undo_garden_batch(self.vault, batch_id, apply=False, state_root=self.state)
+        self.assertFalse(dry_u.get("error"), dry_u)
+        self.assertEqual(bpath.read_bytes(), bjson_before)
+
+        # Apply reconciles the already-before step cleanly AND resets plan op back to pending (M3)!
+        real_u = wiki_gardener.undo_garden_batch(self.vault, batch_id, apply=True, state_root=self.state)
+        self.assertFalse(real_u.get("error"), real_u)
+        self.assertTrue(any(s.get("reconciled_already_before") for s in real_u["steps"]), real_u)
+        reloaded_plans = wiki_gardener.list_garden_plans(self.vault, state_root=self.state)
+        self.assertEqual(reloaded_plans[0]["status"], "pending")
+
+        # H6: Missing manifest on a committed step MUST return reconcile_required (NEVER silently mark undone)!
+        applied2 = wiki_gardener.apply_garden_plan(self.vault, plan["plan_id"], state_root=self.state)
+        self.assertEqual(applied2["applied"], 1, applied2)
+        uid2 = applied2["operations"][0]["undo_operation"]
+        (vault_ops._write_history.history_base(self.vault) / uid2 / "manifest.json").unlink()
+        bjson_before2 = bpath.read_bytes()
+        dry_miss = wiki_gardener.undo_garden_batch(self.vault, applied2["batch_id"], apply=False, state_root=self.state)
+        self.assertTrue(dry_miss.get("reconcile_required"), dry_miss)
+        self.assertEqual(bpath.read_bytes(), bjson_before2)
+
+    def test_h8_h9_h10_block_preserving_consolidation_target_rev_pin_and_multi_supersedes(self) -> None:
+        # H9: Consolidate a note containing prose, numbered list, code block, and 18 distinct items (no 15-item cap!)
+        canon_rel = "wiki/decisions/Atlas Sync Protocol.md"
+        dup_rel = "Inbox/automatic-notes/Atlas Sync Protocol.md"
+        _write(
+            self.vault / canon_rel,
+            "---\ntitle: Atlas Sync Protocol\ntype: decision\nstatus: active\nproject: \"[[Atlas App]]\"\n---\n\nInitial sync spec.\n",
+        )
+        many_bullets = "\n".join(f"- Unique bullet fact number {i} for Atlas Sync." for i in range(1, 19))
+        _write(
+            self.vault / dup_rel,
+            "---\ntitle: Atlas Sync Protocol\ntype: decision\nstatus: active\n---\n\n"
+            "Prose paragraph explaining exponential backoff jitter.\n\n"
+            "1. First numbered recovery step.\n\n"
+            "```python\nbackoff = min(60, 2 ** attempt)\n```\n\n"
+            f"{many_bullets}\n",
+        )
+        vault_ops.invalidate_entity_index()
+        plan = wiki_gardener.plan_garden(
+            self.vault, mode="quick", include_existing_linked=True, include_promotions=True,
+            force_rescan=True, state_root=self.state,
+        )
+        cops = [o for o in plan["operations"] if o["action"] == "consolidate_note" and o["source_path"] == dup_rel]
+        self.assertEqual(len(cops), 1, plan["operations"])
+        # Real two-file unified diff in preview!
+        self.assertIn("exponential backoff jitter", cops[0]["diff_preview"])
+        self.assertIn("status: merged", cops[0]["diff_preview"])
+
+        # H8: If target mutates before apply, preflight refuses stale target rev!
+        orig_canon = (self.vault / canon_rel).read_text(encoding="utf-8")
+        (self.vault / canon_rel).write_text(orig_canon + "\nExternal edit.\n", encoding="utf-8")
+        stale_res = wiki_gardener.apply_garden_plan(self.vault, plan["plan_id"], op_ids=[cops[0]["op_id"]], state_root=self.state)
+        self.assertTrue(stale_res.get("preflight_failed") and stale_res.get("stale"), stale_res)
+
+        # Restore target & apply consolidation cleanly: ALL prose, code, numbered item & bullet 18 MUST appear!
+        (self.vault / canon_rel).write_text(orig_canon, encoding="utf-8")
+        vault_ops.invalidate_entity_index()
+        ok_res = wiki_gardener.apply_garden_plan(self.vault, plan["plan_id"], op_ids=[cops[0]["op_id"]], state_root=self.state)
+        self.assertGreaterEqual(ok_res["applied"], 1, ok_res)
+        merged_canon = (self.vault / canon_rel).read_text(encoding="utf-8")
+        self.assertIn("exponential backoff jitter", merged_canon)
+        self.assertIn("1. First numbered recovery step.", merged_canon)
+        self.assertIn("backoff = min(60, 2 ** attempt)", merged_canon)
+        self.assertIn("Unique bullet fact number 18", merged_canon)
+
+        # H10: Preserving multi-supersedes history in vault_ops.update_note!
+        old_a = "wiki/decisions/Old Auth A.md"
+        old_b = "wiki/decisions/Old Auth B.md"
+        new_c = "wiki/decisions/Unified Auth C.md"
+        _write(self.vault / old_a, "---\ntitle: Old Auth A\ntype: decision\nstatus: active\n---\n\nOld A.\n")
+        _write(self.vault / old_b, "---\ntitle: Old Auth B\ntype: decision\nstatus: active\n---\n\nOld B.\n")
+        _write(self.vault / new_c, "---\ntitle: Unified Auth C\ntype: decision\nstatus: active\n---\n\nNew C.\n")
+        vault_ops.invalidate_entity_index()
+        u1 = vault_ops.update_note(new_c, relations=[{"verb": "supersedes", "target": old_a}])
+        self.assertTrue(u1["written"], u1)
+        u2 = vault_ops.update_note(new_c, relations=[{"verb": "supersedes", "target": old_b}])
+        self.assertTrue(u2["written"], u2)
+        final_c = (self.vault / new_c).read_text(encoding="utf-8")
+        self.assertIn("Old Auth A", final_c)
+        self.assertIn("Old Auth B", final_c)
+
+    def test_m24_m27_m29_m30_project_bindings_guards_and_budget(self) -> None:
+        # M29: Incidental prose body mention of Atlas MUST NOT put an unowned decision into Atlas active_decisions!
+        _write(
+            self.vault / "wiki/decisions/Unrelated Mention.md",
+            "---\ntitle: Unrelated Mention\ntype: decision\nstatus: active\n---\n\nUnlike [[Atlas App]], we chose Go.\n",
+        )
+        # M30: Superseded live-capture decision MUST NOT leak into recent_captured_decisions!
+        _write(
+            self.vault / "Inbox/live-captures/Old Captured Decision.md",
+            "---\ntitle: Old Captured Decision\ntype: decision\norigin: live-capture\nstatus: captured\nproject: \"[[Atlas App]]\"\n---\n\nOld choice.\n",
+        )
+        _write(
+            self.vault / "wiki/decisions/New Active Decision.md",
+            "---\ntitle: New Active Decision\ntype: decision\nstatus: active\nproject: \"[[Atlas App]]\"\nsupersedes: \"[[Old Captured Decision]]\"\n---\n\nNew choice.\n",
+        )
+        vault_ops.invalidate_entity_index()
+        ctx = project_bindings.build_project_context(
+            self.vault, project="wiki/projects/Atlas App.md", max_chars=450, compact=True, state_root=self.state,
+        )
+        self.assertEqual({d["title"] for d in ctx["active_decisions"]}, {"New Active Decision", "Release schedule"})
+        self.assertNotIn("Unrelated Mention", {d["title"] for d in ctx["active_decisions"]})
+        self.assertEqual(ctx["recent_captured_decisions"], [])
+        # M27: Strict JSON envelope budget respected!
+        self.assertLessEqual(len(json.dumps(ctx, ensure_ascii=False)), 1600)
+
+
 if __name__ == "__main__":
     unittest.main()

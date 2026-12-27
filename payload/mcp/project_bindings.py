@@ -8,6 +8,7 @@ Markdown or writing any files into project repositories.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import copy
 from datetime import date, datetime, timezone
 import hashlib
 import importlib.util as _importlib_util
@@ -358,13 +359,17 @@ def resolve_workspace(
                 if not b.get("include_worktrees", True) or b.get("git_common_key") != git_key:
                     continue
                 b_sub = str(b.get("repo_subpath") or "")
-                # Fallback for legacy bindings saved before repo_subpath existed: infer subpath if original dir exists.
-                if not b_sub and b.get("workspace_path"):
+                # M23: For legacy bindings saved before repo_subpath existed, infer subpath only if original dir exists;
+                # refuse unsafe repo-wide fallback when the bound directory is missing!
+                if "repo_subpath" not in b and b.get("workspace_path"):
+                    orig_ws = Path(b["workspace_path"]).expanduser()
+                    if not orig_ws.is_dir():
+                        continue
                     try:
-                        _, inferred_sub, _ = _detect_git_repo_info(Path(b["workspace_path"]))
+                        _, inferred_sub, _ = _detect_git_repo_info(orig_ws)
                         b_sub = inferred_sub
                     except Exception:
-                        b_sub = ""
+                        continue
                 if _subpath_matches(b_sub, ws_subpath):
                     depth = len([seg for seg in b_sub.strip("/").split("/") if seg]) if b_sub.strip("/") else 0
                     wt_candidates.append((depth, {**b, "match_type": "git_worktree"}))
@@ -426,8 +431,11 @@ def preview_legacy_migration(
             "canonical_binding": canonical,
             "migration_action": "inspect_legacy_file",
         }
-    legacy_id = str(legacy_meta.get("project_id") or "")
-    legacy_memory = f"wiki/projects/{legacy_id}/memory.md" if legacy_id else ""
+    # M24: Read both `project` (legacy project_memory schema) and `project_id` keys.
+    legacy_id = str(legacy_meta.get("project") or legacy_meta.get("project_id") or "").strip()
+    legacy_memory = str(legacy_meta.get("memory_path") or "").strip() or (
+        f"wiki/projects/{legacy_id}/memory.md" if legacy_id else ""
+    )
     return {
         "legacy_found": True,
         "legacy_project_id": legacy_id,
@@ -485,15 +493,27 @@ def _opening_summary(text: str, max_chars: int = 240) -> str:
     return _clean_brief_text(" ".join(parts), max_chars=max_chars)
 
 
-_PROJECT_CHILDREN_CACHE: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+_PROJECT_CHILDREN_CACHE: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+
+
+def _eidx_content_fingerprint(vault: Path, eidx: Dict[str, Any]) -> str:
+    """Content-versioned fingerprint (M25) so reused memory addresses never serve stale children."""
+    parts: List[str] = []
+    for rel in sorted(eidx["graph"].documents):
+        try:
+            st = (vault / rel).lstat()
+            parts.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append(f"{rel}:missing")
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
 def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any]) -> Dict[str, Any]:
     """Deterministically collect all active child/linked notes and protected boards for a canonical project."""
-    cache_key = (os.path.normcase(str(vault.resolve())), project_rel, id(eidx))
+    cache_key = (os.path.normcase(str(vault.resolve())), project_rel, _eidx_content_fingerprint(vault, eidx))
     cached = _PROJECT_CHILDREN_CACHE.get(cache_key)
     if cached is not None:
-        return cached
+        return copy.deepcopy(cached)
     proj_key = vault_ops._link_key(project_rel)
     proj_stem = PurePosixPath(project_rel).stem
     proj_stem_first = (vault_ops._entity_key(proj_stem).split() or [""])[0]
@@ -565,10 +585,12 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
                     body_mentions_project = True
                     break
         attached = owned_by_project or explicit_rel_to_project or linked_by_project or body_mentions_project
+        # M29: Active decisions and rules require explicit ownership/applicability (or hub link without rival owner),
+        # NEVER incidental prose body mentions!
         belongs_for_decision_or_rule = (
             owned_by_project
             or applicable_rel_to_project
-            or ((linked_by_project or body_mentions_project) and not other_owners)
+            or (linked_by_project and not other_owners)
         )
 
         if is_ext:
@@ -593,8 +615,12 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
             "summary": _opening_summary(text, max_chars=120),
         }
 
+        # M30: Check effective lifecycle status BEFORE the live-capture shortcut so superseded/archived captures never leak!
+        if knowledge_schema is not None and status in knowledge_schema.INACTIVE_STATUSES:
+            continue
+
         # M6: Live-captured decisions stay distinguishable from promoted canonical active decisions.
-        if is_live_capture and fm_type == "decision" and raw_status in ("captured", "active", ""):
+        if is_live_capture and fm_type == "decision" and status in ("captured", "active"):
             if belongs_for_decision_or_rule:
                 recent_captured_decisions.append({**entry, "origin": "live-capture", "status": raw_status or "captured"})
             continue
@@ -632,7 +658,7 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
     if len(_PROJECT_CHILDREN_CACHE) > 24:
         _PROJECT_CHILDREN_CACHE.clear()
     _PROJECT_CHILDREN_CACHE[cache_key] = result_bundle
-    return result_bundle
+    return copy.deepcopy(result_bundle)
 
 
 def _pending_draft_count(vault: Path) -> int:
@@ -795,17 +821,26 @@ def build_project_context(
             "pending_review_count": pending_count,
             "context_brief": brief,
         }
-        # Enforce bounded total MCP JSON envelope when compact=True (Section 5.5).
+        # M27: Enforce strict total MCP JSON envelope budget loop when compact=True.
         if compact:
             envelope_budget = max(max_chars * 2, 1600)
-            if len(json.dumps(result_payload, ensure_ascii=False)) > envelope_budget:
+            def _env_size() -> int:
+                return len(json.dumps(result_payload, ensure_ascii=False))
+            if _env_size() > envelope_budget:
                 for key_name in ("related_notes", "recent_captured_decisions", "rules_and_preferences", "active_decisions"):
                     for item in result_payload[key_name]:
                         if "summary" in item:
                             item["summary"] = _clean_brief_text(item["summary"], 64)
-            if len(json.dumps(result_payload, ensure_ascii=False)) > envelope_budget:
-                result_payload["related_notes"] = result_payload["related_notes"][:3]
-                result_payload["context_brief"] = brief[:max(320, max_chars // 2)].rstrip() + "…"
+            for key_name in ("related_notes", "recent_captured_decisions", "due_reviews", "rules_and_preferences", "active_decisions"):
+                while _env_size() > envelope_budget and result_payload[key_name]:
+                    result_payload[key_name].pop()
+            if _env_size() > envelope_budget:
+                overhead = _env_size() - len(result_payload["context_brief"])
+                avail = max(120, envelope_budget - overhead - 8)
+                if len(result_payload["context_brief"]) > avail:
+                    result_payload["context_brief"] = result_payload["context_brief"][:avail].rstrip() + "…"
+            if _env_size() > envelope_budget and result_payload["project"].get("summary"):
+                result_payload["project"]["summary"] = _clean_brief_text(result_payload["project"]["summary"], 100)
         return result_payload
 
 

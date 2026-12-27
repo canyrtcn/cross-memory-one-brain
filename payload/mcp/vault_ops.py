@@ -2842,13 +2842,19 @@ def update_note(
     fm_lines, body, _ = _split_frontmatter(text)
     fields = {str(k): str(v) for k, v in (set_fields or {}).items()
               if str(k).lower() not in ("tags", "aliases")}
+    existing_fm_pre = _knowledge_schema.parse_frontmatter_scalars(text)
+    has_existing_supersedes = bool(
+        existing_fm_pre.get("supersedes")
+        or list(_knowledge_schema.frontmatter_values(fm_lines, {"supersedes"}))
+    )
     try:
-        validated_rel_additions = _format_curation_links(vault, rel, fields, project, relations)
+        validated_rel_additions = _format_curation_links(
+            vault, rel, fields, project, relations, has_existing_supersedes=has_existing_supersedes,
+        )
         if append:
             _knowledge_schema.managed_blocks(body.splitlines(), require_closed=True)
     except (OSError, ValueError) as exc:
         return {"error": str(exc), "written": False}
-    existing_fm_pre = _knowledge_schema.parse_frontmatter_scalars(text)
     project_changed = any(v != existing_fm_pre.get(k.lower()) for k, v in fields.items()
                           if k.lower() in {"project", "parent", "supersedes"})
     fields.setdefault("updated", datetime.now().strftime("%Y-%m-%d"))
@@ -5139,7 +5145,7 @@ def _resolve_vault_note_ref(vault: Path, ref: str, eidx: Dict[str, Any], source_
     return None, f"unresolved target note: {ref}"
 
 
-def _format_curation_links(vault, rel, fields, project, relations):
+def _format_curation_links(vault, rel, fields, project, relations, *, has_existing_supersedes: bool = False):
     """Canonicalize parameter shorthand. The final document determines role and graph validity."""
     keys = {k.lower(): k for k in fields}
     if relations is not None and not isinstance(relations, list):
@@ -5179,7 +5185,7 @@ def _format_curation_links(vault, rel, fields, project, relations):
             raise ValueError("non-empty relation target required")
         pairs.append((verb, formatted(ref)))
     successors = {link for verb, link in pairs if verb == "supersedes"}
-    if len(successors) == 1 and "supersedes" not in keys:
+    if len(successors) == 1 and "supersedes" not in keys and not has_existing_supersedes:
         fields["supersedes"] = next(iter(successors))
     return pairs
 

@@ -82,6 +82,69 @@ class Preview:
     current: str = field(default="", repr=False)
     fingerprint: tuple[str, str] | None = field(default=None, repr=False)
     section: str = field(default="", repr=False)
+    routing: dict | None = field(default=None, repr=False)
+
+
+def _preview_link(ref: str) -> str:
+    clean = str(ref or "").strip()
+    if not clean:
+        return ""
+    if clean.startswith("[[") and clean.endswith("]]"):
+        return clean
+    stem = PurePosixPath(clean.replace("\\", "/")).stem
+    return f"[[{stem}]]" if stem else clean
+
+
+def _effective_routing(key: str, item: dict, kind: str, path: str) -> dict:
+    """Bind staged routing strictly to the routed destination (H4)."""
+    source = item.get("source") if isinstance(item.get("source"), dict) else {}
+    raw = source.get("routing") if isinstance(source.get("routing"), dict) else {}
+    if not raw:
+        return {}
+    name = re.sub(r"[^\w .-]", "-", item.get("title", "")).strip(" .-")[:96] or "Capture"
+    default_path = f"Inbox/review/{key[:8]} - {name}.md"
+    routed_target = ""
+    if isinstance(raw.get("target"), str) and raw["target"].strip():
+        try:
+            routed_target = target_path(raw["target"].strip())
+        except ReviewError:
+            routed_target = ""
+
+    out: dict = {}
+    if kind == "new" and isinstance(raw.get("note_type"), str) and raw["note_type"].strip():
+        out["note_type"] = raw["note_type"].strip()
+
+    # Only carry project/relations when saving to the routed target (existing) or unredirected draft path (new).
+    destination_matches = (
+        (kind == "existing" and bool(routed_target) and path == routed_target)
+        or (kind == "new" and path in (default_path, routed_target))
+    )
+    if destination_matches:
+        if isinstance(raw.get("project"), str) and raw["project"].strip():
+            out["project"] = raw["project"].strip()
+        if isinstance(raw.get("relations"), list) and raw["relations"]:
+            valid_rels = [
+                {"verb": str(r["verb"]).strip().lower(), "target": str(r["target"]).strip()}
+                for r in raw["relations"][:6]
+                if isinstance(r, dict) and r.get("verb") and r.get("target")
+            ]
+            if valid_rels:
+                out["relations"] = valid_rels
+        if isinstance(raw.get("candidate_revs"), dict) and raw["candidate_revs"]:
+            pinned = {
+                str(k).strip(): str(v).strip()
+                for k, v in raw["candidate_revs"].items()
+                if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+            }
+            if pinned:
+                out["candidate_revs"] = pinned
+    return out
+
+
+def _routing_digest(routing: dict | None) -> str:
+    if not routing:
+        return ""
+    return digest([json.dumps(routing, sort_keys=True, ensure_ascii=False)])
 
 
 def review_section(vault_key: str, key: str, path: str, body: str) -> str:
@@ -95,20 +158,37 @@ def resulting_note(plan: Preview, *, today: str | None = None) -> tuple[str, int
     Use the writer's pure formatting functions. Dates reflect the preview day;
     a later save stamps its own date. No vault or global environment is changed.
     """
-    from payload.mcp import vault_ops
+    from payload.mcp import knowledge_schema, vault_ops
 
     day = today or date.today().isoformat()
     section = (plan.section or plan.body).strip()
     guarded = plan.id.startswith("guarded:")
+    routing = plan.routing if isinstance(plan.routing, dict) else {}
+    proj_link = _preview_link(routing.get("project", "")) if isinstance(routing.get("project"), str) else ""
+    rel_pairs = [
+        (str(r["verb"]).strip().lower(), _preview_link(str(r["target"])))
+        for r in (routing.get("relations") or ())
+        if isinstance(r, dict) and r.get("verb") and r.get("target")
+    ]
+
     if plan.kind == "existing":
         fields, body, _ = vault_ops._split_frontmatter(plan.current)
         tail = body.rstrip()
         if tail == section or tail.endswith("\n\n" + section):
             return plan.current, None
-        fields = vault_ops._apply_fields(fields, {"updated": day})
+        fm_updates = {"updated": day}
+        if proj_link:
+            fm_updates["project"] = proj_link
+        fields = vault_ops._apply_fields(fields, fm_updates)
         frontmatter = "---\n" + "\n".join(fields).strip("\n") + "\n---\n\n"
+        combined_body = (tail + "\n\n").lstrip("\n") + section + "\n"
+        if rel_pairs:
+            skip = [proj_link] if proj_link else []
+            combined_body, _ = knowledge_schema.merge_managed_relations(
+                combined_body, rel_pairs, skip_part_of_targets=skip,
+            )
         prefix = frontmatter + (tail + "\n\n").lstrip("\n")
-        return prefix + section + "\n", len(prefix)
+        return frontmatter + combined_body, len(prefix)
     title, note_type, summary = plan.title, "note", plan.title
     if guarded:
         path = PurePosixPath(plan.path)
@@ -116,9 +196,19 @@ def resulting_note(plan: Preview, *, today: str | None = None) -> tuple[str, int
         note_type = {"projects": "project", "decisions": "decision", "concepts": "concept",
                      "people": "person", "research": "research", "goals": "goal",
                      "finances": "finance", "health": "health"}.get(path.parts[1] if len(path.parts) > 2 else "", "note")
+    elif isinstance(routing.get("note_type"), str) and routing["note_type"].strip():
+        note_type = routing["note_type"].strip()
     fields = [f"title: {json.dumps(title, ensure_ascii=False)}", f"type: {note_type}", f"date: {day}",
               "tags:", f"  - {note_type}", "ai-first: true", "source: mcp"]
-    markdown = "---\n" + "\n".join(fields) + "\n---\n\n" + vault_ops._prepare_note_content(section, summary)
+    if proj_link:
+        fields = vault_ops._apply_fields(fields, {"project": proj_link})
+    body_out = vault_ops._prepare_note_content(section, summary)
+    if rel_pairs:
+        skip = [proj_link] if proj_link else []
+        body_out, _ = knowledge_schema.merge_managed_relations(
+            body_out, rel_pairs, skip_part_of_targets=skip,
+        )
+    markdown = "---\n" + "\n".join(fields).strip("\n") + "\n---\n\n" + body_out.lstrip("\n")
     return markdown, 0
 
 
@@ -367,9 +457,10 @@ class Review:
         if (rev is None) != (kind == "new"):
             raise ReviewError("This note already exists. Choose Append to note." if rev else
                               "This note does not exist. Choose Create note or select an existing note.")
-        token = digest([self.queue.key, key, kind, path, rev])
+        routing = _effective_routing(key, item, kind, path)
+        token = digest([self.queue.key, key, kind, path, rev, _routing_digest(routing)])
         plan = Preview(key, title, body, kind, path, rev, token, current,
-                       section=review_section(self.queue.key, key, path, body))
+                       section=review_section(self.queue.key, key, path, body), routing=routing or None)
         return validated_preview(plan)
 
     def approve(self, preview: Preview) -> None:
@@ -382,14 +473,15 @@ class Review:
         # Recheck source, destination and revision before persisting the approval.
         fresh = self.preview(preview.id, preview.kind, preview.path)
         if (fresh.confirmation != preview.confirmation or fresh.body != preview.body
-                or fresh.current != preview.current):
+                or fresh.current != preview.current or fresh.routing != preview.routing):
             raise ReviewError("The draft or target changed. Open a fresh preview before approving.")
         with self.queue.edit() as data:
             item = self._get(preview.id, data)
             if item["status"] == "saved":
                 raise ReviewError("This draft was already saved.")
             item.update(status="approved", approval={"kind": fresh.kind, "path": fresh.path,
-                        "rev": fresh.rev, "confirmation": fresh.confirmation, "at": timestamp()})
+                        "rev": fresh.rev, "confirmation": fresh.confirmation,
+                        "routing": fresh.routing or {}, "at": timestamp()})
 
     def save(self, key: str) -> bool:
         with self.queue.edit() as data:
@@ -400,12 +492,14 @@ class Review:
             if item["status"] != "approved" or not isinstance(plan, dict):
                 raise ReviewError("Inspect and approve this draft before saving.")
             kind, path, rev = plan["kind"], target_path(plan["path"]), plan["rev"]
+            routing = _effective_routing(key, item, kind, path)
+            expected_token = digest([self.queue.key, key, kind, path, rev, _routing_digest(routing)])
+            legacy_token = digest([self.queue.key, key, kind, path, rev]) if not routing else ""
             if (kind not in ("new", "existing")
-                    or plan["confirmation"] != digest([self.queue.key, key, kind, path, rev])):
+                    or plan["confirmation"] not in (expected_token, legacy_token)):
                 raise ReviewError("Open a new preview and approve this draft again.")
             title, body = clean_content(item["title"], item["body"])
             section = review_section(self.queue.key, key, path, body)
-            routing = item["source"].get("routing") if isinstance(item.get("source"), dict) and isinstance(item["source"].get("routing"), dict) else {}
             write = {"path": path, "append": section, "expected_rev": rev} if kind == "existing" else {
                 "path": path, "title": title, "content": section, "summary": title,
             }
@@ -421,6 +515,7 @@ class Review:
                 ]
                 if valid_rels:
                     write["relations"] = valid_rels
+            candidate_revs = routing.get("candidate_revs") if isinstance(routing.get("candidate_revs"), dict) else {}
 
             async def write_and_verify():
                 async with self._writer() as client:
@@ -430,6 +525,13 @@ class Review:
                         return before, False
                     if before != rev:
                         raise ReviewError("The target changed after approval. Review it again before saving.")
+                    # H4: Verify pinned candidate revisions before applying routed project/relations.
+                    for cpath, pinned_rev in candidate_revs.items():
+                        if cpath == path:
+                            continue
+                        cur_crev, _ = await self._read(client, cpath)
+                        if cur_crev != pinned_rev:
+                            raise ReviewError("A referenced project or target note changed after staging. Refresh and review again.")
                     self._verify_source(item["source"])
                     tool = "obsidian_update_note" if kind == "existing" else "obsidian_save_note"
                     outcome = await call_tool(client, tool, write)

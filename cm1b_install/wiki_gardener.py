@@ -457,7 +457,7 @@ def _compute_op_transform(
             fields["project"] = link
             changed_fm = True
     elif action == "supersede":
-        if vault_ops._link_key(link) != vault_ops._link_key(existing_fm.get("supersedes", "")):
+        if not existing_fm.get("supersedes"):
             fields["supersedes"] = link
             changed_fm = True
         try:
@@ -466,7 +466,7 @@ def _compute_op_transform(
             return norm_before, False, str(exc)
     elif action == "add_relation":
         v = (verb or "relates_to").strip().lower()
-        if v == "supersedes" and vault_ops._link_key(link) != vault_ops._link_key(existing_fm.get("supersedes", "")):
+        if v == "supersedes" and not existing_fm.get("supersedes"):
             fields["supersedes"] = link
             changed_fm = True
         skip = [val for val in (existing_fm.get("project"), existing_fm.get("parent")) if val]
@@ -492,6 +492,155 @@ def _compute_op_transform(
     return after, after != norm_before, None
 
 
+_BOILERPLATE_HEADINGS = frozenset({
+    "updates", "guncellemeler", "güncellemeler", "related", "related notes", "ilgili notlar",
+    "aenderungen", "änderungen", "mises a jour", "mises à jour", "actualizaciones",
+})
+
+
+def _block_dedup_key(block: str) -> str:
+    stripped = (block or "").strip()
+    if stripped.startswith(("- ", "* ", "+ ")) and "\n" not in stripped:
+        return vault_ops._top_bullet_dedup_key(stripped)
+    folded = vault_ops._fold(stripped)
+    return " ".join(folded.split())
+
+
+def _extract_consolidatable_blocks(source_text: str) -> list[str]:
+    """Extract ALL non-boilerplate Markdown blocks (prose, lists, tables, callouts, code) without loss (H9)."""
+    _, body, _ = knowledge_schema.split_frontmatter(source_text)
+    clean_body = knowledge_schema.strip_managed_map(body)
+    # Remove managed relations block so we don't copy relation boilerplate as prose.
+    clean_body = re.sub(
+        re.escape(knowledge_schema.RELATIONS_START) + r"[\s\S]*?" + re.escape(knowledge_schema.RELATIONS_END),
+        "",
+        clean_body,
+    )
+    blocks: list[str] = []
+    lines = clean_body.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        raw = lines[i]
+        s = raw.strip()
+        if not s or s.startswith("<!--"):
+            i += 1
+            continue
+        # Skip boilerplate headings and top-level title H1 matching note title.
+        hm = re.match(r"^(#{1,6})\s+(.+)$", s)
+        if hm:
+            h_level = len(hm.group(1))
+            h_norm = vault_ops._fold(hm.group(2).strip())
+            if h_level == 1 or h_norm in _BOILERPLATE_HEADINGS:
+                i += 1
+                continue
+            # Keep meaningful subheadings attached to the following paragraph/block if any, or standalone.
+            blocks.append(s)
+            i += 1
+            continue
+        # Fenced code block: keep intact as ONE atomic block.
+        fm = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", raw)
+        if fm:
+            marker = fm.group(1)
+            chunk = [raw]
+            i += 1
+            while i < n:
+                chunk.append(lines[i])
+                end_m = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$", lines[i])
+                i += 1
+                if end_m and end_m.group(1).startswith(marker):
+                    break
+            blocks.append("\n".join(chunk).strip())
+            continue
+        # Callout / blockquote block: keep consecutive `>` lines intact.
+        if s.startswith(">"):
+            chunk = [raw.rstrip()]
+            i += 1
+            while i < n and lines[i].strip().startswith(">"):
+                chunk.append(lines[i].rstrip())
+                i += 1
+            blocks.append("\n".join(chunk).strip())
+            continue
+        # Markdown table: keep consecutive pipe rows intact.
+        if "|" in s and i + 1 < n and re.match(r"^\s*\|?[\s:-]+\|[\s|:-]*$", lines[i + 1]):
+            chunk = [raw.rstrip(), lines[i + 1].rstrip()]
+            i += 2
+            while i < n and "|" in lines[i] and lines[i].strip():
+                chunk.append(lines[i].rstrip())
+                i += 1
+            blocks.append("\n".join(chunk).strip())
+            continue
+        # List item (bulleted or numbered, with indented continuations).
+        if re.match(r"^(?:[-*+]\s+|\d+[.)]\s+)", s):
+            chunk = [raw.rstrip()]
+            i += 1
+            while i < n and lines[i].strip() and (lines[i].startswith(("  ", "\t")) and not re.match(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", lines[i])):
+                chunk.append(lines[i].rstrip())
+                i += 1
+            item_txt = "\n".join(chunk).strip()
+            if len(item_txt) >= 4:
+                blocks.append(item_txt)
+            continue
+        # Prose paragraph: collect consecutive non-blank non-structural lines.
+        chunk = [raw.rstrip()]
+        i += 1
+        while i < n:
+            ns = lines[i].strip()
+            if (not ns or ns.startswith(("<!--", "#", ">", "```", "~~~"))
+                    or re.match(r"^(?:[-*+]\s+|\d+[.)]\s+)", ns)):
+                break
+            chunk.append(lines[i].rstrip())
+            i += 1
+        para = "\n".join(chunk).strip()
+        if len(para) >= 4:
+            blocks.append(para)
+    return blocks
+
+
+def _compute_consolidation_plan(
+    source_text: str,
+    target_text: str,
+    target_link: str,
+    *,
+    today: str,
+) -> tuple[list[str], str, str, str]:
+    """Compute distinct blocks to merge, target heading, preview target markdown, and preview merged source."""
+    src_blocks = _extract_consolidatable_blocks(source_text)
+    tgt_blocks = _extract_consolidatable_blocks(target_text)
+    tgt_keys = {_block_dedup_key(b) for b in tgt_blocks}
+    tgt_folded = " ".join(vault_ops._fold(target_text).split())
+    new_blocks: list[str] = []
+    seen_new: set[str] = set()
+    for blk in src_blocks:
+        k = _block_dedup_key(blk)
+        if not k or k in tgt_keys or k in seen_new or (len(k) >= 12 and k in tgt_folded):
+            continue
+        seen_new.add(k)
+        new_blocks.append(blk)
+
+    _, tgt_body, _ = vault_ops._split_frontmatter(target_text)
+    counts = vault_ops._h2_counts(tgt_body)
+    if counts.get("güncellemeler", 0) == 1:
+        heading = "Güncellemeler"
+    elif counts.get("guncellemeler", 0) == 1:
+        heading = "Guncellemeler"
+    else:
+        heading = "Updates"
+
+    tgt_after = target_text.replace("\r\n", "\n").replace("\r", "\n")
+    if new_blocks:
+        append_txt = "\n\n".join(new_blocks)
+        fm_t, body_t, _ = vault_ops._split_frontmatter(tgt_after)
+        fm_t = vault_ops._apply_fields(fm_t, {"updated": today})
+        tgt_after = "---\n" + "\n".join(fm_t).strip("\n") + "\n---\n\n" + body_t.rstrip() + f"\n\n## {heading}\n\n{append_txt}\n"
+
+    src_norm = source_text.replace("\r\n", "\n").replace("\r", "\n")
+    fm_s, body_s, _ = vault_ops._split_frontmatter(src_norm)
+    fm_s = vault_ops._apply_fields(fm_s, {"status": "merged", "merged_into": target_link, "updated": today})
+    src_after = "---\n" + "\n".join(fm_s).strip("\n") + "\n---\n\n" + body_s.lstrip("\n")
+    return new_blocks, heading, tgt_after, src_after
+
+
 def _build_preview_for_op(
     vault: Path,
     source_path: str,
@@ -506,7 +655,24 @@ def _build_preview_for_op(
     if action == "promote_note":
         return f"--- a/{source_path}\n+++ b/{target_path}\n@@ move_note @@\n- path: {source_path}\n+ path: {target_path}", ""
     if action == "consolidate_note":
-        return f"--- a/{source_path}\n+++ b/{target_path}\n@@ consolidate @@\n+ merge distinct facts into {target_path}\n+ mark {source_path} status: merged", ""
+        sf = vault_ops._resolve_in_vault(vault, source_path)
+        tf = vault_ops._resolve_in_vault(vault, target_path)
+        sb = vault_ops._read_safe(sf) if sf else None
+        tb = vault_ops._read_safe(tf) if tf else None
+        if not sb or not tb or getattr(sb, "read_truncated", False) or getattr(tb, "read_truncated", False):
+            return "", ""
+        tlink = vault_ops.format_canonical_link(target_path, stem_counts=eidx.get("stem_counts", {}))
+        _, _, tgt_after, src_after = _compute_consolidation_plan(str(sb), str(tb), tlink, today=today)
+        diff_t = list(difflib.unified_diff(
+            str(tb).replace("\r\n", "\n").splitlines(), tgt_after.splitlines(),
+            fromfile=f"a/{target_path}", tofile=f"b/{target_path}", n=2, lineterm="",
+        ))
+        diff_s = list(difflib.unified_diff(
+            str(sb).replace("\r\n", "\n").splitlines(), src_after.splitlines(),
+            fromfile=f"a/{source_path}", tofile=f"b/{source_path}", n=2, lineterm="",
+        ))
+        combined = diff_t[:45] + (["", "---"] if diff_t and diff_s else []) + diff_s[:25]
+        return "\n".join(combined), ""
     target_file = vault_ops._resolve_in_vault(vault, source_path)
     if target_file is None:
         return "", ""
@@ -824,7 +990,7 @@ def plan_garden(
     vault: Path,
     selection: ProviderSelection | None = None,
     *,
-    mode: str = "quick",
+    mode: str | None = None,
     max_packets: int = 10,
     include_existing_linked: bool = False,
     include_promotions: bool = False,
@@ -835,18 +1001,22 @@ def plan_garden(
     """Run G0 -> G4 and optionally persist a review-first Garden Plan outside the vault.
 
     Modes:
-    - `quick` (default when selection is None): local deterministic only (0 LLM calls).
+    - `quick` (default when selection is None): ALWAYS local deterministic only (0 LLM calls, H5).
     - `ambiguous`: deterministic first; sends ONLY packets with unresolved/ambiguous sources to `selection`.
     - `semantic`: full model-assisted review across all packets via `selection`.
     """
     vault = vault.expanduser().resolve(strict=True)
-    mode_norm = (mode or "quick").strip().lower()
-    if mode_norm not in ("quick", "ambiguous", "semantic"):
-        mode_norm = "quick"
-    if selection is not None:
+    if mode is None:
+        mode_norm = "semantic" if selection is not None else "quick"
+    else:
+        mode_norm = str(mode).strip().lower()
+        if mode_norm not in ("quick", "ambiguous", "semantic"):
+            mode_norm = "quick"
+    # H5: Explicit `quick` mode MUST guarantee 0 LLM calls even if a selection was passed!
+    if mode_norm == "quick":
+        selection = None
+    elif selection is not None:
         selection.checked()
-        if mode_norm == "quick":
-            mode_norm = "semantic"
     gdir = _gardener_dir(vault, state_root)
     state_path = gdir / "gardener-state.json"
     state = _load_json(state_path, {"version": 1, "fingerprints": {}, "rejected": {}, "feedback": []})
@@ -871,8 +1041,11 @@ def plan_garden(
     validated_ops: list[dict] = []
     rejected_by_validator: list[dict] = []
     errors: list[dict] = []
-    seen_op_keys: set[tuple[str, str, str]] = set()
+    seen_op_keys: set[tuple[str, str, str, str]] = set()
+    seen_relates_pairs: set[tuple[str, str]] = set()
+    seen_primary_parent_sources: set[str] = set()
     llm_packets_sent = 0
+    quota_hit = False
 
     with _bound_vault(vault):
         eidx = vault_ops.build_entity_index(vault)
@@ -881,55 +1054,25 @@ def plan_garden(
             k: set(v) for k, v in (eidx.get("parent_graph") or {}).items()
         }
         planned_supersedes = {k: set(v) for k, v in eidx["supersession_graph"].items()}
-        for packet in inventory["packets"]:
-            src_by_id = {s["sid"]: s for s in packet["sources"]}
-            cand_map = {h["ref"]: h for h in packet["canonical_homes"]}
-            for idx_x, prot in enumerate(packet.get("protected_targets") or (), start=1):
-                cand_map[f"X{idx_x}"] = prot
 
-            if selection is not None and mode_norm == "semantic":
-                llm_packets_sent += 1
-                try:
-                    raw_ops = _llm_packet_ops(selection, packet, plan_id)
-                except QuotaExhaustedError as exc:
-                    errors.append({"packet": packet["packet_id"], "error": str(exc), "quota_exhausted": True})
-                    break
-                except (ProviderError, ValueError) as exc:
-                    errors.append({"packet": packet["packet_id"], "error": str(exc)})
-                    continue
-            elif selection is not None and mode_norm == "ambiguous":
-                raw_ops = _deterministic_packet_ops(vault, packet, eidx)
-                covered_sids = {str(o.get("source") or "").upper() for o in raw_ops}
-                ambiguous_sources = [s for s in packet["sources"] if s["sid"] not in covered_sids]
-                if ambiguous_sources:
-                    sub_pkt = {**packet, "sources": ambiguous_sources}
-                    llm_packets_sent += 1
-                    try:
-                        raw_ops.extend(_llm_packet_ops(selection, sub_pkt, plan_id))
-                    except QuotaExhaustedError as exc:
-                        errors.append({"packet": packet["packet_id"], "error": str(exc), "quota_exhausted": True})
-                        break
-                    except (ProviderError, ValueError) as exc:
-                        errors.append({"packet": packet["packet_id"], "error": str(exc)})
-            else:
-                raw_ops = _deterministic_packet_ops(vault, packet, eidx)
-
-            for raw_op in raw_ops:
+        def _validate_and_collect(raw_ops_batch: list[dict], packet: dict, allowed_src_by_id: dict, cand_map: dict) -> set[str]:
+            """Validate one batch of raw ops and return the set of covered SIDs."""
+            covered: set[str] = set()
+            for raw_op in raw_ops_batch:
                 action = str(raw_op.get("action") or "").strip().lower()
                 if action == "noop":
                     continue
                 sid = str(raw_op.get("source") or "").strip().upper()
-                if not _REF_ID_FULL_RE.fullmatch(sid) or sid not in src_by_id:
+                if not _REF_ID_FULL_RE.fullmatch(sid) or sid not in allowed_src_by_id:
                     rejected_by_validator.append({"packet": packet["packet_id"], "reason": f"unknown_source:{sid}"})
                     continue
-                src = src_by_id[sid]
+                src = allowed_src_by_id[sid]
 
                 tid = str(raw_op.get("target") or "").strip().upper()
                 if not _REF_ID_FULL_RE.fullmatch(tid) or tid not in cand_map:
                     rejected_by_validator.append({"source": src["path"], "reason": f"unknown_target:{tid}"})
                     continue
 
-                # Preserve live-capture body invariant: only frontmatter `set_parent` is safe on live-captures.
                 if vault_ops._is_live_capture_path(src["path"]) and action != "set_parent":
                     rejected_by_validator.append({"source": src["path"], "reason": "live_capture_body_protected"})
                     continue
@@ -982,9 +1125,23 @@ def plan_garden(
 
                 target_cand = cand_map[tid]
                 target_path = target_cand["path"]
-                dedup_key = (vault_ops._link_key(src["path"]), action, vault_ops._link_key(target_path))
+                src_k = vault_ops._link_key(src["path"])
+                tgt_k = vault_ops._link_key(target_path)
+                # H10: Never allow two `set_parent` ops on the same source in one plan.
+                if action == "set_parent" and src_k in seen_primary_parent_sources:
+                    rejected_by_validator.append({
+                        "source": src["path"], "action": action, "target": target_path,
+                        "errors": ["multiple_set_parent_same_source"],
+                    })
+                    continue
+                # M15: Include verb in dedup key AND collapse symmetric A<->B `relates_to` pairs!
+                dedup_key = (src_k, action, verb, tgt_k)
                 if dedup_key in seen_op_keys:
                     continue
+                if action == "add_relation" and verb == "relates_to":
+                    sym_pair = (src_k, tgt_k) if src_k <= tgt_k else (tgt_k, src_k)
+                    if sym_pair in seen_relates_pairs:
+                        continue
                 if action == "set_parent" or verb == "part_of":
                     if knowledge_schema.would_create_parent_cycle(src["path"], target_path, planned_parent_graph):
                         rejected_by_validator.append({
@@ -1016,10 +1173,16 @@ def plan_garden(
                 if not diff_preview:
                     continue
                 seen_op_keys.add(dedup_key)
+                if action == "set_parent":
+                    seen_primary_parent_sources.add(src_k)
+                if action == "add_relation" and verb == "relates_to":
+                    sym_pair = (src_k, tgt_k) if src_k <= tgt_k else (tgt_k, src_k)
+                    seen_relates_pairs.add(sym_pair)
                 if action == "set_parent" or verb == "part_of":
                     planned_parent_graph.setdefault(src["path"], set()).add(target_path)
                 if action == "supersede" or verb == "supersedes":
                     planned_supersedes.setdefault(src["path"], set()).add(target_path)
+                covered.add(sid)
 
                 op_id = "op-" + hashlib.sha256(f"{plan_id}:{sig}".encode("utf-8")).hexdigest()[:10]
                 validated_ops.append({
@@ -1045,6 +1208,46 @@ def plan_garden(
                     "plan_date": today,
                     "diff_preview": diff_preview,
                 })
+            return covered
+
+        for packet in inventory["packets"]:
+            src_by_id = {s["sid"]: s for s in packet["sources"]}
+            cand_map = {h["ref"]: h for h in packet["canonical_homes"]}
+            for idx_x, prot in enumerate(packet.get("protected_targets") or (), start=1):
+                cand_map[f"X{idx_x}"] = prot
+
+            if selection is not None and mode_norm == "semantic":
+                if not quota_hit:
+                    llm_packets_sent += 1
+                    try:
+                        raw_ops = _llm_packet_ops(selection, packet, plan_id)
+                        _validate_and_collect(raw_ops, packet, src_by_id, cand_map)
+                    except QuotaExhaustedError as exc:
+                        errors.append({"packet": packet["packet_id"], "error": str(exc), "quota_exhausted": True})
+                        quota_hit = True
+                    except (ProviderError, ValueError) as exc:
+                        errors.append({"packet": packet["packet_id"], "error": str(exc)})
+            elif selection is not None and mode_norm == "ambiguous":
+                # M12: Validate deterministic ops FIRST so rejected deterministic ops don't hide sources from LLM!
+                det_ops = _deterministic_packet_ops(vault, packet, eidx)
+                covered_sids = _validate_and_collect(det_ops, packet, src_by_id, cand_map)
+                ambiguous_sources = [s for s in packet["sources"] if s["sid"] not in covered_sids]
+                # M11: On quota exhaustion, skip further LLM calls but keep running deterministic ops for remaining packets!
+                if ambiguous_sources and not quota_hit:
+                    sub_pkt = {**packet, "sources": ambiguous_sources}
+                    sub_src_by_id = {s["sid"]: s for s in ambiguous_sources}
+                    llm_packets_sent += 1
+                    try:
+                        llm_raw = _llm_packet_ops(selection, sub_pkt, plan_id)
+                        _validate_and_collect(llm_raw, packet, sub_src_by_id, cand_map)
+                    except QuotaExhaustedError as exc:
+                        errors.append({"packet": packet["packet_id"], "error": str(exc), "quota_exhausted": True})
+                        quota_hit = True
+                    except (ProviderError, ValueError) as exc:
+                        errors.append({"packet": packet["packet_id"], "error": str(exc)})
+            else:
+                det_ops = _deterministic_packet_ops(vault, packet, eidx)
+                _validate_and_collect(det_ops, packet, src_by_id, cand_map)
 
             # Optional Inbox promotion / consolidation proposals (review-gated, non-destructive, undoable).
             if include_promotions:
@@ -1058,7 +1261,7 @@ def plan_garden(
                         continue
                     act = pc["action"]
                     tpath = pc["target_path"]
-                    dkey = (vault_ops._link_key(src["path"]), act, vault_ops._link_key(tpath))
+                    dkey = (vault_ops._link_key(src["path"]), act, pc["verb"], vault_ops._link_key(tpath))
                     if dkey in seen_op_keys:
                         continue
                     sig = _rejection_sig(src["path"], act, tpath, pc["verb"], src["sha"])
@@ -1097,6 +1300,19 @@ def plan_garden(
                         "plan_date": today,
                         "diff_preview": diff_preview,
                     })
+
+        # M1: Wire `preview_combined_source_diff` for sources with >1 validated op in the same plan!
+        ops_by_src: dict[str, list[dict]] = {}
+        for vop in validated_ops:
+            if vop["action"] not in ("promote_note", "consolidate_note"):
+                ops_by_src.setdefault(vop["source_path"], []).append(vop)
+        for spath, sops in ops_by_src.items():
+            if len(sops) > 1:
+                cdiff, csha = preview_combined_source_diff(vault, spath, sops, eidx, today=today)
+                if cdiff:
+                    for s_op in sops:
+                        s_op["combined_source_diff"] = cdiff
+                        s_op["combined_expected_after_sha"] = csha
 
     model_disclosure = (
         {
@@ -1219,47 +1435,110 @@ def dismiss_garden_operation(
 _UNFINISHED_BATCH_STATUSES = frozenset({"in_progress", "undo_in_progress", "reconcile_required"})
 
 
-def _verify_batch_undo_chain(vault: Path, undo_ops_chronological: list[dict]) -> tuple[bool, str, list[str]]:
-    """Verify contiguous write_history hash chains per physical file across a multi-op batch.
+def _verify_batch_undo_chain(vault: Path, undo_ops_chronological: list[dict]) -> tuple[bool, str, list[str], list[str]]:
+    """3-state verification for resumable multi-op undo chains (H7).
 
-    Handles shared bookkeeping files (log.md, Logs/YYYY-MM-DD.md, index.md) cleanly:
-    for each physical file touched across the batch, verifies step[k].before == step[k-1].after
-    and that the final step's after-hash equals the live file bytes on disk right now.
+    Returns `(ok, reason, ordered_uids_to_rollback, already_before_uids)`:
+    - Detects pending `undo-recovery.zip` on a step (delegated cleanly to `write_history.rollback`).
+    - Detects trailing steps whose files are ALREADY restored to `before` on disk (crash right after
+      physical rollback before `garden-batches.json` persisted `undo_status="undone"`).
+    - Verifies contiguous `step[k].before == step[k-1].after` and live disk == final active step's `after`.
     """
     wh = vault_ops._write_history
-    chain_by_file: dict[str, list[tuple[str | None, str | None, str]]] = {}
-    ordered_uids: list[str] = []
+    loaded_steps: list[tuple[str, Path, dict]] = []
     for rec in undo_ops_chronological:
         uid = rec.get("undo_operation")
         if not uid or rec.get("noop") or rec.get("undo_status") in ("undone", "noop_unwritten"):
             continue
-        ordered_uids.append(uid)
         try:
-            _, grouped = wh._load_operation(vault, uid)
+            base, grouped = wh._load_operation(vault, uid)
         except Exception as exc:
-            return False, f"could not load undo manifest {uid}: {exc}", []
+            return False, f"could not load undo manifest {uid}: {exc}", [], []
+        loaded_steps.append((uid, base, grouped))
+
+    if not loaded_steps:
+        return True, "ok", [], []
+
+    # Check live SHA of every file touched across loaded steps.
+    live_sha: dict[str, str | None] = {}
+    for _, _, grouped in loaded_steps:
+        for rel in grouped:
+            if rel in live_sha:
+                continue
+            disk_path = vault_ops._resolve_in_vault(vault, rel, markdown_only=False)
+            if disk_path is None:
+                return False, f"unsafe path in undo chain: {rel}", [], []
+            live_sha[rel] = wh.digest(wh._bytes(disk_path))
+
+    # Peel trailing steps that were ALREADY physically rolled back before a crash (`live == before`).
+    already_before_uids: list[str] = []
+    active_steps = list(loaded_steps)
+    while active_steps:
+        uid, base, grouped = active_steps[-1]
+        if (base / wh._RECOVERY_FILE).exists():
+            # Pending write_history recovery zip: keep in active_steps so wh.rollback() finishes recovery!
+            break
+        all_match_before = True
+        any_differs_from_after = False
+        for rel, entry in grouped.items():
+            b_sha = wh.digest(entry["before"])
+            a_sha = entry["after"]
+            if live_sha[rel] != b_sha:
+                all_match_before = False
+                break
+            if b_sha != a_sha:
+                any_differs_from_after = True
+        if all_match_before and any_differs_from_after:
+            already_before_uids.append(uid)
+            active_steps.pop()
+        else:
+            break
+
+    chain_by_file: dict[str, list[tuple[str | None, str | None, str, bool]]] = {}
+    ordered_uids: list[str] = []
+    for uid, base, grouped in active_steps:
+        ordered_uids.append(uid)
+        has_rec = (base / wh._RECOVERY_FILE).exists()
         for rel, entry in grouped.items():
             before_sha = wh.digest(entry["before"])
-            chain_by_file.setdefault(rel, []).append((before_sha, entry["after"], uid))
+            chain_by_file.setdefault(rel, []).append((before_sha, entry["after"], uid, has_rec))
 
     for rel, steps in chain_by_file.items():
         for i in range(1, len(steps)):
             prev_after = steps[i - 1][1]
             curr_before = steps[i][0]
             if prev_after != curr_before:
-                return False, f"broken undo chain for {rel} between {steps[i - 1][2]} and {steps[i][2]}", []
+                return False, f"broken undo chain for {rel} between {steps[i - 1][2]} and {steps[i][2]}", [], []
         final_expected = steps[-1][1]
-        disk_path = vault_ops._resolve_in_vault(vault, rel, markdown_only=False)
-        if disk_path is None:
-            return False, f"unsafe path in undo chain: {rel}", []
-        actual_sha = wh.digest(wh._bytes(disk_path))
-        if actual_sha != final_expected:
-            return False, f"file changed after batch apply: {rel}", []
-    return True, "ok", ordered_uids
+        final_has_recovery = steps[-1][3]
+        if not final_has_recovery and live_sha[rel] != final_expected:
+            return False, f"file changed after batch apply: {rel}", [], []
+    return True, "ok", ordered_uids, already_before_uids
 
 
-def _rollback_applied_records(vault: Path, applied_records: list[dict]) -> tuple[int, list[str]]:
-    """Reverse-order rollback of already-applied records inside a failed batch, updating step status."""
+def _check_missing_manifest_step(vault: Path, rec: dict) -> tuple[bool, str]:
+    """H6: Distinguish genuinely unwritten preallocated op from missing manifest on committed/modified file."""
+    wh = vault_ops._write_history
+    uid = rec.get("undo_operation") or ""
+    if rec.get("committed"):
+        return False, f"missing undo manifest for committed step {uid}"
+    src_path = rec.get("source_path") or ""
+    src_before = rec.get("source_before_sha")
+    if not src_path or not src_before:
+        return False, f"missing undo manifest and before-hash for step {uid}"
+    disk_src = vault_ops._resolve_in_vault(vault, src_path, markdown_only=False)
+    if disk_src is None or wh.digest(wh._bytes(disk_src)) != src_before:
+        return False, f"missing undo manifest and source file changed for step {uid}"
+    tgt_before = rec.get("target_before_sha")
+    if tgt_before and rec.get("target_path"):
+        disk_tgt = vault_ops._resolve_in_vault(vault, rec["target_path"], markdown_only=False)
+        if disk_tgt is None or wh.digest(wh._bytes(disk_tgt)) != tgt_before:
+            return False, f"missing undo manifest and target file changed for step {uid}"
+    return True, "noop_unwritten"
+
+
+def _rollback_applied_records(vault: Path, applied_records: list[dict], *, on_step_persist=None) -> tuple[int, list[str]]:
+    """Reverse-order rollback of already-applied records inside a failed batch, persisting per step (M5)."""
     wh = vault_ops._write_history
     undone = 0
     errors: list[str] = []
@@ -1267,10 +1546,16 @@ def _rollback_applied_records(vault: Path, applied_records: list[dict]) -> tuple
         uid = rec.get("undo_operation")
         if not uid or rec.get("noop") or rec.get("undo_status") in ("undone", "noop_unwritten"):
             continue
-        # If process crashed before the manifest was written for a preallocated ID, treat cleanly as unwritten.
         manifest_path = wh.history_base(vault) / uid / "manifest.json"
         if not manifest_path.is_file():
-            rec["undo_status"] = "noop_unwritten"
+            safe_unwritten, reason = _check_missing_manifest_step(vault, rec)
+            if safe_unwritten:
+                rec["undo_status"] = "noop_unwritten"
+            else:
+                rec["undo_status"] = "failed"
+                errors.append(reason)
+            if on_step_persist:
+                on_step_persist()
             continue
         try:
             res = wh.rollback(vault, uid, apply=True)
@@ -1283,6 +1568,8 @@ def _rollback_applied_records(vault: Path, applied_records: list[dict]) -> tuple
         except Exception as exc:
             rec["undo_status"] = "failed"
             errors.append(f"{uid}: {exc}")
+        if on_step_persist:
+            on_step_persist()
     vault_ops.invalidate_entity_index(vault)
     return undone, errors
 
@@ -1309,10 +1596,11 @@ def apply_garden_plan(
         if plan is None:
             return {"error": f"plan not found: {plan_id}", "applied": 0}
         state = _load_json(
-            state_path, {"version": 1, "fingerprints": {}, "rejected": {}},
+            state_path, {"version": 1, "fingerprints": {}, "rejected": {}, "feedback": []},
             strict=True, schema={"fingerprints": dict, "rejected": dict},
         )
         rejected_sigs = set((state.get("rejected") or {}).keys())
+        feedback_list = [f for f in (state.get("feedback") or []) if isinstance(f, dict)]
 
         # H5/H6: Refuse new plan applies while an interrupted or unreconciled batch is pending recovery!
         existing_bstore = _load_json(batches_path, {"version": 1, "batches": []}, strict=True, schema={"batches": list})
@@ -1356,6 +1644,7 @@ def apply_garden_plan(
                 k: set(v) for k, v in (eidx.get("parent_graph") or {}).items()
             }
             batch_supersedes = {k: set(v) for k, v in eidx["supersession_graph"].items()}
+            batch_set_parent_sources: set[str] = set()
             for op in selected:
                 src_path = op["source_path"]
                 op_sig = op.get("rejection_sig") or _rejection_sig(
@@ -1364,6 +1653,20 @@ def apply_garden_plan(
                 if op_sig in rejected_sigs:
                     preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": "operation_was_dismissed"})
                     continue
+                # M10: Enforce structured feedback dismissals at apply preflight too!
+                fb_err = _feedback_suppresses(
+                    feedback_list, src_path, op["action"], op["target_path"], op.get("source_sha") or "",
+                )
+                if fb_err:
+                    preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": fb_err})
+                    continue
+                # H10: Refuse >1 set_parent on the same source in one batch!
+                if op["action"] == "set_parent":
+                    sk = vault_ops._link_key(src_path)
+                    if sk in batch_set_parent_sources:
+                        preflight_errors.append({"op_id": op["op_id"], "path": src_path, "error": "multiple_set_parent_same_source"})
+                        continue
+                    batch_set_parent_sources.add(sk)
                 src_file = vault_ops._resolve_in_vault(vault, src_path)
                 src_text = vault_ops._read_safe(src_file) if src_file else None
                 if src_text is None or getattr(src_text, "read_truncated", False):
@@ -1456,30 +1759,60 @@ def apply_garden_plan(
             apply_errors: list[dict] = []
             uncertain_records: list[dict] = []
             fps = dict(state.get("fingerprints") or {})
+            wh = vault_ops._write_history
 
-            # H5: Hold ONE vault_transaction lock across the entire batch + mid-batch rollback so
-            # concurrent MCP writers cannot interleave log.md or target notes mid-batch!
-            with vault_ops.vault_transaction(vault):
+            # M4: If vault_transaction acquisition fails before any write, clear the empty batch instead of wedging!
+            try:
+                tx_ctx = vault_ops.vault_transaction(vault)
+                tx_ctx.__enter__()
+            except Exception as exc:
+                batches.remove(batch_record)
+                _save_json(batches_path, {"version": 1, "batches": batches[:30]})
+                return {
+                    "plan_id": plan_id,
+                    "batch_id": None,
+                    "applied": 0,
+                    "preflight_failed": True,
+                    "errors": [{"error": f"vault_lock_unavailable: {exc}"}],
+                }
+
+            try:
                 try:
                     for op in selected:
                         src_path = op["source_path"]
                         exp_rev = latest_rev_by_path.get(src_path, op["source_rev"])
                         action = op["action"]
-                        # Re-verify live rev inside the transaction before writing (prevents preflight->lock race).
+                        # H8: Re-verify BOTH source rev AND pinned target rev inside the transaction!
                         live_file = vault_ops._resolve_in_vault(vault, src_path)
                         live_txt = vault_ops._read_safe(live_file) if live_file else None
                         if live_txt is None or getattr(live_txt, "read_truncated", False) or vault_ops._text_rev(str(live_txt)) != exp_rev:
                             apply_errors.append({"op_id": op["op_id"], "path": src_path, "error": "stale_revision_at_commit"})
                             break
 
-                        # Pre-allocate and persist the undo_operation ID BEFORE physical mutation!
+                        pinned_tgt_rev = latest_rev_by_path.get(op["target_path"], op.get("target_rev") or "")
+                        tgt_before_sha = None
+                        if action != "promote_note" and op.get("target_path"):
+                            t_live_file = vault_ops._resolve_in_vault(vault, op["target_path"])
+                            t_live_txt = vault_ops._read_safe(t_live_file) if (t_live_file and t_live_file.is_file()) else None
+                            if t_live_txt is None or getattr(t_live_txt, "read_truncated", False):
+                                apply_errors.append({"op_id": op["op_id"], "path": op["target_path"], "error": "target_missing_at_commit"})
+                                break
+                            if pinned_tgt_rev and vault_ops._text_rev(str(t_live_txt)) != pinned_tgt_rev:
+                                apply_errors.append({"op_id": op["op_id"], "path": op["target_path"], "error": "stale_target_revision_at_commit"})
+                                break
+                            tgt_before_sha = wh.digest(wh._bytes(t_live_file))
+
+                        # Pre-allocate and persist the undo_operation ID + exact before SHA BEFORE physical mutation (H6)!
                         pre_uid = uuid4().hex
+                        src_before_sha = wh.digest(wh._bytes(live_file))
                         step_rec = {
                             "op_id": op["op_id"],
                             "source_path": src_path,
                             "target_path": op["target_path"],
                             "action": action,
                             "undo_operation": pre_uid,
+                            "source_before_sha": src_before_sha,
+                            "target_before_sha": tgt_before_sha,
                             "noop": False,
                             "undo_status": "pending",
                             "committed": False,
@@ -1488,7 +1821,7 @@ def apply_garden_plan(
                         batch_record["operations"] = list(applied_records)
                         _save_json(batches_path, {"version": 1, "batches": batches[:30]})
 
-                        with vault_ops._write_history.preallocate_operation(pre_uid):
+                        with wh.preallocate_operation(pre_uid):
                             if action == "set_parent":
                                 res = vault_ops.update_note(
                                     src_path, project=op["target_path"], expected_rev=exp_rev, protect_external=True,
@@ -1508,34 +1841,30 @@ def apply_garden_plan(
                                     protect_external=True,
                                 )
                             elif action == "promote_note":
+                                # H8: Pass expected_rev to move_note!
                                 res = vault_ops.move_note(
-                                    src_path, op["target_path"], protect_external=True,
+                                    src_path, op["target_path"], expected_rev=exp_rev, protect_external=True,
                                 )
                                 if res.get("moved") and not res.get("error"):
                                     res = {**res, "written": True, "verified": True, "rev": res.get("rev") or "moved"}
                             elif action == "consolidate_note":
-                                _, src_body, _ = knowledge_schema.split_frontmatter(str(live_txt))
-                                src_bullets = [
-                                    ln.strip() for _, ln in knowledge_schema.markdown_lines(src_body.splitlines())
-                                    if ln.strip().startswith("- ") and len(ln.strip()) >= 6
-                                ]
+                                # H8 + H9: Block-preserving merge with strict target rev pinning and zero loss!
                                 tgt_file_live = vault_ops._resolve_in_vault(vault, op["target_path"])
                                 tgt_txt_live = vault_ops._read_safe(tgt_file_live) if tgt_file_live else None
                                 if tgt_txt_live is None or getattr(tgt_txt_live, "read_truncated", False):
                                     res = {"error": "consolidate_target_unreadable", "written": False}
                                 else:
-                                    tgt_rev_live = latest_rev_by_path.get(op["target_path"], vault_ops._text_rev(str(tgt_txt_live)))
-                                    tgt_bkeys = {
-                                        vault_ops._top_bullet_dedup_key(ln)
-                                        for _, ln in knowledge_schema.markdown_lines(str(tgt_txt_live).splitlines())
-                                    }
-                                    new_bullets = [b for b in src_bullets if vault_ops._top_bullet_dedup_key(b) not in tgt_bkeys]
-                                    if new_bullets:
+                                    tgt_rev_expected = pinned_tgt_rev or vault_ops._text_rev(str(tgt_txt_live))
+                                    tlink = op.get("target_link") or f"[[{PurePosixPath(op['target_path']).stem}]]"
+                                    new_blocks, tgt_heading, _, _ = _compute_consolidation_plan(
+                                        str(live_txt), str(tgt_txt_live), tlink, today=datetime.now().strftime("%Y-%m-%d"),
+                                    )
+                                    if new_blocks:
                                         res_tgt = vault_ops.update_note(
                                             op["target_path"],
-                                            append="\n".join(new_bullets[:15]),
-                                            heading="Updates",
-                                            expected_rev=tgt_rev_live,
+                                            append="\n\n".join(new_blocks),
+                                            heading=tgt_heading,
+                                            expected_rev=tgt_rev_expected,
                                             protect_external=True,
                                         )
                                     else:
@@ -1543,7 +1872,14 @@ def apply_garden_plan(
                                     if res_tgt.get("error"):
                                         res = res_tgt
                                     else:
-                                        if res_tgt.get("written") and res_tgt.get("rev"):
+                                        # Verify zero unique blocks remain unmerged before marking source `status: merged`!
+                                        tgt_after_txt = vault_ops._read_safe(tgt_file_live) if tgt_file_live else None
+                                        leftover_blocks, _, _, _ = _compute_consolidation_plan(
+                                            str(live_txt), str(tgt_after_txt or ""), tlink, today=datetime.now().strftime("%Y-%m-%d"),
+                                        )
+                                        if leftover_blocks:
+                                            res = {"error": f"consolidation_incomplete:{len(leftover_blocks)}_blocks_unmerged", "written": False}
+                                        elif res_tgt.get("written") and res_tgt.get("rev"):
                                             step_rec["undo_operation"] = res_tgt.get("undo_operation") or pre_uid
                                             step_rec["committed"] = True
                                             latest_rev_by_path[op["target_path"]] = res_tgt["rev"]
@@ -1554,6 +1890,7 @@ def apply_garden_plan(
                                                 "target_path": op["target_path"],
                                                 "action": "consolidate_mark_merged",
                                                 "undo_operation": pre_uid_src,
+                                                "source_before_sha": src_before_sha,
                                                 "noop": False,
                                                 "undo_status": "pending",
                                                 "committed": False,
@@ -1563,12 +1900,12 @@ def apply_garden_plan(
                                             pre_uid = pre_uid_src
                                             batch_record["operations"] = list(applied_records)
                                             _save_json(batches_path, {"version": 1, "batches": batches[:30]})
-                                            with vault_ops._write_history.preallocate_operation(pre_uid_src):
+                                            with wh.preallocate_operation(pre_uid_src):
                                                 res = vault_ops.update_note(
                                                     src_path,
                                                     set_fields={
                                                         "status": "merged",
-                                                        "merged_into": op.get("target_link") or f"[[{PurePosixPath(op['target_path']).stem}]]",
+                                                        "merged_into": tlink,
                                                     },
                                                     expected_rev=exp_rev,
                                                     protect_external=True,
@@ -1578,7 +1915,7 @@ def apply_garden_plan(
                                                 src_path,
                                                 set_fields={
                                                     "status": "merged",
-                                                    "merged_into": op.get("target_link") or f"[[{PurePosixPath(op['target_path']).stem}]]",
+                                                    "merged_into": tlink,
                                                 },
                                                 expected_rev=exp_rev,
                                                 protect_external=True,
@@ -1588,12 +1925,10 @@ def apply_garden_plan(
                                 apply_errors.append({"op_id": op["op_id"], "error": f"unsupported_action:{action}"})
                                 break
 
-                        # Strict verification check: `_unverified_write()` returns written=True, verified=False, rev=None!
                         verified_ok = bool(
                             (res.get("written") and res.get("rev") and res.get("verified") is not False and not res.get("error"))
                             or res.get("noop")
                         )
-                        # When single-op same-day apply matches plan_date, confirm committed content matches preview hash.
                         if verified_ok and res.get("written") and op.get("expected_after_sha") and src_path not in latest_rev_by_path:
                             if op.get("plan_date") == datetime.now().strftime("%Y-%m-%d"):
                                 chk_file = vault_ops._resolve_in_vault(vault, src_path)
@@ -1618,8 +1953,7 @@ def apply_garden_plan(
                             if actual_uid and not res.get("noop"):
                                 step_rec["undo_operation"] = actual_uid
                             else:
-                                # Confirm whether pre_uid produced a disk manifest; if not, remove phantom record.
-                                mpath = vault_ops._write_history.history_base(vault) / pre_uid / "manifest.json"
+                                mpath = wh.history_base(vault) / pre_uid / "manifest.json"
                                 if not mpath.is_file():
                                     applied_records.pop()
                             batch_record["operations"] = list(applied_records)
@@ -1633,7 +1967,11 @@ def apply_garden_plan(
 
                 # Atomic batch behavior: if ANY operation failed mid-batch, roll back earlier writes inside the same lock!
                 if apply_errors:
-                    undone_cnt, rb_errs = _rollback_applied_records(vault, applied_records)
+                    def _persist_rb():
+                        batch_record["operations"] = list(applied_records)
+                        _save_json(batches_path, {"version": 1, "batches": batches[:30]})
+
+                    undone_cnt, rb_errs = _rollback_applied_records(vault, applied_records, on_step_persist=_persist_rb)
                     batch_record["status"] = "rolled_back" if not rb_errs and not uncertain_records else "reconcile_required"
                     batch_record["rollback_undone"] = undone_cnt
                     if rb_errs:
@@ -1641,8 +1979,7 @@ def apply_garden_plan(
                         batch_record["last_error"] = rb_errs[0]
                     if uncertain_records:
                         batch_record["uncertain"] = uncertain_records
-                    batch_record["operations"] = list(applied_records)
-                    _save_json(batches_path, {"version": 1, "batches": batches[:30]})
+                    _persist_rb()
                     return {
                         "plan_id": plan_id,
                         "batch_id": batch_id,
@@ -1668,6 +2005,8 @@ def apply_garden_plan(
                 state["fingerprints"] = fps
                 _save_json(state_path, state)
                 _save_json(batches_path, {"version": 1, "batches": batches[:30]})
+            finally:
+                tx_ctx.__exit__(None, None, None)
 
     return {
         "plan_id": plan_id,
@@ -1685,10 +2024,12 @@ def undo_garden_batch(
     apply: bool = False,
     state_root: Path | None = None,
 ) -> dict:
-    """Plan or execute resumable reverse-order grouped rollback under a single vault transaction."""
+    """Plan or execute resumable 3-state reverse-order grouped rollback under a single vault transaction (H6, H7, M3)."""
     vault = vault.expanduser().resolve(strict=True)
     gdir = _gardener_dir(vault, state_root)
     batches_path = gdir / "garden-batches.json"
+    plans_path = gdir / "garden-plans.json"
+    state_path = gdir / "gardener-state.json"
 
     with _gardener_lock(gdir):
         bstore = _load_json(batches_path, {"version": 1, "batches": []}, strict=True, schema={"batches": list})
@@ -1699,32 +2040,98 @@ def undo_garden_batch(
 
         wh = vault_ops._write_history
         all_ops = [op for op in (batch.get("operations") or []) if isinstance(op, dict)]
-        # Reconcile crash-interrupted preallocated ops that never wrote a disk manifest before terminating.
-        cleaned_unwritten = False
+
+        # H6: Inspect missing manifests strictly WITHOUT mutating disk state on apply=False!
+        unwritten_ops: list[dict] = []
+        missing_errors: list[str] = []
         for op in all_ops:
             uid = op.get("undo_operation")
             if uid and not op.get("noop") and op.get("undo_status") not in ("undone", "noop_unwritten"):
                 if not (wh.history_base(vault) / uid / "manifest.json").is_file():
-                    op["undo_status"] = "noop_unwritten"
-                    cleaned_unwritten = True
+                    safe_unwritten, reason = _check_missing_manifest_step(vault, op)
+                    if safe_unwritten:
+                        unwritten_ops.append(op)
+                    else:
+                        missing_errors.append(reason)
 
+        if missing_errors:
+            if apply:
+                batch["status"] = "reconcile_required"
+                batch["last_error"] = missing_errors[0]
+                _save_json(batches_path, {"version": 1, "batches": batches})
+            return {
+                "batch_id": batch_id,
+                "apply": apply,
+                "undone": 0,
+                "eligible": 0,
+                "error": missing_errors[0],
+                "reconcile_required": True,
+            }
+
+        unwritten_uids = {o.get("undo_operation") for o in unwritten_ops}
         remaining = [
             op for op in all_ops
             if op.get("undo_operation") and not op.get("noop")
             and op.get("undo_status") not in ("undone", "noop_unwritten")
+            and op.get("undo_operation") not in unwritten_uids
         ]
+
+        def _reset_plan_and_fingerprints() -> None:
+            """M3: Reset undone plan ops back to pending and clear stale fingerprints."""
+            pid = batch.get("plan_id")
+            if pid and plans_path.is_file():
+                try:
+                    pstore = _load_json(plans_path, {"version": 1, "plans": []})
+                    plist = [p for p in (pstore.get("plans") or []) if isinstance(p, dict)]
+                    target_plan = next((p for p in plist if p.get("plan_id") == pid), None)
+                    if target_plan is not None:
+                        undone_op_ids = {
+                            str(o.get("op_id") or "").split(":", 1)[0]
+                            for o in all_ops if o.get("op_id")
+                        }
+                        changed_plan = False
+                        for pop in target_plan.get("operations") or ():
+                            if pop.get("op_id") in undone_op_ids and pop.get("status") == "applied":
+                                pop["status"] = "pending"
+                                changed_plan = True
+                        if changed_plan:
+                            target_plan["status"] = "pending"
+                            _save_json(plans_path, {"version": 1, "plans": plist})
+                except Exception:
+                    pass
+            if state_path.is_file():
+                try:
+                    st = _load_json(state_path, {"version": 1, "fingerprints": {}, "rejected": {}, "feedback": []})
+                    fps = dict(st.get("fingerprints") or {})
+                    touched_keys = {
+                        vault_ops._link_key(o.get("source_path") or "")
+                        for o in all_ops if o.get("source_path")
+                    }
+                    changed_fp = False
+                    for tk in touched_keys:
+                        if tk in fps:
+                            fps.pop(tk, None)
+                            changed_fp = True
+                    if changed_fp:
+                        st["fingerprints"] = fps
+                        _save_json(state_path, st)
+                except Exception:
+                    pass
+
         if not remaining:
-            if apply and batch.get("status") != "undone":
-                batch["status"] = "undone"
-                batch["undone_at"] = datetime.now(timezone.utc).isoformat()
-                batch.pop("last_error", None)
+            if apply:
+                for op in unwritten_ops:
+                    op["undo_status"] = "noop_unwritten"
+                if batch.get("status") != "undone":
+                    batch["status"] = "undone"
+                    batch["undone_at"] = datetime.now(timezone.utc).isoformat()
+                    batch.pop("last_error", None)
                 _save_json(batches_path, {"version": 1, "batches": batches})
-            elif cleaned_unwritten:
-                _save_json(batches_path, {"version": 1, "batches": batches})
+                _reset_plan_and_fingerprints()
             return {"batch_id": batch_id, "apply": apply, "undone": 0, "eligible": 0, "steps": [], "status": batch.get("status")}
 
         with vault_ops.vault_transaction(vault):
-            chain_ok, chain_reason, ordered_uids = _verify_batch_undo_chain(vault, remaining)
+            chain_ok, chain_reason, ordered_uids, already_before_uids = _verify_batch_undo_chain(vault, remaining)
             if not chain_ok:
                 return {
                     "batch_id": batch_id, "apply": apply, "undone": 0, "eligible": 0,
@@ -1735,17 +2142,31 @@ def undo_garden_batch(
                 return {
                     "batch_id": batch_id,
                     "apply": False,
-                    "eligible": len(ordered_uids),
-                    "already_undone": sum(1 for o in all_ops if o.get("undo_status") == "undone"),
-                    "steps": [{"undo_operation": uid, "planned": True} for uid in reversed(ordered_uids)],
+                    "eligible": len(ordered_uids) + len(already_before_uids),
+                    "already_undone": sum(1 for o in all_ops if o.get("undo_status") == "undone") + len(already_before_uids),
+                    "steps": (
+                        [{"undo_operation": uid, "already_before": True} for uid in already_before_uids]
+                        + [{"undo_operation": uid, "planned": True} for uid in reversed(ordered_uids)]
+                    ),
                 }
+
+            for op in unwritten_ops:
+                op["undo_status"] = "noop_unwritten"
+            op_by_uid = {op["undo_operation"]: op for op in remaining if op.get("undo_operation")}
+            steps: list[dict] = []
+            undone = 0
+            # H7: Reconcile trailing steps that were already physically rolled back before a crash!
+            for uid in already_before_uids:
+                op_rec = op_by_uid.get(uid)
+                if op_rec is not None:
+                    op_rec["undo_status"] = "undone"
+                    op_rec.pop("undo_error", None)
+                steps.append({"undo_operation": uid, "reconciled_already_before": True})
+                undone += 1
 
             batch["status"] = "undo_in_progress"
             _save_json(batches_path, {"version": 1, "batches": batches})
 
-            steps: list[dict] = []
-            undone = 0
-            op_by_uid = {op["undo_operation"]: op for op in remaining if op.get("undo_operation")}
             for uid in reversed(ordered_uids):
                 op_rec = op_by_uid.get(uid)
                 try:
@@ -1783,6 +2204,7 @@ def undo_garden_batch(
             batch["undone_at"] = datetime.now(timezone.utc).isoformat()
             batch.pop("last_error", None)
             _save_json(batches_path, {"version": 1, "batches": batches})
+            _reset_plan_and_fingerprints()
         vault_ops.invalidate_entity_index(vault)
     return {"batch_id": batch_id, "apply": True, "undone": undone, "steps": steps}
 

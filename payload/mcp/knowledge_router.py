@@ -191,6 +191,7 @@ def _note_metadata_card(
         "can_be_parent": can_parent,
         "can_update": can_update,
         "expected_rev": vault_ops._text_rev(text),
+        "owners": sorted(eidx["graph"].owners.get(rel, ())),
         "relevant_sections": safe_headings,
         "excerpt": _extract_excerpt(text, max_chars=excerpt_chars),
         "match_reasons": list(dict.fromkeys(match_reasons)),
@@ -553,6 +554,58 @@ def decide_placement(
             r in ("exact_title_entity", "canonical_exact") for r in c["match_reasons"]
         )
     ]
+    # H1: Prevent cross-project routing leak when explicit project context is given.
+    if project_info and exact_writable:
+        proj_path = project_info["path"]
+        same_project_exact = []
+        cross_project_exact = []
+        unowned_exact = []
+        for c in exact_writable:
+            owners = set(c.get("owners") or ())
+            if c["path"] == proj_path or proj_path in owners:
+                same_project_exact.append(c)
+            elif owners:
+                cross_project_exact.append(c)
+            else:
+                unowned_exact.append(c)
+        if len(same_project_exact) == 1:
+            top = same_project_exact[0]
+            return {
+                "action": "update",
+                "target_ref": top["ref"],
+                "target_path": top["path"],
+                "parent_ref": None,
+                "parent_path": None,
+                "confidence": "high",
+                "requires_review": False,
+                "reason": "exact_canonical_match",
+            }
+        if len(same_project_exact) > 1:
+            return {
+                "action": "review",
+                "target_ref": None,
+                "target_path": None,
+                "parent_ref": None,
+                "parent_path": None,
+                "confidence": "low",
+                "requires_review": True,
+                "reason": "multiple_exact_candidates",
+            }
+        if cross_project_exact:
+            bound = next((c for c in candidates if c["path"] == proj_path and c["can_be_parent"]), None)
+            return {
+                "action": "review",
+                "target_ref": None,
+                "target_path": None,
+                "parent_ref": bound["ref"] if bound else None,
+                "parent_path": bound["path"] if bound else proj_path,
+                "conflicting_target": cross_project_exact[0]["path"],
+                "confidence": "low",
+                "requires_review": True,
+                "reason": "cross_project_exact_title_conflict",
+            }
+        exact_writable = unowned_exact
+
     if len(exact_writable) == 1:
         top = exact_writable[0]
         return {
