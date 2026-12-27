@@ -271,6 +271,22 @@ def _normalize_workspace_dir(workspace: str | Path) -> Path:
     return resolved
 
 
+def _has_git_marker(workspace: Path) -> bool:
+    """Fast local check so unbound non-Git workspaces never pay a `git` subprocess penalty."""
+    if os.environ.get("GIT_DIR"):
+        return True
+    cur = workspace
+    while True:
+        try:
+            if (cur / ".git").exists():
+                return True
+        except OSError:
+            return False
+        if cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
 def _detect_git_repo_info(workspace: Path) -> Tuple[Optional[str], str, Optional[Path]]:
     """Return `(common_key, repo_relative_subpath, common_dir)` for a workspace inside a Git repo/worktree."""
     if project_git is None:
@@ -464,7 +480,7 @@ def resolve_workspace(
             continue
     if best_ancestor is not None:
         matched = best_ancestor[1]
-    else:
+    elif any(b.get("include_worktrees", True) and b.get("git_common_key") for b in bindings) and _has_git_marker(ws):
         git_key, ws_subpath, _ = _detect_git_repo_info(ws)
         if git_key:
             wt_candidates: List[Tuple[int, Dict[str, Any]]] = []

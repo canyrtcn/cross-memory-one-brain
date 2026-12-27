@@ -103,7 +103,7 @@
     "payload/mcp/knowledge_router.py": "f028c899049f5c2e6b61b040b6613feea8e7fffe78aa154d773bcecc104f7dae",
     "payload/mcp/knowledge_schema.py": "d9752e4a2fbea69bfb54010a7515e6cbafd38d8d8a5576730bd01362af631074",
     "payload/mcp/live_capture.py": "84ea75a1ee1ede3d90242a1a27f3e4556521f190cedb211008fce2d991b3945c",
-    "payload/mcp/project_bindings.py": "ad402243e2df3c5fead5c139a4e90e4cdae0fc51b096b88723d9e0f9e10c54df",
+    "payload/mcp/project_bindings.py": "d487f0839a150a4659218d26636d2473033c0cbdefb465159b3edcdf9f2c4365",
     "payload/mcp/project_git.py": "436a40b1c48782899fa01c800e3e98d60d9b4ac767210896f21f20bc01fe5058",
     "payload/mcp/project_memory.py": "6c893e8b1770a225d14d7211311407f47a419506439f703640f9d371060099a4",
     "payload/mcp/search_engine.py": "688f3d733565a434db6cd40d8adb1861d52421a6e81dc983bea93c12243a32a6",
