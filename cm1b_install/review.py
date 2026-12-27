@@ -504,7 +504,7 @@ class Review:
                 "path": path, "title": title, "content": section, "summary": title,
             }
             if kind == "new" and isinstance(routing.get("note_type"), str) and routing["note_type"]:
-                write["note_type"] = routing["note_type"]
+                write["type"] = routing["note_type"]
             if isinstance(routing.get("project"), str) and routing["project"].strip():
                 write["project"] = routing["project"].strip()
             if isinstance(routing.get("relations"), list) and routing["relations"]:

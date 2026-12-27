@@ -59,37 +59,60 @@ def build_session_start_command(
     return " ".join(shlex.quote(a) for a in argv)
 
 
-def _client_settings_path(client: str, *, home: Path | None = None) -> Path:
+def _client_settings_path(client: str, *, home: Path | None = None, env: dict[str, str] | None = None) -> Path:
     base = (home or Path.home()).expanduser().resolve()
+    environ = env if env is not None else os.environ
     c = (client or "").strip().lower()
     if c == "claude-code":
-        return base / ".claude" / "settings.json"
+        cfg_dir = environ.get("CLAUDE_CONFIG_DIR") if home is None else ""
+        root = Path(cfg_dir).expanduser().resolve() if cfg_dir else (base / ".claude")
+        return root / "settings.json"
     if c == "codex":
-        return base / ".codex" / "hooks.json"
+        codex_home = environ.get("CODEX_HOME") if home is None else ""
+        root = Path(codex_home).expanduser().resolve() if codex_home else (base / ".codex")
+        return root / "hooks.json"
     raise ValueError(f"unsupported SessionStart hook client: {client}")
 
 
-def _is_cm1b_hook_entry(entry: object) -> bool:
-    if not isinstance(entry, dict):
+def _is_cm1b_hook_cmd(item: object) -> bool:
+    if not isinstance(item, dict):
         return False
-    if entry.get("cm1b_hook") == HOOK_MARKER:
+    if item.get("cm1b_hook") == HOOK_MARKER:
         return True
-    hooks = entry.get("hooks")
-    if isinstance(hooks, list):
-        for h in hooks:
-            if isinstance(h, dict):
-                cmd = str(h.get("command") or "")
-                if "project_context.py" in cmd and "--session-start" in cmd:
-                    return True
-    cmd = str(entry.get("command") or "")
+    cmd = str(item.get("command") or "")
     return "project_context.py" in cmd and "--session-start" in cmd
+
+
+def _strip_cm1b_from_entries(entries: list) -> tuple[list, bool]:
+    """Remove ONLY CM1B child hook commands while preserving sibling user hooks inside shared matchers (P1)."""
+    out = []
+    removed_any = False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            out.append(entry)
+            continue
+        if _is_cm1b_hook_cmd(entry):
+            removed_any = True
+            continue
+        sub_hooks = entry.get("hooks")
+        if isinstance(sub_hooks, list):
+            kept_sub = [h for h in sub_hooks if not _is_cm1b_hook_cmd(h)]
+            if len(kept_sub) != len(sub_hooks):
+                removed_any = True
+                if kept_sub:
+                    new_entry = dict(entry)
+                    new_entry["hooks"] = kept_sub
+                    out.append(new_entry)
+                continue
+        out.append(entry)
+    return out, removed_any
 
 
 def _atomic_write_json(path: Path, data: dict) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     backup_path = ""
     if path.is_file():
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         bak = path.with_name(f"{path.name}.{stamp}.bak")
         shutil.copy2(path, bak)
         backup_path = str(bak)
@@ -134,11 +157,14 @@ def session_hook_status(client: str, *, home: Path | None = None) -> dict:
     hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
     entries = hooks.get("SessionStart") if isinstance(hooks.get("SessionStart"), list) else []
     for entry in entries:
-        if _is_cm1b_hook_entry(entry):
-            cmd = ""
-            if isinstance(entry.get("hooks"), list) and entry["hooks"]:
-                cmd = str(entry["hooks"][0].get("command") or "")
-            return {"client": client, "installed": True, "config_path": str(path), "command": cmd}
+        if not isinstance(entry, dict):
+            continue
+        if _is_cm1b_hook_cmd(entry):
+            return {"client": client, "installed": True, "config_path": str(path), "command": str(entry.get("command") or "")}
+        if isinstance(entry.get("hooks"), list):
+            for h in entry["hooks"]:
+                if _is_cm1b_hook_cmd(h):
+                    return {"client": client, "installed": True, "config_path": str(path), "command": str(h.get("command") or "")}
     return {"client": client, "installed": False, "config_path": str(path), "command": ""}
 
 
@@ -152,12 +178,12 @@ def install_session_hook(
     max_chars: int = 1200,
     timeout_seconds: int = 8,
 ) -> dict:
-    """Install or update CM1B's optional SessionStart hook cleanly without touching other hooks."""
+    """Install or update CM1B's optional SessionStart hook cleanly without touching sibling user hooks."""
     path = _client_settings_path(client, home=home)
     data = _load_settings_json(path)
     hooks = dict(data.get("hooks")) if isinstance(data.get("hooks"), dict) else {}
     existing = list(hooks.get("SessionStart")) if isinstance(hooks.get("SessionStart"), list) else []
-    kept = [entry for entry in existing if not _is_cm1b_hook_entry(entry)]
+    kept, _ = _strip_cm1b_from_entries(existing)
     cmd = build_session_start_command(vault, python_exe=python_exe, script_path=script_path, max_chars=max_chars)
     cm1b_entry = {
         "matcher": "",
@@ -183,15 +209,15 @@ def install_session_hook(
 
 
 def uninstall_session_hook(client: str, *, home: Path | None = None) -> dict:
-    """Safely remove ONLY CM1B's SessionStart entry while preserving all other user hooks."""
+    """Safely remove ONLY CM1B's SessionStart command while preserving all sibling user hooks (P1)."""
     path = _client_settings_path(client, home=home)
     if not path.is_file():
         return {"client": client, "removed": False, "config_path": str(path)}
     data = _load_settings_json(path)
     hooks = dict(data.get("hooks")) if isinstance(data.get("hooks"), dict) else {}
     existing = list(hooks.get("SessionStart")) if isinstance(hooks.get("SessionStart"), list) else []
-    kept = [entry for entry in existing if not _is_cm1b_hook_entry(entry)]
-    if len(kept) == len(existing):
+    kept, removed_any = _strip_cm1b_from_entries(existing)
+    if not removed_any:
         return {"client": client, "removed": False, "config_path": str(path)}
     if kept:
         hooks["SessionStart"] = kept

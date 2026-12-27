@@ -176,8 +176,8 @@ class GardenPlansDialog(tk.Toplevel):
     """Review-first Wiki Gardener dialog for inspecting, approving, dismissing, and undoing link plans."""
 
     _MODE_SPECS = (
-        ("quick", "Quick scan (local)"),
         ("ambiguous", "Smart review (AI — Recommended)"),
+        ("quick", "Quick scan (local)"),
         ("semantic", "Full semantic review (AI — Advanced)"),
     )
     _DISMISS_REASON_LABELS = (
@@ -198,20 +198,27 @@ class GardenPlansDialog(tk.Toplevel):
         self.state_root = app.desktop.state_dir if self.sandbox else None
         self.plans: list[dict] = []
         self.batches: list[dict] = []
+        self.latest_batch_blocked: str = ""
         self.recovery_batches: list[dict] = []
         self.op_index: dict[str, tuple[str, dict]] = {}
         self._ordered_keys: list[str] = []
         self.status_var = tk.StringVar(master=self)
+        self.nudge_var = tk.StringVar(master=self)
 
-        # L5: Fixed internal mode IDs; default safely to quick unless per-vault explicit AI opt-in exists.
+        # Smart default: preselect `ambiguous` (Smart review) whenever a Maintenance Model is configured,
+        # unless the user explicitly chose `quick` (still requires explicit consent before first model call!).
         self._mode_ids = [mid for mid, _ in self._MODE_SPECS]
         self._mode_labels = [app.t(lbl) for _, lbl in self._MODE_SPECS]
         initial_mode = "quick"
         if self.vault is not None:
             try:
-                prefs = wiki_gardener.read_gardener_preferences(self.vault, state_root=self.state_root)
-                if prefs.get("ai_consented") and prefs.get("mode") in self._mode_ids:
-                    initial_mode = prefs["mode"]
+                from cm1b_install import maintenance
+                sel = maintenance.read_archive_model(self.vault)
+                prefs = wiki_gardener.read_gardener_preferences(self.vault, selection=sel, state_root=self.state_root)
+                if prefs.get("explicit_mode") in self._mode_ids:
+                    initial_mode = prefs["explicit_mode"] if (prefs["explicit_mode"] == "quick" or sel is not None) else "quick"
+                elif sel is not None:
+                    initial_mode = "ambiguous"
             except Exception:
                 initial_mode = "quick"
         self.scan_mode_var = tk.StringVar(master=self, value=self._mode_labels[self._mode_ids.index(initial_mode)])
@@ -250,10 +257,14 @@ class GardenPlansDialog(tk.Toplevel):
         self.undo_btn.grid(row=0, column=5, padx=(px(6), 0))
 
         app.label(self, variable=self.status_var, size=10, color=MUTED, background=PAPER).grid(
-            row=1, column=0, sticky="w", pady=(px(4), px(8)))
+            row=1, column=0, sticky="w", pady=(px(4), px(2)))
+        app.label(self, variable=self.nudge_var, size=9, color=COPPER, background=PAPER).grid(
+            row=2, column=0, sticky="w", pady=(0, px(6)))
 
+        self.rowconfigure(2, weight=0)
+        self.rowconfigure(3, weight=1)
         body = tk.Frame(self, background=PAPER)
-        body.grid(row=2, column=0, sticky="nsew")
+        body.grid(row=3, column=0, sticky="nsew")
         body.columnconfigure(0, weight=2)
         body.columnconfigure(1, weight=3)
         body.rowconfigure(0, weight=1)
@@ -283,7 +294,7 @@ class GardenPlansDialog(tk.Toplevel):
         self.diff_view.configure(yscrollcommand=rscroll.set)
 
         footer = tk.Frame(self, background=PAPER)
-        footer.grid(row=3, column=0, sticky="ew", pady=(px(10), 0))
+        footer.grid(row=4, column=0, sticky="ew", pady=(px(10), 0))
         footer.columnconfigure(0, weight=1)
         self.reason_picker = ttk.Combobox(
             footer,
@@ -331,35 +342,58 @@ class GardenPlansDialog(tk.Toplevel):
         self.diff_view.configure(state="disabled")
 
     def _load_snapshot(self, vault: Path, state_root: Path | None):
+        from payload.mcp import project_bindings, vault_ops
         plans = wiki_gardener.list_garden_plans(vault, state_root=state_root)
         all_batches = wiki_gardener.list_garden_batches(vault, state_root=state_root)
+        # P1 Undo Last safety: check ONLY the newest applied batch — never silently jump to an older batch!
         undoable: list[dict] = []
-        for b in all_batches:
-            if b.get("status") != "applied":
-                continue
-            chk = wiki_gardener.undo_garden_batch(vault, b["batch_id"], apply=False, state_root=state_root)
+        latest_blocked = ""
+        latest_applied = next((b for b in all_batches if b.get("status") == "applied"), None)
+        if latest_applied is not None:
+            chk = wiki_gardener.undo_garden_batch(vault, latest_applied["batch_id"], apply=False, state_root=state_root)
             if not chk.get("error") and int(chk.get("eligible") or 0) > 0:
-                undoable.append(b)
+                undoable.append(latest_applied)
+            else:
+                latest_blocked = str(chk.get("error") or "latest batch modified externally")
         recovery = [
             b for b in all_batches
             if b.get("status") in ("reconcile_required", "undo_in_progress", "in_progress")
         ]
-        return plans, undoable, recovery
+        # Rank 1 contextual review nudges (read-only, 0 vault mutations, 0 LLM calls).
+        nudges: dict[str, int] = {"due_reviews": 0, "quality_warnings": 0, "ownership_conflicts": 0}
+        try:
+            with vault_ops.bind_vault(vault):
+                eidx = vault_ops.build_entity_index(vault)
+                nudges["ownership_conflicts"] = len(eidx["graph"].diagnostics(verb="part_of").get("sample") or ())
+            fb = project_bindings.list_note_feedback(vault, state_root=state_root)
+            nudges["quality_warnings"] = sum(1 for r in fb if r.get("flag") != "authoritative")
+            if plans:
+                nudges["due_reviews"] = int((plans[0].get("inventory_counts") or {}).get("due_reviews") or 0)
+        except Exception:
+            pass
+        return plans, undoable, latest_blocked, recovery, nudges
 
     def _render_snapshot(self, snapshot) -> None:
         if not self.winfo_exists():
             return
-        self.plans, self.batches, self.recovery_batches = snapshot
+        self.plans, self.batches, self.latest_batch_blocked, self.recovery_batches, nudges = snapshot
         self.op_list.delete(0, "end")
         self.op_index.clear()
         keys: list[str] = []
-        seen_pairs: set[tuple[str, str, str]] = set()
+        seen_pairs: set[tuple[str, str, str, str, str]] = set()
         for plan in self.plans:
             pid = plan.get("plan_id", "")
             for op in plan.get("operations") or ():
                 if op.get("status") != "pending":
                     continue
-                dedup = (str(op.get("source_path") or ""), str(op.get("action") or ""), str(op.get("target_path") or ""))
+                # M15/M32: Include plan_id AND verb in dedup key so distinct verbs/plans never collapse!
+                dedup = (
+                    pid,
+                    str(op.get("source_path") or ""),
+                    str(op.get("action") or ""),
+                    str(op.get("verb") or ""),
+                    str(op.get("target_path") or ""),
+                )
                 if dedup in seen_pairs:
                     continue
                 seen_pairs.add(dedup)
@@ -375,9 +409,20 @@ class GardenPlansDialog(tk.Toplevel):
             "{pending} pending link proposals · {batches} undoable batches",
             pending=pending, batches=len(self.batches),
         )
+        if self.latest_batch_blocked:
+            status_msg += " · " + self.app.t("Latest batch cannot be undone cleanly")
         if self.recovery_batches:
             status_msg += f" · {len(self.recovery_batches)} " + self.app.t("recovery pending")
         self.status_var.set(status_msg)
+
+        nudge_parts: list[str] = []
+        if nudges.get("due_reviews"):
+            nudge_parts.append(self.app.t("{count} notes due for review", count=nudges["due_reviews"]))
+        if nudges.get("quality_warnings"):
+            nudge_parts.append(self.app.t("{count} notes with quality warnings", count=nudges["quality_warnings"]))
+        if nudges.get("ownership_conflicts"):
+            nudge_parts.append(self.app.t("{count} ownership conflicts", count=nudges["ownership_conflicts"]))
+        self.nudge_var.set(" · ".join(nudge_parts))
         self.undo_btn.configure(state="normal" if (self.batches and not self.sandbox) else "disabled")
         self.recover_btn.configure(state="normal" if (self.recovery_batches and not self.sandbox) else "disabled")
         self.inspect_conflict_btn.configure(state="normal" if self.recovery_batches else "disabled")
@@ -431,8 +476,10 @@ class GardenPlansDialog(tk.Toplevel):
             f"{t('Evidence')}: \"{op.get('evidence')}\"",
             f"{t('Rationale')}: {op.get('rationale')}",
             "",
-            op.get("combined_source_diff") or op.get("diff_preview") or "",
+            op.get("diff_preview") or "",
         ]
+        if op.get("combined_source_diff"):
+            lines.extend(["", "--- Combined full-plan preview for this note ---", op["combined_source_diff"]])
         self._set_diff("\n".join(lines))
 
     def scan_vault(self) -> None:
@@ -443,35 +490,50 @@ class GardenPlansDialog(tk.Toplevel):
         sandbox = self.sandbox
         mode = self._selected_mode_id()
         sel = None
+        save_consent = False
+        fallback_notice = ""
 
-        # Pre-run AI disclosure modal BEFORE sending any vault excerpts to a model!
+        # Consent-aware Smart default: if AI mode requested & model configured, check route-bound consent BEFORE calling model!
         if mode in ("ambiguous", "semantic"):
             from cm1b_install import maintenance
             sel = maintenance.read_archive_model(vault)
             if sel is None:
-                self.app.notice_text(
-                    self.app.t("Configure a Maintenance Model in Settings before running AI review."), error=True,
-                )
-                return
-            is_local = sel.provider in wiki_gardener._LOCAL_PROVIDERS
-            locality = self.app.t("local") if is_local else self.app.t("remote")
-            msg = self.app.t(
-                "Wiki Gardener will send bounded note excerpts (up to 10 topic packets) to {provider} / {model} ({locality}) for review. "
-                "No vault notes are modified until you inspect and approve the plan.\n\nContinue?",
-                provider=sel.provider, model=sel.model, locality=locality,
-            )
-            if not messagebox.askyesno(self.app.t("Confirm AI vault scan"), msg, parent=self):
-                return
-            if not sandbox:
-                wiki_gardener.save_gardener_preferences(
-                    vault, mode=mode, ai_consented=True, provider=sel.provider, model=sel.model, state_root=state_root,
-                )
-        elif not sandbox:
-            wiki_gardener.save_gardener_preferences(vault, mode="quick", state_root=state_root)
+                if mode == "ambiguous":
+                    # Graceful automatic fallback to local Quick scan when no Maintenance Model is configured!
+                    mode = "quick"
+                    fallback_notice = " (" + self.app.t("no model configured — ran local Quick scan") + ")"
+                else:
+                    self.app.notice_text(
+                        self.app.t("Configure a Maintenance Model in Settings before running AI review."), error=True,
+                    )
+                    return
+            else:
+                prefs = wiki_gardener.read_gardener_preferences(vault, selection=sel, state_root=state_root)
+                if not prefs.get("ai_consented"):
+                    is_local = sel.provider in wiki_gardener._LOCAL_PROVIDERS
+                    locality = self.app.t("local") if is_local else self.app.t("remote")
+                    msg = self.app.t(
+                        "Wiki Gardener will send bounded note excerpts (up to 10 topic packets) to {provider} / {model} ({locality}) for review. "
+                        "No vault notes are modified until you inspect and approve the plan.\n\nContinue?",
+                        provider=sel.provider, model=sel.model, locality=locality,
+                    )
+                    if not messagebox.askyesno(self.app.t("Confirm AI vault scan"), msg, parent=self):
+                        return
+                    save_consent = True
 
         def work():
+            # Persist preferences inside worker thread so Tk UI never waits on file lock!
+            if not sandbox:
+                if mode in ("ambiguous", "semantic") and sel is not None:
+                    wiki_gardener.save_gardener_preferences(
+                        vault, mode=mode, ai_consented=True if save_consent else None,
+                        provider=sel.provider, model=sel.model, route=sel.route, state_root=state_root,
+                    )
+                elif not fallback_notice:
+                    wiki_gardener.save_gardener_preferences(vault, mode="quick", state_root=state_root)
             return wiki_gardener.plan_garden(
-                vault, selection=sel, mode=mode, dry_run=sandbox, state_root=state_root,
+                vault, selection=sel, mode=mode, include_promotions=True, include_conflict_repairs=True,
+                dry_run=sandbox, state_root=state_root,
             )
 
         def done(plan):
@@ -479,12 +541,16 @@ class GardenPlansDialog(tk.Toplevel):
                 return
             self.reload()
             disc = plan.get("model_disclosure") or {}
-            extra = ""
+            errs = plan.get("errors") or []
+            extra = fallback_notice
             if disc.get("packets_sent"):
                 loc = self.app.t("local") if disc.get("is_local") else self.app.t("remote")
-                extra = f" ({disc.get('provider')}/{disc.get('model')}, {loc}, {disc.get('packets_sent')} pkts)"
+                extra += f" ({disc.get('provider')}/{disc.get('model')}, {loc}, {disc.get('packets_sent')} pkts)"
+            if errs:
+                extra += f" · {len(errs)} " + self.app.t("provider warnings")
             self.app.notice_text(
-                self.app.t("Wiki Gardener found {count} verified proposals.", count=len(plan.get("operations") or ())) + extra
+                self.app.t("Wiki Gardener found {count} verified proposals.", count=len(plan.get("operations") or ())) + extra,
+                error=bool(errs and not plan.get("operations")),
             )
 
         self.app.run(
@@ -573,25 +639,36 @@ class GardenPlansDialog(tk.Toplevel):
             self.app.notice_text(str(res.get("error") or (errs[0] if errs else "No changes applied.")), error=True)
 
     def inspect_conflict(self) -> None:
-        if not self.recovery_batches or self.vault is None:
+        if not self.recovery_batches or self.vault is None or self.app.busy:
             return
         batch = self.recovery_batches[0]
         bid = batch.get("batch_id", "")
-        plan_info = wiki_gardener.undo_garden_batch(self.vault, bid, apply=False, state_root=self.state_root)
-        lines = [
-            f"Recovery batch: {bid}",
-            f"Status: {batch.get('status')}",
-            f"Last error: {batch.get('last_error') or plan_info.get('error') or 'none'}",
-            f"Remaining undoable steps: {plan_info.get('eligible', 0)}",
-            "",
-            "Operations:",
-        ]
-        for op in batch.get("operations") or ():
-            lines.append(
-                f"- {op.get('source_path')} ({op.get('action')}) -> undo_status={op.get('undo_status', 'pending')}"
-                + (f" [{op.get('undo_error')}]" if op.get("undo_error") else "")
-            )
-        self._set_diff("\n".join(lines))
+        vault, state_root = self.vault, self.state_root
+
+        def show(plan_info):
+            if not self.winfo_exists():
+                return
+            lines = [
+                f"Recovery batch: {bid}",
+                f"Status: {batch.get('status')}",
+                f"Last error: {batch.get('last_error') or plan_info.get('error') or 'none'}",
+                f"Remaining undoable steps: {plan_info.get('eligible', 0)}",
+                "",
+                "Operations:",
+            ]
+            for op in batch.get("operations") or ():
+                lines.append(
+                    f"- {op.get('source_path')} ({op.get('action')}) -> undo_status={op.get('undo_status', 'pending')}"
+                    + (f" [{op.get('undo_error')}]" if op.get("undo_error") else "")
+                )
+            self._set_diff("\n".join(lines))
+
+        self.app.run(
+            lambda: wiki_gardener.undo_garden_batch(vault, bid, apply=False, state_root=state_root),
+            show,
+            "Inspecting Wiki Gardener conflict…",
+            "Could not inspect Wiki Gardener conflict.",
+        )
 
     def resume_recovery(self) -> None:
         if not self.recovery_batches or self.vault is None or self.app.busy or self.sandbox:

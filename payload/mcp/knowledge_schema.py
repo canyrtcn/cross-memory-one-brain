@@ -158,7 +158,8 @@ def discover_vault_profile(vault: Path) -> Dict[str, object]:
         return {"role_folders": {}, "preferred_update_heading": "Updates"}
 
     scanned = 0
-    for path in root.rglob("*.md"):
+    archive_names = frozenset({"archive", "archives", "arsiv", "archiv", "archivo", "архив"})
+    for path in sorted(root.rglob("*.md")):
         if scanned >= 400:
             break
         try:
@@ -168,17 +169,19 @@ def discover_vault_profile(vault: Path) -> Dict[str, object]:
         parts = PurePosixPath(rel).parts
         if any(p.startswith(".") for p in parts):
             continue
+        if any(_norm_key(strip_folder_prefix(p)) in archive_names for p in parts[:-1]):
+            continue
         scanned += 1
-        if len(parts) >= 2 and not is_inbox_path(rel):
+        # Only learn vault-global role folders at top-level or `wiki/<role>` depth (never project-scoped subdirs!).
+        if 2 <= len(parts) <= 3 and not is_inbox_path(rel):
             parent_dir = PurePosixPath(rel).parent.as_posix()
-            for part in reversed(parts[:-1]):
-                stripped = _norm_key(strip_folder_prefix(part))
-                mapped = _FOLDER_ROLE_MAP.get(stripped)
-                if mapped:
-                    role_dirs.setdefault(mapped, Counter())[parent_dir] += 1
-                    break
+            leaf_dir = _norm_key(strip_folder_prefix(parts[-2]))
+            mapped = _FOLDER_ROLE_MAP.get(leaf_dir)
+            if mapped and (len(parts) == 2 or _norm_key(strip_folder_prefix(parts[0])) in ("wiki", "knowledge", "notes", "vault")):
+                role_dirs.setdefault(mapped, Counter())[parent_dir] += 1
         try:
-            snippet = path.read_text(encoding="utf-8", errors="ignore")[:4000]
+            with path.open("r", encoding="utf-8", errors="ignore") as fh:
+                snippet = fh.read(4096)
         except OSError:
             continue
         for h in extract_headings(snippet, max_headings=10):
@@ -327,8 +330,13 @@ _PROTECTION_HINT = re.compile(r"""(?:^|[,{?\s])['"]?(?:kanban-plugin|cm1b_extern
 
 def is_external_managed(rel: str, text: str, policy: ProtectionPolicy = ProtectionPolicy()) -> bool:
     """Fail closed on empty, nested, duplicate or unsupported protection declarations."""
-    path = _nfc(rel).replace("\\", "/").casefold()
+    norm_rel = _nfc(rel).replace("\\", "/")
+    path = norm_rel.casefold()
     if path.startswith(("boards/", "dashboards/", *policy.folders)) or path in policy.documents:
+        return True
+    # Phase 5D: Align multilingual & numbered board/dashboard folders (e.g. Tableros/, 01-Boards/) with physical protection!
+    stripped_parts = [_norm_key(strip_folder_prefix(p)) for p in PurePosixPath(norm_rel).parts[:-1]]
+    if any(sp in _BOARD_FOLDER_NAMES or sp in _DASHBOARD_FOLDER_NAMES for sp in stripped_parts):
         return True
     lines, _, closed = split_frontmatter(text)
     if not closed and "kanban-plugin: board" in text[:1000].lower():
@@ -372,13 +380,15 @@ def classify_document_role(rel: str, text: str = "") -> str:
     stripped_parts = [_norm_key(strip_folder_prefix(p)) for p in parts]
     if low_rel.startswith("inbox/live-captures/"):
         return "capture"
-    if stripped_parts and stripped_parts[0] in _LOG_FOLDER_NAMES:
-        return "log"
     if any(sp in _BOARD_FOLDER_NAMES for sp in stripped_parts):
         return "task-board"
     if any(sp in _DASHBOARD_FOLDER_NAMES for sp in stripped_parts):
         return "dashboard"
+    if low_rel.startswith(("logs/", "daily/", "dev logs/")):
+        return "log"
 
+    # Preserve explicit lifecycle-bearing frontmatter roles (e.g. `type: decision` inside `Journal/`)
+    # before falling back to multilingual log folder heuristics (prevents freshness rerank regression!).
     fm = parse_frontmatter_scalars(text) if text else {}
     if "kanban-plugin" in fm:
         return "task-board"
@@ -392,6 +402,9 @@ def classify_document_role(rel: str, text: str = "") -> str:
                 # Allow specialized folders (e.g. wiki/preferences/) to refine generic `type: note`.
                 continue
             return mapped
+
+    if stripped_parts and stripped_parts[0] in _LOG_FOLDER_NAMES:
+        return "log"
 
     for part in reversed(parts):
         raw_low = part.lower()

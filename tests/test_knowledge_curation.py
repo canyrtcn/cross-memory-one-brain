@@ -2135,5 +2135,222 @@ class Phase5AIntegrityTests(unittest.TestCase):
         self.assertEqual((self.vault / note_rel).read_bytes(), orig_bytes)
 
 
+class AstraFinalAuditRegressionTests(unittest.TestCase):
+    """End-to-end regressions for every P0/P1 defect found in Astra 6.3 xhigh final audit."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.vault = self.root / "vault"
+        self.state = self.root / "state"
+        self.vault.mkdir()
+        self.state.mkdir()
+        self._orig_env = {k: os.environ.get(k) for k in ("OBSIDIAN_VAULT_PATH", "CM1B_STATE_ROOT")}
+        os.environ["OBSIDIAN_VAULT_PATH"] = str(self.vault)
+        os.environ["CM1B_STATE_ROOT"] = str(self.state)
+        self._vault_ctx = vault_ops.bind_vault(self.vault)
+        self._vault_ctx.__enter__()
+        vault_ops.invalidate_entity_index()
+
+    def tearDown(self) -> None:
+        self._vault_ctx.__exit__(None, None, None)
+        vault_ops.invalidate_entity_index()
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._tmp.cleanup()
+
+    def test_p0_optout_p1_cross_subject_grounding_summary_unicode_and_jsonl_cursor(self) -> None:
+        # P0: Natural multilingual opt-out phrases
+        for phrase in (
+            "Do not add this to memory",
+            "Bitte speichere das nicht",
+            "No lo guardes",
+            "Ne mémorise pas ça",
+        ):
+            self.assertTrue(am.explicit_opt_out([{"role": "user", "content": phrase}]), phrase)
+
+        # P1 H2: Cross-subject port/day swaps rejected!
+        ok1, r1 = am.validate_proposals(
+            [{"title": "Atlas Port", "type": "note", "facts": ["Atlas uses port 8080"]}],
+            [{"role": "user", "content": "Atlas uses port 9000. Orion uses port 8080."}],
+        )
+        self.assertEqual(ok1, [], r1)
+        self.assertIn("value_contradiction", r1)
+
+        ok2, r2 = am.validate_proposals(
+            [{"title": "Atlas Release", "type": "note", "facts": ["Atlas releases Friday"]}],
+            [{"role": "user", "content": "Atlas releases Monday. Orion has a party Friday."}],
+        )
+        self.assertEqual(ok2, [], r2)
+        self.assertIn("value_contradiction", r2)
+
+        # Weak deferring confirmation & assistant-only & full-width question rejected!
+        ok3, _ = am.validate_proposals(
+            [{"title": "Atlas Cache", "type": "decision", "facts": ["Atlas uses Redis cache"]}],
+            [{"role": "assistant", "content": "I recommend Redis cache for Atlas."},
+             {"role": "user", "content": "OK, show the other options first."}],
+        )
+        self.assertEqual(ok3, [])
+
+        ok4, _ = am.validate_proposals(
+            [{"title": "Atlas Cache", "type": "decision", "facts": ["Atlas uses Redis cache"]}],
+            [{"role": "assistant", "content": "Atlas uses Redis cache."}],
+        )
+        self.assertEqual(ok4, [])
+
+        ok5, _ = am.validate_proposals(
+            [{"title": "Atlas Deploy", "type": "note", "facts": ["Atlas deploys Redis"]}],
+            [{"role": "user", "content": "Should Atlas deploy Redis？"}],
+        )
+        self.assertEqual(ok5, [])
+
+        # Invented summary replaced by grounded fact!
+        ok6, _ = am.validate_proposals(
+            [{"title": "Atlas DB", "type": "note", "summary": "Atlas stores data on Pluto.",
+              "facts": ["Atlas stores data in Postgres"]}],
+            [{"role": "user", "content": "Atlas stores data in Postgres locally."}],
+        )
+        self.assertEqual(len(ok6), 1)
+        self.assertNotIn("Pluto", ok6[0]["summary"])
+
+        # Pure Japanese & Cyrillic grounding works natively!
+        ok_ja, _ = am.validate_proposals(
+            [{"title": "東京設定", "type": "note", "facts": ["東京プロジェクトはローカルで動作する"]}],
+            [{"role": "user", "content": "東京プロジェクトはローカルで動作する仕様です。"}],
+        )
+        self.assertEqual(len(ok_ja), 1)
+        ok_ru, _ = am.validate_proposals(
+            [{"title": "Аврора Очередь", "type": "note", "facts": ["Проект Аврора использует очередь сообщений"]}],
+            [{"role": "user", "content": "Проект Аврора использует очередь сообщений локально."}],
+        )
+        self.assertEqual(len(ok_ru), 1)
+
+        # Partial trailing JSONL line does NOT advance cursor!
+        jpath = self.root / "partial.jsonl"
+        jpath.write_text('{"role":"user","content":"Valid first line."}\n{"role":"user","content":"Half-writ', encoding="utf-8")
+        recs, max_ln = am._stream_jsonl_conversation("openclaw", jpath, after_line=0)
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(max_ln, 1)
+
+    def test_p1_retrieval_journal_decision_multilingual_board_and_mcp_review_type(self) -> None:
+        # 1. Explicit `type: decision` inside `Journal/` MUST supersede `Decisions/Quasar Legacy.md` in search!
+        _write(self.vault / "Decisions/Quasar Legacy.md",
+               "---\ntitle: Quasar Legacy\ntype: decision\nstatus: active\n---\n\nQuasar Legacy uses polling.\n")
+        _write(self.vault / "Journal/Quasar Modern.md",
+               "---\ntitle: Quasar Modern\ntype: decision\nstatus: active\nsupersedes: \"[[Quasar Legacy]]\"\n---\n\nQuasar Modern replaces Quasar Legacy with webhooks.\n")
+        vault_ops.invalidate_entity_index()
+        hits = vault_ops.search("Quasar Legacy", limit=5, semantic=False)
+        self.assertEqual(hits[0]["path"], "Journal/Quasar Modern.md", hits)
+
+        # 2. Unmarked Markdown inside multilingual `Tableros/` is physically protected!
+        _write(self.vault / "Tableros/Sprint.md", "# Sprint\n- [ ] Task\n")
+        vault_ops.invalidate_entity_index()
+        self.assertTrue(knowledge_schema.is_external_managed("Tableros/Sprint.md", "# Sprint\n"))
+        self.assertIn("error", vault_ops.update_note("Tableros/Sprint.md", append="hijack"))
+
+        # 3. Pending Notes routed new-note MCP payload validates cleanly against actual `obsidian_save_note` schema!
+        tool = server.mcp._tool_manager.get_tool("obsidian_save_note")
+        validated = tool.fn_metadata.arg_model.model_validate({
+            "path": "Inbox/review/test.md", "title": "Test", "content": "Body", "summary": "Test",
+            "type": "decision",
+        })
+        self.assertEqual(validated.type, "decision")
+
+    def test_p1_lossless_consolidation_fence_repair_session_hook_exec_and_wire_budget(self) -> None:
+        from cm1b_install import session_hooks
+
+        # 1. Lossless consolidation keeps H1, short facts (`No`, `- X`), negation-distinct prose, and case-sensitive code!
+        src = (
+            "---\ntitle: Cache Policy\ntype: decision\n---\n\n"
+            "# Specific terms\n\nNo\n\n- X\n\nEnable backups\n\n```python\nx = Foo\n```\n"
+        )
+        tgt = (
+            "---\ntitle: Cache Policy\ntype: decision\n---\n\n"
+            "Do not enable backups now.\n\n```python\nx = foo\n```\n"
+        )
+        new_blks, _, _, _ = wiki_gardener._compute_consolidation_plan(src, tgt, "[[Cache Policy]]", today="2026-12-27")
+        joined = "\n".join(new_blks)
+        for must_keep in ("# Specific terms", "No", "- X", "Enable backups", "x = Foo"):
+            self.assertIn(must_keep, joined, new_blks)
+
+        # 2. Fence-aware `repair_conflict` preserves `- part_of [[Base]]` inside fenced code!
+        bad_doc = (
+            "---\ntitle: Sub\ntype: decision\nproject: \"[[Base]]\"\n---\n\n"
+            "Example:\n```markdown\n- part_of [[Base]]\n```\n"
+        )
+        after_rep, chg, err = wiki_gardener._compute_conflict_repair_transform(
+            bad_doc, "wiki/decisions/Base.md", {"base": 1}, today="2026-12-27",
+        )
+        self.assertIsNone(err)
+        self.assertTrue(chg)
+        self.assertIn("```markdown\n- part_of [[Base]]\n```", after_rep)
+        self.assertNotIn('project: "[[Base]]"', after_rep)
+
+        # 3. Generated SessionStart hook executes `--workspace .` live from bound repo cwd + preserves sibling hooks!
+        _write(self.vault / "wiki/projects/Kestrel.md", "---\ntitle: Kestrel\ntype: project\nstatus: active\n---\n\nKestrel app.\n")
+        _write(self.vault / "wiki/projects/Loom.md", "---\ntitle: Loom\ntype: project\nstatus: active\n---\n\nLoom app.\n")
+        _write(self.vault / "wiki/decisions/Loom Dep.md",
+               "---\ntitle: Loom Dep\ntype: decision\nstatus: active\nproject: \"[[Loom]]\"\n---\n\n- depends_on [[Kestrel]]\n")
+        vault_ops.invalidate_entity_index()
+        repo_dir = self.root / "kestrel-repo"
+        repo_dir.mkdir()
+        project_bindings.add_binding(self.vault, repo_dir, "wiki/projects/Kestrel.md", state_root=self.state)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-Xutf8", str(ROOT / "cm1b_install/project_context.py"),
+             "--vault", str(self.vault), "--state-root", str(self.state), "--session-start", "--workspace", "."],
+            cwd=str(repo_dir), capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Project Context: Kestrel", proc.stdout)
+
+        # Sibling user hook inside SAME matcher preserved on uninstall!
+        fake_home = self.root / "hook-home"
+        cfg = fake_home / ".claude/settings.json"
+        cmd_cm1b = session_hooks.build_session_start_command(self.vault)
+        _write(cfg, json.dumps({
+            "hooks": {"SessionStart": [{"matcher": "", "hooks": [
+                {"type": "command", "command": "echo keep-me"},
+                {"type": "command", "command": cmd_cm1b},
+            ]}]}
+        }))
+        uninst = session_hooks.uninstall_session_hook("claude-code", home=fake_home)
+        self.assertTrue(uninst["removed"])
+        self.assertIn("keep-me", cfg.read_text(encoding="utf-8"))
+        self.assertNotIn("project_context.py", cfg.read_text(encoding="utf-8"))
+
+        # 4. `depends_on` does NOT put Loom's decision into Kestrel's active_decisions + strict ASCII JSON wire budget!
+        for i in range(4):
+            project_bindings.record_note_feedback(
+                self.vault, f"wiki/projects/Kestrel.md", ["wrong", "outdated", "reversed", "wrong_project"][i],
+                note="日本語テスト" * 25, state_root=self.state,
+            )
+        ctx = project_bindings.build_project_context(
+            self.vault, project="wiki/projects/Kestrel.md", max_chars=400, compact=True, state_root=self.state,
+        )
+        self.assertEqual(ctx["active_decisions"], [])
+        self.assertLessEqual(len(json.dumps(ctx)), 1600)
+
+        # 5. Drive dry_run creates ZERO backup files + HTTP 429 raises QuotaExhaustedError!
+        from cm1b_install import drive_maintenance
+        from cm1b_install.maintenance_providers import QuotaExhaustedError, request_json
+        from urllib.error import HTTPError
+
+        tok = self.root / "tok.json"
+        tok.write_text("{}", encoding="utf-8")
+        drive_maintenance.save_drive_config(self.vault, "folder1234567890", tok, state_root=self.state)
+        dry_drv = drive_maintenance.run_now(self.vault, dry_run=True, state_root=self.state)
+        self.assertEqual(dry_drv["status"], "dry_run", dry_drv)
+        self.assertEqual(list((self.state / "backups").rglob("*.zip")) if (self.state / "backups").exists() else [], [])
+
+        with patch("cm1b_install.maintenance_providers.build_opener") as m_open:
+            m_open.return_value.open.side_effect = HTTPError("https://example.test", 429, "Too Many Requests", {}, None)
+            with self.assertRaises(QuotaExhaustedError):
+                request_json("https://example.test")
+
+
 if __name__ == "__main__":
     unittest.main()

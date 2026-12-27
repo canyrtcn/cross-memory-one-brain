@@ -118,6 +118,7 @@ def list_note_feedback(
     vault: Path,
     *,
     note_path: str = "",
+    strict: bool = False,
     state_root: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     path = note_feedback_path(vault, state_root=state_root)
@@ -125,10 +126,18 @@ def list_note_feedback(
         return []
     info = path.lstat()
     if vault_ops._linked(info):
+        if strict:
+            raise ValueError("refusing symlinked note feedback store")
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"malformed note feedback store: {type(exc).__name__}") from exc
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        if strict:
+            raise ValueError("malformed note feedback store structure")
         return []
     rows = [dict(r) for r in (data.get("entries") or []) if isinstance(r, dict)]
     if note_path and note_path.strip():
@@ -163,7 +172,7 @@ def record_note_feedback(
         "at": datetime.now(timezone.utc).isoformat(),
     }
     with file_lock(fb_path.with_suffix(".lock"), timeout=10.0):
-        existing = list_note_feedback(vault, state_root=state_root)
+        existing = list_note_feedback(vault, strict=True, state_root=state_root)
         nk = vault_ops._link_key(clean_path)
         kept = [
             r for r in existing
@@ -188,7 +197,7 @@ def clear_note_feedback(
     nk = vault_ops._link_key(str(note_path or "").strip())
     clean_flag = str(flag or "").strip().lower()
     with file_lock(fb_path.with_suffix(".lock"), timeout=10.0):
-        before = list_note_feedback(vault, state_root=state_root)
+        before = list_note_feedback(vault, strict=True, state_root=state_root)
         after = [
             r for r in before
             if not (
@@ -528,6 +537,8 @@ def preview_legacy_migration(
         }
     try:
         legacy_meta = json.loads(legacy_file.read_text(encoding="utf-8"))
+        if not isinstance(legacy_meta, dict):
+            raise ValueError("legacy file must contain a JSON object")
     except (OSError, ValueError):
         return {
             "legacy_found": True,
@@ -597,7 +608,7 @@ def _opening_summary(text: str, max_chars: int = 240) -> str:
     return _clean_brief_text(" ".join(parts), max_chars=max_chars)
 
 
-_PROJECT_CHILDREN_CACHE: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+_PROJECT_CHILDREN_CACHE: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
 
 
 def _eidx_content_fingerprint(vault: Path, eidx: Dict[str, Any]) -> str:
@@ -614,7 +625,8 @@ def _eidx_content_fingerprint(vault: Path, eidx: Dict[str, Any]) -> str:
 
 def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any]) -> Dict[str, Any]:
     """Deterministically collect all active child/linked notes and protected boards for a canonical project."""
-    cache_key = (os.path.normcase(str(vault.resolve())), project_rel, _eidx_content_fingerprint(vault, eidx))
+    today = date.today().isoformat()
+    cache_key = (os.path.normcase(str(vault.resolve())), project_rel, today, _eidx_content_fingerprint(vault, eidx))
     cached = _PROJECT_CHILDREN_CACHE.get(cache_key)
     if cached is not None:
         return copy.deepcopy(cached)
@@ -624,7 +636,6 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
     graph = eidx["graph"]
     stem_counts = eidx.get("stem_counts", {})
     ext_paths = eidx.get("external_managed_paths", frozenset())
-    today = date.today().isoformat()
 
     note_texts = {}
     for rel in graph.documents:
@@ -678,7 +689,8 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
                 cands = graph.resolve(raw_t, rel)
                 if cands == {project_rel}:
                     explicit_rel_to_project = True
-                    if rel_verb in ("part_of", "applies_to", "depends_on"):
+                    # M29: `depends_on` is related context ONLY — NEVER project ownership for active_decisions!
+                    if rel_verb in ("part_of", "applies_to"):
                         applicable_rel_to_project = True
         linked_by_project = rel in proj_out_targets
         body_mentions_project = False
@@ -797,6 +809,26 @@ def build_project_context(
     vault = vault.expanduser().resolve(strict=True)
     max_chars = max(400, min(int(max_chars), 4000))
 
+    # M28 fast path: when resolving strictly by workspace, exit in <1ms without scanning the vault if unbound!
+    pre_resolved_binding = None
+    if not (project and project.strip()) and workspace and workspace.strip():
+        pre_resolved_binding = resolve_workspace(vault, workspace.strip(), state_root=state_root, validate_target=False)
+        if pre_resolved_binding is None:
+            return {
+                "bound": False,
+                "resolution_source": "unassigned",
+                "project": None,
+                "active_decisions": [],
+                "recent_captured_decisions": [],
+                "rules_and_preferences": [],
+                "related_notes": [],
+                "protected_boards": [],
+                "due_reviews": [],
+                "flagged_notes": [],
+                "pending_review_count": _pending_draft_count(vault),
+                "context_brief": "",
+            }
+
     with _bound_vault(vault):
         eidx = vault_ops.build_entity_index(vault)
         resolved_rel: Optional[str] = None
@@ -815,7 +847,9 @@ def build_project_context(
                     invalid_reason = elig_err
 
         if resolved_rel is None and workspace and workspace.strip():
-            raw_binding = resolve_workspace(vault, workspace.strip(), state_root=state_root, validate_target=False)
+            raw_binding = pre_resolved_binding if pre_resolved_binding is not None else resolve_workspace(
+                vault, workspace.strip(), state_root=state_root, validate_target=False,
+            )
             if raw_binding and raw_binding.get("project_path"):
                 cand_rel = str(raw_binding["project_path"])
                 elig_err = _target_eligibility_error(vault, cand_rel, eidx)
@@ -872,7 +906,11 @@ def build_project_context(
             for item in children[group]
         }
         flagged_notes = [
-            fb for fb in all_fb
+            {
+                **fb,
+                "advisory": f"{fb['note_path']} — flagged {fb['flag']}. Verify before relying on it.",
+            }
+            for fb in all_fb
             if vault_ops._link_key(str(fb.get("note_path") or "")) in relevant_keys
             and fb.get("flag") != "authoritative"
         ][-6:]
@@ -885,9 +923,9 @@ def build_project_context(
         if summary:
             lines.append(f"Summary: {summary}")
         if flagged_notes:
-            lines.append("Quality warnings (do not rely blindly on flagged notes):")
+            lines.append("Quality warnings (verify before relying on flagged notes):")
             for fn in flagged_notes[:4]:
-                lines.append(f"- [{fn['flag']}] {fn['note_path']}" + (f": {fn['note']}" if fn.get("note") else ""))
+                lines.append(f"- {fn['advisory']}" + (f" ({fn['note']})" if fn.get("note") else ""))
         if children["active_decisions"]:
             lines.append("Active decisions:")
             for d in children["active_decisions"][:6]:
@@ -943,26 +981,32 @@ def build_project_context(
             "pending_review_count": pending_count,
             "context_brief": brief,
         }
-        # M27: Enforce strict total MCP JSON envelope budget loop when compact=True.
+        # M27: Enforce strict total MCP wire JSON envelope budget (ASCII-escaped, matching MCP transport!).
         if compact:
             envelope_budget = max(max_chars * 2, 1600)
             def _env_size() -> int:
-                return len(json.dumps(result_payload, ensure_ascii=False))
+                return len(json.dumps(result_payload))
             if _env_size() > envelope_budget:
                 for key_name in ("related_notes", "recent_captured_decisions", "rules_and_preferences", "active_decisions"):
                     for item in result_payload[key_name]:
                         if "summary" in item:
                             item["summary"] = _clean_brief_text(item["summary"], 64)
-            for key_name in ("related_notes", "recent_captured_decisions", "due_reviews", "rules_and_preferences", "active_decisions"):
+                for fn in result_payload["flagged_notes"]:
+                    if "note" in fn:
+                        fn["note"] = _clean_brief_text(fn["note"], 48)
+            for key_name in (
+                "related_notes", "recent_captured_decisions", "due_reviews",
+                "flagged_notes", "protected_boards", "rules_and_preferences", "active_decisions",
+            ):
                 while _env_size() > envelope_budget and result_payload[key_name]:
                     result_payload[key_name].pop()
-            if _env_size() > envelope_budget:
-                overhead = _env_size() - len(result_payload["context_brief"])
-                avail = max(120, envelope_budget - overhead - 8)
-                if len(result_payload["context_brief"]) > avail:
-                    result_payload["context_brief"] = result_payload["context_brief"][:avail].rstrip() + "…"
             if _env_size() > envelope_budget and result_payload["project"].get("summary"):
-                result_payload["project"]["summary"] = _clean_brief_text(result_payload["project"]["summary"], 100)
+                result_payload["project"]["summary"] = _clean_brief_text(result_payload["project"]["summary"], 80)
+            if _env_size() > envelope_budget:
+                # Iteratively shrink context_brief accounting for multi-byte/escaped JSON length!
+                while _env_size() > envelope_budget and len(result_payload["context_brief"]) > 40:
+                    cut = max(40, len(result_payload["context_brief"]) // 2)
+                    result_payload["context_brief"] = result_payload["context_brief"][:cut].rstrip() + "…"
         return result_payload
 
 

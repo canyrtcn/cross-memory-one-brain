@@ -630,10 +630,9 @@ class ProjectBindingsPanel:
         sel = self.list_box.curselection()
         if sel and sel[0] < len(self.bindings):
             bpath = self.bindings[sel[0]].get("project_path", "")
-            for c in self.choices:
-                if c["path"] == bpath:
-                    self.project_var.set(f"{c['title']} ({c['path']})")
-                    break
+            matched = next((f"{c['title']} ({c['path']})" for c in self.choices if c["path"] == bpath), "")
+            # M34: Clear picker if bound project is archived/missing instead of leaving a stale unrelated project!
+            self.project_var.set(matched)
         self.render()
 
     def _show_map_diff_dialog(self, proj: str, res: dict) -> None:

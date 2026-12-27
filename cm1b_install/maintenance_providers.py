@@ -18,7 +18,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -209,6 +209,12 @@ def request_json(url: str, *, key="", payload=None, session="", timeout=15):
         if len(raw) > RESPONSE_LIMIT:
             raise ProviderError("The model API response was too large.")
         return json.loads(raw)
+    except HTTPError as exc:
+        if exc.code == 429:
+            raise QuotaExhaustedError("The model API rate limit or quota was exceeded (HTTP 429).") from None
+        if exc.code in (401, 403):
+            raise ProviderError(f"The model API rejected credentials (HTTP {exc.code}). Check your API key.") from None
+        raise ProviderError(f"The model API returned HTTP {exc.code}.") from None
     except (OSError, URLError, UnicodeError, json.JSONDecodeError):
         raise ProviderError("The model API could not complete the request. Check its address and credentials.") from None
 

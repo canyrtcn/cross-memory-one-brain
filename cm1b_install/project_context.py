@@ -119,9 +119,14 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.session_start or args.cmd == "session-start":
-        ws = args.workspace or ""
+        # P1: Resolve relative workspace (e.g. `--workspace .` from SessionStart hooks!) cleanly against cwd!
+        raw_ws = (args.workspace or ".").strip()
+        try:
+            ws_abs = str(Path(raw_ws).expanduser().resolve())
+        except OSError:
+            ws_abs = str(Path.cwd().resolve())
         text = format_session_orientation(
-            args.vault, ws, fmt=args.format, max_chars=args.max_chars, state_root=args.state_root,
+            args.vault, ws_abs, fmt=args.format, max_chars=args.max_chars, state_root=args.state_root,
         )
         if text:
             print(text)

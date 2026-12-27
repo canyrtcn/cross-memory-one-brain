@@ -66,27 +66,29 @@ SECRET_PATTERNS = (
 
 _OPT_OUT_RE = re.compile(
     r"(?:"
-    r"\b(?:do not|don t|dont|never) (?:save|store|record|remember|log|persist)\b"
+    r"\b(?:do not|don'?t|don t|dont|never)\s+(?:save|store|record|remember|log|persist|add|keep|write)(?:\s+(?:this|that|it))?(?:\s+(?:to|in|into)\s+(?:memory|vault|notes|obsidian))?\b"
     r"|\boff the record\b"
     r"|\bkeep (?:it|this|that) private\b"
     r"|\baramizda kalsin\b"
-    r"|\b(?:bunu|sunu|bu bilgiyi|bu mesaji|bunu da) (?:kaydetme|not alma|saklama|hafizaya alma)(?:yin)?\b"
+    r"|\b(?:bunu|sunu|bu bilgiyi|bu mesaji|bunu da)\s+(?:kaydetme|not alma|saklama|hafizaya alma|ekleme)(?:yin)?\b"
     r"|\baklinda tutma\b"
     r"|\bkaydetme(?:yin)?(?: lutfen)?$"
-    r"|\b(?:bitte )?nicht (?:speichern|merken|notieren|aufzeichnen)\b"
-    r"|\bvertraulich(?: behalten)?\b"
-    r"|\bne (?:pas |l )?(?:enregistrer|sauvegarder|noter|memoriser)\b"
-    r"|\bne sauvegarde pas\b"
-    r"|\bno (?:guardes|guardar|anotes|registres|almacenes)\b"
+    r"|\b(?:bitte\s+)?nicht\s+(?:speichern|merken|notieren|aufzeichnen)\b"
+    r"|\b(?:bitte\s+)?(?:speichere|merke|notiere)\s+(?:das|dies|es)\s+nicht\b"
+    r"|\bvertraulich(?:\s+behalten)?\b"
+    r"|\bne\s+(?:pas\s+|le\s+|la\s+|l'?\s*)?(?:enregistrer|sauvegarder|noter|m[eé]moriser|memoriser)\b"
+    r"|\bne\s+(?:m[eé]morise|memorise|sauvegarde|enregistre|note)\s+pas\b"
+    r"|\bno\s+(?:lo\s+|la\s+|esto\s+)?(?:guardes|guardar|anotes|registres|almacenes|recuerdes)\b"
     r"|\bentre nosotros\b"
     r"|не\s+(?:сохраняй|записывай|запоминай)"
-    r"|保存しないで|記録しないで|メモしないで"
+    r"|保存しないで|記録しないで|メモしないで|記憶しないで"
     r")",
     re.IGNORECASE,
 )
 
-_WORD_RE = re.compile(r"[a-z0-9]+", re.ASCII)
-_TOKEN_RE = re.compile(r"[a-z0-9]{4,}|\d+(?:[.,]\d+)?", re.ASCII)
+_CJK_TOK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff66-\uff9d]+")
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_TOKEN_RE = re.compile(r"[^\W_\d]{3,}|[a-z0-9]{4,}|\d+(?:[.,]\d+)?", re.UNICODE)
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*#^\[\]\x00-\x1f]+')
 _EMAIL_OR_PATH_RE = re.compile(
     r"[\w.+-]+@[\w.-]+\.[a-z]{2,}"
@@ -129,15 +131,24 @@ SYSTEM_PROMPT = (
 
 
 def _norm_words(text: str) -> tuple[str, ...]:
-    normalized = unicodedata.normalize("NFKD", text.casefold().replace("ı", "i"))
-    ascii_text = "".join(ch for ch in normalized if not unicodedata.combining(ch))
-    return tuple(_WORD_RE.findall(ascii_text))
+    folded = vault_ops._fold(str(text or ""))
+    spaced = _CJK_TOK_RE.sub(lambda m: f" {m.group(0)} ", folded)
+    return tuple(_WORD_RE.findall(spaced))
 
 
 def _anchor_tokens(text: str) -> set[str]:
-    normalized = unicodedata.normalize("NFKD", text.casefold().replace("ı", "i"))
-    ascii_text = "".join(ch for ch in normalized if not unicodedata.combining(ch))
-    return set(_TOKEN_RE.findall(ascii_text))
+    folded = vault_ops._fold(str(text or ""))
+    out: set[str] = set()
+    for run in _CJK_TOK_RE.findall(folded):
+        if len(run) <= 2:
+            out.add(run)
+        else:
+            out.add(run)
+            for i in range(len(run) - 1):
+                out.add(run[i:i + 2])
+    non_cjk = _CJK_TOK_RE.sub(" ", folded)
+    out.update(_TOKEN_RE.findall(non_cjk))
+    return out
 
 
 def contains_secret(text: str) -> bool:
@@ -300,6 +311,18 @@ def _extract_numeric_literals(text: str) -> set[str]:
     return {m.group(0).lower().lstrip("v") for m in _NUMERIC_LITERAL_RE.finditer(text or "")}
 
 
+_USER_DEFER_RE = re.compile(
+    r"\b(?:"
+    r"other\s+option|other\s+options|alternatives?|show\s+(?:me|the)|compare|instead|first|wait|later|maybe|perhaps|let'?s\s+check|but|however|though"
+    r"|diger|baska|secenek|alternatif|goster|once|bekle|belki|ama|fakat|ancak"
+    r"|andere|alternativen|erst|vielleicht|aber|jedoch"
+    r"|autres|options|d'?abord|peut-etre|mais"
+    r"|otras|opciones|primero|quiza|pero"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
 def _best_matching_clauses(fact: str, source_turns: list[str]) -> tuple[int, list[str]]:
     fact_tokens = _anchor_tokens(fact)
     if not fact_tokens:
@@ -307,7 +330,8 @@ def _best_matching_clauses(fact: str, source_turns: list[str]) -> tuple[int, lis
     best_overlap = 0
     best_clauses: list[str] = []
     for turn in source_turns:
-        for clause in re.split(r"[\n.!?;]+", turn):
+        # Never split decimals/versions like 3.14 or v1.31.0 on dots!
+        for clause in re.split(r"[\n!?;؟？]+|\.(?!\d)", turn):
             clause = clause.strip()
             if len(clause) < 6:
                 continue
@@ -336,44 +360,65 @@ def _polarity_contradicts(fact: str, source_turns: list[str]) -> bool:
 
 
 def _value_contradicts(fact: str, source_turns: list[str]) -> bool:
-    """Detect day-of-week, ISO-date, version, or numeric value mismatches against source clauses (H2)."""
+    """Detect clause-scoped day-of-week, ISO-date, version, or numeric value mismatches (H2).
+
+    Compares against the best-matching subject clause(s) — NOT the whole transcript — so
+    `Atlas uses port 9000. Orion uses port 8080.` properly rejects `Atlas uses port 8080.`!
+    """
     fact_tokens = _anchor_tokens(fact)
     if not fact_tokens or not source_turns:
         return False
-    best_overlap, best_clauses = _best_matching_clauses(fact, source_turns)
-    if best_overlap < min(2, len(fact_tokens)) or not best_clauses:
-        return False
-    all_source_text = "\n".join(source_turns)
-    # 1. Day-of-week mismatch (e.g. "Atlas pazartesi yayımlanacak" vs "Atlas cuma yayımlanacak")
-    fact_days = _extract_days(fact)
-    if fact_days:
-        all_source_days = _extract_days(all_source_text)
-        clause_days = [d for cl in best_clauses for d in (_extract_days(cl),) if d]
-        if clause_days and not (fact_days & all_source_days):
-            return True
-    # 2. Explicit date / version / numeric mismatch (e.g. port 9000 vs 8080, 2026-12-30 vs 2026-12-27)
+    # Exclude pure numeric/day tokens when locating the subject clause so a swapped value doesn't pull in the wrong subject!
     fact_nums = _extract_numeric_literals(fact)
+    fact_days = _extract_days(fact)
+    subject_tokens = {
+        t for t in fact_tokens
+        if t not in fact_nums and t not in _DAY_CANONICAL
+    }
+    search_tokens = subject_tokens if subject_tokens else fact_tokens
+    best_overlap = 0
+    best_clauses: list[str] = []
+    for turn in source_turns:
+        for clause in re.split(r"[\n!?;؟？]+|\.(?!\d)", turn):
+            clause = clause.strip()
+            if len(clause) < 6:
+                continue
+            ov = len(search_tokens & _anchor_tokens(clause))
+            if ov <= 0:
+                continue
+            if ov > best_overlap:
+                best_overlap = ov
+                best_clauses = [clause]
+            elif ov == best_overlap:
+                best_clauses.append(clause)
+    if best_overlap < min(2, len(search_tokens)) or not best_clauses:
+        return False
+    # 1. Clause-scoped day-of-week mismatch (e.g. Atlas Monday vs Orion Friday -> Atlas Friday REJECTED!)
+    if fact_days:
+        matched_days = set().union(*(_extract_days(cl) for cl in best_clauses))
+        if matched_days and not (fact_days & matched_days):
+            return True
+    # 2. Clause-scoped date / version / numeric mismatch (e.g. Atlas 9000 vs Orion 8080 -> Atlas 8080 REJECTED!)
     if fact_nums:
-        all_source_nums = _extract_numeric_literals(all_source_text)
-        clause_nums = [n for cl in best_clauses for n in (_extract_numeric_literals(cl),) if n]
-        if clause_nums and any(n not in all_source_nums for n in fact_nums):
+        matched_nums = set().union(*(_extract_numeric_literals(cl) for cl in best_clauses))
+        if matched_nums and any(n not in matched_nums for n in fact_nums):
             return True
     return False
 
 
 def _non_question_clauses(text: str) -> str:
-    """Keep declarative user clauses while excluding open questions (e.g. 'What backend should Loom consider?')."""
+    """Keep declarative user clauses while excluding open questions (ASCII ?, full-width ？, Arabic ؟)."""
     kept: list[str] = []
     for raw_line in (text or "").splitlines():
-        for chunk in re.split(r"(?<=[.!?])\s+", raw_line.strip()):
+        for chunk in re.split(r"(?<=[.!?؟？])\s+", raw_line.strip()):
             c = chunk.strip()
-            if c and not c.endswith("?"):
+            if c and not c.endswith(("?", "？", "؟")):
                 kept.append(c)
     return "\n".join(kept)
 
 
 def _confirmed_source_turns(records: list[dict]) -> list[str]:
-    """Return declarative user clauses plus ONLY assistant turns followed by an affirmative non-negated user confirmation (H2)."""
+    """Return declarative user clauses plus ONLY assistant turns followed by an unambiguous non-deferring user confirmation (H2)."""
     turns: list[str] = []
     relevant = [r for r in records if r.get("role") in ("user", "assistant")]
     for idx, row in enumerate(relevant):
@@ -384,13 +429,17 @@ def _confirmed_source_turns(records: list[dict]) -> list[str]:
             if decl:
                 turns.append(decl)
         elif role == "assistant":
-            # Look ahead to the next user turn for explicit confirmation without negation.
             confirmed = False
             for nxt in relevant[idx + 1:]:
                 if nxt.get("role") != "user":
                     continue
                 u_txt = str(nxt.get("content") or "").strip()
-                if u_txt and "?" not in u_txt and not _has_negation(u_txt) and _USER_CONFIRM_RE.search(vault_ops._fold(u_txt)):
+                u_fold = vault_ops._fold(u_txt)
+                if (u_txt
+                        and not any(q in u_txt for q in ("?", "？", "؟"))
+                        and not _has_negation(u_txt)
+                        and not _USER_DEFER_RE.search(u_fold)
+                        and _USER_CONFIRM_RE.search(u_fold)):
                     confirmed = True
                 break
             if confirmed:
@@ -416,7 +465,8 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
     """Gate 3: practical schema, echo, secret, and user-confirmed source-grounding filter."""
     user_turns = [str(r.get("content") or "") for r in records if r.get("role") == "user"]
     all_turns = [str(r.get("content") or "") for r in records if r.get("role") in ("user", "assistant")]
-    evidence_turns = _confirmed_source_turns(records) if user_turns else all_turns
+    # Require user-confirmed evidence — assistant-only sessions with zero user turns NEVER pass as confirmed!
+    evidence_turns = _confirmed_source_turns(records)
     evidence_text = "\n".join(evidence_turns)
     evidence_tokens = _anchor_tokens(evidence_text)
     all_evidence_tokens = _anchor_tokens("\n".join(all_turns))
@@ -458,7 +508,7 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
                 rejected_reasons.append("value_contradiction")
                 continue
             if not is_grounded(fact, evidence_tokens, evidence_turns):
-                if user_turns and is_grounded(fact, all_evidence_tokens, all_turns):
+                if is_grounded(fact, all_evidence_tokens, all_turns):
                     rejected_reasons.append("assistant_unconfirmed")
                 else:
                     rejected_reasons.append("ungrounded")
@@ -467,8 +517,20 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
                 clean_facts.append(fact)
         if not clean_facts:
             continue
-        if summary and (contains_secret(summary) or len(summary) > 240):
-            summary = ""
+        # P1: Require summary to independently pass grounding & contradiction checks AND introduce no ungrounded entities!
+        if summary:
+            sum_toks = _anchor_tokens(summary)
+            fact_all_toks = _anchor_tokens(" ".join(clean_facts))
+            ungrounded_sum_toks = {
+                t for t in sum_toks
+                if len(t) >= 4 and t not in vault_ops._STOPWORDS and t not in evidence_tokens and t not in fact_all_toks
+            }
+            if (contains_secret(summary) or len(summary) > 240
+                    or ungrounded_sum_toks
+                    or _polarity_contradicts(summary, all_turns)
+                    or _value_contradicts(summary, all_turns)
+                    or not is_grounded(summary, evidence_tokens, evidence_turns)):
+                summary = ""
         raw_action = str(item.get("action") or "").strip().lower()
         action = raw_action if raw_action in ("update", "create", "supersede") else ""
         raw_target_val = item.get("target")
@@ -972,10 +1034,12 @@ def _resolve_proposal_plan(
         # Explicit update failed overlap check -> stage for review rather than creating a duplicate!
         return {"decision": "stage", "reason": "unverified_llm_target"}
 
-    # 1b. Explicit LLM supersede MUST verify non-external eligible target + distinctive subject overlap!
+    # 1b. Explicit LLM supersede MUST verify non-external eligible target + owner compatibility + distinctive subject overlap!
     if action == "supersede":
         if not llm_target or llm_target in ext_paths or llm_target_stale:
             return {"decision": "stage", "reason": "unverified_supersede_target"}
+        if _cross_project_conflict(llm_target):
+            return {"decision": "stage", "reason": "cross_project_supersede_conflict"}
         t_role = note_roles.get(llm_target) or (by_path.get(llm_target) or {}).get("role") or "note"
         ok_sup, _ = knowledge_schema.validate_relation(source_role, t_role, "supersedes", target_external_managed=False)
         if not ok_sup:
@@ -1059,6 +1123,9 @@ def _resolve_proposal_plan(
 
     def _add_typed_rel(verb: str, rpath: str) -> None:
         if not rpath or rpath == target:
+            return
+        # P1 (H1/H3): Never attach cross-project supersession via generic create relations!
+        if verb == "supersedes" and _cross_project_conflict(rpath):
             return
         t_ext = rpath in ext_paths
         t_role = note_roles.get(rpath) or (by_path.get(rpath) or {}).get("role") or "note"
@@ -1929,16 +1996,28 @@ def _stream_jsonl_conversation(
         return [], max_line
     with fh:
         for idx, line in enumerate(fh, start=1):
-            if idx > max_line:
-                max_line = idx
             if idx <= after_line:
+                if idx > max_line:
+                    max_line = idx
                 continue
-            if not line.strip() or len(line) > 512_000:
+            stripped_line = line.strip()
+            if not stripped_line:
+                if line.endswith(("\n", "\r")) and idx > max_line:
+                    max_line = idx
+                continue
+            if len(line) > 512_000:
+                if line.endswith(("\n", "\r")) and idx > max_line:
+                    max_line = idx
                 continue
             try:
                 obj = json.loads(line)
             except json.JSONDecodeError:
+                # P1: NEVER advance cursor past a partially written trailing JSONL line without newline!
+                if line.endswith(("\n", "\r")) and idx > max_line:
+                    max_line = idx
                 continue
+            if idx > max_line:
+                max_line = idx
             if not isinstance(obj, dict):
                 continue
             role, content = "", ""
@@ -2242,9 +2321,18 @@ def _discover_client_sessions(client_kind: str, *, home: Path | None = None, win
     for root_dir, glob_pat in patterns:
         if not root_dir.is_dir():
             continue
+        try:
+            resolved_root = root_dir.resolve()
+        except OSError:
+            continue
         for item in root_dir.glob(glob_pat):
             try:
+                # P0: Reject symlinks and verify resolved path remains strictly inside the authorized client session root!
+                if item.is_symlink():
+                    continue
                 resolved = item.resolve()
+                if not resolved.is_relative_to(resolved_root):
+                    continue
                 if resolved in seen_paths or not resolved.is_file():
                     continue
                 stat = resolved.stat()

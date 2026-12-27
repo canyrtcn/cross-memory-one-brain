@@ -172,7 +172,11 @@ def _note_metadata_card(
     title = str(meta.get("title") or fm.get("title") or PurePosixPath(rel).stem)
     headings = knowledge_schema.extract_headings(text, max_headings=8) if knowledge_schema is not None else []
     safe_headings = [_sanitize_snippet(h, max_chars=48) for h in headings if _sanitize_snippet(h, max_chars=48)]
-    in_inbox = rel.lower().startswith("inbox/")
+    in_inbox = (
+        knowledge_schema.is_inbox_path(rel)
+        if knowledge_schema is not None
+        else rel.lower().startswith("inbox/")
+    )
     can_parent = (
         knowledge_schema.can_be_parent(role, source_role, target_external_managed=ext_managed)
         if knowledge_schema is not None
@@ -534,6 +538,11 @@ def prepare_write(
                         c_fb = fb_by_key.get(vault_ops._link_key(card["path"]))
                         if c_fb:
                             card["quality_feedback"] = c_fb[-3:]
+                            warn_flags = ", ".join(dict.fromkeys(str(x.get("flag") or "") for x in c_fb if x.get("flag") != "authoritative"))
+                            if warn_flags:
+                                card["quality_advisory"] = (
+                                    f"{card['title']} — flagged {warn_flags}. Verify before relying on it."
+                                )
             except Exception:
                 pass
 
@@ -967,10 +976,30 @@ def validate_routing_proposal(
             else:
                 resolved_project = pcand
 
+    def _quote_relates_to_target(cand: Dict[str, Any], quote: str) -> bool:
+        """M13: Confirm target entity tokens appear in evidence quote or source document (blocks ungrounded guesses)."""
+        path = str(cand.get("path") or "")
+        names = [PurePosixPath(path).stem, str(cand.get("title") or "")]
+        if path in graph.documents:
+            names.extend(graph.documents[path].aliases)
+        q_toks = set(vault_ops._entity_key(quote).split())
+        src_toks = set(vault_ops._entity_key(source_text[:4000]).split())
+        generic = vault_ops._GENERIC_ENTITY_KEYS | vault_ops._STOPWORDS
+        target_toks = {
+            t for nm in names for t in vault_ops._entity_key(nm).split()
+            if len(t) >= 2 and t not in generic and not t.isdigit()
+        }
+        if not target_toks:
+            return True
+        # Target must appear in either the quoted evidence OR the source text itself!
+        return bool((q_toks & target_toks) or (src_toks & target_toks))
+
     evidence_quote = str(proposal.get("evidence") or "").strip()
     if require_evidence:
         if knowledge_schema is None or not knowledge_schema.verify_evidence_quote(source_text, evidence_quote):
             errors.append("evidence_quote_not_found_in_source")
+        elif resolved_project is not None and not _quote_relates_to_target(resolved_project, evidence_quote):
+            errors.append("evidence_unrelated_to_project_target")
     elif evidence_quote and knowledge_schema is not None:
         if not knowledge_schema.verify_evidence_quote(source_text, evidence_quote):
             errors.append("evidence_quote_not_found_in_source")

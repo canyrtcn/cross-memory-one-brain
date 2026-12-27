@@ -29,6 +29,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sys
+import unicodedata
 from uuid import uuid4
 
 if __package__ in (None, ""):
@@ -431,21 +432,34 @@ def scan_inventory(
         }
 
 
-def read_gardener_preferences(vault: Path, *, state_root: Path | None = None) -> dict:
-    """Read per-vault Gardener UI/CLI preferences (safe universal default: quick, no unsolicited AI calls)."""
+def read_gardener_preferences(
+    vault: Path,
+    *,
+    selection: ProviderSelection | None = None,
+    state_root: Path | None = None,
+) -> dict:
+    """Read per-vault Gardener UI/CLI preferences, binding AI consent strictly to the provider route (P1)."""
     vault = vault.expanduser().resolve(strict=True)
     gdir = _gardener_dir(vault, state_root)
     state = _load_json(gdir / "gardener-state.json", {"version": 1, "fingerprints": {}, "rejected": {}, "feedback": []})
     prefs = state.get("preferences") if isinstance(state.get("preferences"), dict) else {}
-    mode = str(prefs.get("mode") or "quick").strip().lower()
-    if mode not in ("quick", "ambiguous", "semantic"):
-        mode = "quick"
-    ai_consented = bool(prefs.get("ai_consented"))
-    if mode != "quick" and not ai_consented:
-        mode = "quick"
+    mode = str(prefs.get("mode") or "").strip().lower()
+    if mode not in ("", "quick", "ambiguous", "semantic"):
+        mode = ""
+    saved_route = prefs.get("route") if isinstance(prefs.get("route"), list) else None
+    raw_consented = bool(prefs.get("ai_consented"))
+    route_matches = True
+    if selection is not None and raw_consented and saved_route is not None:
+        route_matches = (list(selection.route) == [str(x) for x in saved_route])
+    ai_consented = raw_consented and route_matches
+    effective_mode = mode or "quick"
+    if effective_mode != "quick" and not ai_consented:
+        effective_mode = "quick"
     return {
-        "mode": mode,
+        "mode": effective_mode,
+        "explicit_mode": mode,
         "ai_consented": ai_consented,
+        "route": saved_route,
         "provider": str(prefs.get("provider") or ""),
         "model": str(prefs.get("model") or ""),
     }
@@ -458,9 +472,10 @@ def save_gardener_preferences(
     ai_consented: bool | None = None,
     provider: str | None = None,
     model: str | None = None,
+    route: tuple[str, str, str] | list[str] | None = None,
     state_root: Path | None = None,
 ) -> dict:
-    """Persist per-vault Gardener mode and explicit AI consent outside the vault."""
+    """Persist per-vault Gardener mode and route-bound explicit AI consent outside the vault."""
     vault = vault.expanduser().resolve(strict=True)
     gdir = _gardener_dir(vault, state_root)
     state_path = gdir / "gardener-state.json"
@@ -477,6 +492,8 @@ def save_gardener_preferences(
             prefs["provider"] = str(provider)
         if model is not None:
             prefs["model"] = str(model)
+        if route is not None:
+            prefs["route"] = [str(x) for x in route]
         prefs["updated_at"] = datetime.now(timezone.utc).isoformat()
         state["preferences"] = prefs
         _save_json(state_path, state)
@@ -490,35 +507,40 @@ def _compute_conflict_repair_transform(
     *,
     today: str,
 ) -> tuple[str, bool, str | None]:
-    """Demote an invalid structural `project:`/`parent:`/`part_of` pointing at `target_path` into `relates_to`."""
+    """Fence-aware demotion of an invalid structural `project:`/`parent:`/`part_of` pointing at `target_path`."""
     norm_before = before.replace("\r\n", "\n").replace("\r", "\n")
     target_link = vault_ops.format_canonical_link(target_path, stem_counts=stem_counts)
     tgt_k = knowledge_schema._link_key(target_path)
     tgt_stem_k = knowledge_schema._link_key(PurePosixPath(target_path).stem)
+    stem_unique = stem_counts.get(tgt_stem_k, 1) <= 1
     fm_lines, body, had_fm = vault_ops._split_frontmatter(norm_before)
 
-    # Remove scalar `project:` / `parent:` frontmatter line if it points to target_path.
+    # Remove ONLY top-level (zero-indent) scalar `project:` / `parent:` frontmatter lines matching target_path!
     new_fm_lines: list[str] = []
     removed_invalid = False
     for ln in fm_lines:
-        m = re.match(r"""^['"]?(project|parent)['"]?\s*:\s*(.*)$""", ln.strip(), re.IGNORECASE)
-        if m:
-            raw_v = m.group(2).strip().strip("\"'")
-            vk = knowledge_schema._link_key(raw_v)
-            if vk and vk in (tgt_k, tgt_stem_k):
-                removed_invalid = True
-                continue
+        if ln and not ln[0].isspace():
+            m = re.match(r"""^['"]?(project|parent)['"]?\s*:\s*(.*)$""", ln.strip(), re.IGNORECASE)
+            if m:
+                raw_v = m.group(2).strip().strip("\"'")
+                vk = knowledge_schema._link_key(raw_v)
+                if vk and (vk == tgt_k or (stem_unique and vk == tgt_stem_k)):
+                    removed_invalid = True
+                    continue
         new_fm_lines.append(ln)
 
-    # Also remove any body bullet `- part_of [[Target]]` pointing at target_path.
+    # Remove ONLY `- part_of [[Target]]` bullets STRICTLY OUTSIDE fenced code blocks!
+    body_lines = body.splitlines()
+    visible_idxs = {idx for idx, _ in knowledge_schema.markdown_lines(body_lines)}
     new_body_lines: list[str] = []
-    for ln in body.splitlines():
-        pm = re.match(r"^[ \t]*[-*+][ \t]+part_of[ \t]+(\[\[[^\[\]\r\n]+\]\])[ \t]*$", ln, re.IGNORECASE)
-        if pm:
-            pk = knowledge_schema._link_key(pm.group(1))
-            if pk and pk in (tgt_k, tgt_stem_k):
-                removed_invalid = True
-                continue
+    for idx, ln in enumerate(body_lines):
+        if idx in visible_idxs:
+            pm = re.match(r"^[ \t]*[-*+][ \t]+part_of[ \t]+(\[\[[^\[\]\r\n]+\]\])[ \t]*$", ln, re.IGNORECASE)
+            if pm:
+                pk = knowledge_schema._link_key(pm.group(1))
+                if pk and (pk == tgt_k or (stem_unique and pk == tgt_stem_k)):
+                    removed_invalid = True
+                    continue
         new_body_lines.append(ln)
 
     if not removed_invalid:
@@ -613,19 +635,26 @@ _BOILERPLATE_HEADINGS = frozenset({
 })
 
 
-def _block_dedup_key(block: str) -> str:
+def _block_dedup_key(block: str) -> tuple[str, str]:
+    """Type-aware, lossless dedup key (H9): preserves exact casing/whitespace for code & tables, never drops short facts."""
     stripped = (block or "").strip()
+    if stripped.startswith(("```", "~~~")):
+        # Exact code-block preservation (case-sensitive & indentation-sensitive: `x = Foo` != `x = foo`!).
+        return ("code", stripped)
+    if "|" in stripped and "\n" in stripped and re.search(r"^\s*\|?[\s:-]+\|[\s|:-]*$", stripped, re.M):
+        return ("table", stripped)
     if stripped.startswith(("- ", "* ", "+ ")) and "\n" not in stripped:
-        return vault_ops._top_bullet_dedup_key(stripped)
-    folded = vault_ops._fold(stripped)
-    return " ".join(folded.split())
+        bk = vault_ops._top_bullet_dedup_key(stripped)
+        return ("bullet", bk if bk is not None else stripped.casefold())
+    return ("text", " ".join(unicodedata.normalize("NFC", stripped).casefold().split()))
 
 
 def _extract_consolidatable_blocks(source_text: str) -> list[str]:
-    """Extract ALL non-boilerplate Markdown blocks (prose, lists, tables, callouts, code) without loss (H9)."""
+    """Extract ALL non-boilerplate Markdown blocks without dropping H1s, short facts ('No', '- X'), code, or nested lists (H9)."""
+    fm = knowledge_schema.parse_frontmatter_scalars(source_text)
+    fm_title_norm = vault_ops._fold(fm.get("title") or "")
     _, body, _ = knowledge_schema.split_frontmatter(source_text)
     clean_body = knowledge_schema.strip_managed_map(body)
-    # Remove managed relations block so we don't copy relation boilerplate as prose.
     clean_body = re.sub(
         re.escape(knowledge_schema.RELATIONS_START) + r"[\s\S]*?" + re.escape(knowledge_schema.RELATIONS_END),
         "",
@@ -641,22 +670,21 @@ def _extract_consolidatable_blocks(source_text: str) -> list[str]:
         if not s or s.startswith("<!--"):
             i += 1
             continue
-        # Skip boilerplate headings and top-level title H1 matching note title.
         hm = re.match(r"^(#{1,6})\s+(.+)$", s)
         if hm:
             h_level = len(hm.group(1))
             h_norm = vault_ops._fold(hm.group(2).strip())
-            if h_level == 1 or h_norm in _BOILERPLATE_HEADINGS:
+            # Skip ONLY boilerplate headings or an H1 identical to the note's own frontmatter title!
+            if h_norm in _BOILERPLATE_HEADINGS or (h_level == 1 and fm_title_norm and h_norm == fm_title_norm):
                 i += 1
                 continue
-            # Keep meaningful subheadings attached to the following paragraph/block if any, or standalone.
             blocks.append(s)
             i += 1
             continue
-        # Fenced code block: keep intact as ONE atomic block.
-        fm = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", raw)
-        if fm:
-            marker = fm.group(1)
+        # Fenced code block: keep 100% verbatim (indentation & casing intact!).
+        fm_code = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", raw)
+        if fm_code:
+            marker = fm_code.group(1)
             chunk = [raw]
             i += 1
             while i < n:
@@ -665,7 +693,7 @@ def _extract_consolidatable_blocks(source_text: str) -> list[str]:
                 i += 1
                 if end_m and end_m.group(1).startswith(marker):
                     break
-            blocks.append("\n".join(chunk).strip())
+            blocks.append("\n".join(chunk).rstrip())
             continue
         # Callout / blockquote block: keep consecutive `>` lines intact.
         if s.startswith(">"):
@@ -685,18 +713,18 @@ def _extract_consolidatable_blocks(source_text: str) -> list[str]:
                 i += 1
             blocks.append("\n".join(chunk).strip())
             continue
-        # List item (bulleted or numbered, with indented continuations).
+        # List item (preserve nested indented sub-items intact as ONE block, including short items like `- X`!).
         if re.match(r"^(?:[-*+]\s+|\d+[.)]\s+)", s):
             chunk = [raw.rstrip()]
             i += 1
-            while i < n and lines[i].strip() and (lines[i].startswith(("  ", "\t")) and not re.match(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", lines[i])):
+            while i < n and lines[i].strip() and lines[i].startswith(("  ", "\t")):
                 chunk.append(lines[i].rstrip())
                 i += 1
             item_txt = "\n".join(chunk).strip()
-            if len(item_txt) >= 4:
+            if item_txt:
                 blocks.append(item_txt)
             continue
-        # Prose paragraph: collect consecutive non-blank non-structural lines.
+        # Prose paragraph: keep even short factual answers like `No` or `N/A`!
         chunk = [raw.rstrip()]
         i += 1
         while i < n:
@@ -707,7 +735,7 @@ def _extract_consolidatable_blocks(source_text: str) -> list[str]:
             chunk.append(lines[i].rstrip())
             i += 1
         para = "\n".join(chunk).strip()
-        if len(para) >= 4:
+        if para:
             blocks.append(para)
     return blocks
 
@@ -719,16 +747,15 @@ def _compute_consolidation_plan(
     *,
     today: str,
 ) -> tuple[list[str], str, str, str]:
-    """Compute distinct blocks to merge, target heading, preview target markdown, and preview merged source."""
+    """Compute distinct blocks to merge using strict type-aware equality (NO lossy substring matching, H9!)."""
     src_blocks = _extract_consolidatable_blocks(source_text)
     tgt_blocks = _extract_consolidatable_blocks(target_text)
     tgt_keys = {_block_dedup_key(b) for b in tgt_blocks}
-    tgt_folded = " ".join(vault_ops._fold(target_text).split())
     new_blocks: list[str] = []
-    seen_new: set[str] = set()
+    seen_new: set[tuple[str, str]] = set()
     for blk in src_blocks:
         k = _block_dedup_key(blk)
-        if not k or k in tgt_keys or k in seen_new or (len(k) >= 12 and k in tgt_folded):
+        if not k[1] or k in tgt_keys or k in seen_new:
             continue
         seen_new.add(k)
         new_blocks.append(blk)
@@ -739,6 +766,14 @@ def _compute_consolidation_plan(
         heading = "Güncellemeler"
     elif counts.get("guncellemeler", 0) == 1:
         heading = "Guncellemeler"
+    elif counts.get("änderungen", 0) == 1:
+        heading = "Änderungen"
+    elif counts.get("mises à jour", 0) == 1:
+        heading = "Mises à jour"
+    elif counts.get("actualizaciones", 0) == 1:
+        heading = "Actualizaciones"
+    elif counts.get("обновления", 0) == 1:
+        heading = "Обновления"
     else:
         heading = "Updates"
 
@@ -919,6 +954,15 @@ def _deterministic_packet_ops(vault: Path, packet: dict, eidx: dict) -> list[dic
                 })
                 continue
 
+        # M14: Respect explicit review/negative/comparative/competing-parent blocks from the shared router!
+        if rec.get("requires_review") and rec.get("reason") in (
+            "negative_or_comparative_title_requires_review",
+            "competing_canonical_parents",
+            "cross_project_exact_title_conflict",
+            "multiple_exact_candidates",
+        ):
+            continue
+
         # 2. Fallback to discover_related_notes for strong canonical_parent or NEW body_related links.
         discovered = vault_ops.discover_related_notes(
             vault, src["title"], s_text[:8_000], exclude=s_path, limit=4, eidx=eidx,
@@ -1014,7 +1058,8 @@ def _llm_packet_ops(selection: ProviderSelection, packet: dict, plan_id: str) ->
         {"role": "system", "content": GARDENER_SYSTEM_PROMPT},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
-    stable_session = "grd_" + hashlib.sha256(f"{plan_id}:{packet['packet_id']}".encode("utf-8")).hexdigest()[:24]
+    # OpenCode Go requires `ses_` prefix on x-opencode-session (P1)!
+    stable_session = "ses_" + hashlib.sha256(f"{plan_id}:{packet['packet_id']}".encode("utf-8")).hexdigest()[:24]
     raw = text_reply(selection, messages, stable_session)
     if not isinstance(raw, str) or len(raw) > MAX_GARDENER_RESPONSE:
         raise ValueError("Gardener response exceeded size limit.")
@@ -1076,10 +1121,18 @@ def _plan_promotion_or_consolidation(
     if s_role not in _PROMOTION_FOLDERS:
         return None
     # Check if an exact canonical target already exists -> consolidate_note (zero deletion, mark merged)!
+    # P1 (H1): Enforce compatible role AND non-conflicting ownership before proposing consolidation!
     exact = vault_ops.resolve_exact_entity(vault, src["title"], eidx=eidx)
     if exact.get("status") == "unique" and exact.get("path") and exact["path"] != s_path:
         tgt = exact["path"]
-        if tgt not in eidx["external_managed_paths"] and eidx["graph"].statuses.get(tgt) == "active":
+        tgt_role = eidx.get("note_roles", {}).get(tgt) or (eidx["by_path"].get(tgt) or {}).get("role") or "note"
+        src_owners = set(eidx["graph"].owners.get(s_path, ()))
+        tgt_owners = set(eidx["graph"].owners.get(tgt, ()))
+        owners_conflict = bool(src_owners and tgt_owners and not (src_owners & tgt_owners))
+        if (tgt not in eidx["external_managed_paths"]
+                and eidx["graph"].statuses.get(tgt) == "active"
+                and not owners_conflict
+                and (s_role == tgt_role or s_role == "note")):
             return {
                 "action": "consolidate_note",
                 "target_path": tgt,
@@ -1138,7 +1191,7 @@ def plan_garden(
     else:
         mode_norm = str(mode).strip().lower()
         if mode_norm == "auto":
-            prefs = read_gardener_preferences(vault, state_root=state_root)
+            prefs = read_gardener_preferences(vault, selection=selection, state_root=state_root)
             mode_norm = prefs["mode"] if (prefs["ai_consented"] and selection is not None) else "quick"
         if mode_norm not in ("quick", "ambiguous", "semantic"):
             mode_norm = "quick"
@@ -1717,16 +1770,23 @@ def _verify_batch_undo_chain(vault: Path, undo_ops_chronological: list[dict]) ->
             before_sha = wh.digest(entry["before"])
             chain_by_file.setdefault(rel, []).append((before_sha, entry["after"], uid, has_rec))
 
+    final_active_uid = ordered_uids[-1] if ordered_uids else ""
     for rel, steps in chain_by_file.items():
         for i in range(1, len(steps)):
             prev_after = steps[i - 1][1]
             curr_before = steps[i][0]
             if prev_after != curr_before:
                 return False, f"broken undo chain for {rel} between {steps[i - 1][2]} and {steps[i][2]}", [], []
-        final_expected = steps[-1][1]
-        final_has_recovery = steps[-1][3]
-        if not final_has_recovery and live_sha[rel] != final_expected:
-            return False, f"file changed after batch apply: {rel}", [], []
+        final_before, final_expected, final_uid, final_has_recovery = steps[-1]
+        if final_has_recovery:
+            continue
+        if live_sha[rel] == final_expected:
+            continue
+        # P1 (H7): Allow recoverable mixed-state interrupted final op (e.g. move crashed after creating dst before unlinking src)
+        # where this file is still at its verified `before` hash while sibling files are already at `after`!
+        if final_uid == final_active_uid and live_sha[rel] == final_before:
+            continue
+        return False, f"file changed after batch apply: {rel}", [], []
     return True, "ok", ordered_uids, already_before_uids
 
 

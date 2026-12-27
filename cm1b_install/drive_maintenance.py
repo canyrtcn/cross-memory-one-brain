@@ -269,9 +269,36 @@ def manage(
         return _status(updated, vault, root, status)
 
 
+def _vault_latest_mtime(vault: Path) -> float:
+    """Return latest modification timestamp of non-hidden files in vault (for Drive snapshot freshness, P1)."""
+    latest = 0.0
+    for root_dir, dirs, files in os.walk(vault):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for fname in files:
+            if fname.startswith("."):
+                continue
+            try:
+                mt = (Path(root_dir) / fname).stat().st_mtime
+                if mt > latest:
+                    latest = mt
+            except OSError:
+                continue
+    return latest
+
+
+def _archive_is_fresh(vault: Path, archive: Path | None) -> bool:
+    if archive is None or not archive.is_file():
+        return False
+    try:
+        arch_mt = archive.stat().st_mtime
+    except OSError:
+        return False
+    return arch_mt >= _vault_latest_mtime(vault)
+
+
 def run_now(vault: Path, *, dry_run: bool = False, state_root: Path | None = None,
             trigger: str = "manual") -> dict:
-    """Verify a local vault archive and upload it to the configured private Google Drive folder."""
+    """Verify a fresh local vault archive and upload it to the configured private Google Drive folder."""
     vault, _, root = _scope(vault, state_root)
     cfg = read_drive_config(vault, state_root=state_root)
     if cfg is None:
@@ -283,7 +310,26 @@ def run_now(vault: Path, *, dry_run: bool = False, state_root: Path | None = Non
         vault_backup.DEST = maintenance.backup_folder(vault, state_root=state_root)
         vault_backup.PROFILE_STATE = None
         archive = vault_backup._last_good()
-        if archive is None or not vault_backup.verify(archive):
+        fresh = bool(archive is not None and _archive_is_fresh(vault, archive) and vault_backup.verify(archive))
+        if dry_run:
+            # P1: Never create a real local backup archive during dry_run!
+            planned_name = archive.name if archive is not None else f"vault-{datetime.now().strftime('%Y-%m-%d')}-preview.zip"
+            receipt.update(
+                status="dry_run",
+                exit_code=0,
+                archive=planned_name,
+                bytes=archive.stat().st_size if (archive is not None and archive.is_file()) else 0,
+                snapshot_fresh=fresh,
+                would_create_fresh_backup=not fresh,
+                snapshot_created_at=(
+                    datetime.fromtimestamp(archive.stat().st_mtime, tz=timezone.utc).isoformat()
+                    if (archive is not None and archive.is_file()) else ""
+                ),
+            )
+            receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
+            return receipt
+
+        if not fresh:
             with redirect_stdout(StringIO()):
                 archive, code = vault_backup.backup(include_profile_state=False)
             if code != 0:
@@ -291,9 +337,9 @@ def run_now(vault: Path, *, dry_run: bool = False, state_root: Path | None = Non
         size = archive.stat().st_size
         receipt["archive"] = archive.name
         receipt["bytes"] = size
-        if dry_run:
-            receipt.update(status="dry_run", exit_code=0)
-        else:
+        receipt["snapshot_created_at"] = datetime.fromtimestamp(archive.stat().st_mtime, tz=timezone.utc).isoformat()
+        receipt["snapshot_fresh"] = True
+        if True:
             identity = vault_backup.vault_id(vault)
             checksum = vault_drive_backup.md5(archive)
             svc = vault_drive_backup.drive(Path(cfg["token_file"]))
