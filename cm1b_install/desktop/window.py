@@ -222,6 +222,7 @@ class IntegrationWindow:
         if event.widget is self.root:
             self.root.after_cancel(self.review_timer)
             self.review.close()
+            self.gardener.close()
             self.history.close()
             self.updates.close()
             self.settings.close()
@@ -255,6 +256,7 @@ class IntegrationWindow:
             for button in self.navigation.values():
                 button.relabel()
             self.review.relabel()
+            self.gardener.relabel()
             self.history.relabel()
             self.updates.relabel()
             if self.aqua_menu is not None:
@@ -310,11 +312,14 @@ class IntegrationWindow:
                           ("active", SELECTED, SELECTED, 0))
         primary_surfaces = ((None, COPPER, COPPER, 0), disabled,
                             ("focus", COPPER, BRIGHT, 2), ("active", "#F2BA97", "#F2BA97", 0))
+        paper_primary_surfaces = ((None, COPPER, COPPER, 0), ("disabled", RULE, RULE, 0),
+                                  ("focus", COPPER, CLAY, 2), ("active", "#F2BA97", "#F2BA97", 0))
         self.style_images = []
         for name, size, padding, color, surfaces, changes, outer in (
             ("Quiet", 10, regular, INK, quiet_surfaces, (("disabled", MUTED),), PAPER),
             ("CardQuiet", 10, regular, INK, quiet_surfaces, (("disabled", MUTED),), CARD),
             ("Primary", 10, (self.px(16), self.px(9)), GRAPHITE, primary_surfaces, (("disabled", ASH),), OBSIDIAN),
+            ("PaperPrimary", 10, (self.px(16), self.px(8)), GRAPHITE, paper_primary_surfaces, (("disabled", MUTED),), PAPER),
             ("Update", 10, (self.px(16), self.px(9)), GRAPHITE, primary_surfaces, (("disabled", ASH),), CARD),
             ("Reader", 10, regular, BRIGHT, ((None, DARK_WELL, DARK_WELL, 0), disabled,
                                            ("focus", DARK_WELL, COPPER, 2), ("active", DARK_LINE, DARK_LINE, 0)),
@@ -329,7 +334,7 @@ class IntegrationWindow:
         ):
             self.style_images.extend(button_style(style, self.root, name, max(4, self.px(10)), padding,
                                                    (self.family, size, "bold"), color, surfaces, changes, outer=outer))
-        for name, ground in (("Primary", OBSIDIAN), ("Update", CARD), ("Reader", OBSIDIAN),
+        for name, ground in (("Primary", OBSIDIAN), ("PaperPrimary", PAPER), ("Update", CARD), ("Reader", OBSIDIAN),
                              ("Quiet", PAPER), ("CardQuiet", CARD), ("Navigation", RAIL), ("Profile", PAPER)):
             style.map(f"{name}.TButton", background=[("disabled", ground), ("!disabled", ground)])
         style.configure("Navigation.TButton", anchor="w")
@@ -365,7 +370,7 @@ class IntegrationWindow:
     def make_images(self) -> dict[tuple[str, bool], tk.PhotoImage]:
         images = {(name, False): glyph(self.root, name, self.px(size), CLAY if name != "expand" else INK,
                                        background=PAPER if name == "vault" else None)
-                  for name, size in (("vault", 21), ("notes", 18), ("link", 18), ("expand", 15))}
+                  for name, size in (("vault", 21), ("notes", 18), ("garden", 18), ("link", 18), ("expand", 15))}
         note = images["notes", False]
         note_row = tk.PhotoImage(master=self.root, width=self.px(36), height=note.height())
         self.root.tk.call(note_row, "copy", note, "-to", self.px(8), 0)
@@ -390,6 +395,7 @@ class IntegrationWindow:
 
     def build(self) -> None:
         pad = self.px(28)
+        from .gardener_panel import GardenerPanel
         from .history_panel import HistoryPanel
         from .review_panel import ReviewPanel
         from .settings_panel import SettingsPanel
@@ -431,6 +437,7 @@ class IntegrationWindow:
         self.build_inspector(workspace)
 
         self.review = ReviewPanel(views, self)
+        self.gardener = GardenerPanel(views, self)
         self.history = HistoryPanel(views, self)
         self.updates = UpdatesPanel(views, self)
         self.settings = SettingsPanel(views, self)
@@ -489,9 +496,12 @@ class IntegrationWindow:
         self.brand_subtitle.configure(wraplength=self.px(113))
         self.brand_subtitle.grid(row=1, column=1, sticky="nw", padx=(self.px(10), 0))
         self.pages = {"integrations": self.integrations, "pending-notes": self.review,
-                      "history": self.history, "updates": self.updates, "settings": self.settings}
+                      "gardener": self.gardener, "history": self.history,
+                      "updates": self.updates, "settings": self.settings}
         self.navigation = {}
-        for page, title, icon in ((self.review, "Pending Notes", "notes"), (self.integrations, "Integrations", "link"),
+        for page, title, icon in ((self.review, "Pending Notes", "notes"),
+                                  (self.gardener, "Wiki Gardener", "garden"),
+                                  (self.integrations, "Integrations", "link"),
                                   (self.history, "Maintenance History", None),
                                   (self.updates, "Updates", None), (self.settings, "Settings", None)):
             options = {"image": self.images[icon, False], "compound": "left"} if icon else {}
@@ -510,8 +520,8 @@ class IntegrationWindow:
             self.rail.configure(pady=self.px(7 if short else 12))
             self.vault_bar.configure(pady=self.px(5 if short else 8))
             self.views.grid_configure(pady=(self.px(9 if short else 12), 0))
-            for heading in (self.integrations_heading, self.review.heading, self.history.heading,
-                            self.updates.heading, self.settings.heading):
+            for heading in (self.integrations_heading, self.review.heading, self.gardener.heading,
+                            self.history.heading, self.updates.heading, self.settings.heading):
                 heading.grid_configure(pady=(self.px(3 if short else 5), self.px(11 if short else 17)))
         self.main.configure(pady=self.px(9 if short else 12 if compact else 16))
         if compact == self.compact:
@@ -566,14 +576,20 @@ class IntegrationWindow:
         for view, button in self.navigation.items():
             button.state(["selected" if view is selected else "!selected"])
         if not self.busy:
-            self.notice_text({self.review: "Select a draft to see its content and suggested destination.",
-                              self.updates: "Check for a new release or open the release notes."}.get(selected, ""))
+            self.notice_text({
+                self.review: "Select a draft to see its content and suggested destination.",
+                self.gardener: "Review proposed note links, resolve ownership conflicts, and inspect vault health.",
+                self.updates: "Check for a new release or open the release notes.",
+            }.get(selected, ""))
         if selected is self.review:
             self.review.refresh_controls()
             # The hidden view may have cached the same vault before a new draft
             # arrived. Refresh the list on entry; the archive signature still
             # allows reuse of the last successful provider check.
             self.review.refresh(force=self.review.vault != self.vault)
+        elif selected is self.gardener:
+            self.gardener.set_vault(self.vault)
+            self.gardener.sync(force=True)
         elif selected is self.history:
             self.history.sync(force=True)
         elif selected is self.settings:
@@ -582,6 +598,9 @@ class IntegrationWindow:
 
     def show_pending_count(self, count: int) -> None:
         self.navigation[self.review].configure(text=f"Pending Notes ({count})" if count else "Pending Notes")
+
+    def show_gardener_count(self, count: int) -> None:
+        self.navigation[self.gardener].configure(text=f"Wiki Gardener ({count})" if count else "Wiki Gardener")
 
     def build_vault(self, main: tk.Frame) -> None:
         self.vault_bar = panel = tk.Frame(main, background=PAPER, pady=self.px(8))
@@ -831,6 +850,7 @@ class IntegrationWindow:
             self.vault_path.set(str(self.vault))
         self.render_inspector()
         self.review.refresh_controls()
+        self.gardener.render_controls()
         self.history.render_controls()
         self.updates.controls()
         self.settings.sync()
@@ -940,6 +960,7 @@ class IntegrationWindow:
             entries, self.vaults, self.vault = snapshot
             self.set_rows(entries)
             self.notice_text("Choose a target vault to install or switch a connection." if self.vault is None else "")
+            self.gardener.set_vault(self.vault)
             if self.active_view is self.review:
                 self.review.refresh()
             elif self.active_view is self.history:
@@ -965,6 +986,7 @@ class IntegrationWindow:
 
     def set_vault(self, vault: Path) -> None:
         self.vault = vault
+        self.gardener.set_vault(vault)
         if self.active_view is self.review:
             self.review.refresh(force=True)
         elif self.active_view is self.history:

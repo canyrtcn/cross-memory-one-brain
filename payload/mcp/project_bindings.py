@@ -561,6 +561,10 @@ def resolve_workspace(
     """Resolve a workspace path to its bound canonical project via longest ancestor or monorepo-safe Git worktree."""
     if not workspace or not str(workspace).strip():
         return None
+    canonical_vault = vault_ops._canonical_vault_root(vault)
+    if canonical_vault is None:
+        return None
+    vault = canonical_vault
     try:
         ws = _normalize_workspace_dir(workspace)
     except (OSError, ValueError, RuntimeError):

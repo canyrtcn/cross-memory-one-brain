@@ -693,8 +693,8 @@ def review_command(profile: Path, args) -> int:
                 raise ReviewError("Provide only title and body as JSON.")
             proof = _review_proof(profile, args.operation_id, queue.key)
             source = {"kind": "hermes", "profile": str(profile), "operation": args.operation_id, "sha256": proof}
-            key = queue.add(data["title"], data["body"], source)
-            _emit({"review_id": key, "status": "pending"})
+            key, status = queue.add_with_status(data["title"], data["body"], source)
+            _emit({"review_id": key, "status": status})
         elif args.cmd == "review-status":
             data = queue.read()
             items = [(key, item) for key, item in data["drafts"].items()

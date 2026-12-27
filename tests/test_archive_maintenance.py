@@ -126,6 +126,45 @@ class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
         )
         self.selection = ProviderSelection("agy", "gemini-fixture-high", "high")
 
+    def test_missing_summary_keeps_the_complete_first_fact_once(self):
+        fact = ("Kütüphane aktarımı yapılandırmasında çevrimdışı eşitleme, "
+                "değişikliklerin doğrulanması, karşılaştırılması, sınıflandırılması, "
+                "zamanlamanın güncellenmesi ve bildirimlerin kişiselleştirilmesi destekleniyor")
+        self.assertGreater(len(fact), 180)
+        proposal = {"title": "Kütüphane aktarımı", "facts": [fact]}
+        valid, errors = am.validate_proposals([proposal], [{"role": "user", "content": fact}])
+        self.assertEqual(errors, [])
+        outcome, path = am.apply_proposal(self.vault, Queue(self.vault, root=self.root / "state"),
+                                          valid[0], "2026-12-27", "auto", sid="long-fact")
+        self.assertEqual(outcome, "created")
+        note = (self.vault / path).read_text(encoding="utf-8")
+        self.assertIn(f"{fact} (2026-12-27)", note)
+        self.assertEqual(note.count(fact[:180]), 1)
+
+    def test_renamed_technical_incident_requires_review_before_writing(self):
+        from cm1b_install.review import Review
+
+        folder = self.vault / "Inbox/automatic-notes"
+        folder.mkdir()
+        previous = folder / "Z470 Mikrofon Ses Düzeyinin Düşmesi (Audio AGC).md"
+        original = "## For future agent\n\nThe driver enables adjustInputVolumeAutomatically.\n"
+        previous.write_text(original, encoding="utf-8")
+        proposal = {"title": "Z470 Mikrofon Ses Düzeyi ve Audio AGC Çözümü", "type": "troubleshooting",
+                    "facts": ["The adjustInputVolumeAutomatically feature reduces microphone volume."]}
+        review = Review(self.vault, root=self.root / "state")
+        outcome, _ = am.apply_proposal(self.vault, review.queue, proposal, "2026-12-28", "auto", sid="audio")
+        self.assertEqual(outcome, "staged")
+        draft = review.list()[0][0]
+        self.assertEqual(draft.recommendation, "existing")
+        self.assertEqual(draft.path, previous.relative_to(self.vault).as_posix())
+        self.assertEqual(list(folder.iterdir()), [previous])
+        self.assertEqual(previous.read_text(encoding="utf-8"), original)
+        # Overlapping titles alone are insufficient.
+        proposal["facts"] = ["The adjustHeadphoneVolumeAutomatically setting controls headphones."]
+        with am._bind_vault(self.vault):
+            plan = am._resolve_proposal_plan(self.vault, proposal, {})
+        self.assertEqual(plan["decision"], "create")
+
     def test_dry_run_is_strictly_read_only_and_makes_no_provider_calls(self):
         fake_kv = "api_" + "key=" + "fixture12345"
         _init_state_db(self.profile / "state.db", [
@@ -204,6 +243,16 @@ class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
         draft = next(iter(qdata["drafts"].values()))
         self.assertEqual(draft["title"], "Track Racer")
         self.assertIn(draft["source"]["kind"], ("hermes", "archive"))
+
+        from cm1b_install.review import Review
+        review = Review(self.vault, root=self.root / "state")
+        review.reject(next(iter(qdata["drafts"])))
+        with patch.object(am, "text_reply", return_value=reply), \
+                patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
+            retry = am.run_archive_maintenance(self.vault, self.profile, self.selection, write_mode="review")
+        self.assertEqual(retry["staged_notes"], [])
+        self.assertEqual(retry["noop"], 1)
+        self.assertEqual([row.status for row in review.list()[0]], ["rejected"])
 
     def test_all_profiles_are_scanned_and_report_targets_selected_profile(self):
         brain_dir = self.profile / "profiles/brain"

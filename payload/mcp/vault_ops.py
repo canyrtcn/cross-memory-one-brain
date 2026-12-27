@@ -35,7 +35,7 @@ from contextvars import ContextVar
 from functools import lru_cache
 from datetime import datetime
 import difflib
-from itertools import zip_longest
+from itertools import chain, zip_longest
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from types import MappingProxyType
@@ -475,8 +475,11 @@ def _frontmatter_dates(frontmatter: str) -> Dict[str, str]:
     return out
 
 
-def _freshness_rerank(results, vault: Path, current_intent: bool, sources):
+def _freshness_rerank(results, reader: _VaultReadRoot, current_intent: bool, sources):
     """Rerank live candidates using their own frontmatter and unambiguous links."""
+    vault = reader.root
+    if vault is None:
+        return []
     readable = []
     has_supersession = any("supersedes" in entry.low for entry in sources.values())
     for r in results:
@@ -485,7 +488,7 @@ def _freshness_rerank(results, vault: Path, current_intent: bool, sources):
             info = path.lstat()
             if _linked(info) or not stat.S_ISREG(info.st_mode):
                 continue
-            entry = _scan_entry(_NoteFile(path, r["path"], info), vault, verify_bytes=True)
+            entry = _scan_entry(_NoteFile(path, r["path"], info), reader, verify_bytes=True)
         except OSError:
             continue
         scored_entry = sources[r["path"]]
@@ -786,7 +789,7 @@ _SCAN_CACHE_MAX_CHARS = int(os.environ.get("OBSIDIAN_SCAN_CACHE_CHARS") or "4000
 _scan_cache_chars = 0
 
 
-def _scan_entry(note: _NoteFile, vault: Path, *, verify_bytes: bool = False):
+def _scan_entry(note: _NoteFile, vault: Path | _VaultReadRoot, *, verify_bytes: bool = False):
     """Per-note scan inputs, cached until the file changes.
 
     Keep the fingerprint and visible text bound to the same file read.
@@ -1360,7 +1363,7 @@ def _complete_search_list(query, vault, verified, sources, current_intent):
         # Recheck the selected bytes and resolve any supersession declared by
         # the preceding results before exposing the supplemental match.
         shadow = [dict(row) for row, _ in verified[:-1]] + [result]
-        validated = _freshness_rerank(shadow, vault, False, sources)
+        validated = _freshness_rerank(shadow, _VaultReadRoot(vault), False, sources)
         extra = next((pair for pair in validated if pair[0]["path"] == path), None)
         if extra is not None and not extra[0].get("superseded_by"):
             return verified[:-1] + [extra]
@@ -1656,11 +1659,14 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     sources: Dict[str, _SearchEntry] = {}
     truncated = False
     candidates: List[Any] = []
+    reader = _VaultReadRoot(vault)
+    if reader.root is None:
+        return []
     for i, note in enumerate(_scan_notes(vault, folder=scope)):
         if i >= _MAX_FILES_SCANNED:
             truncated = True
             break
-        entry = _scan_entry(note, vault)
+        entry = _scan_entry(note, reader)
         if entry is None or not entry.text:
             continue
         sources[note.relative] = entry
@@ -1886,15 +1892,15 @@ def search(query: str, *, limit: int = 10, semantic: Optional[bool] = None,
     selected = (fused if rerank else fused[:limit]) if fused is not None else original
     if fused is None and _search_engine is None and not identifier_priority and not current_intent and not evidence:
         selected = _lexical_section_tail(vault, scope, scored, sources, terms, limit)
-    verified = _freshness_rerank(selected, vault, current_intent, sources)
+    verified = _freshness_rerank(selected, reader, current_intent, sources)
     if fused is None and selected != original and len(verified) < len(selected):
-        verified = _freshness_rerank(original, vault, current_intent, sources)
+        verified = _freshness_rerank(original, reader, current_intent, sources)
     if identifier_priority:
         verified.sort(key=lambda pair: identifier_priority.get(pair[0]["path"], 0), reverse=True)
     if _answer_paths is not None:
         paths = _reader_paths(verified[:limit], current_intent)
         if precision:
-            precise = _reader_paths(_freshness_rerank(precision[:limit], vault, current_intent, sources), current_intent)
+            precise = _reader_paths(_freshness_rerank(precision[:limit], reader, current_intent, sources), current_intent)
             _answer_paths.extend(_answer_source_paths(precise, paths, min(5, limit)))
         else:
             _answer_paths.extend(paths[:5])
@@ -1962,8 +1968,9 @@ def read_note(
     if text is None:
         import difflib
         # Suggest existing safe paths only; never redirect a read or write.
+        reader = _VaultReadRoot(vault)
         safe_paths = [p.relative_to(vault).as_posix() for p in _iter_notes(vault)
-                      if _resolve_in_vault(vault, p.relative_to(vault).as_posix()) is not None]
+                      if _resolve_in_vault(reader, p.relative_to(vault).as_posix()) is not None]
         candidates = difflib.get_close_matches(rel, safe_paths, n=3, cutoff=0.7)
         return {"error": f"not found: {rel}", "error_code": "note_not_found",
                 "candidates": candidates, "auto_resolved": False}
@@ -3761,8 +3768,11 @@ def _scan_notes(vault: Path, *, strict: bool = False, folder: Optional[Path] = N
 
 def _iter_notes(vault: Path):
     """Yield validated paths in scan order for tools that read their own contents."""
+    reader = _VaultReadRoot(vault)
+    if reader.root is None:
+        return
     for note in _scan_notes(vault):
-        if _resolve_in_vault(vault, note.relative) is not None:
+        if _resolve_in_vault(reader, note.relative) is not None:
             yield note.path
 
 
@@ -4121,7 +4131,103 @@ def _resolve_search_folder(vault: Path, folder: str) -> Path:
     return scope
 
 
-def _resolve_in_vault(vault: Path, rel: str, *, markdown_only: bool = True) -> Optional[Path]:
+def _strip_win_extended_prefix(path: Path, reference: Optional[Path] = None) -> Path:
+    """Strip Windows `\\\\?\\<drive>:\\` prefix unless the reference already carries it."""
+    if os.name != "nt":
+        return path
+    s_path = str(path)
+    ref_str = str(reference) if reference is not None else ""
+    if (s_path.startswith("\\\\?\\") and not ref_str.startswith("\\\\?\\")
+            and len(s_path) >= 7 and s_path[4].isalpha() and s_path[5:7] == ":\\"):
+        return Path(s_path[4:])
+    return path
+
+
+def _is_allowed_macos_system_link(path: Path) -> bool:
+    if sys.platform != "darwin" or str(path) not in ("/var", "/tmp"):
+        return False
+    try:
+        return os.path.realpath(str(path)) == f"/private{path}"
+    except OSError:
+        return False
+
+
+def _canonical_vault_root(vault: Path) -> Optional[Path]:
+    """Return a validated canonical vault root without following arbitrary redirects.
+
+    Allows Windows 8.3 short paths / drive-case normalization and verified macOS
+    system aliases (`/var` -> `/private/var`, `/tmp` -> `/private/tmp`) while
+    refusing symlinked or junctioned vault paths — including uncollapsed
+    `symlink/..` traversals before lexical normalization. Uses `os.path.realpath`
+    directly so tests mocking `Path.resolve` on candidates cannot spoof the root.
+    """
+    try:
+        raw_str = os.path.expanduser(str(vault))
+        raw_path = Path(raw_str)
+        # Validate progressive uncollapsed segments BEFORE abspath() so lexical
+        # `symlink/..` normalization on POSIX cannot hide a symlinked prefix.
+        uncollapsed = raw_path if raw_path.is_absolute() else Path(os.getcwd()) / raw_path
+        cur: Optional[Path] = None
+        for part in uncollapsed.parts:
+            if cur is None:
+                cur = Path(part)
+            elif part in ("", "."):
+                continue
+            elif part == "..":
+                cur = cur.parent
+                continue
+            else:
+                cur = cur / part
+            try:
+                info = cur.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                return None
+            if _linked(info) and not _is_allowed_macos_system_link(cur):
+                return None
+
+        expanded = Path(os.path.abspath(raw_str))
+        real = _strip_win_extended_prefix(Path(os.path.realpath(str(expanded))), expanded)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if real == expanded:
+        return expanded
+    for ancestor in (expanded, *expanded.parents):
+        try:
+            info = ancestor.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return None
+        if _linked(info) and not _is_allowed_macos_system_link(ancestor):
+            return None
+    return real
+
+
+class _VaultReadRoot:
+    """Validate the root once per read pass. Never cache across operations or use for writes."""
+
+    def __init__(self, vault: Path):
+        self.root = _canonical_vault_root(vault)
+        if self.root is not None:
+            try:
+                self._info = self.root.lstat()
+                if _linked(self._info) or not stat.S_ISDIR(self._info.st_mode):
+                    self.root = None
+            except OSError:
+                self.root = None
+
+    def current(self) -> Optional[Path]:
+        """Reject a replaced root even when its new spelling resolves inside the vault."""
+        if self.root is not None:
+            info = self.root.lstat()
+            if not _linked(info) and os.path.samestat(self._info, info):
+                return self.root
+        return None
+
+
+def _resolve_in_vault(vault: Path | _VaultReadRoot, rel: str, *, markdown_only: bool = True) -> Optional[Path]:
     """Resolve a vault-relative path, refusing anything that escapes the vault.
 
     A security boundary, so it lives in exactly one place. It was previously
@@ -4131,10 +4237,14 @@ def _resolve_in_vault(vault: Path, rel: str, *, markdown_only: bool = True) -> O
     raw = Path(rel)
     if raw.is_absolute() or ":" in rel or "\x00" in rel or (markdown_only and raw.suffix.lower() != ".md"):
         return None
-    candidate = vault / raw
     try:
-        for part in (candidate, *candidate.parents):
-            if part == vault:
+        reading = isinstance(vault, _VaultReadRoot)
+        vault_root = vault.current() if reading else _canonical_vault_root(vault)
+        if vault_root is None:
+            return None
+        candidate = vault_root / raw
+        for part in chain((candidate,), candidate.parents):
+            if part == vault_root:
                 break
             try:
                 info = part.lstat()
@@ -4143,15 +4253,11 @@ def _resolve_in_vault(vault: Path, rel: str, *, markdown_only: bool = True) -> O
                 continue
             if _linked(info):
                 return None
-        target = candidate.resolve()
-        if os.name == "nt":
-            s_target, s_vault = str(target), str(vault)
-            if (s_target.startswith("\\\\?\\") and not s_vault.startswith("\\\\?\\")
-                    and len(s_target) >= 7 and s_target[4].isalpha() and s_target[5:7] == ":\\"):
-                target = Path(s_target[4:])
+        # Reads require an existing, fully resolved path, including any changed ancestors.
+        target = _strip_win_extended_prefix(candidate.resolve(strict=True) if reading else candidate.resolve(), vault_root)
     except (OSError, RuntimeError, ValueError):
         return None
-    if vault != target and vault not in target.parents:
+    if vault_root != target and vault_root not in target.parents:
         return None
     return target
 
@@ -5000,6 +5106,10 @@ def build_entity_index(vault: Path) -> Dict[str, Any]:
     Shared single source of truth for archive_maintenance, live_capture,
     save_note graph hints, and vault_health fragmentation analysis.
     """
+    reader = _VaultReadRoot(vault)
+    if reader.root is None:
+        return _build_entity_index_uncached(reader, [], False, _protection_policy(vault))
+    vault = reader.root
     all_notes = _scan_notes(vault)
     partial = len(all_notes) > _MAX_FILES_SCANNED
     notes = all_notes[:_MAX_FILES_SCANNED]
@@ -5018,7 +5128,7 @@ def build_entity_index(vault: Path) -> Dict[str, Any]:
             if cached is not None and cached["sig"] == sig:
                 _ENTITY_INDEX_CACHE.move_to_end(vkey)
                 return cached["data"]
-        data = _build_entity_index_uncached(vault, notes, partial, policy)
+        data = _build_entity_index_uncached(reader, notes, partial, policy)
         with _ENTITY_LOCK:
             _ENTITY_INDEX_CACHE[vkey] = {"sig": sig, "data": data}
             _ENTITY_INDEX_CACHE.move_to_end(vkey)
@@ -5027,7 +5137,7 @@ def build_entity_index(vault: Path) -> Dict[str, Any]:
         return data
 
 
-def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: bool, policy) -> MappingProxyType:
+def _build_entity_index_uncached(reader: _VaultReadRoot, notes: List[_NoteFile], partial: bool, policy) -> MappingProxyType:
     by_path: Dict[str, Dict[str, Any]] = {}
     raw_candidates: Dict[str, List[_EntityKeyEntry]] = {}
     stem_counts: Dict[str, int] = Counter()
@@ -5046,7 +5156,7 @@ def _build_entity_index_uncached(vault: Path, notes: List[_NoteFile], partial: b
         skey = _link_key(stem)
         stem_counts[skey] += 1
         all_note_stems.setdefault(skey, set()).add(rel)
-        entry = _scan_entry(note, vault)
+        entry = _scan_entry(note, reader)
         if entry is None:
             partial = True
             continue

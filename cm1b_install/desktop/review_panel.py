@@ -11,15 +11,16 @@ import unicodedata
 from threading import Event
 from time import monotonic
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import font, ttk
 
 from payload.scripts.osb_platform import hermes_home
 from payload.scripts.review_queue import ReviewError, target_path
 from ..guarded_review import ARCHIVE_WRITE_UNAVAILABLE, GuardedReview
 from ..review import Draft, Preview, Review, archive_title, draft_order, resulting_note
-from .. import wiki_gardener
 from .appearance import round_panel
-from .window import ASH, BRIGHT, CARD, COPPER, DARK_LINE, GRAPHITE, INK, MUTED, OBSIDIAN, PAPER, SELECTED
+from .review_cards import CardList, draft_status, wrapped_title
+from .window import (ASH, BRIGHT, CARD, CLAY_DEEP, COPPER, DARK_LINE, GRAPHITE,
+                     MUTED, OBSIDIAN, PAPER, RULE, SELECTED)
 
 
 # The archive writer admits these wiki note categories only. Its preview
@@ -48,82 +49,83 @@ def matching_notes(paths, query, suggestions=()):
     return tuple(row[-1] for row in sorted(matches))
 
 
-class NotePicker(tk.Toplevel):
+class NoteBrowser(tk.Frame):
+    """Search the current draft's eligible paths without leaving the inspector."""
+
     def __init__(self, panel):
-        super().__init__(panel.root)
-        self.panel = panel
-        self.app = app = panel.app
-        self.configure(background=PAPER, padx=app.px(16), pady=app.px(14))
-        self.title(app.t("Find an existing note"))
-        self.transient(panel.root)
+        super().__init__(panel.detail, background=OBSIDIAN)
+        self.panel, self.app = panel, panel.app
+        app, px = panel.app, panel.app.px
         self.columnconfigure(0, weight=1)
         self.rowconfigure(3, weight=1)
         self.query = tk.StringVar(master=self)
         self.count = tk.StringVar(master=self)
-        app.label(self, "Find an existing note", size=19, display=True, background=PAPER).grid(row=0, column=0, sticky="w")
-        app.label(self, "Search by note name or folder", size=10, color=MUTED, background=PAPER).grid(
-            row=1, column=0, sticky="w", pady=(app.px(7), app.px(3)))
-        self.entry = ttk.Entry(self, textvariable=self.query, style="Backup.TEntry", font=(app.family, 11))
-        self.entry.grid(row=2, column=0, sticky="ew", pady=(0, app.px(8)))
-        frame = tk.Frame(self, background=PAPER)
+        header = tk.Frame(self, background=OBSIDIAN)
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        app.label(header, "Find an existing note", size=18, display=True, color=BRIGHT,
+                  background=OBSIDIAN).grid(row=0, column=0, sticky="w")
+        self.back_button = app.caption(ttk.Button(header, command=self.close, style="Reader.TButton"), "Back")
+        self.back_button.grid(row=0, column=1, sticky="e")
+        app.label(self, "Search by note name or folder", size=9, color=ASH, background=OBSIDIAN).grid(
+            row=1, column=0, sticky="w", pady=(px(10), px(4)))
+        search = tk.Frame(self, background=GRAPHITE, highlightbackground=DARK_LINE, highlightthickness=1)
+        search.grid(row=2, column=0, sticky="ew", pady=(0, px(10)))
+        self.entry = tk.Entry(search, textvariable=self.query, font=(app.family, 11), width=1, bd=0,
+                              highlightthickness=0, bg=GRAPHITE, fg=BRIGHT, insertbackground=COPPER,
+                              selectbackground=DARK_LINE, selectforeground=BRIGHT)
+        self.entry.pack(fill="x", padx=px(10), pady=px(8))
+        self.entry.bind("<FocusIn>", lambda _: search.configure(highlightbackground=COPPER))
+        self.entry.bind("<FocusOut>", lambda _: search.configure(highlightbackground=DARK_LINE))
+        frame = tk.Frame(self, background=GRAPHITE)
         frame.grid(row=3, column=0, sticky="nsew")
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
-        self.results = tk.Listbox(frame, height=9, font=(app.family, 11), exportselection=False,
-                                  background=CARD, foreground=INK, selectbackground=SELECTED, selectforeground=INK,
-                                  relief="flat", highlightthickness=1, selectmode="browse", activestyle="dotbox")
+        self.results = CardList(frame, app, choose=self.choose)
         self.results.grid(row=0, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(frame, command=self.results.yview, orient="vertical")
-        scroll.grid(row=0, column=1, sticky="ns")
-        self.results.configure(yscrollcommand=scroll.set)
-        app.label(self, variable=self.count, size=9, color=MUTED, background=PAPER).grid(
-            row=4, column=0, sticky="w", pady=(app.px(6), 0))
-        self.choose_button = ttk.Button(self, text=app.t("Select note"), command=self.choose, style="Primary.TButton")
-        self.choose_button.grid(row=5, column=0, sticky="e", pady=(app.px(8), 0))
-        self.results.bind("<Double-Button-1>", self.choose)
-        self.results.bind("<Return>", self.choose)
-        self.results.bind("<<ListboxSelect>>", lambda _: self.update_selection())
-        self.entry.bind("<Down>", lambda _: self.results.focus_set())
+        self.results.scroll.grid(row=0, column=1, sticky="ns")
+        footer = tk.Frame(self, background=OBSIDIAN)
+        footer.grid(row=4, column=0, sticky="ew", pady=(px(10), 0))
+        footer.columnconfigure(0, weight=1)
+        app.label(footer, variable=self.count, size=9, color=ASH, background=OBSIDIAN).grid(row=0, column=0, sticky="w")
+        self.choose_button = app.caption(ttk.Button(footer, command=self.choose, style="Primary.TButton"), "Select note")
+        self.choose_button.grid(row=0, column=1)
+        self.entry.bind("<Down>", lambda _: self.results.step(1))
+        self.entry.bind("<Up>", lambda _: self.results.step(-1))
         self.entry.bind("<Return>", self.choose)
-        self.bind("<Escape>", lambda _: self.close())
-        self.protocol("WM_DELETE_WINDOW", self.close)
+        for widget in (self.entry, self.results, self.results.scroll, self.back_button, self.choose_button):
+            widget.bind("<Escape>", self.close)
         self.query.trace_add("write", lambda *_: self.refresh())
-        self.minsize(app.px(370), app.px(290))
-        self.geometry(f"{app.px(620)}x{app.px(430)}")
-        self.refresh()
-        self.grab_set()
+
+    def open(self):
+        self.panel.note_picker = self
+        self.panel.reader.grid_remove()
+        self.grid(row=0, column=0, sticky="nsew")
+        self.query.set("")
         self.entry.focus_set()
 
     def refresh(self):
-        previous = self.results.get(self.results.curselection()[0]) if self.results.curselection() else None
         paths, suggestions = self.panel.eligible_notes()
         matches = matching_notes(paths, self.query.get(), suggestions)
-        self.results.delete(0, "end")
-        visible = matches[:200]
-        if visible:
-            self.results.insert("end", *visible)
-            index = visible.index(previous) if previous in visible else 0
-            self.results.selection_set(index)
-            self.results.activate(index)
-        self.count.set(self.app.t("{shown} of {total} matching notes", shown=len(visible), total=len(matches)))
-        self.update_selection()
-
-    def update_selection(self):
-        self.choose_button.configure(state="normal" if self.results.curselection() else "disabled")
+        self.results.set_items(matches, self.results.selected, suggestions)
+        self.count.set(self.app.t("{shown} of {total} matching notes", shown=len(matches), total=len(paths)))
+        self.choose_button.configure(state="normal" if matches else "disabled")
 
     def choose(self, _event=None):
-        indices = self.results.curselection()
-        if indices and self.panel.selected_kind() == "existing":
-            self.panel.path.set(self.results.get(indices[0]))
+        path = self.results.selected
+        if path and self.panel.note_picker is self and self.panel.selected_kind() == "existing":
             self.close()
+            self.panel.path.set(path)
         return "break"
 
-    def close(self):
+    def close(self, _event=None):
+        self.grid_remove()
         self.panel.note_picker = None
-        for widget in tuple(self.app._captions):
-            if str(widget).startswith(str(self) + "."):
-                self.app._captions.pop(widget)
-        self.destroy()
+        self.panel.reader.grid()
+        self.results.set_items(())
+        if str(self.focus_get()).startswith(str(self) + "."):
+            self.panel.find_button.focus_set()
+        return "break"
 
 
 def note_choices(vault: Path, guarded: bool, cancel: Event) -> tuple[str, ...]:
@@ -172,605 +174,6 @@ def new_destination(row: Draft) -> str:
     return f"{folder}/Capture {sha256(row.id.encode()).hexdigest()[:12]}.md"
 
 
-class GardenPlansDialog(tk.Toplevel):
-    """Review-first Wiki Gardener dialog for inspecting, approving, dismissing, and undoing link plans."""
-
-    _MODE_SPECS = (
-        ("ambiguous", "Smart review (AI — Recommended)"),
-        ("quick", "Quick scan (local)"),
-        ("semantic", "Full semantic review (AI — Advanced)"),
-    )
-    _DISMISS_REASON_LABELS = (
-        ("wrong_project", "Wrong project"),
-        ("mention_only", "Mention only"),
-        ("person_mismatch", "Person mismatch"),
-        ("external_board", "External board"),
-        ("already_covered", "Already covered"),
-        ("standalone", "Keep standalone"),
-    )
-
-    def __init__(self, panel):
-        super().__init__(panel.root)
-        self.panel = panel
-        self.app = app = panel.app
-        self.vault = panel.vault
-        self.sandbox = app.desktop.sandbox is not None
-        self.state_root = app.desktop.state_dir if self.sandbox else None
-        self.plans: list[dict] = []
-        self.batches: list[dict] = []
-        self.latest_batch_blocked: str = ""
-        self.recovery_batches: list[dict] = []
-        self.op_index: dict[str, tuple[str, dict]] = {}
-        self._ordered_keys: list[str] = []
-        self.status_var = tk.StringVar(master=self)
-        self.nudge_var = tk.StringVar(master=self)
-
-        # Smart default: preselect `ambiguous` (Smart review) whenever a Maintenance Model is configured,
-        # unless the user explicitly chose `quick` (still requires explicit consent before first model call!).
-        self._mode_ids = [mid for mid, _ in self._MODE_SPECS]
-        self._mode_labels = [app.t(lbl) for _, lbl in self._MODE_SPECS]
-        initial_mode = "quick"
-        if self.vault is not None:
-            try:
-                from cm1b_install import maintenance
-                sel = None if self.sandbox else maintenance.read_archive_model(self.vault)
-                prefs = wiki_gardener.read_gardener_preferences(self.vault, selection=sel, state_root=self.state_root)
-                if prefs.get("explicit_mode") in self._mode_ids:
-                    initial_mode = prefs["explicit_mode"] if (prefs["explicit_mode"] == "quick" or sel is not None) else "quick"
-                elif sel is not None:
-                    initial_mode = "ambiguous"
-            except Exception:
-                initial_mode = "quick"
-        self.scan_mode_var = tk.StringVar(master=self, value=self._mode_labels[self._mode_ids.index(initial_mode)])
-
-        # L4: Localized dismissal reason labels mapped back to internal keys!
-        self._reason_ids = [rid for rid, _ in self._DISMISS_REASON_LABELS]
-        self._reason_labels = [app.t(lbl) for _, lbl in self._DISMISS_REASON_LABELS]
-        self.dismiss_reason_var = tk.StringVar(master=self, value=self._reason_labels[0])
-
-        px = app.px
-        self.configure(background=PAPER, padx=px(16), pady=px(14))
-        self.title(app.t("Wiki Gardener"))
-        self.transient(panel.root)
-        self.columnconfigure(0, weight=1)
-        self.digest = {}
-
-        header = tk.Frame(self, background=PAPER)
-        header.grid(row=0, column=0, sticky="ew")
-        header.columnconfigure(0, weight=1)
-        app.label(header, "Wiki Gardener", size=19, display=True, background=PAPER).grid(row=0, column=0, sticky="w")
-        self.mode_picker = ttk.Combobox(
-            header,
-            textvariable=self.scan_mode_var,
-            state="readonly",
-            width=32,
-            values=self._mode_labels,
-        )
-        self.mode_picker.grid(row=0, column=1, padx=(px(8), 0))
-        self.scan_btn = ttk.Button(header, text=app.t("Scan vault"), command=self.scan_vault, style="Primary.TButton")
-        self.scan_btn.grid(row=0, column=2, padx=(px(6), 0))
-        self.recover_btn = ttk.Button(header, text=app.t("Resume recovery"), command=self.resume_recovery, style="Quiet.TButton")
-        self.recover_btn.grid(row=0, column=3, padx=(px(6), 0))
-        self.inspect_conflict_btn = ttk.Button(header, text=app.t("Inspect conflict"), command=self.inspect_conflict, style="Quiet.TButton")
-        self.inspect_conflict_btn.grid(row=0, column=4, padx=(px(6), 0))
-        self.undo_btn = ttk.Button(header, text=app.t("Undo last batch"), command=self.undo_last_batch, style="Quiet.TButton")
-        self.undo_btn.grid(row=0, column=5, padx=(px(6), 0))
-
-        app.label(self, variable=self.status_var, size=10, color=MUTED, background=PAPER).grid(
-            row=1, column=0, sticky="w", pady=(px(4), px(2)))
-        strip = tk.Frame(self, background=PAPER)
-        strip.grid(row=2, column=0, sticky="ew", pady=(0, px(6)))
-        strip.columnconfigure(0, weight=1)
-        app.label(strip, variable=self.nudge_var, size=9, color=COPPER, background=PAPER).grid(
-            row=0, column=0, sticky="w")
-        ttk.Button(strip, text=app.t("Vault triage"), command=self.show_triage, style="Quiet.TButton").grid(
-            row=0, column=1)
-
-        self.rowconfigure(2, weight=0)
-        self.rowconfigure(3, weight=1)
-        body = tk.Frame(self, background=PAPER)
-        body.grid(row=3, column=0, sticky="nsew")
-        body.columnconfigure(0, weight=2)
-        body.columnconfigure(1, weight=3)
-        body.rowconfigure(0, weight=1)
-
-        left = tk.Frame(body, background=PAPER)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, px(10)))
-        left.columnconfigure(0, weight=1)
-        left.rowconfigure(0, weight=1)
-        self.op_list = tk.Listbox(left, font=(app.family, 10), exportselection=False,
-                                  background=CARD, foreground=INK, selectbackground=SELECTED, selectforeground=INK,
-                                  relief="flat", highlightthickness=1, selectmode="browse")
-        self.op_list.grid(row=0, column=0, sticky="nsew")
-        lscroll = ttk.Scrollbar(left, orient="vertical", command=self.op_list.yview)
-        lscroll.grid(row=0, column=1, sticky="ns")
-        self.op_list.configure(yscrollcommand=lscroll.set)
-        self.op_list.bind("<<ListboxSelect>>", self.show_selected)
-
-        right = tk.Frame(body, background=OBSIDIAN, padx=px(12), pady=px(10))
-        right.grid(row=0, column=1, sticky="nsew")
-        right.columnconfigure(0, weight=1)
-        right.rowconfigure(0, weight=1)
-        self.diff_view = tk.Text(right, wrap="word", font=(app.family, 10), background=GRAPHITE, foreground=BRIGHT,
-                                 relief="flat", padx=px(10), pady=px(8), state="disabled")
-        self.diff_view.grid(row=0, column=0, sticky="nsew")
-        rscroll = ttk.Scrollbar(right, orient="vertical", command=self.diff_view.yview)
-        rscroll.grid(row=0, column=1, sticky="ns")
-        self.diff_view.configure(yscrollcommand=rscroll.set)
-
-        footer = tk.Frame(self, background=PAPER)
-        footer.grid(row=4, column=0, sticky="ew", pady=(px(10), 0))
-        footer.columnconfigure(0, weight=1)
-        self.reason_picker = ttk.Combobox(
-            footer,
-            textvariable=self.dismiss_reason_var,
-            state="readonly",
-            width=20,
-            values=self._reason_labels,
-        )
-        self.reason_picker.grid(row=0, column=1, padx=(0, px(6)))
-        self.dismiss_btn = ttk.Button(footer, text=app.t("Dismiss"), command=self.dismiss_selected, style="Quiet.TButton")
-        self.dismiss_btn.grid(row=0, column=2, padx=(0, px(6)))
-        self.apply_one_btn = ttk.Button(footer, text=app.t("Apply selected"), command=self.apply_selected, style="Quiet.TButton")
-        self.apply_one_btn.grid(row=0, column=3, padx=(0, px(6)))
-        self.apply_all_btn = ttk.Button(footer, text=app.t("Apply this plan"), command=self.apply_all, style="Primary.TButton")
-        self.apply_all_btn.grid(row=0, column=4)
-
-        self.bind("<Escape>", lambda _: self.close())
-        self.protocol("WM_DELETE_WINDOW", self.close)
-        self.minsize(px(680), px(440))
-        self.geometry(f"{px(880)}x{px(540)}")
-        self.reload()
-
-    def _selected_mode_id(self) -> str:
-        idx = self.mode_picker.current()
-        if 0 <= idx < len(self._mode_ids):
-            return self._mode_ids[idx]
-        cur = self.scan_mode_var.get()
-        if cur in self._mode_labels:
-            return self._mode_ids[self._mode_labels.index(cur)]
-        return "quick"
-
-    def _selected_reason_id(self) -> str:
-        idx = self.reason_picker.current()
-        if 0 <= idx < len(self._reason_ids):
-            return self._reason_ids[idx]
-        cur = self.dismiss_reason_var.get()
-        if cur in self._reason_labels:
-            return self._reason_ids[self._reason_labels.index(cur)]
-        return "wrong_project"
-
-    def _set_diff(self, text: str) -> None:
-        self.diff_view.configure(state="normal")
-        self.diff_view.delete("1.0", "end")
-        self.diff_view.insert("1.0", text)
-        self.diff_view.configure(state="disabled")
-
-    @staticmethod
-    def _load_snapshot(vault: Path, state_root: Path | None):
-        from payload.mcp.vault_triage import vault_triage
-        plans = wiki_gardener.list_garden_plans(vault, state_root=state_root)
-        all_batches = wiki_gardener.list_garden_batches(vault, state_root=state_root)
-        # P1 Undo Last safety: check ONLY the newest applied batch — never silently jump to an older batch!
-        undoable: list[dict] = []
-        latest_blocked = ""
-        latest_applied = next((b for b in all_batches if b.get("status") == "applied"), None)
-        if latest_applied is not None:
-            chk = wiki_gardener.undo_garden_batch(vault, latest_applied["batch_id"], apply=False, state_root=state_root)
-            if not chk.get("error") and int(chk.get("eligible") or 0) > 0:
-                undoable.append(latest_applied)
-            else:
-                latest_blocked = str(chk.get("error") or "latest batch modified externally")
-        recovery = [
-            b for b in all_batches
-            if b.get("status") in ("reconcile_required", "undo_in_progress", "in_progress")
-        ]
-        try:
-            digest = vault_triage(vault, state_root=state_root, home=state_root)
-        except (OSError, ValueError, RuntimeError):
-            digest = {}
-        return plans, undoable, latest_blocked, recovery, digest
-
-    def show_triage(self):
-        if not self.digest:
-            return
-        self.op_list.selection_clear(0, "end")
-        self.show_selected()
-        self.apply_all_btn.configure(state="disabled")
-        t, data = self.app.t, self.digest
-        lines = [t("Vault triage")]
-        for key, label in (("reviews", "Review priority"), ("inbox", "Inbox"),
-                           ("broken_links", "Broken links"), ("orphans", "Isolated notes"),
-                           ("ownership_conflicts", "Ownership conflicts"),
-                           ("consolidation_candidates", "Possible duplicates")):
-            section = data[key]
-            lines.append(f"\n{t(label)} · {section['count']}")
-            for row in section["sample"]:
-                if isinstance(row, str):
-                    lines.append(row)
-                    continue
-                parts = [row.get("path") or row.get("source") or t("Pending Notes")]
-                parts.extend(str(row[k]) for k in ("other", "link", "target", "review_after", "created") if row.get(k))
-                parts.extend(row.get("flags", ()))
-                for field, label in (("age_days", "{count} days old"), ("days_since_edit", "{count} days since edit"),
-                                     ("overdue_days", "{count} days overdue")):
-                    if row.get(field):
-                        parts.append(t(label, count=row[field]))
-                if row.get("surfaced_count"):
-                    parts.append(t("Shown {count} times", count=row["surfaced_count"]))
-                lines.append(" · ".join(parts))
-        lines.append("\n" + t("Recent changes"))
-        for row in data["recent_writes"] or ():
-            status = t("Undo available") if row["rollback_available"] else t("Check history")
-            lines.append(f"{row['at'][:10]} · {', '.join(row.get('paths', []))} · {status}")
-            if row["rollback_available"]:
-                lines.append(row["operation"])
-        for key, label in (("local", "Local Vault Backup"), ("drive", "Google Drive Backup")):
-            backup = data["backups"][key]
-            lines.append(f"\n{t(label)} · {backup['status']} · {backup.get('snapshot_created_at', '')}")
-        if data["backups"]["drive_covers_local"] is False:
-            lines.append(t("Drive snapshot is older than the local backup."))
-        for client, status in data["session_start"].items():
-            lines.append(f"SessionStart · {client} · {status}")
-        self._set_diff("\n".join(lines))
-
-    def _render_snapshot(self, snapshot) -> None:
-        if not self.winfo_exists():
-            return
-        self.plans, self.batches, self.latest_batch_blocked, self.recovery_batches, self.digest = snapshot
-        reviews = self.digest.get("reviews", {})
-        nudges = {"due_reviews": reviews.get("due"), "quality_warnings": reviews.get("flagged"),
-                  "ownership_conflicts": self.digest.get("ownership_conflicts", {}).get("count")}
-        self.op_list.delete(0, "end")
-        self.op_index.clear()
-        keys: list[str] = []
-        seen_pairs: set[tuple[str, str, str, str, str]] = set()
-        for plan in self.plans:
-            pid = plan.get("plan_id", "")
-            for op in plan.get("operations") or ():
-                if op.get("status") != "pending":
-                    continue
-                # M15/M32: Include plan_id AND verb in dedup key so distinct verbs/plans never collapse!
-                dedup = (
-                    pid,
-                    str(op.get("source_path") or ""),
-                    str(op.get("action") or ""),
-                    str(op.get("verb") or ""),
-                    str(op.get("target_path") or ""),
-                )
-                if dedup in seen_pairs:
-                    continue
-                seen_pairs.add(dedup)
-                oid = op.get("op_id", "")
-                key = f"{pid}:{oid}"
-                self.op_index[key] = (pid, op)
-                keys.append(key)
-                label = f"[{op.get('action')}] {op.get('source_title')} → {op.get('target_title')}"
-                self.op_list.insert("end", label)
-        self._ordered_keys = keys
-        pending = len(keys)
-        status_msg = self.app.t(
-            "{pending} pending link proposals · {batches} undoable batches",
-            pending=pending, batches=len(self.batches),
-        )
-        if self.latest_batch_blocked:
-            status_msg += " · " + self.app.t("Latest batch cannot be undone cleanly")
-        if self.recovery_batches:
-            status_msg += f" · {len(self.recovery_batches)} " + self.app.t("recovery pending")
-        self.status_var.set(status_msg)
-
-        nudge_parts: list[str] = []
-        if nudges.get("due_reviews"):
-            nudge_parts.append(self.app.t("{count} notes due for review", count=nudges["due_reviews"]))
-        if nudges.get("quality_warnings"):
-            nudge_parts.append(self.app.t("{count} notes with quality warnings", count=nudges["quality_warnings"]))
-        if nudges.get("ownership_conflicts"):
-            nudge_parts.append(self.app.t("{count} ownership conflicts", count=nudges["ownership_conflicts"]))
-        if reviews.get("sample"):
-            nudge_parts.append("→ " + reviews["sample"][0]["path"][:42])
-        if not self.digest or self.digest["partial"]:
-            nudge_parts.append(self.app.t("Incomplete scan"))
-        self.nudge_var.set(" · ".join(nudge_parts))
-        self.undo_btn.configure(state="normal" if (self.batches and not self.sandbox and not self.recovery_batches) else "disabled")
-        self.recover_btn.configure(state="normal" if (self.recovery_batches and not self.sandbox) else "disabled")
-        self.inspect_conflict_btn.configure(state="normal" if self.recovery_batches else "disabled")
-        self.apply_all_btn.configure(state="normal" if (pending and not self.sandbox and not self.recovery_batches) else "disabled")
-        if pending:
-            self.op_list.selection_set(0)
-            self.show_selected()
-        else:
-            self._set_diff(self.app.t("No pending Wiki Gardener proposals. Select Scan vault to inspect disconnected notes."))
-            self.dismiss_btn.configure(state="disabled")
-            self.apply_one_btn.configure(state="disabled")
-
-    def reload(self) -> None:
-        if self.vault is None:
-            return
-        vault, state_root = self.vault, self.state_root
-        # M31: Run undo-chain eligibility check asynchronously so the Tk UI never stalls!
-        if not self.app.busy:
-            self.status_var.set(self.app.t("Checking Wiki Gardener plans…"))
-            self.app.run(
-                lambda: GardenPlansDialog._load_snapshot(vault, state_root),
-                self._render_snapshot,
-                "Checking Wiki Gardener plans…",
-                "Could not load Wiki Gardener plans.",
-            )
-        else:
-            self.after(100, self.reload)
-
-    def _selected_entry(self):
-        sel = self.op_list.curselection()
-        if not sel:
-            return None, None
-        idx = sel[0]
-        if idx >= len(self._ordered_keys):
-            return None, None
-        return self.op_index[self._ordered_keys[idx]]
-
-    def show_selected(self, _event=None) -> None:
-        pid, op = self._selected_entry()
-        if op is None:
-            self.dismiss_btn.configure(state="disabled")
-            self.apply_one_btn.configure(state="disabled")
-            return
-        self.apply_all_btn.configure(state="normal" if not self.sandbox and not self.recovery_batches else "disabled")
-        self.dismiss_btn.configure(state="normal" if not self.sandbox else "disabled")
-        self.apply_one_btn.configure(state="normal" if (not self.sandbox and not self.recovery_batches) else "disabled")
-        t = self.app.t
-        lines = [
-            f"{t('Plan')}: {pid}",
-            f"{t('Source')}: {op.get('source_path')} ({op.get('source_role')})",
-            f"{t('Action')}: {op.get('action')} ({op.get('verb')}) -> {op.get('target_path')}",
-            f"{t('Evidence')}: \"{op.get('evidence')}\"",
-            f"{t('Rationale')}: {op.get('rationale')}",
-            "",
-            op.get("diff_preview") or "",
-        ]
-        if op.get("combined_source_diff"):
-            lines.extend(["", "--- Combined full-plan preview for this note ---", op["combined_source_diff"]])
-        self._set_diff("\n".join(lines))
-
-    def scan_vault(self) -> None:
-        if self.vault is None or self.app.busy:
-            return
-        vault = self.vault
-        state_root = self.state_root
-        sandbox = self.sandbox
-        mode = self._selected_mode_id()
-        sel = None
-        save_consent = False
-        fallback_notice = ""
-
-        # Consent-aware Smart default: if AI mode requested & model configured, check route-bound consent BEFORE calling model!
-        if mode in ("ambiguous", "semantic"):
-            from cm1b_install import maintenance
-            sel = None if sandbox else maintenance.read_archive_model(vault)
-            if sel is None:
-                if mode == "ambiguous":
-                    # Graceful automatic fallback to local Quick scan when no Maintenance Model is configured!
-                    mode = "quick"
-                    fallback_notice = " (" + self.app.t("no model configured — ran local Quick scan") + ")"
-                else:
-                    self.app.notice_text(
-                        self.app.t("Configure a Maintenance Model in Settings before running AI review."), error=True,
-                    )
-                    return
-            else:
-                prefs = wiki_gardener.read_gardener_preferences(vault, selection=sel, state_root=state_root)
-                if not prefs.get("ai_consented"):
-                    is_local = sel.provider in wiki_gardener._LOCAL_PROVIDERS
-                    locality = self.app.t("local") if is_local else self.app.t("remote")
-                    msg = self.app.t(
-                        "Wiki Gardener will send bounded note excerpts (up to 10 topic packets) to {provider} / {model} ({locality}) for review. "
-                        "No vault notes are modified until you inspect and approve the plan.\n\nContinue?",
-                        provider=sel.provider, model=sel.model, locality=locality,
-                    )
-                    if not messagebox.askyesno(self.app.t("Confirm AI vault scan"), msg, parent=self):
-                        return
-                    save_consent = True
-
-        def work():
-            # Persist preferences inside worker thread so Tk UI never waits on file lock!
-            if not sandbox:
-                if mode in ("ambiguous", "semantic") and sel is not None:
-                    wiki_gardener.save_gardener_preferences(
-                        vault, mode=mode, ai_consented=True if save_consent else None,
-                        provider=sel.provider, model=sel.model, route=sel.route, state_root=state_root,
-                    )
-                elif not fallback_notice:
-                    wiki_gardener.save_gardener_preferences(vault, mode="quick", state_root=state_root)
-            return wiki_gardener.plan_garden(
-                vault, selection=sel, mode=mode, include_promotions=True, include_conflict_repairs=True,
-                dry_run=sandbox, state_root=state_root,
-            )
-
-        def done(plan):
-            if not self.winfo_exists():
-                return
-            self.reload()
-            disc = plan.get("model_disclosure") or {}
-            errs = plan.get("errors") or []
-            extra = fallback_notice
-            if disc.get("packets_sent"):
-                loc = self.app.t("local") if disc.get("is_local") else self.app.t("remote")
-                extra += f" ({disc.get('provider')}/{disc.get('model')}, {loc}, {disc.get('packets_sent')} pkts)"
-            if errs:
-                extra += f" · {len(errs)} " + self.app.t("provider warnings")
-            self.app.notice_text(
-                self.app.t("Wiki Gardener found {count} verified proposals.", count=len(plan.get("operations") or ())) + extra,
-                error=bool(errs and not plan.get("operations")),
-            )
-
-        self.app.run(
-            work,
-            done,
-            "Scanning vault with Wiki Gardener…",
-            "Could not scan vault with Wiki Gardener.",
-        )
-
-    def dismiss_selected(self) -> None:
-        pid, op = self._selected_entry()
-        if op is None or self.vault is None or self.app.busy or self.sandbox:
-            return
-        vault, state_root, oid = self.vault, self.state_root, op["op_id"]
-        reason = self._selected_reason_id()
-        reason_label = self.dismiss_reason_var.get()
-
-        def done(_res):
-            if self.winfo_exists():
-                self.reload()
-            self.app.notice_text(self.app.t("Proposal dismissed ({reason}).", reason=reason_label))
-
-        self.app.run(
-            lambda: wiki_gardener.dismiss_garden_operation(
-                vault, pid, oid, reason=reason, state_root=state_root,
-            ),
-            done,
-            "Dismissing Wiki Gardener proposal…",
-            "Could not dismiss Wiki Gardener proposal.",
-        )
-
-    def apply_selected(self) -> None:
-        pid, op = self._selected_entry()
-        if op is None or self.vault is None or self.app.busy or self.sandbox:
-            return
-        vault, state_root, oid = self.vault, self.state_root, op["op_id"]
-        self.app.run(
-            lambda: wiki_gardener.apply_garden_plan(vault, pid, op_ids=[oid], state_root=state_root),
-            self._after_apply,
-            "Applying Wiki Gardener change…",
-            "Could not apply Wiki Gardener change.",
-        )
-
-    def apply_all(self) -> None:
-        """Apply ONLY the visible pending ops of the currently selected plan (M32)."""
-        if self.vault is None or self.app.busy or self.sandbox or not self.plans:
-            return
-        sel_pid, _ = self._selected_entry()
-        target_plan_id = sel_pid or next(
-            (p["plan_id"] for p in self.plans if any(o.get("status") == "pending" for o in p.get("operations") or ())),
-            None,
-        )
-        if not target_plan_id:
-            return
-        visible_op_ids = [
-            op["op_id"]
-            for key in self._ordered_keys
-            for pid, op in (self.op_index[key],)
-            if pid == target_plan_id and op.get("op_id")
-        ]
-        if not visible_op_ids:
-            return
-        vault, state_root = self.vault, self.state_root
-        self.app.run(
-            lambda: wiki_gardener.apply_garden_plan(
-                vault, target_plan_id, op_ids=visible_op_ids, state_root=state_root,
-            ),
-            self._after_apply,
-            "Applying Wiki Gardener plan…",
-            "Could not apply Wiki Gardener plan.",
-        )
-
-    def _after_apply(self, res: dict) -> None:
-        if self.winfo_exists():
-            self.reload()
-        errs = res.get("errors") or []
-        if res.get("preflight_failed") and not res.get("applied"):
-            self.app.notice_text("Some notes changed since scanning. Scan vault again before applying.", error=True)
-        elif res.get("applied") and not errs and not res.get("preflight_failed"):
-            self.app.notice_text(self.app.t("Applied {count} Wiki Gardener changes.", count=res["applied"]))
-        elif res.get("applied"):
-            self.app.notice_text(
-                self.app.t("Applied {count} Wiki Gardener changes.", count=res["applied"]) + f" ({len(errs)} issues)",
-                error=True,
-            )
-        else:
-            self.app.notice_text(str(res.get("error") or (errs[0] if errs else "No changes applied.")), error=True)
-
-    def inspect_conflict(self) -> None:
-        if not self.recovery_batches or self.vault is None or self.app.busy:
-            return
-        batch = self.recovery_batches[0]
-        bid = batch.get("batch_id", "")
-        vault, state_root = self.vault, self.state_root
-
-        def show(plan_info):
-            if not self.winfo_exists():
-                return
-            lines = [
-                f"Recovery batch: {bid}",
-                f"Status: {batch.get('status')}",
-                f"Last error: {batch.get('last_error') or plan_info.get('error') or 'none'}",
-                f"Remaining undoable steps: {plan_info.get('eligible', 0)}",
-                "",
-                "Operations:",
-            ]
-            for op in batch.get("operations") or ():
-                lines.append(
-                    f"- {op.get('source_path')} ({op.get('action')}) -> undo_status={op.get('undo_status', 'pending')}"
-                    + (f" [{op.get('undo_error')}]" if op.get("undo_error") else "")
-                )
-            self._set_diff("\n".join(lines))
-
-        self.app.run(
-            lambda: wiki_gardener.undo_garden_batch(vault, bid, apply=False, state_root=state_root),
-            show,
-            "Inspecting Wiki Gardener conflict…",
-            "Could not inspect Wiki Gardener conflict.",
-        )
-
-    def resume_recovery(self) -> None:
-        if not self.recovery_batches or self.vault is None or self.app.busy or self.sandbox:
-            return
-        batch_id = self.recovery_batches[0]["batch_id"]
-        vault, state_root = self.vault, self.state_root
-
-        def done(res):
-            if self.winfo_exists():
-                self.reload()
-            if res.get("error"):
-                self.app.notice_text(str(res["error"]), error=True)
-            else:
-                self.app.notice_text(self.app.t("Recovered {count} Wiki Gardener steps.", count=res.get("undone", 0)))
-
-        self.app.run(
-            lambda: wiki_gardener.undo_garden_batch(vault, batch_id, apply=True, state_root=state_root),
-            done,
-            "Resuming Wiki Gardener recovery…",
-            "Could not complete Wiki Gardener recovery.",
-        )
-
-    def undo_last_batch(self) -> None:
-        if not self.batches or self.recovery_batches or self.vault is None or self.app.busy or self.sandbox:
-            return
-        batch_id = self.batches[0]["batch_id"]
-        vault, state_root = self.vault, self.state_root
-
-        def done(res):
-            if self.winfo_exists():
-                self.reload()
-            self.app.notice_text(
-                self.app.t("Undid {count} Wiki Gardener changes.", count=res.get("undone", 0))
-                if not res.get("error") else str(res["error"]),
-                error=bool(res.get("error")),
-            )
-
-        self.app.run(
-            lambda: wiki_gardener.undo_garden_batch(vault, batch_id, apply=True, state_root=state_root),
-            done,
-            "Undoing Wiki Gardener batch…",
-            "Could not undo Wiki Gardener batch.",
-        )
-
-    def close(self) -> None:
-        self.panel.gardener_dialog = None
-        for widget in tuple(self.app._captions):
-            if str(widget).startswith(str(self) + "."):
-                self.app._captions.pop(widget)
-        self.destroy()
-
-
 class ReviewPanel(tk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, background=PAPER)
@@ -781,7 +184,6 @@ class ReviewPanel(tk.Frame):
         self.note_timer = None
         self.note_names = ()
         self.note_picker = None
-        self.gardener_dialog = None
         self.last_kind = "new"
         self.polling = False
         self.poll_timer = None
@@ -800,8 +202,7 @@ class ReviewPanel(tk.Frame):
         self.retry_at = 0.0
         self.archive_warning = ""
         self.archive_holds = (0, 0)
-        self.title_width = None
-        self.show_list_status = True
+        self.raw = False
         self.local_revision = 0
         self.alerts = ()
         self.missing = tk.StringVar(value="Choose a target vault to see its drafts.")
@@ -820,10 +221,8 @@ class ReviewPanel(tk.Frame):
         self.refresh_button = ttk.Button(heading, text="Refresh", command=lambda: self.refresh(force=True),
                                          style="Quiet.TButton")
         self.refresh_button.grid(row=0, column=1, rowspan=2, padx=(0, app.px(8)))
-        self.gardener_button = ttk.Button(heading, text="Wiki Gardener", command=self.open_gardener, style="Quiet.TButton")
-        self.gardener_button.grid(row=0, column=2, rowspan=2, padx=(0, app.px(8)))
         self.backup_button = ttk.Button(heading, text="Back up drafts", command=self.backup, style="Quiet.TButton")
-        self.backup_button.grid(row=0, column=3, rowspan=2)
+        self.backup_button.grid(row=0, column=2, rowspan=2)
         app.label(heading, variable=self.missing, size=11, color=MUTED, background=PAPER).grid(
             row=1, column=0, sticky="w", pady=(app.px(5), 0))
         self.hold_status = app.label(self, "", size=10, color=MUTED, background=PAPER)
@@ -836,44 +235,70 @@ class ReviewPanel(tk.Frame):
         self.panes = tk.Frame(self, background=PAPER)
         self.panes.grid(row=2, column=0, sticky="nsew")
         self.panes.bind("<Configure>", self.layout)
-        self.inbox = tk.Frame(self.panes, background=PAPER)
-        self.inbox.columnconfigure(0, weight=1)
-        self.inbox.columnconfigure(1, minsize=app.px(9))
-        self.inbox.rowconfigure(1, weight=1)
-        app.label(self.inbox, "Drafts", size=12, bold=True, background=PAPER).grid(
-            row=0, column=0, sticky="w", padx=app.px(8), pady=(app.px(7), app.px(10)))
-        self.list = ttk.Treeview(self.inbox, columns=("status",), show="tree", height=3,
-                                 style="Review.Treeview", selectmode="browse")
-        self.list.column("#0", width=app.px(165), minwidth=app.px(86))
-        self.list.column("status", width=app.px(80), minwidth=app.px(76), stretch=False, anchor="e")
-        self.list.grid(row=1, column=0, sticky="nsew")
-        queue_scroll = ttk.Scrollbar(self.inbox, orient="vertical", command=self.list.yview,
-                                     style="Apps.Vertical.TScrollbar")
-        queue_scroll.grid(row=1, column=1, sticky="ns")
-        self.list.configure(yscrollcommand=lambda start, end: app.show_scrollbar(queue_scroll, start, end))
-        self.list.bind("<<TreeviewSelect>>", self.select)
-        self.list.bind("<Configure>", self.fit_titles)
-
         px = app.px
-        self.detail = tk.Frame(self.panes, background=OBSIDIAN, padx=px(20), pady=px(15))
+        self.inbox = tk.Frame(self.panes, background=RULE, padx=1, pady=1)
+        self.inbox.columnconfigure(0, weight=1)
+        self.inbox.rowconfigure(2, weight=1)
+        self.list_header = header = tk.Frame(self.inbox, background=CARD, padx=px(12), pady=px(10))
+        header.grid(row=0, column=0, columnspan=2, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        app.label(header, "Drafts", size=11, bold=True).grid(row=0, column=0, sticky="w")
+        self.list_badge = tk.Label(header, text="0", fg=CLAY_DEEP, bg=SELECTED,
+                                   font=(app.family, 8, "bold"), padx=px(8), pady=px(2))
+        self.list_badge.grid(row=0, column=1, sticky="e")
+        tk.Frame(self.inbox, height=1, bg=RULE).grid(row=1, column=0, columnspan=2, sticky="ew")
+        self.list = CardList(self.inbox, app, select=self.select)
+        self.list.grid(row=2, column=0, sticky="nsew")
+        self.list.scroll.grid(row=2, column=1, sticky="ns")
+        self.list.set_items(self.rows)
+
+        self.detail = tk.Frame(self.panes, background=OBSIDIAN, padx=px(18), pady=px(14))
         round_panel(self.detail, px(17), PAPER)
         self.detail.columnconfigure(0, weight=1)
-        self.detail.rowconfigure(2, weight=1)
-        self.display_title_size = 21
-        self.display_title = app.label(self.detail, variable=self.title, size=self.display_title_size,
-                                       display=True, color=BRIGHT, background=OBSIDIAN)
-        self.display_title.grid(row=0, column=0, sticky="ew")
-        self.detail.bind("<Configure>", self.title_size)
-        source = tk.Frame(self.detail, background=OBSIDIAN)
-        source.grid(row=1, column=0, sticky="ew", pady=(px(3), px(12)))
+        self.detail.rowconfigure(0, weight=1)
+        self.detail.grid_propagate(False)
+        self.reader = tk.Frame(self.detail, background=OBSIDIAN)
+        self.reader.grid(row=0, column=0, sticky="nsew")
+        self.reader.columnconfigure(0, weight=1)
+        self.reader.rowconfigure(3, weight=1)
+        self.title_font = font.Font(root=self, family=app.display_family, size=19)
+        self.display_title = tk.Label(self.reader, font=self.title_font, fg=BRIGHT, bg=OBSIDIAN,
+                                      anchor="w", justify="left", padx=0, pady=0)
+        self.display_title.grid(row=1, column=0, sticky="ew", pady=(0, px(7)))
+        self.reader.bind("<Configure>", self.title_size)
+        self.title.trace_add("write", self.title_size)
+        source = tk.Frame(self.reader, background=OBSIDIAN)
+        source.grid(row=0, column=0, sticky="ew", pady=(0, px(4)))
         source.columnconfigure(0, weight=1)
-        app.label(source, variable=self.origin, color=ASH, size=9, background=OBSIDIAN).grid(row=0, column=0, sticky="ew")
-        self.current_button = ttk.Button(source, text="Full current note", command=self.toggle_current,
-                                         style="Reader.TButton")
-        self.current_button.grid(row=0, column=1, sticky="e", padx=(px(5), 0))
-        self.current_button.grid_remove()
-        body = tk.Frame(self.detail, background=GRAPHITE)
-        body.grid(row=2, column=0, sticky="nsew")
+        self.origin_label = app.label(source, variable=self.origin, color=COPPER, bold=True, size=8, background=OBSIDIAN)
+        self.origin_label.grid(row=0, column=0, sticky="ew")
+        self.origin_label.bind("<Configure>", lambda event: app.wrap(self.origin_label, event.width))
+        self.current_button = ttk.Button(source, command=self.toggle_current, style="Reader.TButton",
+                                         padding=(px(8), px(4)))
+        self.current_button.grid(row=0, column=1, sticky="e")
+        self.raw_button = ttk.Button(source, command=self.toggle_raw, style="Reader.TButton", padding=(px(8), px(4)))
+        self.raw_button.grid(row=0, column=2, sticky="e", padx=(px(5), 0))
+
+        self.banner = tk.Frame(self.reader, background=GRAPHITE)
+        self.banner.grid(row=2, column=0, sticky="ew", pady=(0, px(5)))
+        self.banner.columnconfigure(2, weight=1)
+        tk.Frame(self.banner, width=px(3), bg=COPPER).grid(row=0, column=0, rowspan=2, sticky="ns")
+        self.banner_action = tk.Label(self.banner, fg=COPPER, bg="#49352E", font=(app.family, 8, "bold"),
+                                      padx=px(6), pady=px(1))
+        self.banner_action.grid(row=0, column=1, sticky="w", padx=px(10), pady=(px(7), 0))
+        self.banner_summary = app.label(self.banner, size=9, color=ASH, background=GRAPHITE)
+        self.banner_summary.grid(row=0, column=2, sticky="ew", padx=(0, px(8)), pady=(px(7), 0))
+        self.banner_summary.bind("<Configure>", lambda event: app.wrap(self.banner_summary, event.width))
+        self.banner_path = app.label(self.banner, size=10, bold=True, color=BRIGHT, background=GRAPHITE)
+        self.banner_path.grid(row=1, column=1, columnspan=2, sticky="ew", padx=px(11), pady=(px(3), px(7)))
+        self.banner_path.bind("<Configure>", lambda event: app.wrap(self.banner_path, event.width))
+        # On short displays keep the full path selectable and horizontally scrollable.
+        self.short_path = tk.Entry(self.banner, textvariable=self.path, state="readonly", width=1,
+                                   readonlybackground=GRAPHITE, fg=BRIGHT, font=(app.family, 9, "bold"),
+                                   bd=0, highlightthickness=0, selectbackground=DARK_LINE, selectforeground=BRIGHT)
+
+        body = tk.Frame(self.reader, background=GRAPHITE)
+        body.grid(row=3, column=0, sticky="nsew")
         body.columnconfigure(0, weight=1)
         body.columnconfigure(1, minsize=px(9))
         body.rowconfigure(0, weight=1)
@@ -890,17 +315,22 @@ class ReviewPanel(tk.Frame):
                             yscrollcommand=lambda start, end: app.show_scrollbar(preview_scroll, start, end))
         self.body.bind("<Control-Tab>", app.switch_view)
         self.body.bind("<Control-Shift-Tab>", app.switch_view)
+        self.body.bind("<Configure>", self.scroll_to_addition)
         self.body.tag_configure("heading", font=(app.display_family, 14), foreground=COPPER)
         self.body.tag_configure("markup", elide=True)
         self.body.tag_configure("section", font=(app.family, 10, "bold"), foreground=COPPER, spacing1=px(9))
         self.body.tag_configure("context", foreground=ASH, spacing3=0)
-        self.body.tag_configure("addition", background="#342B2C", lmargin1=px(8), lmargin2=px(8),
-                                rmargin=px(4), spacing1=px(1), spacing3=px(2))
+        self.body.tag_configure("addition", background="#1B2E26", foreground="#8CD9A3",
+                                lmargin1=px(10), lmargin2=px(10), rmargin=px(6), spacing1=px(3), spacing3=px(3))
+        self.body.tag_configure("raw", font="TkFixedFont")
+        self.body.tag_configure("new", font=(app.family, 10, "bold"), foreground="#8CD9A3",
+                                spacing1=px(5), spacing3=px(5))
 
-        destination = tk.Frame(self.detail, background=OBSIDIAN, pady=px(8))
-        destination.grid(row=3, column=0, sticky="ew")
+        tk.Frame(self.reader, height=1, bg=DARK_LINE).grid(row=4, column=0, sticky="ew")
+        destination = tk.Frame(self.reader, background=OBSIDIAN, pady=px(7))
+        destination.grid(row=5, column=0, sticky="ew")
         destination.columnconfigure(1, weight=1)
-        destination_label = app.label(destination, variable=self.destination_hint, size=9, bold=True,
+        self.destination_label = destination_label = app.label(destination, variable=self.destination_hint, size=9, bold=True,
                                       color=ASH, background=OBSIDIAN)
         destination_label.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, px(4)))
         destination_label.bind("<Configure>", lambda event: app.wrap(destination_label, event.width))
@@ -919,54 +349,63 @@ class ReviewPanel(tk.Frame):
         self.path.trace_add("write", self.destination_changed)
         self.kind.trace_add("write", self.destination_changed)
 
-        actions = tk.Frame(self.detail, background=OBSIDIAN)
-        actions.grid(row=4, column=0, sticky="ew")
+        self.actions = actions = tk.Frame(self.reader, background=OBSIDIAN)
+        actions.grid(row=6, column=0, sticky="ew")
         actions.columnconfigure(0, weight=1)
+        self.reject_button = app.caption(ttk.Button(actions, command=self.reject, style="Reader.TButton"), "Reject")
+        self.reject_button.grid(row=0, column=0, sticky="w")
         self.preview_button = ttk.Button(actions, text="Review changes", command=self.preview, style="Reader.TButton")
         self.preview_button.grid(row=0, column=1, padx=(0, px(6)))
         self.approve_button = ttk.Button(actions, text="Approve", command=self.approve, style="Reader.TButton")
         self.approve_button.grid(row=0, column=2, padx=(0, px(6)))
         self.save_button = ttk.Button(actions, text="Save", command=self.save, style="Reader.TButton")
         self.save_button.grid(row=0, column=3)
-        for button, label in ((self.refresh_button, "Refresh"), (self.gardener_button, "Wiki Gardener"),
+        for button, label in ((self.refresh_button, "Refresh"),
                               (self.backup_button, "Back up drafts"),
                               (self.preview_button, "Review changes"), (self.approve_button, "Approve"),
                               (self.save_button, "Save")):
             app.caption(button, label)
+        self.browser = NoteBrowser(self)
         self.reset_detail()
         self.refresh_controls()
 
     def relabel(self) -> None:
         selection = max(0, self.kind_picker.current())
-        self.kind_picker.configure(values=(self.app.t("Create note"), self.app.t("Append to note")))
-        kind = self.kind_picker["values"][selection]
-        self.reset_detail((kind, self.path.get()))
-        for row in self.rows.values():
-            self.list.set(row.id, "status", self.app.t(row.status.title()))
+        self.setting_destination = True
+        try:
+            self.kind_picker.configure(values=(self.app.t("Create note"), self.app.t("Append to note")))
+            self.kind_picker.current(selection)
+        finally:
+            self.setting_destination = False
+        self.list.set_items(self.rows, self.selected_id)
         self.render_rows(list(self.rows.values()), self.archive_warning)
+        row = self.rows.get(self.selected_id)
+        if row is None:
+            self.reset_detail()
+        elif self.plan:
+            self.render_comparison(self.plan)
+            self.meta.set(self.app.t(self.comparison_notice(self.plan)))
+        else:
+            self.render_draft(row)
+        if self.note_picker is not None:
+            self.note_picker.refresh()
+        self.refresh_controls()
 
     def layout(self, event) -> None:
         px = self.app.px
         self.app.wrap(self.hold_status, event.width)
-        # A short, narrow window still needs room for the draft and its actions.
         stacked = event.width < px(705) and event.height >= px(410)
-        show_status = stacked or event.width >= px(760)
-        if show_status != self.show_list_status:
-            self.show_list_status = show_status
-            self.list.configure(displaycolumns=("status",) if show_status else ())
-            self.fit_titles()
-        if self.stacked == stacked:
+        gap = px(9 if stacked else 16)
+        height = min(px(145), max(px(105), event.height - px(345))) if stacked else 0
+        if self.stacked == stacked and self.panes.rowconfigure(0, "minsize") == height:
             return
         self.stacked = stacked
-        gap = px(18)
-        inbox_height = px(108) if stacked else 0
-        # The draft list scrolls. Its natural row height must not consume the preview on short displays.
-        self.inbox.grid_propagate(not stacked)
-        self.inbox.configure(height=inbox_height)
-        uniform = "" if stacked else "review"
-        self.panes.columnconfigure(0, weight=1 if stacked else 2, minsize=0 if stacked else px(200), uniform=uniform)
-        self.panes.columnconfigure(1, weight=0 if stacked else 3, uniform=uniform)
-        self.panes.rowconfigure(0, weight=0 if stacked else 1, minsize=inbox_height)
+        self.list_header.configure(pady=px(4 if stacked else 10))
+        self.inbox.grid_propagate(False)
+        self.inbox.configure(height=height)
+        self.panes.columnconfigure(0, weight=1 if stacked else 2, uniform="" if stacked else "review")
+        self.panes.columnconfigure(1, weight=0 if stacked else 3, uniform="" if stacked else "review")
+        self.panes.rowconfigure(0, weight=0 if stacked else 1, minsize=height)
         self.panes.rowconfigure(1, weight=1 if stacked else 0)
         self.inbox.grid(row=0, column=0, sticky="nsew", padx=(0, 0 if stacked else gap))
         self.detail.grid(row=1 if stacked else 0, column=0 if stacked else 1, sticky="nsew",
@@ -980,27 +419,55 @@ class ReviewPanel(tk.Frame):
         profile = None if desktop.sandbox is not None else hermes_home()
         return Review(selected, root=desktop.state_dir, profile=profile)
 
-    def caption_width(self) -> int:
-        status_width = int(self.list.column("status", "width")) if self.show_list_status else 0
-        return max(1, self.list.winfo_width() - status_width - self.app.px(45))
+    def title_size(self, *_args) -> None:
+        px = self.app.px
+        width, height = self.reader.winfo_width(), self.reader.winfo_height()
+        compact = height < px(375) or width < px(430)
+        size = 15 if compact else 19
+        if self.title_font.cget("size") != size:
+            self.title_font.configure(size=size)
+        title = wrapped_title(self.title.get(), self.title_font, max(width - px(4), px(180)),
+                              lines=1 if height < px(325) else 2 if compact else 3)
+        self.display_title.configure(text=title)
+        self.fit_preview()
+        for button in (self.reject_button, self.preview_button, self.approve_button, self.save_button):
+            button.configure(padding=(px(5 if compact else 12), px(5 if compact else 8)))
 
-    def fit_titles(self, _event=None) -> None:
-        width = self.caption_width()
-        if width == self.title_width:
-            return
-        self.title_width = width
-        for row in self.rows.values():
-            caption = self.app.fit_caption(row.title, width)
-            if self.list.item(row.id, "text") != caption:
-                self.list.item(row.id, text=caption)
+    def fit_preview(self):
+        px = self.app.px
+        short = self.reader.winfo_height() < px(375)
+        if short and self.banner.winfo_manager():
+            self.banner_path.grid_remove()
+            self.banner_summary.grid_remove()
+            self.banner_action.grid_configure(pady=px(5))
+            self.short_path.grid(row=0, column=2, sticky="ew", padx=(0, px(6)))
+            self.destination_label.configure(textvariable="", text=self.banner_summary.cget("text"))
+        else:
+            self.short_path.grid_remove()
+            self.banner_action.grid_configure(pady=(px(7), 0))
+            self.banner_path.grid()
+            self.banner_summary.grid()
+            self.destination_label.configure(textvariable=self.destination_hint)
+        narrow = self.reader.winfo_width() < px(465)
+        if self.show_current:
+            current = "Show result"
+        else:
+            current = "Current" if narrow else "Full current note"
+        self.current_button.configure(text=self.app.t(current))
+        self.raw_button.configure(text=self.app.t(("Clean" if self.raw else "Raw") if narrow else
+                                                  ("Clean preview" if self.raw else "Raw Markdown")))
 
-    def title_size(self, event) -> None:
-        width = event.width - 2 * self.app.px(20)
-        size = 16 if width < self.app.px(370) else 21
-        if size != self.display_title_size:
-            self.display_title_size = size
-            self.display_title.configure(font=(self.app.display_family, size))
-        self.app.wrap(self.display_title, width)
+    def upper(self, label):
+        value = self.app.t(label)
+        return (value.replace("i", "İ") if self.app.language == "tr" else value).upper()
+
+    def clear_preview(self):
+        self.plan = None
+        self.raw = self.show_current = False
+        self.banner.grid_remove()
+        self.current_button.grid_remove()
+        self.raw_button.grid_remove()
+        self.fit_preview()
 
     def render_text(self, *sections: tuple[str, str, str]) -> str:
         self.body.configure(state="normal")
@@ -1010,10 +477,12 @@ class ReviewPanel(tk.Frame):
             if self.body.index("end-1c") != "1.0":
                 self.body.insert("end-1c", "\n")
             if label:
-                self.body.insert("end-1c", label + "\n", "section")
+                self.body.insert("end-1c", label + "\n", "new" if style == "addition" else "section")
             start = self.body.index("end-1c")
             self.body.insert("end-1c", content, style)
-            for index, line in enumerate(content.splitlines()):
+            if style == "raw":
+                continue
+            for index, line in enumerate(content.split("\n")):
                 if line.startswith(("# ", "## ", "### ")):
                     line_start = f"{start}+{index}lines"
                     self.body.tag_add("heading", line_start, f"{line_start} lineend")
@@ -1025,8 +494,12 @@ class ReviewPanel(tk.Frame):
         return start
 
     def render_draft(self, row: Draft) -> None:
+        self.origin.set(f"{self.upper(row.origin)}  ·  {self.upper(draft_status(row))}")
+        self.title.set(row.title)
         if row.status == "saved":
             self.render_text(("", self.app.t("Saved to {path}", path=row.path), "context"))
+        elif row.status == "rejected":
+            self.render_text((self.app.t("Draft rejected."), row.body, "context"))
         elif row.verified and row.body:
             self.render_text((self.app.t("Proposed note text"), row.body, ""))
         elif row.verified and row.excerpt:
@@ -1066,12 +539,10 @@ class ReviewPanel(tk.Frame):
         return tuple(dict.fromkeys((*suggested, *self.note_names))), suggested
 
     def find_note(self):
-        if (self.selected_kind() != "existing" or not self.rows.get(self.selected_id) or self.app.busy):
-            return
-        if self.note_picker is not None:
-            self.note_picker.lift()
-            return
-        self.note_picker = NotePicker(self)
+        row = self.rows.get(self.selected_id)
+        if (self.selected_kind() == "existing" and row and row.status in ("pending", "approved")
+                and not self.app.busy and self.note_picker is None):
+            self.browser.open()
 
     def stop_scan(self):
         if self.note_scan is not None:
@@ -1085,7 +556,7 @@ class ReviewPanel(tk.Frame):
         self.stop_scan()
         self.note_names = ()
         self.sync_choices(row)
-        if not self.vault or not row or self.selected_kind() != "existing" or row.status == "saved":
+        if not self.vault or not row or self.selected_kind() != "existing" or row.status in ("saved", "rejected"):
             return
         cancel = self.note_scan = Event()
         future = self.note_worker.submit(note_choices, self.vault, row.id.startswith("guarded:"), cancel)
@@ -1105,6 +576,8 @@ class ReviewPanel(tk.Frame):
 
 
     def explain_destination(self, row: Draft) -> str:
+        if row.status == "rejected":
+            return self.app.t("No changes will be saved.")
         if row.status == "saved":
             return self.app.t("Saved destination")
         if row.status == "approved" and row.path:
@@ -1121,20 +594,18 @@ class ReviewPanel(tk.Frame):
             if (self.kind.get(), self.path.get()) != self.draft_destination(row):
                 return self.app.t("Your selection · review the change before approving")
             if row.recommendation == "existing":
-                return self.app.t("Add this text to the selected note. You can choose another note.")
+                return self.app.t("Add this text to the selected note.")
             if row.recommendation == "new":
-                return self.app.t("Create a new note at the path below. You can edit the name.")
+                return self.app.t("Create a new note at the path below.")
             if row.recommendation == "inbox":
-                return self.app.t("Suggested · create an inbox note because this draft has no assigned destination")
+                return self.app.t("Suggested inbox path · edit as needed")
             return self.app.t("Choose the destination · there is no single verified match")
         return self.app.t("Checking the note and its destination…")
 
     def reset_detail(self, destination=None) -> None:
         if self.note_picker is not None:
             self.note_picker.close()
-        self.plan = None
-        self.show_current = False
-        self.current_button.grid_remove()
+        self.clear_preview()
         row = self.rows.get(self.selected_id)
         if row is None:
             self.title.set(self.app.t("Choose a draft"))
@@ -1144,8 +615,6 @@ class ReviewPanel(tk.Frame):
             self.render_text()
         else:
             self.title.set(row.title)
-            status = row.status.title() if row.verified or row.status == "saved" else "Unverified"
-            self.origin.set(f"{self.app.t(row.origin)}  ·  {self.app.t(status)}")
             kind, path = destination or self.draft_destination(row)
         self.setting_destination = True
         try:
@@ -1161,9 +630,6 @@ class ReviewPanel(tk.Frame):
             if self.review_matches(preview):
                 if self.render_comparison(preview):
                     self.plan = preview
-                if preview.kind == "existing" and preview.current:
-                    self.current_button.configure(text=self.app.t("Full current note"))
-                    self.current_button.grid()
             else:
                 self.render_draft(row)
         self.refresh_controls()
@@ -1212,12 +678,10 @@ class ReviewPanel(tk.Frame):
         if row and self.plan is None:
             self.meta.set(self.app.t("Choose a destination and review the change to enable approval."))
         if self.plan is not None:
-            self.plan = None
-            self.show_current = False
-            self.current_button.grid_remove()
+            self.clear_preview()
             if row is not None:
                 self.render_draft(row)
-            self.meta.set("Destination changed. Review changes again before approving.")
+            self.meta.set(self.app.t("Destination changed. Review changes again before approving."))
         self.refresh_controls()
 
     def selected_kind(self) -> str:
@@ -1234,7 +698,7 @@ class ReviewPanel(tk.Frame):
         if hint != self.destination_hint.get():
             self.destination_hint.set(hint)
         guarded = row is not None and row.id.startswith("guarded:")
-        editable = not waiting and row is not None and row.status != "saved"
+        editable = not waiting and row is not None and row.status in ("pending", "approved")
         reviewed = self.review_matches(self.plan)
         try:
             has_destination = bool(target_path(self.path.get().strip()))
@@ -1246,8 +710,8 @@ class ReviewPanel(tk.Frame):
                                       and not self.read_error and bool(self.plan and self.plan.confirmation))
         for control, enable in (
             (self.refresh_button, not waiting and not self.polling and self.vault is not None),
-            (self.gardener_button, not waiting and self.vault is not None),
             (self.backup_button, not waiting and not self.polling and self.read_cancel is None and self.vault is not None),
+            (self.reject_button, editable and not guarded),
             (self.preview_button, editable and has_destination and archive_idle),
             (self.approve_button, editable and not self.show_current and reviewed and can_confirm),
             (self.save_button, editable and row.status == "approved" and not guarded
@@ -1289,34 +753,27 @@ class ReviewPanel(tk.Frame):
         order = dict.fromkeys((*previous, *by_id))
         updated = {key: by_id[key] for key in order if key in by_id}
         if tuple(previous) != tuple(updated) or previous != updated:
-            removed = previous.keys() - updated.keys()
-            if removed:
-                self.list.delete(*removed)
-            width = self.caption_width()
-            for row in rows:
-                if row.id not in previous:
-                    self.list.insert("", "end", iid=row.id, text=self.app.fit_caption(row.title, width),
-                                     image=self.app.images["draft", False], values=(self.app.t(row.status.title()),))
-                elif previous[row.id] != row:
-                    self.list.item(row.id, text=self.app.fit_caption(row.title, width), values=(self.app.t(row.status.title()),))
-            if tuple(updated) != self.list.get_children():
-                self.list.set_children("", *updated)
             selected = self.selected_id
             self.rows = updated
             self.selected_id = selected if selected in updated else next(iter(updated), "")
-            if selected != self.selected_id and self.selected_id:
-                self.list.selection_set(self.selected_id)
-                self.list.see(self.selected_id)
+            self.list.set_items(updated, selected if selected in updated else None)
             before = previous.get(selected)
             if before != updated.get(self.selected_id):
                 destination = self.kind.get(), self.path.get()
+                self.cancel_read()
                 self.reset_detail(destination if before is not None and selected == self.selected_id
+                                  and updated[selected].status in ("pending", "approved")
                                   and destination != self.draft_destination(before) else None)
         pending = sum(row.status == "pending" for row in rows)
         approved = sum(row.status == "approved" for row in rows)
         saved = sum(row.status == "saved" for row in rows)
-        self.missing.set(self.app.t("{pending} to review   ·   {approved} approved   ·   {saved} saved",
-                                    pending=pending, approved=approved, saved=saved) if rows else self.app.t(
+        rejected = sum(row.status == "rejected" for row in rows)
+        self.list_badge.configure(text=str(pending))
+        summary = self.app.t("{pending} to review   ·   {approved} approved   ·   {saved} saved",
+                             pending=pending, approved=approved, saved=saved)
+        if rejected:
+            summary += "   ·   " + self.app.t("{rejected} rejected", rejected=rejected)
+        self.missing.set(summary if rows else self.app.t(
             "Checking for drafts…" if self.polling else
             "Draft status unavailable." if warning else "No drafts awaiting review in this vault."))
         if warning in ("", ARCHIVE_WRITE_UNAVAILABLE) and self.plan and self.plan.id.startswith("guarded:"):
@@ -1352,8 +809,6 @@ class ReviewPanel(tk.Frame):
     def refresh(self, *, force=False, background=False) -> None:
         selected = self.app.vault
         if self.vault != selected:
-            if self.gardener_dialog is not None and self.gardener_dialog.winfo_exists():
-                self.gardener_dialog.close()
             self.cancel_read()
             self.read_error = ""
             if self.poll_cancel is not None:
@@ -1368,7 +823,7 @@ class ReviewPanel(tk.Frame):
             self.render_rows([], "")
         self.refresh_controls()
         if selected is None:
-            self.missing.set("Choose a target vault to see its drafts.")
+            self.missing.set(self.app.t("Choose a target vault to see its drafts."))
             return
         if force:
             self.scan_choices(self.rows.get(self.selected_id))
@@ -1398,7 +853,7 @@ class ReviewPanel(tk.Frame):
         def preserve_local(rows):
             if local_revision == self.local_revision:
                 return rows
-            # A local approval or save may have completed during either stage.
+            # A local approval, rejection or save may have completed during either stage.
             archive = [row for row in rows if row.id.startswith("guarded:")]
             local = [row for row in self.rows.values() if not row.id.startswith("guarded:")]
             return sorted(archive + local, key=draft_order)
@@ -1496,17 +951,7 @@ class ReviewPanel(tk.Frame):
     def transient_review_warning(warning: str) -> bool:
         return warning.startswith(("Guarded maintenance is running.", "Archive verification timed out."))
 
-    def open_gardener(self) -> None:
-        if self.vault is None or self.app.busy:
-            return
-        if self.gardener_dialog is not None and self.gardener_dialog.winfo_exists():
-            self.gardener_dialog.lift()
-            return
-        self.gardener_dialog = GardenPlansDialog(self)
-
     def close(self) -> None:
-        if self.gardener_dialog is not None and self.gardener_dialog.winfo_exists():
-            self.gardener_dialog.close()
         if self.note_picker is not None:
             self.note_picker.close()
         self.cancel_read()
@@ -1567,7 +1012,7 @@ class ReviewPanel(tk.Frame):
             if ok:
                 show(value)
             else:
-                self.meta.set(value)
+                self.meta.set(self.app.t(value))
                 self.app.notice_text(value, error=True)
 
         self.app.run(safe, complete, message, "Could not complete the review action.")
@@ -1577,14 +1022,14 @@ class ReviewPanel(tk.Frame):
             return False
         self.after_poll = lambda: job() if applicable() else None
         self.poll_cancel.set()
-        self.meta.set("Opening the selected draft…")
+        self.meta.set(self.app.t("Opening the selected draft…"))
         self.refresh_controls()
         return True
 
     def preview(self) -> None:
         row = self.rows.get(self.selected_id)
         vault, path = self.vault, self.path.get().strip()
-        if not row or not path or row.status == "saved" or self.app.busy:
+        if not row or not path or row.status not in ("pending", "approved") or self.app.busy:
             return
         if self.plan and self.review_matches(self.plan):
             if self.show_current:
@@ -1607,9 +1052,7 @@ class ReviewPanel(tk.Frame):
             return
         if self.read_cancel is not None:
             return
-        self.plan = None
-        self.show_current = False
-        self.current_button.grid_remove()
+        self.clear_preview()
 
         def failed(message):
             self.read_error = message
@@ -1631,21 +1074,16 @@ class ReviewPanel(tk.Frame):
                     and item.fingerprint != plan.fingerprint):
                 failed("The draft source changed during review. Select Refresh.")
                 return
-            self.title.set(plan.title)
-            self.origin.set(f"{row.origin}  ·  Verified preview")
             if not self.render_comparison(plan):
                 failed("The note format needs attention before it can be saved.")
                 return
-            if plan.kind == "existing" and plan.current:
-                self.current_button.configure(text="Full current note")
-                self.current_button.grid()
             self.plan = plan
             if guarded:
                 self.archive_warning = self.read_error = ""
                 self.rows[row.id] = replace(item, title=plan.title, body=plan.body, verified=True,
                                             fingerprint=plan.fingerprint or item.fingerprint,
                                             suggested_preview=plan)
-                self.list.item(row.id, text=self.app.fit_caption(plan.title, self.caption_width()))
+                self.list.set_items(self.rows, self.selected_id)
             self.meta.set(self.app.t(self.comparison_notice(plan)))
             self.app.notice_text("")
 
@@ -1694,42 +1132,99 @@ class ReviewPanel(tk.Frame):
 
         self.inspect(lambda cancel: self.service(vault).open_archive(row, cancel=cancel), applicable, show, failed)
 
+    def scroll_to_addition(self, _event=None):
+        # The banner may shrink the reader after Tk lays out the comparison.
+        if self.body.tag_ranges("new"):
+            self.body.yview("new.first")
+
     def render_comparison(self, plan: Preview) -> bool:
         t = self.app.t
         try:
             document, addition = resulting_note(plan)
         except ValueError:
+            self.clear_preview()
             self.render_text((t("Proposed note text"), plan.body, ""),
                              ("", t("The note format needs attention before it can be saved."), "context"))
             return False
-        action = ("Create a new note at this location." if plan.kind == "new" else
-                  "Append the highlighted text at the end. Existing paragraphs are kept, and the updated date is refreshed.")
-        line = self.render_text((t("Destination"), plan.path, "context"), ("", t(action), "context"),
-                                (t("Complete note after saving"), document, ""))
-        if addition is not None:
-            # The prefix ends on a line boundary for appends. Highlight the
-            # actual addition in its final location, and scroll to it.
-            start = self.body.index(f"{line} + {document[:addition].count(chr(10))} lines")
-            self.body.tag_add("addition", start, "end-1c")
-            self.body.see(start)
+
+        self.title.set(plan.title)
+        row = self.rows[plan.id]
+        status = "Current note" if self.show_current else "Verified preview" if plan.confirmation else "Read-only preview"
+        self.origin.set(f"{self.upper(row.origin)}  ·  {self.upper(status)}")
+        existing = plan.kind == "existing"
+        if existing:
+            self.current_button.grid()
+        if self.show_current:
+            self.banner.grid_remove()
+            self.raw_button.grid_remove()
+            self.fit_preview()
+            self.render_text(("", plan.current or t("Empty note"), "raw"))
+            return True
+
+        self.raw_button.grid()
+        self.banner_action.configure(text=self.upper("Append to note" if existing else "Create note"))
+        self.banner_path.configure(text=plan.path)
+        summary = ("Create a new note at this location." if not existing else
+                   "This addition is already present." if addition is None else
+                   "Append the highlighted text at the end.")
+        self.banner_summary.configure(text=t(summary))
+        self.banner.grid()
+        self.fit_preview()
+        if self.raw:
+            self.render_text(("", document, "raw"))
+            return True
+
+        # Split the writer's exact Markdown before hiding any frontmatter or
+        # review receipts. The plan and revision used for approval stay intact.
+        from payload.mcp.vault_ops import _split_frontmatter
+        _, content, _ = _split_frontmatter(document)
+        if existing and addition is not None:
+            start = addition - (len(document) - len(content))
+            context = content[:start].strip("\n")
+            sections = [("", context, "context")] if context else []
+            self.render_text(*sections, (t("+ New addition"), content[start:], "addition"))
+            self.scroll_to_addition()
+        else:
+            self.render_text(("", content.lstrip("\n"), "context" if existing else ""))
         return True
 
+    def toggle_raw(self) -> None:
+        if not self.show_current and self.review_matches(self.plan):
+            self.raw = not self.raw
+            self.render_comparison(self.plan)
+            self.refresh_controls()
+
     def toggle_current(self) -> None:
-        plan = self.plan
-        if plan is None or plan.kind != "existing" or not self.review_matches(plan):
+        if self.review_matches(self.plan) and self.plan.kind == "existing":
+            self.show_current = not self.show_current
+            self.render_comparison(self.plan)
+            self.refresh_controls()
+
+    def reject(self) -> None:
+        row = self.rows.get(self.selected_id)
+        if (not row or row.status not in ("pending", "approved") or row.id.startswith("guarded:")
+                or self.app.busy):
             return
-        self.show_current = not self.show_current
-        if self.show_current:
-            self.render_text((self.app.t("Full current note"), plan.current or self.app.t("Empty note"), "context"))
-        else:
-            self.render_comparison(plan)
-        self.current_button.configure(text=self.app.t("Show result" if self.show_current else "Full current note"))
-        self.refresh_controls()
+        self.cancel_read()
+        vault = self.vault
+
+        def job():
+            service = self.service(vault)
+            service.reject(row.id)
+            return service.list_cached(last_maintenance=False)
+
+        def show(result):
+            rows, warning = result
+            self.local_revision += 1
+            self.render_rows(self.keep_archive(rows), warning or self.archive_warning)
+            self.app.notice_text("Draft rejected.")
+
+        self.run(job, show, "Rejecting draft…")
 
     def approve(self) -> None:
         plan = self.plan
         row = self.rows.get(self.selected_id)
-        if (plan is None or row is None or row.status == "saved" or self.app.busy
+        if (plan is None or row is None or row.status not in ("pending", "approved") or self.app.busy
                 or self.show_current or not self.review_matches(plan) or not self.approve_button.instate(["!disabled"])):
             return
         vault = self.vault
@@ -1747,7 +1242,6 @@ class ReviewPanel(tk.Frame):
             self.app.notice_text("Approved. Waiting for guarded maintenance." if plan.id.startswith("guarded:")
                                  else "Approved. Select Save to write the note.")
 
-        self.current_button.grid_remove()
         self.run(job, show, "Recording your approval…")
 
     def save(self) -> None:

@@ -53,6 +53,34 @@ class VaultTriageTests(unittest.TestCase):
     def digest(self):
         return triage.vault_triage(self.vault, state_root=self.state, home=self.root)
 
+    def test_cold_triage_validates_root_per_pass_not_per_note(self):
+        for i in range(12):
+            self.note(f"Notes/{i}.md", f"# Note {i}\n")
+        with patch.object(ops, "_canonical_vault_root", wraps=ops._canonical_vault_root) as validate:
+            self.assertEqual(triage.scan_metadata(self.vault)["notes"], 13)
+            self.assertLessEqual(validate.call_count, 2)
+            validate.reset_mock()
+            self.assertEqual(len(list(ops._iter_notes(self.vault))), 13)
+            validate.assert_called_once_with(self.vault)
+
+    def test_read_pass_rejects_redirected_parent_and_replaced_root(self):
+        reader = ops._VaultReadRoot(self.vault)
+        expected = self.vault / self.project
+        self.assertEqual(ops._resolve_in_vault(reader, self.project), expected)
+        # A redirect inside the vault would pass a containment-only check.
+        moved = self.vault / "Moved"
+        expected.parent.rename(moved)
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(expected.parent), str(moved)],
+                           check=True, capture_output=True)
+        else:
+            expected.parent.symlink_to(moved, target_is_directory=True)
+        self.assertIsNone(ops._resolve_in_vault(reader, self.project))
+        self.vault.rename(self.root / "previous")
+        self.note(self.project, "# Replacement\n")
+        self.assertIsNone(ops._resolve_in_vault(reader, self.project))
+        self.assertEqual(ops._resolve_in_vault(self.vault, self.project), expected)
+
     def test_delivery_metadata_direct_session_and_positive_ratings(self):
         before = self.snapshot()
         session = "private-session-marker"

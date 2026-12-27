@@ -34,7 +34,8 @@ SENSITIVE = re.compile(
     r"AIza[a-z0-9_-]{24,})\b|(?:[A-Z]:[/\\]|/(?:users|home)/)\S+)"
 )
 MAX_STATE = 32 * 1024 * 1024
-STATES = {"pending", "approved", "saved"}
+GUARDED_STATES = {"pending", "approved", "saved"}
+STATES = GUARDED_STATES | {"rejected"}
 
 
 def timestamp() -> str:
@@ -234,6 +235,7 @@ class Queue:
             raise ReviewError("The saved review data does not belong to this vault or is damaged.")
         for key, item in data["drafts"].items():
             if (not HEX.fullmatch(key) or not isinstance(item, dict) or item.get("status") not in STATES
+                    or (item["status"] == "rejected" and "approval" in item)
                     or key != digest([item.get("title"), item.get("body"), item.get("source")])):
                 raise ReviewError("A saved draft failed its integrity check.")
             source = item.get("source")
@@ -243,7 +245,7 @@ class Queue:
                         or any(not isinstance(path, str) or target_path(path) != path for path in targets)):
                     raise ReviewError("The live draft destinations could not be verified.")
         for key, item in data["guarded"].items():
-            if not LEGACY_ID.fullmatch(key) or not isinstance(item, dict) or item.get("status") not in STATES:
+            if not LEGACY_ID.fullmatch(key) or not isinstance(item, dict) or item.get("status") not in GUARDED_STATES:
                 raise ReviewError("A guarded review record failed its integrity check.")
         return data
 
@@ -270,20 +272,26 @@ class Queue:
                 replace_private(self.path, after)
 
     def add(self, title: str, body: str, source: dict) -> str:
+        key, _ = self.add_with_status(title, body, source)
+        return key
+
+    def add_with_status(self, title: str, body: str, source: dict) -> tuple[str, str]:
+        """Return the actual decision for a retry under the same queue lock."""
         title, body = clean_content(title, body)
         key = digest([title, body, source])
         with self.edit() as data:
+            # Retries of the same capture must never reopen a rejected draft.
+            if key in data["drafts"]:
+                return key, data["drafts"][key]["status"]
             existing = next((old for old, item in data["drafts"].items()
                              if source.get("kind") == "hermes" and
                              all(item["source"].get(field) == source.get(field)
                                  for field in ("kind", "profile", "operation"))), None)
             if existing:
-                if existing != key:
-                    raise ReviewError("This source interval already has a draft. Review it before replacing it.")
-            elif key not in data["drafts"]:
-                data["drafts"][key] = {"title": title, "body": body, "source": source, "status": "pending",
-                                       "created_at": timestamp()}
-        return key
+                raise ReviewError("This source interval already has a draft. Review it before replacing it.")
+            data["drafts"][key] = {"title": title, "body": body, "source": source, "status": "pending",
+                                   "created_at": timestamp()}
+        return key, "pending"
 
     def record_capture(self, outcome: str, reason: str = "") -> None:
         """Local diagnostics, independent of approvals. Never keep a message or target here."""
@@ -330,6 +338,7 @@ class Queue:
             if read_private(self.path) is not None:
                 raise ReviewError("The current review queue already exists. Keep it before restoring a backup.")
             data = self.checked_backup()
+            # Saved receipts and rejections survive restore. Only approvals expire.
             for item in data["drafts"].values():
                 if item["status"] == "approved":
                     item["status"] = "pending"

@@ -67,7 +67,7 @@ def draft_description(body: str, fallback: str) -> tuple[str, str]:
 
 
 def draft_order(row: Draft) -> tuple[int, str, str]:
-    return {"pending": 0, "approved": 1, "saved": 2}[row.status], row.title.casefold(), row.id
+    return {"pending": 0, "approved": 1, "saved": 2, "rejected": 3}[row.status], row.title.casefold(), row.id
 
 
 @dataclass(frozen=True)
@@ -429,6 +429,25 @@ class Review:
             raise ReviewError("The draft source changed during review. Select Refresh.")
         return replace(row, title=title, body=body, fingerprint=fingerprint, verified=True)
 
+    def reject(self, key: str) -> None:
+        if key.startswith("guarded:"):
+            raise ReviewError("Guarded archive drafts cannot be rejected here.")
+        with self.queue.edit() as data:
+            item = self._get(key, data)
+            if item["status"] == "saved":
+                raise ReviewError("This draft was already saved.")
+            if item["status"] != "rejected":
+                item.pop("approval", None)
+                item.update(status="rejected", rejected_at=timestamp())
+
+    def _reviewable(self, key: str, data=None) -> dict:
+        item = self._get(key, data)
+        if item["status"] == "saved":
+            raise ReviewError("This draft was already saved.")
+        if item["status"] == "rejected":
+            raise ReviewError("This draft was already rejected.")
+        return item
+
     def preview(self, key: str, kind: str, path: str, *, cancel=None) -> Preview:
         options = {"cancel": cancel} if cancel is not None else {}
         if key.startswith("guarded:") and self.guarded:
@@ -444,9 +463,7 @@ class Review:
             fingerprint = result["body_sha256"], result["source_sha256"]
             return validated_preview(Preview(key, title, body, kind, result["path"], revision,
                                              result.get("confirm"), current, fingerprint))
-        item = self._get(key)
-        if item["status"] == "saved":
-            raise ReviewError("This draft was already saved.")
+        item = self._reviewable(key)
         if kind not in ("new", "existing"):
             raise ReviewError("Select a new note or an existing note.")
         path = target_path(path)
@@ -476,9 +493,7 @@ class Review:
                 or fresh.current != preview.current or fresh.routing != preview.routing):
             raise ReviewError("The draft or target changed. Open a fresh preview before approving.")
         with self.queue.edit() as data:
-            item = self._get(preview.id, data)
-            if item["status"] == "saved":
-                raise ReviewError("This draft was already saved.")
+            item = self._reviewable(preview.id, data)
             item.update(status="approved", approval={"kind": fresh.kind, "path": fresh.path,
                         "rev": fresh.rev, "confirmation": fresh.confirmation,
                         "routing": fresh.routing or {}, "at": timestamp()})
@@ -608,6 +623,9 @@ def terminal(review: Review) -> int:
             if row.status == "saved":
                 print(f"Saved to {row.path}")
                 continue
+            if row.status == "rejected":
+                print("This draft was already rejected.")
+                continue
             if row.status == "approved" and input("Already approved. [p]review again or [s]ave? ") == "s":
                 if row.id.startswith("guarded:"):
                     print("Approved. The guarded archive saves this draft on its next run.")
@@ -655,6 +673,8 @@ def cli(argv=None) -> int:
     sub.add_parser("notify", help="Send a count-only desktop notification")
     sub.add_parser("backup", help="Create and verify a local review snapshot")
     sub.add_parser("restore", help="Restore a missing portable queue; re-approval is required")
+    reject = sub.add_parser("reject", help="Reject a pending or approved draft without writing to the vault")
+    reject.add_argument("id", help="Draft ID from list")
     stage = sub.add_parser("add", help="Stage a local, user-supplied Markdown draft from standard input")
     stage.add_argument("--title", required=True)
     args = parser.parse_args(argv)
@@ -667,6 +687,9 @@ def cli(argv=None) -> int:
             result = review.backup()
         elif action == "restore":
             result = {"restored": review.queue.restore()}
+        elif action == "reject":
+            review.reject(args.id)
+            result = {"id": args.id, "status": "rejected"}
         elif action == "add":
             result = {"id": review.queue.add(args.title, sys.stdin.read(32_001), {"kind": "local"})}
         else:

@@ -142,7 +142,7 @@ def _extract_excerpt(text: str, *, max_chars: int = 160) -> str:
 
 
 def _note_metadata_card(
-    vault: Path,
+    vault: Path | vault_ops._VaultReadRoot,
     rel: str,
     *,
     source_role: str,
@@ -559,9 +559,10 @@ def prepare_write(
         candidates: List[Dict[str, Any]] = []
         protected_targets: List[Dict[str, Any]] = []
 
+        reader = vault_ops._VaultReadRoot(vault)
         for rel in ranked_paths:
             card = _note_metadata_card(
-                vault, rel, source_role=source_role, eidx=idx, match_reasons=reasons.get(rel, []),
+                reader, rel, source_role=source_role, eidx=idx, match_reasons=reasons.get(rel, []),
             )
             if card is None:
                 continue
@@ -929,9 +930,10 @@ def build_routing_evidence_pack(
             hub_rows.append((prio, rel))
         hub_rows.sort(key=lambda row: (-row[0], row[1]))
 
+        reader = vault_ops._VaultReadRoot(vault)
         for _, rel in hub_rows[:include_top_hubs]:
             card = _note_metadata_card(
-                vault, rel, source_role="note", eidx=idx, match_reasons=["top_canonical_hub"], excerpt_chars=100,
+                reader, rel, source_role="note", eidx=idx, match_reasons=["top_canonical_hub"], excerpt_chars=100,
             )
             if card is None or card["external_managed"]:
                 continue

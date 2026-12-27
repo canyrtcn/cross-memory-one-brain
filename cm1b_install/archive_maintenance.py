@@ -601,7 +601,9 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
             "project": project_id,
             "title": title,
             "type": note_type,
-            "summary": summary or clean_facts[0][:180],
+            # Without a verified summary the writer uses the complete dated
+            # bullets as the preamble. Never duplicate a clipped first fact.
+            "summary": summary,
             "facts": clean_facts,
             "relations": clean_relations,
             "related": related_ids,
@@ -744,6 +746,8 @@ def _compact_routing_meta(
     tgt_path = (plan or {}).get("target") or lookup.get(str(proposal.get("target") or ""))
     if isinstance(tgt_path, str) and tgt_path.strip():
         meta["target"] = tgt_path.strip()
+        if (plan or {}).get("reason") == "similar_automatic_note":
+            meta["action"] = "update"
     rels: list[dict[str, str]] = []
     if plan and plan.get("typed_relations"):
         rels = [
@@ -781,7 +785,8 @@ def _stage_proposal(
             source = {"kind": "archive", "operation": oid}
         if routing:
             source["routing"] = routing
-        return queue.add(clean_title, clean_body, source)
+        _, status = queue.add_with_status(clean_title, clean_body, source)
+        return status
     except ReviewError:
         return None
 
@@ -942,6 +947,19 @@ def _choose_update_heading(existing_content: str, *, default_heading: str = "Upd
         if counts.get(key, 0) == 1:
             return label
     return default_heading or "Updates"
+
+
+def _shared_technical_subject(title_terms: set[str], identifiers: set[str], note) -> bool:
+    """Require substantial title overlap and the same long identifier in both bodies."""
+    other = set(vault_ops._entity_key(note.path.stem).split()) - vault_ops._STOPWORDS
+    shared = title_terms & other
+    if len(shared) < 4 or 2 * len(shared) < max(len(title_terms), len(other)):
+        return False
+    text = vault_ops._read_safe(note.path, limit=32_000)
+    if not text:
+        return False
+    _, body, _ = vault_ops._split_frontmatter(text)
+    return bool(identifiers.intersection(re.findall(r"\b\w{16,}\b", body)))
 
 
 def _resolve_proposal_plan(
@@ -1113,14 +1131,25 @@ def _resolve_proposal_plan(
     # 4. Create a standalone note in Inbox/automatic-notes/ with deterministically verified parent + typed relations
     target = _safe_automatic_path(proposal["title"])
     target_cf = vault_ops._link_key(target)
-    existing_auto_rels = {
-        vault_ops._link_key(nf.relative)
-        for nf in vault_ops._scan_notes(vault)
-    }
-    if target_cf in existing_auto_rels:
-        return {"decision": "stage", "reason": "path_collision"}
-
     combined_body = "\n".join(proposal["facts"])
+    # Renamed technical incidents may share a flag or code symbol even if
+    # title similarity is low. Offer a comparison, never a silent merge.
+    title_terms = set(vault_ops._entity_key(proposal["title"]).split()) - vault_ops._STOPWORDS
+    identifiers = {word for word in re.findall(r"\b\w{16,}\b", combined_body)
+                   if "_" in word or any(c.isupper() for c in word[1:])}
+    similar = []
+    for note in vault_ops._scan_notes(vault):
+        if target_cf == vault_ops._link_key(note.relative):
+            return {"decision": "stage", "reason": "path_collision"}
+        if (action != "supersede" and identifiers and len(title_terms) >= 4
+                and note.relative.startswith("Inbox/automatic-notes/") and note.relative not in ext_paths
+                and not _cross_project_conflict(note.relative)
+                and _shared_technical_subject(title_terms, identifiers, note)):
+            similar.append(note.relative)
+    if similar:
+        return {"decision": "stage", "reason": "similar_automatic_note",
+                "target": similar[0] if len(similar) == 1 else None}
+
     discovered = vault_ops.discover_related_notes(
         vault, proposal["title"], combined_body, exclude=target,
         limit=5, eidx=idx,
@@ -1234,7 +1263,8 @@ def _stage_any(queue: Queue, proposal: dict, today: str, *,
         source: dict = {"kind": "archive", "session": sid or oid or "archive"}
         if routing:
             source["routing"] = routing
-        return queue.add(clean_title, clean_body, source)
+        _, status = queue.add_with_status(clean_title, clean_body, source)
+        return status
     except ReviewError:
         return None
 
@@ -1269,17 +1299,25 @@ def apply_proposal(
 
     base_routing = _compact_routing_meta(proposal, id_to_path=id_to_path, candidate_revs=candidate_revs)
 
+    def stage(routing: dict, failure: str) -> tuple[str, str]:
+        status = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=routing)
+        if status is None:
+            return "skipped", failure
+        # Identical retries of completed decisions must not hold the source
+        # cursor open or appear as new work in the maintenance report.
+        if status in ("rejected", "saved"):
+            return "noop", ""
+        return "staged", proposal["title"]
+
     if write_mode == "review":
-        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=base_routing)
-        return ("staged", proposal["title"]) if staged else ("skipped", "stage_rejected")
+        return stage(base_routing, "stage_rejected")
 
     # Privacy/secret/local-path guard parity on direct-write path: never write credentials, private keys,
     # emails, or local machine paths into vault Markdown directly.
     if (contains_secret(proposal["title"]) or _EMAIL_OR_PATH_RE.search(proposal["title"])
             or contains_secret(proposal.get("summary") or "") or _EMAIL_OR_PATH_RE.search(proposal.get("summary") or "")
             or any(contains_secret(f) or _EMAIL_OR_PATH_RE.search(f) for f in proposal["facts"])):
-        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=base_routing)
-        return ("staged", proposal["title"]) if staged else ("skipped", "sensitive_content")
+        return stage(base_routing, "sensitive_content")
 
     with _bind_vault(vault):
         idx = eidx if eidx is not None else vault_ops.build_entity_index(vault)
@@ -1288,8 +1326,7 @@ def apply_proposal(
             proposal, id_to_path=id_to_path, candidate_revs=candidate_revs, plan=plan,
         )
         if plan["decision"] == "stage":
-            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
-            return ("staged", proposal["title"]) if staged else ("skipped", plan.get("reason", "stage_rejected"))
+            return stage(plan_routing, plan.get("reason", "stage_rejected"))
 
         target = plan["target"]
         # Enforce 0 unresolved wikilinks invariant on all LLM-authored text.
@@ -1305,19 +1342,19 @@ def apply_proposal(
             vault, proposal.get("summary") or "", source=target, eidx=idx,
         )
         clean_summary = clean_summary.strip()
+        if clean_summary.rstrip(".") == clean_facts[0].rstrip("."):
+            clean_summary = ""
         step_payload = "\0".join([proposal["title"].casefold(), target.casefold(), *sorted(f.casefold() for f in clean_facts)])
         step_key = "prop-" + hashlib.sha256(step_payload.encode("utf-8")).hexdigest()[:12]
 
         if plan["decision"] == "update":
             note = vault_ops.read_note(target)
             if note.get("error") or note.get("read_truncated") or not note.get("rev"):
-                staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
-                return ("staged", proposal["title"]) if staged else ("skipped", "read_failed")
+                return stage(plan_routing, "read_failed")
             # Honor pinned candidate revision when available: if the target changed after routing, stage!
             pinned_rev = (candidate_revs or {}).get(target)
             if pinned_rev and note["rev"] != pinned_rev:
-                staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
-                return ("staged", proposal["title"]) if staged else ("skipped", "stale_routed_target")
+                return stage(plan_routing, "stale_routed_target")
             existing_body = str(note.get("content") or "")
             existing_bkeys = _existing_bullet_keys(existing_body)
             fresh_facts = [
@@ -1352,8 +1389,7 @@ def apply_proposal(
                 if candidate_revs is not None:
                     candidate_revs[target] = str(res["rev"])
                 return "updated", target
-            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
-            return ("staged", proposal["title"]) if staged else ("skipped", "update_unverified_or_failed")
+            return stage(plan_routing, "update_unverified_or_failed")
 
         # M11: Pin supersede target revision before creating a successor note!
         typed_relations: list[dict[str, str]] = list(plan.get("typed_relations") or [])
@@ -1363,13 +1399,11 @@ def apply_proposal(
                 sup_file = vault_ops._resolve_in_vault(vault, sup_target)
                 sup_raw = vault_ops._read_safe(sup_file) if (sup_file and sup_file.is_file()) else None
                 if sup_raw is None or getattr(sup_raw, "read_truncated", False):
-                    staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
-                    return ("staged", proposal["title"]) if staged else ("skipped", "supersede_target_unreadable")
+                    return stage(plan_routing, "supersede_target_unreadable")
                 live_sup_rev = vault_ops._text_rev(str(sup_raw))
                 pinned_sup_rev = (candidate_revs or {}).get(sup_target)
                 if pinned_sup_rev and live_sup_rev != pinned_sup_rev:
-                    staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
-                    return ("staged", proposal["title"]) if staged else ("skipped", "stale_supersede_target")
+                    return stage(plan_routing, "stale_supersede_target")
 
         # Create path: Inbox/automatic-notes/<cleaned>.md with verified parent + ## Related section
         if use_dedupe:
@@ -1407,10 +1441,8 @@ def apply_proposal(
                 _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="create")
             return "created", target
         if res.get("blocked") or res.get("duplicate_candidates"):
-            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
-            return ("staged", proposal["title"]) if staged else ("skipped", "duplicate_blocked")
-        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
-        return ("staged", proposal["title"]) if staged else ("skipped", str(res.get("error") or "save_failed")[:80])
+            return stage(plan_routing, "duplicate_blocked")
+        return stage(plan_routing, str(res.get("error") or "save_failed")[:80])
 
 
 def _apply_proposal(vault: Path, queue: Queue, profile: Path, oid: str, proposal: dict,

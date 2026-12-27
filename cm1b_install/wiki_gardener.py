@@ -2615,6 +2615,8 @@ def undo_garden_batch(
     *,
     apply: bool = False,
     state_root: Path | None = None,
+    require_recovery: bool = False,
+    require_latest_applied: bool = False,
 ) -> dict:
     """Plan or execute resumable 3-state reverse-order grouped rollback under a single vault transaction (H6, H7, M3)."""
     vault = vault.expanduser().resolve(strict=True)
@@ -2629,6 +2631,33 @@ def undo_garden_batch(
         batch = next((b for b in batches if b.get("batch_id") == batch_id), None)
         if batch is None:
             return {"error": f"batch not found: {batch_id}", "undone": 0}
+        recovery_statuses = ("reconcile_required", "undo_in_progress", "in_progress")
+        if require_recovery and batch.get("status") not in recovery_statuses:
+            return {
+                "batch_id": batch_id,
+                "apply": apply,
+                "undone": 0,
+                "eligible": 0,
+                "error": f"Batch is no longer pending recovery (status: {batch.get('status')}).",
+            }
+        if require_latest_applied:
+            if any(b.get("status") in recovery_statuses for b in batches):
+                return {
+                    "batch_id": batch_id,
+                    "apply": apply,
+                    "undone": 0,
+                    "eligible": 0,
+                    "error": "An unfinished Gardener batch needs recovery before undoing.",
+                }
+            latest_applied = next((b for b in batches if b.get("status") == "applied"), None)
+            if latest_applied is None or latest_applied.get("batch_id") != batch_id:
+                return {
+                    "batch_id": batch_id,
+                    "apply": apply,
+                    "undone": 0,
+                    "eligible": 0,
+                    "error": "A newer Gardener batch was applied externally. Refreshing before undo.",
+                }
 
         wh = vault_ops._write_history
         all_ops = [op for op in (batch.get("operations") or []) if isinstance(op, dict)]

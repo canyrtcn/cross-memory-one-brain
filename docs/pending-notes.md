@@ -5,8 +5,10 @@ Chat capture can send a similar fact here instead of silently dropping it. A sug
 Open CM1B and choose a **Vault**. **Integrations** manages client connections. **Pending Notes** shows drafts for the same vault, including drafts that still need a decision and those approved or saved. In a narrow window, the sidebar moves to the top. Use Control–Tab to switch views from the keyboard.
 
 1. Select a draft to see the text that would be saved and the note it would go into. If a supported archive already verified both together, **Approve** is available from this view.
-2. If you choose another destination, select **Review changes** to verify it. A new note shows the full text to save. An append shows the text that will be added and any available current-note context.
+2. Choose **Append to note** and **Find note** to search by title or folder. Press Enter to use a match or Escape to keep the original path. Select **Review changes** to verify the destination. The preview highlights additions. **Raw Markdown** includes the complete result and its frontmatter.
 3. **Approve** records the exact changes. For a local draft, select **Save** to write it now. For a guarded archive draft, the verified maintenance worker applies the approval on a later run. **Saved** appears after CM1B verifies the write.
+
+**Reject** dismisses a pending or approved draft without writing to the vault. It clears approval and keeps a read-only record, including after backup and restore. Submitting the identical draft from the same source leaves it rejected. Saved notes and guarded archive drafts cannot be rejected here.
 
 The opt-in managed Hermes job can save a grounded, durable fact to an existing note or create a note in `Inbox/automatic-notes/`. It stages a draft when an otherwise eligible fact still needs a destination decision or a fresh target revision. Previously registered jobs retain their approved prompts until the operator updates them. See [in-turn live capture](live-capture.md) for recording confirmed facts during the conversation.
 
@@ -24,6 +26,7 @@ Run these examples from the source directory with the selected vault path. The m
 
     uv run --locked python -B -m cm1b_install.review --vault "/path/to/vault" tui
     uv run --locked python -B -m cm1b_install.review --vault "/path/to/vault" list
+    uv run --locked python -B -m cm1b_install.review --vault "/path/to/vault" reject DRAFT_ID
     uv run --locked python -B -m cm1b_install.review --vault "/path/to/vault" notify
     uv run --locked python -B -m cm1b_install.review --vault "/path/to/vault" backup
 

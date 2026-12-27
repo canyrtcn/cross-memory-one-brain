@@ -121,8 +121,9 @@ def scan_metadata(vault):
             eligible.add(rel)
     connected, broken, backlog, review, topics = set(), [], [], {}, {}
     partial = index["partial"]
+    reader = ops._VaultReadRoot(vault)
     for rel in sorted(eligible):
-        path = ops._resolve_in_vault(vault, rel)
+        path = ops._resolve_in_vault(reader, rel)
         text = ops._read_safe(path) if path else None
         if text is None or text.read_truncated:
             partial = True

@@ -52,6 +52,70 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(before.decode(), resulting_note(plan)[0])
         self.review.save(self.key)
         self.assertEqual(target.read_bytes(), before)
+        with self.assertRaisesRegex(review_queue.ReviewError, "This draft was already saved"):
+            self.review.reject(self.key)
+        self.assertEqual(self.queue.read()["drafts"][self.key]["status"], "saved")
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_reject_revokes_approval_and_cannot_be_undone_by_a_stale_preview(self):
+        with patch.object(self.review, "_read_target", return_value=(None, "")):
+            plan = self.review.preview(self.key, "new", "Decision.md")
+            self.review.approve(plan)
+        self.review.reject(self.key)
+        rejected = self.queue.read()["drafts"][self.key]
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertTrue(rejected["rejected_at"])
+        self.assertNotIn("approval", rejected)
+        with self.assertRaisesRegex(review_queue.ReviewError, "rejected"):
+            self.review.preview(self.key, "new", "Decision.md")
+        # The lock must also catch a rejection between rechecking and recording.
+        with patch.object(self.review, "preview", return_value=plan):
+            with self.assertRaisesRegex(review_queue.ReviewError, "rejected"):
+                self.review.approve(plan)
+        with self.assertRaisesRegex(review_queue.ReviewError, "approve"):
+            self.review.save(self.key)
+        self.assertEqual(self.queue.add(plan.title, plan.body, {"kind": "local"}), self.key)
+        self.review.reject(self.key)
+        self.assertEqual(self.queue.read()["drafts"], {self.key: rejected})
+        self.assertEqual(self.review.notify(self.review.list()[0], self.fail)["pending"], 0)
+        self.assertEqual(list(self.vault.iterdir()), [])
+
+    def test_rejection_survives_verified_restore_and_requires_an_intact_draft(self):
+        other = self.queue.add("Other", "Already published.", {"kind": "local"})
+        with self.queue.edit() as data:
+            data["drafts"][other].update(status="saved", saved_rev="receipt")
+        self.review.reject(self.key)
+        before = self.queue.read()
+        self.review.backup()
+        self.queue.path.unlink()
+        self.assertEqual(self.queue.restore(), 2)
+        self.assertEqual(self.queue.read(), before)
+        self.assertEqual([row.status for row in self.review.list()[0]], ["saved", "rejected"])
+        for field, value in (("title", "Edited"), ("body", "Edited"), ("source", {"kind": "other"}),
+                             ("status", "removed"), ("approval", {})):
+            with self.subTest(field=field), self.assertRaisesRegex(review_queue.ReviewError, "integrity"):
+                with self.queue.edit() as data:
+                    data["drafts"][self.key][field] = value
+        self.assertEqual(self.queue.read(), before)
+        # Even a recomputed backup checksum cannot bypass the per-draft digest.
+        before["drafts"][self.key]["body"] = "Modified"
+        review_queue.replace_private(self.queue.backup_path, review_queue.encode(
+            {"review": before, "sha256": review_queue.digest(before)}))
+        self.queue.path.unlink()
+        with self.assertRaisesRegex(review_queue.ReviewError, "integrity"):
+            self.queue.restore()
+        self.assertFalse(self.queue.path.exists())
+
+    def test_cli_reject_and_guarded_refusal(self):
+        original = self.queue.path.read_bytes()
+        with self.assertRaisesRegex(review_queue.ReviewError, "Guarded archive drafts cannot be rejected here"):
+            self.review.reject("guarded:" + "a" * 24)
+        self.assertEqual(self.queue.path.read_bytes(), original)
+        output = StringIO()
+        with patch("cm1b_install.review.Review", return_value=self.review), redirect_stdout(output):
+            self.assertEqual(cli(["--vault", str(self.vault), "reject", self.key]), 0)
+        self.assertEqual(json.loads(output.getvalue()), {"id": self.key, "status": "rejected"})
+        self.assertEqual(self.review.list()[0][0].status, "rejected")
 
     def test_update_refuses_a_stale_target_and_retries_with_new_approval(self):
         target = self.vault / "Existing.md"
@@ -213,6 +277,13 @@ foreach ($rule in $rules) {
             with self.assertRaisesRegex(review_queue.ReviewError, "source changed"):
                 service.save(row.id)
             self.assertFalse((self.vault / row.path).exists())
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("update messages set content='Keep a stable renderer.' where id=1")
+            service.reject(row.id)
+            retry = subprocess.run(command + ["stage-review", "--operation-id", oid], encoding="utf-8",
+                                   input=json.dumps({"title": "Renderer", "body": "Keep a stable renderer."}),
+                                   capture_output=True, check=True)
+            self.assertEqual(json.loads(retry.stdout), {"review_id": row.id, "status": "rejected"})
 
 
 class GuardedReviewTests(unittest.TestCase):

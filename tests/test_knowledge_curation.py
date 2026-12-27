@@ -180,7 +180,7 @@ def _build_realistic_vault(vault: Path) -> None:
 class KnowledgeCurationTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory(prefix="cm1b-curation-")
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.vault = self.root / "vault"
         self.state = self.root / "state"
         self.vault.mkdir()
@@ -942,7 +942,7 @@ class GraphIntegrityTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory(prefix="cm1b-graph-")
         self.addCleanup(tmp.cleanup)
-        self.vault = Path(tmp.name) / "vault"
+        self.vault = Path(tmp.name).resolve() / "vault"
         self.vault.mkdir()
         self.state = self.vault.parent / "state"
         for context in (vault_ops.bind_vault(self.vault),
@@ -1636,7 +1636,7 @@ class Phase5AIntegrityTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.vault = self.root / "vault"
         self.state = self.root / "state"
         self.vault.mkdir()
@@ -2140,7 +2140,7 @@ class AstraFinalAuditRegressionTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.vault = self.root / "vault"
         self.state = self.root / "state"
         self.vault.mkdir()
@@ -2944,6 +2944,113 @@ class AstraFinalAuditRegressionTests(unittest.TestCase):
             self.assertEqual(applied["errors"], [], applied)
             health = vault_ops.vault_health()["curation"]
             self.assertEqual(health["ownership_conflicts"]["count"], 0, health["ownership_conflicts"])
+
+    def test_unresolved_vault_path_canonicalization_and_symlink_rejection(self) -> None:
+        """Direct callers with non-canonical equivalent vault paths work without cache poisoning; symlinks stay rejected."""
+        _write(self.vault / "index.md", "# Index\n\n## Wiki - projeler\n\n")
+        _write(
+            self.vault / "wiki/projects/PathNorm Project.md",
+            "---\ntitle: PathNorm Project\ntype: project\nstatus: active\n---\n\nCanonical project.\n",
+        )
+        ws = self.root / "ws-pathnorm"
+        ws.mkdir()
+        project_bindings.add_binding(self.vault, ws, "wiki/projects/PathNorm Project.md", state_root=self.state)
+
+        # 1. Construct a genuinely non-canonical equivalent path (`.` segment / Windows drive case or 8.3 short alias)
+        # that resolves to `self.vault` with zero symlinked ancestors.
+        raw_alias = self.vault / "." / ".." / self.vault.name
+        if os.name == "nt":
+            s_vault = str(self.vault)
+            if len(s_vault) >= 2 and s_vault[1] == ":":
+                flipped = (s_vault[0].lower() if s_vault[0].isupper() else s_vault[0].upper()) + s_vault[1:]
+                raw_alias = Path(flipped)
+
+        vault_ops.invalidate_entity_index(self.vault)
+        self.assertEqual(vault_ops._canonical_vault_root(raw_alias), self.vault)
+        self.assertEqual(
+            vault_ops._resolve_in_vault(raw_alias, "wiki/projects/PathNorm Project.md"),
+            self.vault / "wiki/projects/PathNorm Project.md",
+        )
+        # Cold cache from non-canonical path must NOT poison the warm cache for canonical callers!
+        eidx_alias = vault_ops.build_entity_index(raw_alias)
+        self.assertIn("wiki/projects/PathNorm Project.md", eidx_alias["by_path"])
+        eidx_canon = vault_ops.build_entity_index(self.vault)
+        self.assertIn("wiki/projects/PathNorm Project.md", eidx_canon["by_path"])
+        # Direct bookkeeping and workspace resolution work identically through the non-canonical vault path.
+        msg = vault_ops._add_index_entry(raw_alias, "wiki/projects/PathNorm Project.md", "Project entry")
+        self.assertIn("added", msg.lower())
+        resolved_ws = project_bindings.resolve_workspace(raw_alias, ws, state_root=self.state)
+        self.assertIsNotNone(resolved_ws)
+        self.assertEqual(resolved_ws["project_path"], "wiki/projects/PathNorm Project.md")
+
+        # 2. Arbitrary symlink/junction vault root MUST be refused without poisoning the canonical cache!
+        link_vault = self.root / "vault-link"
+        linked_ok = False
+        if os.name == "nt":
+            res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link_vault), str(self.vault)], capture_output=True)
+            linked_ok = res.returncode == 0
+        else:
+            link_vault.symlink_to(self.vault, target_is_directory=True)
+            linked_ok = True
+        self.assertTrue(linked_ok)
+        vault_ops.invalidate_entity_index(self.vault)
+        self.assertIsNone(vault_ops._canonical_vault_root(link_vault))
+        # Uncollapsed `symlink/..` traversal MUST also be refused before lexical abspath()!
+        self.assertIsNone(vault_ops._canonical_vault_root(link_vault / ".." / self.vault.name))
+        self.assertIsNone(vault_ops._resolve_in_vault(link_vault, "wiki/projects/PathNorm Project.md"))
+        empty_idx = vault_ops.build_entity_index(link_vault)
+        self.assertEqual(dict(empty_idx["by_path"]), {})
+        # Canonical cache must still build cleanly afterward (not poisoned by rejected symlink call!).
+        fresh_idx = vault_ops.build_entity_index(self.vault)
+        self.assertIn("wiki/projects/PathNorm Project.md", fresh_idx["by_path"])
+        self.assertIsNone(project_bindings.resolve_workspace(link_vault, ws, state_root=self.state))
+
+        # 3. Redirected private state path MUST still be refused!
+        link_state = self.root / "state-link"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link_state), str(self.state)], capture_output=True, check=True)
+        else:
+            link_state.symlink_to(self.state, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            project_bindings.bindings_path(self.vault, state_root=link_state)
+        with self.assertRaises(ValueError):
+            wiki_gardener._gardener_dir(self.vault, state_root=link_state)
+
+        # 4. Lock-guarded undo preconditions refuse stale recovery and stale latest-applied batches!
+        _write(
+            self.vault / "Inbox/automatic-notes/PathNorm Decision A.md",
+            "---\ntitle: PathNorm Decision A\ntype: decision\ndate: 2026-12-27\n---\n\nPathNorm Project rule A.\n",
+        )
+        _write(
+            self.vault / "Inbox/automatic-notes/PathNorm Decision B.md",
+            "---\ntitle: PathNorm Decision B\ntype: decision\ndate: 2026-12-27\n---\n\nPathNorm Project rule B.\n",
+        )
+        vault_ops.invalidate_entity_index(self.vault)
+        plan_a = wiki_gardener.plan_garden(self.vault, mode="quick", force_rescan=True, state_root=self.state)
+        ops_a = [o["op_id"] for o in plan_a["operations"] if o["action"] == "set_parent"]
+        self.assertGreaterEqual(len(ops_a), 2)
+        res_first = wiki_gardener.apply_garden_plan(self.vault, plan_a["plan_id"], op_ids=[ops_a[0]], state_root=self.state)
+        res_second = wiki_gardener.apply_garden_plan(self.vault, plan_a["plan_id"], op_ids=[ops_a[1]], state_root=self.state)
+        self.assertEqual(res_first["applied"], 1)
+        self.assertEqual(res_second["applied"], 1)
+        # require_recovery=True refuses an already-applied batch under lock!
+        rec_refused = wiki_gardener.undo_garden_batch(
+            self.vault, res_second["batch_id"], apply=True, state_root=self.state, require_recovery=True,
+        )
+        self.assertIn("no longer pending recovery", rec_refused.get("error", ""))
+        self.assertEqual(rec_refused["undone"], 0)
+        # require_latest_applied=True refuses an older batch when a newer applied batch exists!
+        stale_refused = wiki_gardener.undo_garden_batch(
+            self.vault, res_first["batch_id"], apply=True, state_root=self.state, require_latest_applied=True,
+        )
+        self.assertIn("newer Gardener batch", stale_refused.get("error", ""))
+        self.assertEqual(stale_refused["undone"], 0)
+        # require_latest_applied=True succeeds cleanly for the actual newest applied batch!
+        newest_ok = wiki_gardener.undo_garden_batch(
+            self.vault, res_second["batch_id"], apply=True, state_root=self.state, require_latest_applied=True,
+        )
+        self.assertIsNone(newest_ok.get("error"))
+        self.assertEqual(newest_ok["undone"], 1)
 
 
 if __name__ == "__main__":

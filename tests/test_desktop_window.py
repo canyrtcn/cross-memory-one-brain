@@ -44,7 +44,8 @@ class DesktopWindowTests(unittest.TestCase):
     def wait(self):
         deadline = time.monotonic() + 45
         while self.app.busy or (self.app.active_view is self.app.review
-                                and (self.app.review.polling or self.app.review.read_cancel is not None)):
+                                and (self.app.review.polling or self.app.review.read_cancel is not None)) \
+                or (self.app.active_view is self.app.gardener and self.app.gardener._loading):
             self.window.update()
             self.assertLess(time.monotonic(), deadline, self.app.feedback.get())
             time.sleep(0.01)
@@ -79,34 +80,96 @@ class DesktopWindowTests(unittest.TestCase):
         self.wait()
         return panel
 
-    def test_gardener_review_digest_is_async_and_local(self):
+    def test_gardener_sidebar_view_is_async_local_and_embedded(self):
         import threading
-        from cm1b_install.desktop.review_panel import GardenPlansDialog
-        panel = self.open_review_fixture()
-        self.assertIsNotNone(panel.vault)
-        path = panel.vault / "Due.md"
+        from cm1b_install.desktop.gardener_panel import GardenerPanel
+        panel = self.app.gardener
+        self.assertIn(panel, self.app.navigation)
+        self.assertIsNotNone(self.app.vault)
+        path = self.app.vault / "Due.md"
         path.write_text("---\nreview_after: 2000-01-01\n---\n[[Missing]]\n", encoding="utf-8")
         before = path.read_bytes()
-        load = GardenPlansDialog._load_snapshot
+        load = GardenerPanel._load_snapshot
         threads = []
 
-        def snapshot(*args):
+        def snapshot(*args, **kwargs):
             threads.append(threading.current_thread())
-            return load(*args)
+            return load(*args, **kwargs)
 
-        with patch.object(GardenPlansDialog, "_load_snapshot", side_effect=snapshot), \
+        with patch.object(GardenerPanel, "_load_snapshot", side_effect=snapshot), \
                 patch("cm1b_install.wiki_gardener.text_reply", side_effect=AssertionError):
-            panel.open_gardener()
-            self.wait()
-            dialog = panel.gardener_dialog
-            self.assertIn("Due.md", dialog.nudge_var.get())
-            dialog.show_triage()
-            self.assertIn("Missing", dialog.diff_view.get("1.0", "end"))
-            self.assertTrue(dialog.apply_all_btn.instate(["disabled"]))
+            self.invoke(self.app.navigation[panel], "Wiki Gardener")
+            self.assertIs(self.app.active_view, panel)
+            self.assertTrue(self.app.navigation[panel].instate(["selected"]))
+            # Must render embedded inside the main workspace — never pop out an external Toplevel!
+            self.assertEqual([w for w in self.window.winfo_children() if w.winfo_class() == "Toplevel"], [])
+            self.assertIn("Due.md", panel.nudge_var.get())
+            panel.show_triage()
+            self.assertIn("Missing", panel.diff_view.get("1.0", "end"))
+            self.assertTrue(panel.apply_all_btn.instate(["disabled"]))
             self.assertTrue(threads)
             self.assertNotIn(threading.current_thread(), threads)
-            dialog.close()
         self.assertEqual(path.read_bytes(), before)
+
+    def test_gardener_vault_switch_clears_stale_state_and_undo_revalidates_latest_batch(self):
+        from cm1b_install.desktop.gardener_panel import GardenerPanel
+        panel = self.app.gardener
+        self.invoke(self.app.navigation[panel], "Wiki Gardener")
+        # Seed synthetic pending proposal + cached batch for vault A.
+        fake_op = {
+            "op_id": "op-1", "status": "pending", "action": "set_parent", "verb": "part_of",
+            "source_path": "Inbox/NoteA.md", "source_title": "NoteA",
+            "target_path": "wiki/projects/ProjA.md", "target_title": "ProjA",
+            "diff_preview": "+project: \"[[ProjA]]\"",
+        }
+        panel._render_snapshot(
+            ([{"plan_id": "plan-1", "operations": [fake_op]}], [{"batch_id": "batch-old", "status": "applied"}], "", [], {}, "quick"),
+            update_mode=False,
+        )
+        self.assertEqual(len(panel._cards), 1)
+        self.assertEqual(panel.list_count_var.get(), "1")
+
+        # Lock-protected undo MUST refuse if a newer applied batch exists on disk!
+        from cm1b_install import wiki_gardener
+        gdir = wiki_gardener._gardener_dir(panel.vault, panel.state_root)
+        wiki_gardener._save_json(gdir / "garden-batches.json", {
+            "version": 1,
+            "batches": [
+                {"batch_id": "batch-newer", "status": "applied", "operations": []},
+                {"batch_id": "batch-old", "status": "applied", "operations": []},
+            ],
+        })
+        panel.sandbox = False
+        panel.undo_last_batch()
+        self.wait()
+        self.assertIn("newer Gardener batch", self.app.feedback.get())
+
+        # Lock-protected resume_recovery MUST refuse if another client already finished the batch!
+        panel._render_snapshot(
+            ([], [], "", [{"batch_id": "batch-newer", "status": "reconcile_required"}], {}, "quick"),
+            update_mode=False,
+        )
+        panel.resume_recovery()
+        self.wait()
+        self.assertIn("no longer pending recovery", self.app.feedback.get())
+
+        # Switching vault when the new snapshot fails MUST NOT retain the previous vault's cards/details!
+        panel._render_snapshot(
+            ([{"plan_id": "plan-1", "operations": [fake_op]}], [], "", [], {}, "quick"),
+            update_mode=False,
+        )
+        with patch.object(GardenerPanel, "_load_snapshot", side_effect=OSError("disk error")):
+            panel.set_vault(self.project)
+            self.wait()
+        self.assertEqual(panel._cards, {})
+        self.assertEqual(panel.list_count_var.get(), "0")
+        self.assertIsNone(panel.selected_key)
+
+        # Clearing vault cancels any in-flight snapshot so it never renders onto None.
+        panel.set_vault(None)
+        self.wait()
+        self.assertEqual(panel._cards, {})
+        self.assertEqual(self.app.navigation[panel].cget("text"), "Wiki Gardener")
 
     def test_github_profile_opens_in_browser(self):
         self.assertTrue(self.app.github_button.cget("image"))
@@ -340,12 +403,70 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual(panel.save_button.cget("style"), "Primary.TButton")
         self.invoke(panel.save_button, "Save")
         self.assertIn("1 saved", panel.missing.get())
+        self.assertTrue(panel.reject_button.instate(["disabled"]))
         self.assertIn("portable setup", target.read_text(encoding="utf-8"))
         self.select_vault(self.project)
         self.wait()
         self.assertEqual(panel.list.get_children(), ())
         self.assertNotIn("portable setup", panel.body.get("1.0", "end"))
 
+
+    def test_draft_cards_reject_pending_and_approved_and_relabel_in_turkish(self):
+        import tkinter as tk
+        from cm1b_install.desktop.window import CLAY, RULE
+        from cm1b_install.review import Review
+
+        panel = self.open_review_fixture()
+        service = Review(self.personal, root=self.desktop.state_dir)
+        self.window.deiconify()
+        self.window.update()
+        self.assertTrue(panel.list.empty.winfo_ismapped())
+        first = service.queue.add("A long decision title " * 6, "## Heading\n\nFirst draft.", {"kind": "local"})
+        second = service.queue.add("Second draft", "Keep separate.", {"kind": "local"})
+        with patch.object(service, "_read_target", return_value=(None, "")):
+            service.approve(service.preview(second, "new", "Second.md"))
+        panel.refresh(force=True)
+        self.wait()
+        self.assertEqual(panel.inbox.cget("background"), RULE)
+        self.assertIsInstance(panel.list, tk.Frame)
+        self.assertEqual(panel.list.inner.winfo_manager(), "place")
+        self.assertEqual(panel.list_badge.cget("text"), "1")
+        card = panel.list.cards[first]
+        self.assertEqual(card.accent.cget("bg"), CLAY)
+        self.assertIn(len(card.title.cget("text").splitlines()), (2, 3))
+        self.assertEqual(card.pill.cget("text"), "Pending")
+        panel.list.focus_force()
+        self.window.update()
+        panel.list.event_generate("<Down>")
+        self.assertEqual(panel.selected_id, second)
+        panel.list.event_generate("<Up>")
+        self.assertEqual(panel.selected_id, first)
+        with patch.object(Review, "_read_target", return_value=(None, "")):
+            self.invoke(panel.preview_button, "Review changes")
+        self.assertEqual(panel.banner_action.cget("text"), "CREATE NOTE")
+        self.assertFalse(panel.body.get("1.0", "end").startswith("---"))
+        self.assertTrue(panel.body.tag_ranges("heading"))
+        self.assertEqual(panel.reject_button.cget("style"), "Reader.TButton")
+        self.invoke(panel.reject_button, "Reject")
+        self.assertEqual(self.app.feedback.get(), "Draft rejected.")
+        self.assertEqual(self.app.navigation[panel].cget("text"), "Pending Notes")
+        self.assertEqual(panel.list_badge.cget("text"), "0")
+        self.assertIn("1 rejected", panel.missing.get())
+        self.assertIsNone(panel.plan)
+        self.assertFalse(panel.banner.winfo_manager())
+        for button in (panel.reject_button, panel.approve_button, panel.save_button, panel.preview_button):
+            self.assertTrue(button.instate(["disabled"]))
+        panel.list.selection_set(second)
+        self.assertTrue(panel.save_button.instate(["!disabled"]))
+        self.app.change_language("tr")
+        self.wait()
+        self.assertEqual(panel.list.cards[first].pill.cget("text"), "Reddedildi")
+        self.assertIn("YEREL TASLAK", panel.origin.get())
+        self.invoke(panel.reject_button, "Reddet")
+        self.assertEqual(self.app.feedback.get(), "Taslak reddedildi.")
+        self.assertIn("2 reddedildi", panel.missing.get())
+        self.assertNotIn("approval", service.queue.read()["drafts"][second])
+        self.assertFalse(list(self.personal.rglob("*.md")))
 
     def test_opening_pending_notes_refreshes_a_previously_empty_vault(self):
         from cm1b_install.review import Review
@@ -410,6 +531,7 @@ class DesktopWindowTests(unittest.TestCase):
                     body="Use the stable release.", fingerprint=("body", "source"))
         panel.render_rows([row], "")
         self.assertTrue(panel.path.get().endswith(".md"))
+        self.assertTrue(panel.reject_button.instate(["disabled"]))
         self.assertTrue(panel.preview_button.instate(["!disabled"]))
         self.assertTrue(panel.approve_button.instate(["disabled"]))
         panel.kind_picker.current(1)
@@ -441,11 +563,13 @@ class DesktopWindowTests(unittest.TestCase):
             self.assertEqual((vault / name).read_text(encoding="utf-8"), "Original note")
 
     def test_note_picker_searches_titles_and_folders_in_a_large_vault(self):
+        import tkinter as tk
         from cm1b_install.desktop.review_panel import NOTE_MENU_LIMIT
         from cm1b_install.review import Draft
 
         panel = self.open_review_fixture()
-        for index in range(90):
+        self.window.deiconify()
+        for index in range(240):
             path = panel.vault / f"wiki/projects/Fixture {index:03d}.md"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("Original content.\n", encoding="utf8")
@@ -467,9 +591,29 @@ class DesktopWindowTests(unittest.TestCase):
         panel.find_button.invoke()
         self.window.update()
         picker = panel.note_picker
+        self.assertIs(picker.winfo_toplevel(), self.window)
+        self.assertFalse(any(isinstance(widget, tk.Toplevel) for widget in self.window.winfo_children()))
+        self.assertFalse(panel.reader.winfo_ismapped())
+        self.assertTrue(picker.winfo_ismapped())
+        self.assertEqual(picker.results.size(), 241)
+        self.assertLess(len(picker.results.cards), 30)
+        picker.results.step(240)
+        self.assertGreater(picker.results.offset, 0)
+        picker.query.set("not-found")
+        self.assertTrue(picker.choose_button.instate(["disabled"]))
+        picker.entry.focus_force()
+        self.window.update()
+        picker.entry.event_generate("<Escape>")
+        self.assertIsNone(panel.note_picker)
+        self.assertEqual(panel.path.get(), "teknoloji")
+        panel.find_button.invoke()
+        picker.back_button.invoke()
+        self.assertEqual(panel.path.get(), "teknoloji")
+        panel.find_button.invoke()
         picker.query.set("concepts teknoloji kur")
         self.window.update()
         self.assertEqual(picker.results.size(), 1)
+        self.assertEqual(picker.count.get(), "1 of 241 matching notes")
         picker.choose_button.invoke()
         self.window.update()
         self.assertIsNone(panel.note_picker)
@@ -477,6 +621,18 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertTrue(panel.preview_button.instate(["!disabled"]))
         self.assertTrue(panel.approve_button.instate(["disabled"]))
         self.assertEqual(target.read_text(encoding="utf8"), "Original device details.\n")
+        panel.find_button.invoke()
+        panel.kind_picker.current(0)
+        self.assertIsNone(panel.note_picker)
+        panel.kind_picker.current(1)
+        panel.find_button.invoke()
+        panel.render_rows([replace(row, id="different")], "")
+        self.assertIsNone(panel.note_picker)
+        panel.kind_picker.current(1)
+        panel.find_button.invoke()
+        self.select_vault(self.project)
+        self.wait()
+        self.assertIsNone(panel.note_picker)
 
     def test_maintenance_model_controls_and_new_client_icons(self):
         self.app.open_view(self.app.settings)
@@ -603,10 +759,11 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual(panel.selected_effort(), "high")
 
     def test_append_comparison_shows_exact_addition_and_requires_the_visible_review(self):
-        from cm1b_install.review import Review
+        from cm1b_install.review import Review, resulting_note
 
         target = self.personal / "Release decisions.md"
-        existing = "# Release decisions\n\n" + "\n".join(f"Existing line {i}." for i in range(10)) + "\n"
+        existing = "---\ntitle: Decisions\n---\n\n# Release decisions\n\n" + "\n".join(
+            f"Existing line {i}." for i in range(50)) + "\n"
         target.write_bytes(existing.encode())
         body = "## Selected approach\n\nKeep approval separate from writing.\nKeep the previous note."
         service = Review(self.personal, root=self.desktop.state_dir)
@@ -620,16 +777,38 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertTrue(panel.approve_button.instate(["disabled"]))
         self.invoke(panel.preview_button, "Review changes")
         displayed = panel.body.get("1.0", "end")
-        self.assertIn("Complete note after saving", displayed)
+        self.assertTrue(panel.banner.winfo_ismapped())
+        self.assertEqual(panel.banner_action.cget("text"), "APPEND TO NOTE")
+        self.assertEqual(panel.banner_path.cget("text"), target.name)
+        self.assertNotIn(target.name, displayed)
+        self.assertNotIn("title: Decisions", displayed)
+        self.assertIn("+ New addition", displayed)
+        self.assertGreater(panel.body.yview()[0], 0)
         self.assertIn("Existing line 0.", displayed)
         self.assertIn("Existing line 9.", displayed)
-        self.assertIn("Append the highlighted text at the end.", displayed)
+        self.assertIn("Append the highlighted text at the end.", panel.banner_summary.cget("text"))
         self.assertIn(body, displayed)
         self.assertLess(displayed.index("Existing line 9."), displayed.index(body))
         self.assertEqual(len(panel.body.tag_ranges("addition")), 2)
+        self.invoke(panel.raw_button, "Raw Markdown")
+        self.assertEqual(panel.body.get("1.0", "end-1c"), resulting_note(panel.plan)[0])
+        self.assertFalse(panel.body.tag_ranges("markup"))
+        self.invoke(panel.raw_button, "Clean preview")
+        self.assertEqual(panel.body.get("1.0", "end"), displayed)
+        self.window.geometry(f"{self.app.px(715)}x{self.app.px(635)}")
+        self.app.change_language("tr")
+        self.wait()
+        self.assertGreater(panel.body.winfo_height(), self.app.px(74))
+        self.assertIn("DOĞRULANMIŞ ÖNİZLEME", panel.origin.get())
+        self.assertIn("+ Yeni ekleme", panel.body.get("1.0", "end"))
+        self.assertEqual(panel.banner_action.cget("text"), "MEVCUT NOTA EKLE")
+        self.window.geometry(f"{self.app.px(1180)}x{self.app.px(768)}")
+        self.app.change_language("en")
+        self.wait()
         self.assertEqual(target.read_bytes(), existing.encode())
         self.assertTrue(panel.approve_button.instate(["!disabled"]))
         self.invoke(panel.current_button, "Full current note")
+        self.assertEqual(panel.body.get("1.0", "end-1c"), existing)
         self.assertIn("Existing line 0.", panel.body.get("1.0", "end"))
         self.assertNotIn("Keep approval", panel.body.get("1.0", "end"))
         self.assertTrue(panel.approve_button.instate(["disabled"]))
@@ -843,7 +1022,8 @@ class DesktopWindowTests(unittest.TestCase):
         panel.render_rows([draft], "")
         self.assertEqual(panel.plan, preview)
         self.assertTrue(panel.approve_button.instate(["!disabled"]))
-        self.assertIn(path, panel.body.get("1.0", "end"))
+        self.assertIn(path, panel.banner_path.cget("text"))
+        self.assertNotIn(path, panel.body.get("1.0", "end"))
         self.assertIn(body, panel.body.get("1.0", "end"))
         with patch.object(panel, "service") as service:
             self.invoke(panel.preview_button, "Review changes")

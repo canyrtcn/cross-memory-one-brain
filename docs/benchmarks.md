@@ -12,7 +12,7 @@ Comparison systems use verified stored retrieval runs on those exact frozen inpu
 
 ### LoCoMo
 
-[LoCoMo](https://snap-research.github.io/locomo/) covers long multi-session conversations across **1,533 labeled questions** (10 conversations, including **331 multi-source questions**).
+LoCoMo covers long multi-session conversations across **1,533 labeled questions** (10 conversations, including **331 multi-source questions**).
 
 [![LoCoMo retrieval ranking for CM1B v1.30.0 (Qwen3-0.6B embedding model, BGE-small embedding model, and pure lexical with no embedding model) vs comparison profiles, ranked by All@5.](assets/benchmarks/v1.30.0/locomo.png)](assets/benchmarks/v1.30.0/locomo.png)
 
@@ -53,7 +53,7 @@ MemoryAgentBench evaluates **275 labeled questions** across two splits: **Confli
 
 ### LongMemEval-S
 
-[LongMemEval-S](https://github.com/xiaowu0162/LongMemEval) evaluates **30 labeled questions** balanced across all six long-term memory categories (`knowledge-update`, `multi-session`, `temporal-reasoning`, `single-session-user`, `single-session-assistant`, and `single-session-preference`, ~48 long sessions per question, including **15 multi-source questions**).
+LongMemEval-S evaluates **30 labeled questions** balanced across all six long-term memory categories (`knowledge-update`, `multi-session`, `temporal-reasoning`, `single-session-user`, `single-session-assistant`, and `single-session-preference`, ~48 long sessions per question, including **15 multi-source questions**).
 
 [![LongMemEval-S retrieval ranking for CM1B v1.30.0 (BGE-small embedding model, Qwen3-0.6B embedding model, and pure lexical with no embedding model) vs comparison profiles, ranked by All@5.](assets/benchmarks/v1.30.0/longmemeval-s.png)](assets/benchmarks/v1.30.0/longmemeval-s.png)
 
