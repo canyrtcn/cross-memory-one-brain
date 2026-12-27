@@ -40,7 +40,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cm1b_install.maintenance_providers import ProviderError, ProviderSelection, QuotaExhaustedError, text_reply
-from payload.mcp import vault_ops
+from payload.mcp import knowledge_router, knowledge_schema, vault_ops
 from payload.scripts import session_dedupe as dedupe
 from payload.scripts.osb_platform import hermes_home
 from payload.scripts.review_queue import Queue, ReviewError, SENSITIVE, clean_content, read_private, replace_private
@@ -54,8 +54,8 @@ MAX_PROMPT_CHARS = 80_000
 MAX_MESSAGE_CHARS = 6_000
 
 SECRET_PATTERNS = (
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\S*"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*\Z", re.IGNORECASE),
     re.compile(r"\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|"
                r"ghs_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{24,}|xox[baprs]-[A-Za-z0-9-]{16,})\b"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b"),
@@ -80,8 +80,12 @@ _WORD_RE = re.compile(r"[a-z0-9]+", re.ASCII)
 _TOKEN_RE = re.compile(r"[a-z0-9]{4,}|\d+(?:[.,]\d+)?", re.ASCII)
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*#^\[\]\x00-\x1f]+')
 _EMAIL_OR_PATH_RE = re.compile(
-    r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:[A-Z]:[/\\]|/(?:users|home)/)\S+",
-    re.IGNORECASE,
+    r"[\w.+-]+@[\w.-]+\.[a-z]{2,}"
+    r"|(?:\\\\[A-Za-z0-9._-]+\\[^\s\"']+)"
+    r"|(?:(?<![A-Za-z0-9_])[A-Za-z]:[/\\][^\s\"']+)"
+    r"|(?:(?<=[\s(\"'=:])/(?:Users|home|var|etc|opt|mnt|Volumes|private|root)/[^\s\"']+)"
+    r"|(?:^/(?:Users|home|var|etc|opt|mnt|Volumes|private|root)/[^\s\"']+)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 _SELF_EXTRACTOR_MARKER = "You are CM1B's conversation archive extractor."
@@ -89,22 +93,28 @@ _SELF_EXTRACTOR_MARKER = "You are CM1B's conversation archive extractor."
 SYSTEM_PROMPT = (
     f"{_SELF_EXTRACTOR_MARKER} Analyze the JSON conversation "
     "evidence and extract ONLY durable, user-confirmed facts (decisions, work preferences, "
-    "project facts, stable personal/technical context). Skip small talk, transient tasks, "
-    "questions, unconfirmed hypotheses, raw transcripts, and secrets.\n\n"
+    "project facts, troubleshooting resolutions, stable personal/technical context). Skip small talk, "
+    "transient tasks, questions, unconfirmed hypotheses, raw transcripts, and secrets.\n\n"
     "CRITICAL: Do NOT call any tools, shell commands, file readers, web searches, MCP tools, "
     "or subagents. All tools are disabled. Use ONLY the JSON evidence provided below.\n\n"
-    "ROUTING & GRAPH RULES:\n"
-    "- When a VAULT CANONICAL NOTES catalog is given below, prefer action='update' with the "
-    "exact short catalog ID in 'target' (e.g. 'P1') whenever the facts are routine updates, "
-    "status changes, releases, or decisions directly belonging to that existing note.\n"
-    "- Use action='create' ONLY for a genuinely new project/concept/decision or a standalone "
-    "deep-dive note that merits its own file, and list relevant existing catalog IDs in 'related'.\n"
+    "ROUTING & SECOND BRAIN RULES:\n"
+    "- Inspect the VAULT CANDIDATE EVIDENCE PACK below before proposing.\n"
+    "- Prefer action='update' with the exact candidate ID in 'target' (e.g. 'C1') when the facts "
+    "belong inside an existing canonical note (routine updates, releases, settings, status changes).\n"
+    "- Use action='supersede' with 'target' set to the superseded candidate ID when a new confirmed "
+    "decision or hardware/tool change replaces an older decision.\n"
+    "- Use action='create' ONLY for a genuinely distinct project/concept/decision/preference/troubleshooting "
+    "record; set 'project' to its primary canonical home ID if applicable, and attach typed 'relations' "
+    "using ONLY verbs [part_of, applies_to, uses, fixes, supersedes, relates_to] pointing at candidate IDs.\n"
+    "- NEVER target X* [PROTECTED EXTERNAL-MANAGED] docs (such as kanban/task boards) for update or parent.\n"
     "- NEVER invent vault file paths or unverified [[wikilinks]]; deterministic code builds all links.\n\n"
     "Reply with STRICT JSON only (no markdown outside JSON) matching:\n"
-    '{"proposals": [{"action": "update|create", "target": "P1 or null", '
-    '"title": "Short readable title", "type": "note|project|decision|concept|person|goal", '
+    '{"proposals": [{"action": "update|create|supersede", "target": "C1 or null", "project": "C1 or null", '
+    '"title": "Short readable title", '
+    '"type": "note|project|decision|concept|preference|troubleshooting|person|goal|research", '
     '"summary": "One short sentence", "facts": ["Concise factual bullet in the user language"], '
-    '"related": ["P1"], "aliases": []}]}\n'
+    '"relations": [{"verb": "uses|applies_to|fixes|relates_to|supersedes|part_of", "target": "C1"}], '
+    '"related": ["C1"], "aliases": []}]}\n'
     'If nothing durable remains, reply exactly: {"proposals": []}'
 )
 
@@ -250,7 +260,9 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
             continue
         title = unicodedata.normalize("NFC", str(item.get("title") or "").strip())
         note_type = str(item.get("type") or "note").strip().lower()
-        if note_type not in ("note", "project", "decision", "concept", "person", "goal", "research"):
+        if note_type not in (
+            "note", "project", "decision", "concept", "preference", "troubleshooting", "person", "goal", "research"
+        ):
             note_type = "note"
         summary = unicodedata.normalize("NFC", str(item.get("summary") or "").strip())
         facts_in = item.get("facts")
@@ -280,8 +292,9 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
         if summary and (contains_secret(summary) or len(summary) > 240):
             summary = ""
         raw_action = str(item.get("action") or "").strip().lower()
-        action = raw_action if raw_action in ("update", "create") else ""
+        action = raw_action if raw_action in ("update", "create", "supersede") else ""
         target_id = _norm_cid(item.get("target"))
+        project_id = _norm_cid(item.get("project") or item.get("parent"))
         raw_related = item.get("related")
         related_ids: list[str] = []
         if isinstance(raw_related, list):
@@ -289,6 +302,20 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
                 cid = _norm_cid(entry)
                 if cid and cid not in related_ids:
                     related_ids.append(cid)
+        raw_relations = item.get("relations")
+        clean_relations: list[dict[str, str]] = []
+        seen_rel_pairs: set[tuple[str, str]] = set()
+        if isinstance(raw_relations, list):
+            for rel_entry in raw_relations[:6]:
+                if not isinstance(rel_entry, dict):
+                    continue
+                verb = str(rel_entry.get("verb") or "").strip().lower()
+                rcid = _norm_cid(rel_entry.get("target"))
+                if verb in knowledge_schema.RELATION_VERB_SET and rcid and (verb, rcid) not in seen_rel_pairs:
+                    seen_rel_pairs.add((verb, rcid))
+                    clean_relations.append({"verb": verb, "target": rcid})
+                    if rcid not in related_ids:
+                        related_ids.append(rcid)
         raw_aliases = item.get("aliases")
         clean_aliases: list[str] = []
         if isinstance(raw_aliases, list):
@@ -304,10 +331,12 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
         accepted.append({
             "action": action,
             "target": target_id,
+            "project": project_id,
             "title": title,
             "type": note_type,
             "summary": summary or clean_facts[0][:180],
             "facts": clean_facts,
+            "relations": clean_relations,
             "related": related_ids,
             "aliases": clean_aliases,
         })
@@ -328,11 +357,16 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
         for r in prop["related"]:
             if r not in existing["related"] and len(existing["related"]) < 6:
                 existing["related"].append(r)
+        for rel_item in prop.get("relations") or []:
+            if rel_item not in existing["relations"] and len(existing["relations"]) < 6:
+                existing["relations"].append(rel_item)
         for a in prop["aliases"]:
             if a not in existing["aliases"] and len(existing["aliases"]) < 4:
                 existing["aliases"].append(a)
         if not existing["target"] and prop["target"]:
             existing["target"] = prop["target"]
+        if not existing.get("project") and prop.get("project"):
+            existing["project"] = prop["project"]
         if not existing["action"] and prop["action"]:
             existing["action"] = prop["action"]
     return ordered_merged, rejected_reasons
@@ -355,15 +389,8 @@ def _bind_dedupe(profile: Path):
 
 @contextmanager
 def _bind_vault(vault: Path):
-    old_env = os.environ.get("OBSIDIAN_VAULT_PATH")
-    os.environ["OBSIDIAN_VAULT_PATH"] = str(vault)
-    try:
+    with vault_ops.bind_vault(vault):
         yield
-    finally:
-        if old_env is None:
-            os.environ.pop("OBSIDIAN_VAULT_PATH", None)
-        else:
-            os.environ["OBSIDIAN_VAULT_PATH"] = old_env
 
 
 def _call_dedupe(fn, *args, **kwargs) -> dict:
@@ -445,7 +472,7 @@ _CATALOG_PREFIX = {
     "person": "E", "entity": "E", "company": "E", "tool": "E",
     "goal": "G", "research": "R",
 }
-_CID_RE = re.compile(r"\b([PCDEGRN]\d{1,3})\b", re.IGNORECASE)
+_CID_RE = re.compile(r"\b([PCDEGRNX]\d{1,3})\b", re.IGNORECASE)
 _OVERLAP_GENERIC_TOKENS = frozenset({
     "project", "projects", "proje", "projesi", "notes", "note", "notlar",
     "update", "updates", "guncelleme", "guncellemeler", "plan", "meeting",
@@ -477,60 +504,31 @@ def _build_vault_catalog(
     vault: Path,
     records: list[dict],
     *,
-    max_entries: int = 60,
+    max_entries: int = 24,
     eidx: dict | None = None,
+    out_revs: dict[str, str] | None = None,
 ) -> tuple[str, dict[str, str]]:
-    """Build a compact, sanitized short-ID canonical note catalog ranked for the current session."""
+    """Build a retrieval-driven candidate evidence pack (headings, excerpts, roles, protected flags, rev pins)."""
     idx = eidx if eidx is not None else vault_ops.build_entity_index(vault)
-    by_path = idx["by_path"]
-    if not by_path:
-        return "", {}
     session_text = "\n".join(
         str(r.get("content") or "") for r in records if r.get("role") in ("user", "assistant")
     )[-12_000:]
-    span_hits = vault_ops._match_spans(
-        session_text, idx, allowed_classes=frozenset({"strong", "title_only"}),
+    ret_limit = min(10, max(4, max_entries // 2))
+    hub_limit = max(4, max_entries - ret_limit)
+    pack_text, cand_map = knowledge_router.build_routing_evidence_pack(
+        vault, session_text, limit=ret_limit, include_top_hubs=hub_limit, eidx=idx,
     )
-    session_hits = {rel: len(ents) for rel, ents in span_hits.items()}
-
-    ranked: list[tuple[int, int, str, dict]] = []
-    for rel, meta in by_path.items():
-        if vault_ops._fold(meta.get("status") or "") in vault_ops._STALE_STATUSES:
-            continue
-        safe_title = _cat_safe(meta.get("title") or "")
-        if not safe_title:
-            continue
-        hits = session_hits.get(rel, 0)
-        priority = (100 * min(hits, 5)) + min(20, int(meta.get("inbound", 0))) + (
-            5 if meta.get("type") in ("project", "decision") else 0
-        )
-        ranked.append((priority, hits, rel, {**meta, "_safe_title": safe_title}))
-    ranked.sort(key=lambda row: (-row[0], -row[1], row[2]))
-
-    selected = ranked[:max_entries]
-    counters: dict[str, int] = {}
-    id_to_path: dict[str, str] = {}
-    lines: list[str] = []
-    for _, _, rel, meta in selected:
-        ntype = str(meta.get("type") or "note")
-        pref = _CATALOG_PREFIX.get(ntype, "N")
-        counters[pref] = counters.get(pref, 0) + 1
-        cid = f"{pref}{counters[pref]}"
-        id_to_path[cid] = rel
-        safe_title = meta["_safe_title"]
-        alias_list = [
-            sa for a in (meta.get("aliases") or [])
-            if (sa := _cat_safe(a)) and sa.casefold() != safe_title.casefold()
-        ][:3]
-        alias_str = f" | aliases: {', '.join(alias_list)}" if alias_list else ""
-        lines.append(f"{cid} | {safe_title} | type={ntype}{alias_str}")
-    if not lines:
+    if not cand_map:
         return "", {}
-    catalog = (
-        "\n\nVAULT CANONICAL NOTES (use exact ID in target/related; never invent paths):\n"
-        + "\n".join(lines)
-    )
-    return catalog, id_to_path
+    id_to_path: dict[str, str] = {}
+    for cid, info in cand_map.items():
+        path = str(info.get("path") or "")
+        if not path:
+            continue
+        id_to_path[cid] = path
+        if out_revs is not None and info.get("expected_rev"):
+            out_revs[path] = str(info["expected_rev"])
+    return pack_text, id_to_path
 
 
 def _is_distinctive_token(tok: str) -> bool:
@@ -620,7 +618,12 @@ def _resolve_proposal_plan(
     """Deterministically resolve a proposal into update | create | stage + verified related links."""
     idx = eidx if eidx is not None else vault_ops.build_entity_index(vault)
     by_path = idx["by_path"]
+    ext_paths = idx.get("external_managed_paths", frozenset())
+    note_roles = idx.get("note_roles", {})
     stem_counts = idx["stem_counts"]
+    source_role = knowledge_schema.classify_document_role(
+        "Inbox/automatic-notes/draft.md", f"---\ntype: {proposal.get('type') or 'note'}\n---\n",
+    )
 
     # Step 2 precision lock: resolve canonical entity on TITLE ONLY — never let LLM-invented
     # aliases (e.g. aliases=["bood"] on "Mert'in laptopu") choose a silent update target!
@@ -641,13 +644,23 @@ def _resolve_proposal_plan(
 
     llm_target_id = str(proposal.get("target") or "").strip()
     llm_target = id_to_path.get(llm_target_id) if llm_target_id else None
+    llm_project_id = str(proposal.get("project") or "").strip()
+    llm_project = id_to_path.get(llm_project_id) if llm_project_id else None
     action = str(proposal.get("action") or "").strip().lower()
     llm_meta = by_path.get(llm_target) if llm_target else None
     llm_target_stale = bool(
         llm_meta and vault_ops._fold(llm_meta.get("status") or "") in vault_ops._STALE_STATUSES
     )
 
-    # 1. Explicit LLM update targeting a valid catalog ID
+    # Guard: NEVER mutate or parent onto an external-managed file (kanban/task-board/dashboard).
+    if llm_target and llm_target in ext_paths:
+        if action in ("update", "supersede"):
+            return {"decision": "stage", "reason": "external_managed_target"}
+        llm_target = None
+    if llm_project and llm_project in ext_paths:
+        llm_project = None
+
+    # 1. Explicit LLM update targeting a valid non-external catalog ID
     if llm_target and action == "update":
         if llm_target_stale:
             return {"decision": "stage", "reason": "stale_target"}
@@ -658,39 +671,47 @@ def _resolve_proposal_plan(
         # Explicit update failed overlap check -> stage for review rather than creating a duplicate!
         return {"decision": "stage", "reason": "unverified_llm_target"}
 
+    # 1b. Explicit LLM supersede MUST verify non-external eligible target + distinctive subject overlap!
+    if action == "supersede":
+        if not llm_target or llm_target in ext_paths or llm_target_stale:
+            return {"decision": "stage", "reason": "unverified_supersede_target"}
+        if not (exact_path == llm_target or _proposal_overlaps_entity(proposal, llm_target, idx)):
+            return {"decision": "stage", "reason": "unrelated_supersede_target"}
+
     # 2. Title itself uniquely identifies an existing canonical entity (prevent duplicate creation)
-    if exact_entity["status"] == "unique" and exact_path:
+    if action != "supersede" and exact_entity["status"] == "unique" and exact_path and exact_path not in ext_paths:
         exact_meta = by_path.get(exact_path)
         if exact_meta and vault_ops._fold(exact_meta.get("status") or "") in vault_ops._STALE_STATUSES:
             return {"decision": "stage", "reason": "stale_canonical_target"}
         return {"decision": "update", "target": exact_path}
 
-    # 3. Non-canonical exact title/stem match via search (excluding hubs, bookkeeping, live-captures, stale notes)
-    raw_hits = vault_ops.search(proposal["title"], limit=10)
-    hits = raw_hits.get("results", []) if isinstance(raw_hits, dict) else list(raw_hits or [])
-    title_key = vault_ops._entity_key(proposal["title"])
-    exact_hits = []
-    for h in hits:
-        hpath = str(h.get("path") or "")
-        if (not hpath or vault_ops._is_graph_hub(hpath)
-                or vault_ops._is_bookkeeping_surface(hpath)
-                or hpath.lower().startswith("inbox/live-captures/")):
-            continue
-        meta_st = (by_path.get(hpath) or {}).get("status") or h.get("status") or ""
-        if vault_ops._fold(str(meta_st)) in vault_ops._STALE_STATUSES:
-            continue
-        stem = Path(hpath).stem
-        if (
-            stem.casefold() == proposal["title"].casefold()
-            or (title_key and vault_ops._entity_key(stem) == title_key)
-        ):
-            exact_hits.append(h)
-    if len(exact_hits) == 1:
-        return {"decision": "update", "target": exact_hits[0]["path"]}
-    if len(exact_hits) > 1:
-        return {"decision": "stage", "reason": "ambiguous_exact_matches"}
+    # 3. Non-canonical exact title/stem match via search (excluding hubs, external-managed, bookkeeping, live-captures, stale notes)
+    if action != "supersede":
+        raw_hits = vault_ops.search(proposal["title"], limit=10, semantic=False)
+        hits = raw_hits.get("results", []) if isinstance(raw_hits, dict) else list(raw_hits or [])
+        title_key = vault_ops._entity_key(proposal["title"])
+        exact_hits = []
+        for h in hits:
+            hpath = str(h.get("path") or "")
+            if (not hpath or hpath in ext_paths or vault_ops._is_graph_hub(hpath)
+                    or vault_ops._is_bookkeeping_surface(hpath)
+                    or hpath.lower().startswith("inbox/live-captures/")):
+                continue
+            meta_st = (by_path.get(hpath) or {}).get("status") or h.get("status") or ""
+            if vault_ops._fold(str(meta_st)) in vault_ops._STALE_STATUSES:
+                continue
+            stem = Path(hpath).stem
+            if (
+                stem.casefold() == proposal["title"].casefold()
+                or (title_key and vault_ops._entity_key(stem) == title_key)
+            ):
+                exact_hits.append(h)
+        if len(exact_hits) == 1:
+            return {"decision": "update", "target": exact_hits[0]["path"]}
+        if len(exact_hits) > 1:
+            return {"decision": "stage", "reason": "ambiguous_exact_matches"}
 
-    # 4. Create a standalone note in Inbox/automatic-notes/ with deterministically verified links
+    # 4. Create a standalone note in Inbox/automatic-notes/ with deterministically verified parent + typed relations
     target = _safe_automatic_path(proposal["title"])
     target_cf = vault_ops._link_key(target)
     existing_auto_rels = {
@@ -706,28 +727,64 @@ def _resolve_proposal_plan(
         limit=5, eidx=idx,
     )
     # A canonical_exact match on another path signals a duplicate; stage instead of using it as parent.
-    if any(item["reason"] == "canonical_exact" and item["path"] != target for item in discovered):
+    if action != "supersede" and any(item["reason"] == "canonical_exact" and item["path"] != target for item in discovered):
         return {"decision": "stage", "reason": "canonical_exact_collision"}
 
     ordered_paths: list[str] = []
+    typed_relations: list[dict[str, str]] = []
+    seen_typed: set[tuple[str, str]] = set()
     primary_parent: str | None = None
+
+    def _can_parent(rpath: str) -> bool:
+        if rpath in ext_paths or rpath not in by_path:
+            return False
+        t_role = note_roles.get(rpath) or by_path[rpath].get("role") or by_path[rpath].get("type") or "note"
+        return knowledge_schema.can_be_parent(t_role, source_role, target_external_managed=False)
+
+    def _add_typed_rel(verb: str, rpath: str) -> None:
+        if not rpath or rpath == target:
+            return
+        t_ext = rpath in ext_paths
+        t_role = note_roles.get(rpath) or (by_path.get(rpath) or {}).get("role") or "note"
+        ok, _ = knowledge_schema.validate_relation(source_role, t_role, verb, target_external_managed=t_ext)
+        if not ok:
+            return
+        pair = (verb, vault_ops._link_key(rpath))
+        if pair not in seen_typed:
+            seen_typed.add(pair)
+            typed_relations.append({"verb": verb, "target": rpath})
 
     def _add_related(rpath: str, *, as_parent: bool = False) -> None:
         nonlocal primary_parent
-        if not rpath or rpath == target or rpath not in by_path:
+        if not rpath or rpath == target or rpath in ext_paths or rpath not in by_path:
             return
         if vault_ops._fold(by_path[rpath].get("status") or "") in vault_ops._STALE_STATUSES:
             return
         if rpath not in ordered_paths:
             ordered_paths.append(rpath)
-        if as_parent and primary_parent is None:
+        if as_parent and primary_parent is None and _can_parent(rpath):
             primary_parent = rpath
 
-    if llm_target and not llm_target_stale and _proposal_overlaps_entity(proposal, llm_target, idx):
+    if action == "supersede" and llm_target and llm_target not in ext_paths:
+        _add_typed_rel("supersedes", llm_target)
+        _add_related(llm_target)
+    if llm_project and _proposal_overlaps_entity(proposal, llm_project, idx):
+        _add_related(llm_project, as_parent=True)
+    if llm_target and action != "supersede" and not llm_target_stale and _proposal_overlaps_entity(proposal, llm_target, idx):
         _add_related(llm_target, as_parent=True)
     for item in discovered:
         if item["reason"] == "canonical_parent" and item.get("persistable"):
             _add_related(item["path"], as_parent=True)
+    for rel_obj in proposal.get("relations") or []:
+        rpath = id_to_path.get(str(rel_obj.get("target") or ""))
+        verb = str(rel_obj.get("verb") or "").strip().lower()
+        if rpath and verb and (rpath in ext_paths or _proposal_overlaps_entity(proposal, rpath, idx)):
+            if verb == "part_of":
+                _add_related(rpath, as_parent=True)
+            else:
+                _add_typed_rel(verb, rpath)
+                if rpath not in ext_paths:
+                    _add_related(rpath)
     for rid in proposal.get("related") or []:
         rpath = id_to_path.get(rid)
         if rpath and _proposal_overlaps_entity(proposal, rpath, idx):
@@ -737,6 +794,13 @@ def _resolve_proposal_plan(
         if item["reason"] == "body_related" and item.get("persistable") and body_added < 3:
             _add_related(item["path"])
             body_added += 1
+
+    # Convert any untyped related paths (except primary_parent) into clean relates_to entries when typed_relations exist.
+    for rpath in ordered_paths[:5]:
+        if rpath == primary_parent:
+            continue
+        if not any(vault_ops._link_key(tr["target"]) == vault_ops._link_key(rpath) for tr in typed_relations):
+            _add_typed_rel("relates_to", rpath)
 
     related_links = [
         vault_ops.format_canonical_link(rpath, stem_counts=stem_counts)
@@ -751,6 +815,8 @@ def _resolve_proposal_plan(
         "target": target,
         "related_links": related_links,
         "parent_link": parent_link,
+        "parent_path": primary_parent,
+        "typed_relations": typed_relations[:5],
     }
 
 
@@ -797,6 +863,7 @@ def apply_proposal(
     write_mode: str,
     *,
     id_to_path: dict[str, str] | None = None,
+    candidate_revs: dict[str, str] | None = None,
     profile: Path | None = None,
     oid: str = "",
     sid: str = "",
@@ -809,11 +876,11 @@ def apply_proposal(
         staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
         return ("staged", proposal["title"]) if staged else ("skipped", "stage_rejected")
 
-    # Privacy/secret guard parity on direct-write path: never write credentials, private keys, or emails directly.
-    _email_re = re.compile(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", re.I)
-    if (contains_secret(proposal["title"]) or _email_re.search(proposal["title"])
-            or contains_secret(proposal.get("summary") or "") or _email_re.search(proposal.get("summary") or "")
-            or any(contains_secret(f) or _email_re.search(f) for f in proposal["facts"])):
+    # Privacy/secret/local-path guard parity on direct-write path: never write credentials, private keys,
+    # emails, or local machine paths into vault Markdown directly.
+    if (contains_secret(proposal["title"]) or _EMAIL_OR_PATH_RE.search(proposal["title"])
+            or contains_secret(proposal.get("summary") or "") or _EMAIL_OR_PATH_RE.search(proposal.get("summary") or "")
+            or any(contains_secret(f) or _EMAIL_OR_PATH_RE.search(f) for f in proposal["facts"])):
         staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
         return ("staged", proposal["title"]) if staged else ("skipped", "sensitive_content")
 
@@ -842,47 +909,47 @@ def apply_proposal(
         step_key = "prop-" + hashlib.sha256(step_payload.encode("utf-8")).hexdigest()[:12]
 
         if plan["decision"] == "update":
-            began = False
-            for attempt in range(2):
-                note = vault_ops.read_note(target)
-                if note.get("error") or note.get("read_truncated") or not note.get("rev"):
-                    staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
-                    return ("staged", proposal["title"]) if staged else ("skipped", "read_failed")
-                existing_body = str(note.get("content") or "")
-                existing_bkeys = _existing_bullet_keys(existing_body)
-                fresh_facts = [
-                    f for f in clean_facts
-                    if vault_ops._top_bullet_dedup_key(f"- {f}") not in existing_bkeys
-                ]
-                if not fresh_facts:
-                    if use_dedupe and began:
-                        _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
+            note = vault_ops.read_note(target)
+            if note.get("error") or note.get("read_truncated") or not note.get("rev"):
+                staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+                return ("staged", proposal["title"]) if staged else ("skipped", "read_failed")
+            # Honor pinned candidate revision when available: if the target changed after routing, stage!
+            pinned_rev = (candidate_revs or {}).get(target)
+            if pinned_rev and note["rev"] != pinned_rev:
+                staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+                return ("staged", proposal["title"]) if staged else ("skipped", "stale_routed_target")
+            existing_body = str(note.get("content") or "")
+            existing_bkeys = _existing_bullet_keys(existing_body)
+            fresh_facts = [
+                f for f in clean_facts
+                if vault_ops._top_bullet_dedup_key(f"- {f}") not in existing_bkeys
+            ]
+            if not fresh_facts:
+                return "noop", ""
+            if use_dedupe:
+                op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="update")
+                if op.get("action") == "NOOP":
                     return "noop", ""
-                if use_dedupe and not began:
-                    op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="update")
-                    if op.get("action") == "NOOP":
-                        return "noop", ""
-                    began = True
-                heading = _choose_update_heading(existing_body)
-                res = vault_ops.update_note(
-                    target,
-                    append=_format_bullets(fresh_facts, today),
-                    heading=heading,
-                    expected_rev=note["rev"],
-                )
-                if res.get("noop"):
-                    if use_dedupe and began:
-                        _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
-                    return "noop", ""
-                if res.get("written"):
-                    if use_dedupe and began:
-                        _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
-                    return "updated", target
-                if attempt == 0 and "stale revision" in str(res.get("error") or "").lower():
-                    continue
-                break
+            heading = _choose_update_heading(existing_body)
+            res = vault_ops.update_note(
+                target,
+                append=_format_bullets(fresh_facts, today),
+                heading=heading,
+                expected_rev=note["rev"],
+                protect_external=True,
+            )
+            if res.get("noop"):
+                if use_dedupe:
+                    _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
+                return "noop", ""
+            if res.get("written") and res.get("rev") and res.get("verified") is not False and not res.get("error"):
+                if use_dedupe:
+                    _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="update")
+                if candidate_revs is not None:
+                    candidate_revs[target] = str(res["rev"])
+                return "updated", target
             staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
-            return ("staged", proposal["title"]) if staged else ("skipped", "update_failed")
+            return ("staged", proposal["title"]) if staged else ("skipped", "update_unverified_or_failed")
 
         # Create path: Inbox/automatic-notes/<cleaned>.md with verified parent + ## Related section
         if use_dedupe:
@@ -891,14 +958,16 @@ def apply_proposal(
                 return "noop", ""
         body_text = _format_bullets(clean_facts, today)
         related_links: list[str] = list(plan.get("related_links") or [])
+        typed_relations: list[dict[str, str]] = list(plan.get("typed_relations") or [])
+        parent_path: str | None = plan.get("parent_path")
         set_fields: dict[str, str] = {}
         if plan.get("parent_link"):
             set_fields["parent"] = plan["parent_link"]
-        if related_links:
+        if not related_links and not typed_relations and not parent_path:
+            set_fields["cm1b_isolated"] = "true"
+        elif related_links and not typed_relations:
             rel_section = "\n".join(f"- {lnk}" for lnk in related_links)
             body_text = f"{body_text}\n\n## Related\n\n{rel_section}"
-        else:
-            set_fields["cm1b_isolated"] = "true"
         safe_aliases = _filter_safe_aliases(proposal.get("aliases"), proposal["title"], idx)
         if safe_aliases:
             set_fields["cm1b_alias_unverified"] = "true"
@@ -910,9 +979,11 @@ def apply_proposal(
             summary=clean_summary or None,
             set_fields=set_fields or None,
             aliases=safe_aliases or None,
+            project=parent_path,
+            relations=typed_relations or None,
             allow_duplicate=False,
         )
-        if res.get("written"):
+        if res.get("written") and res.get("rev") and res.get("verified") is not False and not res.get("error"):
             if use_dedupe:
                 _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="create")
             return "created", target
@@ -924,11 +995,12 @@ def apply_proposal(
 
 
 def _apply_proposal(vault: Path, queue: Queue, profile: Path, oid: str, proposal: dict,
-                    today: str, write_mode: str, *, id_to_path: dict[str, str] | None = None) -> tuple[str, str]:
+                    today: str, write_mode: str, *, id_to_path: dict[str, str] | None = None,
+                    candidate_revs: dict[str, str] | None = None) -> tuple[str, str]:
     """Apply one validated Hermes proposal via the unified vault_ops pipeline."""
     return apply_proposal(
         vault, queue, proposal, today, write_mode,
-        id_to_path=id_to_path, profile=profile, oid=oid,
+        id_to_path=id_to_path, candidate_revs=candidate_revs, profile=profile, oid=oid,
     )
 
 
@@ -976,10 +1048,14 @@ def _extract_with_provider(
     catalog_text: str = "",
 ) -> list[dict]:
     compact = _prepare_llm_records(records)
-    payload = json.dumps(compact, ensure_ascii=False)
-    sys_prompt = SYSTEM_PROMPT + catalog_text if catalog_text else SYSTEM_PROMPT
+    # Prompt-injection defense: keep SYSTEM_PROMPT constant and place vault candidate excerpts
+    # strictly as explicitly untrusted data inside the user message JSON.
+    user_obj: dict = {"conversation": compact}
+    if catalog_text:
+        user_obj["untrusted_vault_candidates"] = catalog_text.strip()
+    payload = json.dumps(user_obj, ensure_ascii=False)
     messages = [
-        {"role": "system", "content": sys_prompt},
+        {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": payload},
     ]
     stable_session = "ses_" + hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
@@ -992,7 +1068,7 @@ def _extract_with_provider(
             raise
         # One strict text-only retry when an agentic CLI tries to invoke a disabled workspace tool.
         no_tool_messages = [
-            {"role": "system", "content": sys_prompt + "\nALL TOOLS ARE BLOCKED. DO NOT CALL ANY TOOL. REPLY WITH RAW JSON ONLY."},
+            {"role": "system", "content": SYSTEM_PROMPT + "\nALL TOOLS ARE BLOCKED. DO NOT CALL ANY TOOL. REPLY WITH RAW JSON ONLY."},
             {"role": "user", "content": payload},
         ]
         raw = text_reply(selection, no_tool_messages, stable_session)
@@ -1001,7 +1077,7 @@ def _extract_with_provider(
     except ValueError:
         # At most 1 lightweight repair attempt — never a multi-retry stall.
         repair_messages = [
-            {"role": "system", "content": sys_prompt + "\nPrevious output was not valid JSON. Return ONLY valid JSON."},
+            {"role": "system", "content": SYSTEM_PROMPT + "\nPrevious output was not valid JSON. Return ONLY valid JSON."},
             {"role": "user", "content": payload},
         ]
         raw2 = text_reply(selection, repair_messages, stable_session)
@@ -1122,7 +1198,8 @@ def run_archive_maintenance(
                 _call_dedupe(dedupe.mark, [sid], note="NOOP", seen_upto_id=upto_id)
                 continue
 
-            catalog_text, id_to_path = _build_vault_catalog(vault, safe_records)
+            cand_revs: dict[str, str] = {}
+            catalog_text, id_to_path = _build_vault_catalog(vault, safe_records, out_revs=cand_revs)
             try:
                 raw_proposals = _extract_with_provider(selection, safe_records, sid, catalog_text=catalog_text)
             except QuotaExhaustedError as exc:
@@ -1144,7 +1221,8 @@ def run_archive_maintenance(
             outcomes: list[str] = []
             for proposal in valid:
                 outcome, note_ref = _apply_proposal(
-                    vault, queue, profile, oid, proposal, today, write_mode, id_to_path=id_to_path,
+                    vault, queue, profile, oid, proposal, today, write_mode,
+                    id_to_path=id_to_path, candidate_revs=cand_revs,
                 )
                 outcomes.append(outcome)
                 if outcome == "created":
@@ -1856,11 +1934,12 @@ def _client_cursor_path(vault: Path, client_kind: str, *, state_root: Path | Non
 
 def _apply_client_proposal(vault: Path, queue: Queue, sid: str, proposal: dict,
                            today: str, write_mode: str, *,
-                           id_to_path: dict[str, str] | None = None) -> tuple[str, str]:
+                           id_to_path: dict[str, str] | None = None,
+                           candidate_revs: dict[str, str] | None = None) -> tuple[str, str]:
     """Write or stage a validated proposal from a non-Hermes client via unified vault_ops gates."""
     return apply_proposal(
         vault, queue, proposal, today, write_mode,
-        id_to_path=id_to_path, sid=sid,
+        id_to_path=id_to_path, candidate_revs=candidate_revs, sid=sid,
     )
 
 
@@ -2031,7 +2110,8 @@ def run_client_archive_maintenance(
                 continue
             if dry_run:
                 continue
-            catalog_text, id_to_path = _build_vault_catalog(vault, safe_records)
+            cand_revs: dict[str, str] = {}
+            catalog_text, id_to_path = _build_vault_catalog(vault, safe_records, out_revs=cand_revs)
             try:
                 raw_proposals = _extract_with_provider(selection, safe_records, sid, catalog_text=catalog_text)
             except QuotaExhaustedError as exc:
@@ -2052,7 +2132,8 @@ def run_client_archive_maintenance(
             outcomes: list[str] = []
             for proposal in valid:
                 outcome, note_ref = _apply_client_proposal(
-                    vault, queue, sid, proposal, today, write_mode, id_to_path=id_to_path,
+                    vault, queue, sid, proposal, today, write_mode,
+                    id_to_path=id_to_path, candidate_revs=cand_revs,
                 )
                 outcomes.append(outcome)
                 if outcome in ("created", "updated", "staged", "noop"):
@@ -2410,7 +2491,7 @@ def relink_isolated_notes(
                 set_fields=set_fields or None,
                 expected_rev=note["rev"],
             )
-            if res.get("written"):
+            if res.get("written") and res.get("rev") and res.get("verified") is not False and not res.get("error"):
                 summary["updated"] += 1
                 entry["undo_operation"] = res.get("undo_operation")
                 summary["proposals"].append(entry)

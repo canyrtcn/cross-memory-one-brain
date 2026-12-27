@@ -316,7 +316,7 @@ class LiveCapture(unittest.TestCase):
                         init = await client.initialize()
                         self.assertIn("live capture is enabled", init.instructions)
                         self.assertIn("With a known vault-relative path, read it directly", init.instructions)
-                        self.assertEqual(len((await client.list_tools()).tools), 13)
+                        self.assertEqual(len((await client.list_tools()).tools), 15)
                         clients.append(client)
                     results = {}
 
@@ -358,7 +358,8 @@ class LiveCapture(unittest.TestCase):
                     names = {tool.name for tool in (await client.list_tools()).tools}
                     self.assertEqual(names, {"obsidian_search", "obsidian_read_note", "obsidian_validate_note",
                                              "obsidian_backlinks", "obsidian_vault_health", "obsidian_list_skills",
-                                             "obsidian_get_skill"})
+                                             "obsidian_get_skill", "obsidian_prepare_write",
+                                             "obsidian_project_context"})
                     reply = await call_tool(client, "obsidian_read_note", {"path": note.name})
                     self.assertIn(statement, reply["content"])
                     hits = await call_tool(client, "obsidian_search", {

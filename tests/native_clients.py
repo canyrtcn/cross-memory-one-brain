@@ -31,7 +31,8 @@ CLIENTS = {"codex": "codex", "claude-code": "claude", "hermes": "hermes", "antig
 CREATE_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 EXPECTED_TOOLS = {
     "obsidian_backlinks", "obsidian_capture", "obsidian_get_skill", "obsidian_list_skills",
-    "obsidian_move_note", "obsidian_read_note", "obsidian_replace_text", "obsidian_save_note",
+    "obsidian_move_note", "obsidian_prepare_write", "obsidian_project_context",
+    "obsidian_read_note", "obsidian_replace_text", "obsidian_save_note",
     "obsidian_search", "obsidian_undo_operation", "obsidian_update_note", "obsidian_validate_note",
     "obsidian_vault_health",
 }

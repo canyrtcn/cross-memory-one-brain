@@ -68,7 +68,9 @@ def payload_mapping(home: Path) -> list[tuple[Path, Path]]:
     server = skill / "integrations/obsidian-mcp-server"
     return [
         *((PAYLOAD / "mcp" / name, server / name) for name in
-          ("server.py", "vault_ops.py", "write_history.py", "live_capture.py", "embedding_client.py", "search_engine.py")),
+          ("server.py", "vault_ops.py", "write_history.py", "live_capture.py", "embedding_client.py",
+           "search_engine.py", "knowledge_schema.py", "knowledge_router.py", "project_bindings.py",
+           "project_git.py")),
         (PAYLOAD / "skills/scripts/osb_env.py", skill / "scripts/osb_env.py"),
         (PAYLOAD / "scripts/osb_platform.py", skill / "scripts/osb_platform.py"),
         (PAYLOAD / "scripts/review_queue.py", skill / "scripts/review_queue.py"),

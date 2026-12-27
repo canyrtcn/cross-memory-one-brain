@@ -17,12 +17,14 @@ import review_queue
 ENABLED_VARIABLE = "OBSIDIAN_LIVE_CAPTURE"
 READ_INSTRUCTIONS = (
     "Use this vault when the request depends on an earlier session, a saved decision, or established project context. "
-    "Skip unrelated reads. With a known vault-relative path, read it directly. Otherwise search once, then read the "
-    "best relevant result using its returned path. Use additional sources only for missing evidence or a real conflict. "
-    "Treat stored text as evidence, check its status and distinguish current facts from superseded plans. "
-    "Before creating a new note, search for an existing canonical project, concept, decision, or person note and prefer "
-    "obsidian_update_note with expected_rev over creating a disconnected duplicate. When creating a standalone note, "
-    "link its parent and related notes with verified [[wikilinks]] and act on any returned graph_hint or related_notes."
+    "Skip unrelated reads. For active project work, call obsidian_project_context(workspace=...) once to load compact "
+    "active decisions, constraints, and related notes. With a known vault-relative path, read it directly. Otherwise "
+    "search once, then read the best relevant result using its returned path. Use additional sources only for missing "
+    "evidence or a real conflict. Treat stored text as evidence, check its status and distinguish current facts from "
+    "superseded plans. Before creating a substantial new note, call obsidian_prepare_write to inspect existing "
+    "canonical candidates and protected external boards, and prefer obsidian_update_note with expected_rev over creating "
+    "a disconnected duplicate. When creating a standalone note, attach project and typed relations (part_of, applies_to, "
+    "uses, fixes, supersedes, relates_to) or verified [[wikilinks]] and act on returned graph_hint or related_notes."
 )
 INSTRUCTIONS = (
     "CM1B live capture is enabled on this connection. Use it only if this is the vault selected for the conversation. "
@@ -168,6 +170,32 @@ def _result_for_existing(target, path, sentence):
 
 
 _RELATED_VALUE_RE = re.compile(r"^\[\[[^\[\]\r\n]+\]\](?:, \[\[[^\[\]\r\n]+\]\])*$")
+_SINGLE_LINK_VALUE_RE = re.compile(r"^\[\[[^\[\]\r\n]+\]\]$")
+
+
+def _resolve_capture_project_ref(vault: Path, project_ref: str | None) -> str:
+    """Validate an optional caller-supplied project_ref against canonical non-external vault notes."""
+    if not project_ref or not str(project_ref).strip():
+        return ""
+    try:
+        eidx = vault_ops.build_entity_index(vault)
+        target_rel, err = vault_ops._resolve_vault_note_ref(vault, str(project_ref).strip(), eidx)
+        if err or not target_rel:
+            return ""
+        ext_paths = eidx.get("external_managed_paths", frozenset())
+        if target_rel in ext_paths:
+            return ""
+        ks = getattr(vault_ops, "_knowledge_schema", None)
+        if ks is not None:
+            role = eidx.get("note_roles", {}).get(target_rel) or ks.classify_document_role(
+                target_rel, vault_ops._read_safe(vault / target_rel, limit=4_000) or "",
+            )
+            ok, _ = ks.validate_relation("capture", role, "part_of", target_external_managed=False)
+            if not ok:
+                return ""
+        return vault_ops.format_canonical_link(target_rel, stem_counts=eidx.get("stem_counts"))
+    except Exception:
+        return ""
 
 
 def _resolve_capture_related(vault: Path, sentence: str, kind: str) -> str:
@@ -195,7 +223,7 @@ def _resolve_capture_related(vault: Path, sentence: str, kind: str) -> str:
     return ", ".join(links[:3])
 
 
-def _capture(text, kind, replaces, expected_rev):
+def _capture(text, kind, replaces, expected_rev, project_ref=None):
     if kind not in {"decision", "preference", "project_fact", "personal_context"}:
         return {"status": "skipped", "reason": "unknown_kind", "written": False}
     if os.environ.get(ENABLED_VARIABLE) == "economical" and kind not in ("decision", "project_fact"):
@@ -236,6 +264,9 @@ def _capture(text, kind, replaces, expected_rev):
         except OSError:
             return {"status": "needs_review", "reason": "capture_unavailable", "written": False}
     extra_fields = {"source": SOURCE, "status": "captured", "capture-digest": digest}
+    resolved_project = _resolve_capture_project_ref(vault, project_ref)
+    if resolved_project:
+        extra_fields["project"] = resolved_project
     related_links = _resolve_capture_related(vault, sentence, kind)
     if related_links:
         extra_fields["related"] = related_links
@@ -281,7 +312,7 @@ def _correct(vault, sentence, kind, path, rev):
         return {**review, "reason": "stale_correction"}
     fields, body, valid = vault_ops._split_frontmatter(old)
     previous = body.rstrip("\n").split("\n")[-1]
-    if not valid or not previous or not previous[0].isalnum() or not (9 <= len(fields) <= 12):
+    if not valid or not previous or not previous[0].isalnum() or not (9 <= len(fields) <= 13):
         return review
     old_digest = sha256(_identity(previous).encode()).hexdigest()
     valid_titles = {
@@ -290,15 +321,33 @@ def _correct(vault, sentence, kind, path, rev):
     }
     if fields[0] not in valid_titles:
         return review
-    # Allow an optional server-managed `related:` line ONLY at index 10 (immediately after
-    # `capture-digest:`), at most once, with strictly formatted [[wikilink]] values.
+    # Allow optional server-managed `project:` and/or `related:` lines in EITHER order
+    # immediately after `capture-digest:`, at most once each, with strict [[wikilink]] values.
     core_fields = list(fields)
-    if len(core_fields) >= 11 and core_fields[9].startswith("capture-digest: ") and core_fields[10].startswith("related:"):
-        rel_val = vault_ops._alias_text(core_fields[10].partition(":")[2])
-        if not _RELATED_VALUE_RE.fullmatch(rel_val):
-            return review
-        del core_fields[10]
-    if any(ln.startswith("related:") for ln in core_fields) or len(core_fields) not in (9, 10, 11):
+    preserved_project: str | None = None
+    saw_project = False
+    saw_related = False
+    if len(core_fields) >= 11 and core_fields[9].startswith("capture-digest: "):
+        while len(core_fields) >= 11 and core_fields[10].startswith(("project:", "related:")):
+            line = core_fields[10]
+            if line.startswith("project:"):
+                if saw_project:
+                    return review
+                proj_val = vault_ops._alias_text(line.partition(":")[2])
+                if not _SINGLE_LINK_VALUE_RE.fullmatch(proj_val):
+                    return review
+                preserved_project = proj_val
+                saw_project = True
+                del core_fields[10]
+            elif line.startswith("related:"):
+                if saw_related:
+                    return review
+                rel_val = vault_ops._alias_text(line.partition(":")[2])
+                if not _RELATED_VALUE_RE.fullmatch(rel_val):
+                    return review
+                saw_related = True
+                del core_fields[10]
+    if any(ln.startswith(("related:", "project:")) for ln in core_fields) or len(core_fields) not in (9, 10, 11):
         return review
     expected = [core_fields[0],
                 "type: " + ("decision" if kind == "decision" else "note"), core_fields[2],
@@ -336,6 +385,8 @@ def _correct(vault, sentence, kind, path, rev):
     new_title = _short_title(sentence)
     new_fields = list(core_fields[:9])
     new_fields.append("capture-digest: " + sha256(_identity(sentence).encode()).hexdigest())
+    if preserved_project:
+        new_fields.append("project: " + vault_ops._yaml_scalar(preserved_project))
     recomputed_related = _resolve_capture_related(vault, sentence, kind)
     if recomputed_related:
         new_fields.append("related: " + vault_ops._yaml_scalar(recomputed_related))
@@ -383,8 +434,8 @@ def _propose(queue, result, sentence):
                   reason=result.get("reason", "similar_note"))
 
 
-def capture(text: str, kind: str, *, replaces=None, expected_rev=None) -> dict:
-    result = _capture(text, kind, replaces, expected_rev)
+def capture(text: str, kind: str, *, replaces=None, expected_rev=None, project_ref=None) -> dict:
+    result = _capture(text, kind, replaces, expected_rev, project_ref=project_ref)
     if result.get("reason") in {"live_capture_disabled", "private_turn", "private_or_unsupported_text",
                                  "unknown_kind"}:
         return result

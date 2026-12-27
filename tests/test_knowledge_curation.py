@@ -1,0 +1,942 @@
+"""Comprehensive tests for CM1B v1.31.0 Second Brain Knowledge Curation Lifecycle (Phases 1-4)."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from cm1b_install import archive_maintenance as am
+from cm1b_install import project_context, wiki_gardener
+from cm1b_install.maintenance_providers import ProviderSelection
+from payload.mcp import knowledge_router, knowledge_schema, live_capture, project_bindings, server, vault_ops
+from payload.scripts.review_queue import Queue
+from tests.filesystem import TemporaryDirectory
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _build_realistic_vault(vault: Path) -> None:
+    """Create a realistic miniature vault covering Pinlist collision, CM1B, Mert/bood, decisions, and orphans."""
+    _write(vault / "index.md", "# Vault Index\n\n## Wiki - projeler\n\n- [[wiki/projects/Pinlist Projesi]]\n")
+    # Root external-managed kanban task board colliding with canonical Pinlist project!
+    _write(
+        vault / "Pinlist.md",
+        "---\nkanban-plugin: board\n---\n\n## To Do\n- [ ] Fix timer notification\n\n## Done\n- [x] Release v0.5.3\n",
+    )
+    _write(
+        vault / "boards/Sprint Board.md",
+        "---\ntype: board\n---\n\n## Backlog\n- [ ] Task A\n",
+    )
+    _write(
+        vault / "wiki/projects/Pinlist Projesi.md",
+        "---\n"
+        "title: Pinlist Projesi\n"
+        "type: project\n"
+        "date: 2026-11-10\n"
+        "tags:\n  - project\n  - pinlist\n"
+        "aliases:\n  - Pinlist\n"
+        "ai-first: true\n"
+        "---\n\n"
+        "## For future agent\n"
+        "Pinlist is the desktop task and widget manager built by the user.\n\n"
+        "## Overview\n"
+        "- Built with local storage and desktop overlay support.\n",
+    )
+    _write(
+        vault / "wiki/projects/Cross-Memory One Brain.md",
+        "---\n"
+        "title: Cross-Memory One Brain (CM1B)\n"
+        "type: project\n"
+        "date: 2026-11-28\n"
+        "tags:\n  - project\n  - cm1b\n"
+        "aliases:\n  - CM1B\n"
+        "ai-first: true\n"
+        "---\n\n"
+        "## For future agent\n"
+        "CM1B is a local-first MCP Second Brain connector for Obsidian.\n\n"
+        "## Architecture\n"
+        "- Pure stdlib MCP server + desktop companion app.\n",
+    )
+    _write(
+        vault / "wiki/concepts/Video Workflow.md",
+        "---\n"
+        "title: Video Workflow\n"
+        "type: concept\n"
+        "date: 2026-12-19\n"
+        "tags:\n  - concept\n  - video\n"
+        "ai-first: true\n"
+        "---\n\n"
+        "## For future agent\n"
+        "Default video generation workflow using Google Flow Veo and local render pipelines.\n",
+    )
+    _write(
+        vault / "wiki/people/Mert Güngör.md",
+        "---\n"
+        "title: Mert Güngör\n"
+        "type: person\n"
+        "date: 2026-11-05\n"
+        "tags:\n  - person\n"
+        "aliases:\n  - bood\n"
+        "ai-first: true\n"
+        "---\n\n"
+        "## For future agent\n"
+        "Close friend working in film production.\n",
+    )
+    _write(
+        vault / "wiki/decisions/Pinlist Bildirim Mimarisi.md",
+        "---\n"
+        "title: Pinlist Bildirim Mimarisi\n"
+        "type: decision\n"
+        "date: 2026-12-01\n"
+        "status: active\n"
+        "review_at: 2026-01-15\n"
+        "project: \"[[Pinlist Projesi]]\"\n"
+        "tags:\n  - decision\n"
+        "ai-first: true\n"
+        "---\n\n"
+        "## For future agent\n"
+        "Pinlist notifications use local native toast dispatch instead of polling.\n",
+    )
+    _write(
+        vault / "wiki/decisions/Pinlist Eski Bildirim Kararı.md",
+        "---\n"
+        "title: Pinlist Eski Bildirim Kararı\n"
+        "type: decision\n"
+        "date: 2026-10-01\n"
+        "status: superseded\n"
+        "project: \"[[Pinlist Projesi]]\"\n"
+        "tags:\n  - decision\n"
+        "ai-first: true\n"
+        "---\n\n"
+        "## For future agent\n"
+        "Old polling notification approach superseded by native toast dispatch.\n",
+    )
+    _write(
+        vault / "wiki/preferences/Pinlist Stil Kuralı.md",
+        "---\n"
+        "title: Pinlist Stil Kuralı\n"
+        "type: preference\n"
+        "date: 2026-12-05\n"
+        "project: \"[[Pinlist Projesi]]\"\n"
+        "tags:\n  - preference\n"
+        "ai-first: true\n"
+        "---\n\n"
+        "## For future agent\n"
+        "Keep Pinlist desktop UI minimal without modal popups during capture.\n",
+    )
+    # Disconnected Inbox notes for Gardener tests
+    _write(
+        vault / "Inbox/automatic-notes/Pinlist Widget Kısayol Ayarı.md",
+        "---\n"
+        "title: Pinlist Widget Kısayol Ayarı\n"
+        "type: note\n"
+        "date: 2026-12-20\n"
+        "tags:\n  - note\n"
+        "ai-first: true\n"
+        "---\n\n"
+        "## For future agent\n"
+        "Pinlist Projesi masaüstü widget kısayolu Alt+P olarak sabitlendi.\n\n"
+        "- Pinlist Projesi widget penceresi Alt+P ile açılıp kapanır (2026-12-20)\n",
+    )
+    _write(
+        vault / "Inbox/automatic-notes/CM1B Tanıtım Videosu Planı.md",
+        "---\n"
+        "title: CM1B Tanıtım Videosu Planı\n"
+        "type: note\n"
+        "date: 2026-12-22\n"
+        "tags:\n  - note\n"
+        "ai-first: true\n"
+        "---\n\n"
+        "## For future agent\n"
+        "CM1B lansman tanıtım videosu için Video Workflow hattı kullanılacak.\n\n"
+        "- CM1B demo kaydı Video Workflow ile hazırlanacak (2026-12-22)\n",
+    )
+    _write(
+        vault / "wiki/troubleshooting/Dot Orb Render Hatası.md",
+        "---\n"
+        "title: Dot Orb Render Hatası\n"
+        "type: troubleshooting\n"
+        "date: 2026-12-10\n"
+        "tags:\n  - troubleshooting\n"
+        "ai-first: true\n"
+        "---\n\n"
+        "## For future agent\n"
+        "Standalone WebGL shader precision fix for Dot Orb demo.\n",
+    )
+
+
+class KnowledgeCurationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory(prefix="cm1b-curation-")
+        self.root = Path(self._tmp.name)
+        self.vault = self.root / "vault"
+        self.state = self.root / "state"
+        self.vault.mkdir()
+        self.state.mkdir()
+        _build_realistic_vault(self.vault)
+        self._old_vault = os.environ.get("OBSIDIAN_VAULT_PATH")
+        self._old_live = os.environ.get("OBSIDIAN_LIVE_CAPTURE")
+        os.environ["OBSIDIAN_VAULT_PATH"] = str(self.vault)
+        os.environ["OBSIDIAN_LIVE_CAPTURE"] = "1"
+        vault_ops.invalidate_entity_index()
+
+    def tearDown(self) -> None:
+        if self._old_vault is None:
+            os.environ.pop("OBSIDIAN_VAULT_PATH", None)
+        else:
+            os.environ["OBSIDIAN_VAULT_PATH"] = self._old_vault
+        if self._old_live is None:
+            os.environ.pop("OBSIDIAN_LIVE_CAPTURE", None)
+        else:
+            os.environ["OBSIDIAN_LIVE_CAPTURE"] = self._old_live
+        vault_ops.invalidate_entity_index()
+        self._tmp.cleanup()
+
+    # ── Phase 1: Schema, roles, managed blocks & semantic health ──────────────
+
+    def test_phase1_roles_external_managed_relation_matrix_and_cycles(self) -> None:
+        pinlist_board = (self.vault / "Pinlist.md").read_text(encoding="utf-8")
+        pinlist_proj = (self.vault / "wiki/projects/Pinlist Projesi.md").read_text(encoding="utf-8")
+
+        self.assertTrue(knowledge_schema.is_external_managed("Pinlist.md", pinlist_board))
+        self.assertTrue(knowledge_schema.is_external_managed("boards/Sprint Board.md", ""))
+        self.assertFalse(knowledge_schema.is_external_managed("wiki/projects/Pinlist Projesi.md", pinlist_proj))
+
+        self.assertEqual(knowledge_schema.classify_document_role("Pinlist.md", pinlist_board), "task-board")
+        self.assertEqual(knowledge_schema.classify_document_role("wiki/projects/Pinlist Projesi.md", pinlist_proj), "project")
+        self.assertEqual(knowledge_schema.classify_document_role("wiki/troubleshooting/Dot Orb Render Hatası.md", ""), "troubleshooting")
+        self.assertEqual(knowledge_schema.classify_document_role("Inbox/live-captures/fact - 1234567890ab.md", ""), "capture")
+
+        # External-managed forbids part_of/applies_to/supersedes, allows uses/relates_to.
+        ok_p, _ = knowledge_schema.validate_relation("decision", "task-board", "part_of", target_external_managed=True)
+        self.assertFalse(ok_p)
+        ok_u, _ = knowledge_schema.validate_relation("project", "task-board", "uses", target_external_managed=True)
+        self.assertTrue(ok_u)
+
+        # Person forbids part_of/fixes/uses/supersedes, allows relates_to.
+        ok_pp, _ = knowledge_schema.validate_relation("note", "person", "part_of")
+        self.assertFalse(ok_pp)
+        ok_pr, _ = knowledge_schema.validate_relation("note", "person", "relates_to")
+        self.assertTrue(ok_pr)
+
+        # Cycle detection across 1, 2, and 3 hops.
+        pmap = {"b.md": "a.md", "c.md": "b.md"}
+        self.assertTrue(knowledge_schema.would_create_parent_cycle("a.md", "a.md", pmap))
+        self.assertTrue(knowledge_schema.would_create_parent_cycle("a.md", "b.md", pmap))
+        self.assertTrue(knowledge_schema.would_create_parent_cycle("a.md", "c.md", pmap))
+        self.assertFalse(knowledge_schema.would_create_parent_cycle("d.md", "c.md", pmap))
+
+    def test_phase1_save_and_update_project_relations_and_curation_health(self) -> None:
+        # Refuses external-managed task board as project parent!
+        bad = vault_ops.save_note(
+            "Pinlist Yeni Özellik",
+            "Pinlist yeni özellik detayları.",
+            note_type="decision",
+            project="Pinlist.md",
+        )
+        self.assertIn("error", bad)
+        self.assertFalse(bad.get("written", True))
+
+        # Accepts valid canonical project + typed relations, writing managed block cleanly.
+        saved = vault_ops.save_note(
+            "CM1B Demo Çekim Kararı",
+            "CM1B demo çekiminde Google Flow Veo kullanılacak.",
+            note_type="decision",
+            path="wiki/decisions/CM1B Demo Çekim Kararı.md",
+            project="wiki/projects/Cross-Memory One Brain.md",
+            relations=[{"verb": "uses", "target": "wiki/concepts/Video Workflow.md"}],
+        )
+        self.assertTrue(saved.get("written"), saved)
+        text = (self.vault / "wiki/decisions/CM1B Demo Çekim Kararı.md").read_text(encoding="utf-8")
+        self.assertIn('project: "[[Cross-Memory One Brain]]"', text)
+        self.assertIn("<!-- cm1b:relations:start -->", text)
+        self.assertIn("- uses [[Video Workflow]]", text)
+
+        # Update with duplicate relation is idempotent (noop).
+        upd = vault_ops.update_note(
+            "wiki/decisions/CM1B Demo Çekim Kararı.md",
+            relations=[{"verb": "uses", "target": "wiki/concepts/Video Workflow.md"}],
+            expected_rev=saved["rev"],
+        )
+        self.assertTrue(upd.get("noop"), upd)
+
+        # vault_health includes additive semantic curation metrics.
+        health = vault_ops.vault_health()
+        self.assertIn("curation", health)
+        cur = health["curation"]
+        self.assertGreaterEqual(cur["protected_external"]["count"], 2)
+        self.assertIn("Pinlist.md", cur["protected_external"]["sample"])
+        self.assertGreaterEqual(cur["due_reviews"]["count"], 1)
+        self.assertGreaterEqual(cur["inbox_backlog"]["automatic_notes_isolated"], 2)
+
+    # ── Phase 2: Prepare write, router, external protection & live capture ────
+
+    def test_phase2_pinlist_collision_and_standalone_troubleshooting(self) -> None:
+        prep = knowledge_router.prepare_write(
+            self.vault,
+            "Pinlist masaüstü uygulamasında yeni hatırlatıcı ses seçeneği eklendi.",
+            title="Pinlist Hatırlatıcı Sesi",
+            note_type="decision",
+        )
+        protected_paths = {p["path"] for p in prep["protected_targets"]}
+        cand_paths = {c["path"] for c in prep["candidates"]}
+        self.assertIn("Pinlist.md", protected_paths)
+        self.assertNotIn("Pinlist.md", cand_paths)
+        self.assertIn("wiki/projects/Pinlist Projesi.md", cand_paths)
+        self.assertEqual(prep["recommendation"]["action"], "create")
+        self.assertEqual(prep["recommendation"]["parent_path"], "wiki/projects/Pinlist Projesi.md")
+
+        # Standalone troubleshooting note with no matching project is allowed standalone.
+        ts_prep = knowledge_router.prepare_write(
+            self.vault,
+            "Completely unrelated audio codec glitch solved by resetting ALSA.",
+            title="ALSA Audio Glitch Fix",
+            note_type="troubleshooting",
+        )
+        self.assertEqual(ts_prep["recommendation"]["reason"], "standalone_troubleshooting_allowed")
+        self.assertIsNone(ts_prep["recommendation"]["parent_ref"])
+
+    def test_phase2_archive_maintenance_protects_external_board_and_supports_supersede(self) -> None:
+        board_before = (self.vault / "Pinlist.md").read_text(encoding="utf-8")
+        records = [
+            {"id": 1, "role": "user", "content": "Pinlist bildirim motoru artık yerel WebSocket yerine IPC kullanacak."},
+            {"id": 2, "role": "assistant", "content": "Anlaşıldı, Pinlist IPC kararı kaydediliyor."},
+        ]
+        pack, id_to_path = am._build_vault_catalog(self.vault, records)
+        self.assertIn("VAULT CANONICAL NOTES", pack)
+        self.assertIn("PROTECTED EXTERNAL-MANAGED", pack)
+
+        # Find the protected board ID (X*) and try forcing LLM update against it -> MUST STAGE, never edit!
+        x_id = next(cid for cid, p in id_to_path.items() if p == "Pinlist.md")
+        bad_prop = {
+            "action": "update", "target": x_id, "project": "",
+            "title": "Pinlist IPC Güncellemesi", "type": "decision",
+            "summary": "Pinlist bildirimleri IPC kullanacak.",
+            "facts": ["Pinlist bildirim motoru IPC kullanacak"],
+            "relations": [], "related": [], "aliases": [],
+        }
+        q = Queue(self.vault)
+        outcome, _ = am.apply_proposal(self.vault, q, bad_prop, "2026-12-27", "auto", id_to_path=id_to_path)
+        self.assertEqual(outcome, "staged")
+        self.assertEqual((self.vault / "Pinlist.md").read_text(encoding="utf-8"), board_before)
+
+        # Supersede an existing decision cleanly.
+        dec_id = next((cid for cid, p in id_to_path.items() if p == "wiki/decisions/Pinlist Bildirim Mimarisi.md"), None)
+        if dec_id is None:
+            id_to_path["C99"] = "wiki/decisions/Pinlist Bildirim Mimarisi.md"
+            dec_id = "C99"
+        proj_id = next(cid for cid, p in id_to_path.items() if p == "wiki/projects/Pinlist Projesi.md")
+        sup_prop = {
+            "action": "supersede", "target": dec_id, "project": proj_id,
+            "title": "Pinlist IPC Bildirim Kararı", "type": "decision",
+            "summary": "Pinlist bildirimleri artık IPC ile gönderilecek.",
+            "facts": ["Pinlist bildirim motoru native toast yerine IPC kullanacak"],
+            "relations": [{"verb": "uses", "target": proj_id}],
+            "related": [], "aliases": [],
+        }
+        outcome2, created_rel = am.apply_proposal(self.vault, q, sup_prop, "2026-12-27", "auto", id_to_path=id_to_path)
+        self.assertEqual(outcome2, "created")
+        created_text = (self.vault / created_rel).read_text(encoding="utf-8")
+        self.assertIn("supersedes:", created_text)
+        self.assertIn("Pinlist Bildirim Mimarisi", created_text)
+        self.assertIn("<!-- cm1b:relations:start -->", created_text)
+
+    def test_phase2_live_capture_project_ref_and_measurement_correction(self) -> None:
+        # External-managed project_ref is ignored (never links task board as project).
+        res_ext = live_capture.capture(
+            "Pinlist desktop monitor refresh stays at 120 Hz on battery.",
+            "project_fact",
+            project_ref="Pinlist.md",
+        )
+        self.assertEqual(res_ext["status"], "saved", res_ext)
+        txt_ext = (self.vault / res_ext["saved"]).read_text(encoding="utf-8")
+        self.assertNotIn("project:", txt_ext)
+
+        # Valid canonical project_ref writes `project: "[[Pinlist Projesi]]"` and survives `_correct()`!
+        res = live_capture.capture(
+            "Pinlist widget cache timeout is set to 45 ms in production.",
+            "project_fact",
+            project_ref="wiki/projects/Pinlist Projesi.md",
+        )
+        self.assertEqual(res["status"], "saved", res)
+        txt = (self.vault / res["saved"]).read_text(encoding="utf-8")
+        self.assertIn('project: "[[Pinlist Projesi]]"', txt)
+
+        corrected = live_capture.capture(
+            "Pinlist widget cache timeout is set to 60 ms in production.",
+            "project_fact",
+            replaces=res["saved"],
+            expected_rev=res["rev"],
+        )
+        self.assertEqual(corrected["status"], "updated", corrected)
+        txt2 = (self.vault / res["saved"]).read_text(encoding="utf-8")
+        self.assertIn('project: "[[Pinlist Projesi]]"', txt2)
+        self.assertIn("60 ms", txt2)
+
+    def test_phase2_bood_person_nickname_never_auto_linked(self) -> None:
+        prep = knowledge_router.prepare_write(
+            self.vault,
+            "bood için yeni sistem ayarlarını tartıştık ama tam isim geçmedi.",
+            title="Genel Sohbet Notu",
+            note_type="note",
+        )
+        cand_paths = {c["path"] for c in prep["candidates"]}
+        self.assertNotIn("wiki/people/Mert Güngör.md", cand_paths)
+
+    # ── Phase 3: Incremental Wiki Gardener, evidence check, rejection memory & undo ──
+
+    def test_phase3_gardener_plan_apply_stale_rejection_dismiss_and_grouped_undo(self) -> None:
+        inv = wiki_gardener.scan_inventory(self.vault, state_root=self.state)
+        self.assertGreaterEqual(inv["counts"]["inbox_backlog"], 2)
+        self.assertIn("Pinlist.md", inv["protected_external"])
+        self.assertGreaterEqual(inv["counts"]["packets"], 1)
+
+        # Deterministic plan finds Pinlist & CM1B Inbox placements without mutating the vault.
+        pinlist_inbox = "Inbox/automatic-notes/Pinlist Widget Kısayol Ayarı.md"
+        cm1b_inbox = "Inbox/automatic-notes/CM1B Tanıtım Videosu Planı.md"
+        orig_pinlist = (self.vault / pinlist_inbox).read_text(encoding="utf-8")
+        orig_cm1b = (self.vault / cm1b_inbox).read_text(encoding="utf-8")
+
+        plan = wiki_gardener.plan_garden(self.vault, selection=None, state_root=self.state)
+        ops = plan["operations"]
+        self.assertGreaterEqual(len(ops), 2, plan)
+        op_by_src = {o["source_path"]: o for o in ops}
+        self.assertIn(pinlist_inbox, op_by_src)
+        self.assertEqual(op_by_src[pinlist_inbox]["target_path"], "wiki/projects/Pinlist Projesi.md")
+        self.assertIn(cm1b_inbox, op_by_src)
+        self.assertEqual(op_by_src[cm1b_inbox]["target_path"], "wiki/projects/Cross-Memory One Brain.md")
+        # Vault untouched during planning!
+        self.assertEqual((self.vault / pinlist_inbox).read_text(encoding="utf-8"), orig_pinlist)
+
+        # Astra #9: Stale revision preflight refuses apply when a note changed since planning.
+        (self.vault / pinlist_inbox).write_text(orig_pinlist + "\n- Manual edit\n", encoding="utf-8")
+        stale_res = wiki_gardener.apply_garden_plan(self.vault, plan["plan_id"], state_root=self.state)
+        self.assertTrue(stale_res.get("preflight_failed"))
+        self.assertEqual(stale_res["applied"], 0)
+        self.assertEqual((self.vault / cm1b_inbox).read_text(encoding="utf-8"), orig_cm1b)
+
+        # Restore Pinlist inbox note and re-plan cleanly.
+        (self.vault / pinlist_inbox).write_text(orig_pinlist, encoding="utf-8")
+        plan2 = wiki_gardener.plan_garden(self.vault, selection=None, force_rescan=True, state_root=self.state)
+        ops2 = {o["source_path"]: o for o in plan2["operations"]}
+
+        # Dismiss the CM1B suggestion -> rejection memory must suppress it on rescan!
+        dis = wiki_gardener.dismiss_garden_operation(
+            self.vault, plan2["plan_id"], ops2[cm1b_inbox]["op_id"], state_root=self.state,
+        )
+        self.assertTrue(dis["dismissed"])
+        plan_after_dismiss = wiki_gardener.plan_garden(
+            self.vault, selection=None, force_rescan=True, dry_run=True, state_root=self.state,
+        )
+        self.assertNotIn(cm1b_inbox, {o["source_path"] for o in plan_after_dismiss["operations"]})
+
+        # Apply remaining Pinlist op -> verify write -> grouped undo restores exact bytes!
+        applied = wiki_gardener.apply_garden_plan(self.vault, plan2["plan_id"], state_root=self.state)
+        self.assertEqual(applied["applied"], 1, applied)
+        self.assertIsNotNone(applied["batch_id"])
+        mutated = (self.vault / pinlist_inbox).read_text(encoding="utf-8")
+        self.assertIn('project: "[[Pinlist Projesi]]"', mutated)
+
+        undo_plan = wiki_gardener.undo_garden_batch(self.vault, applied["batch_id"], apply=False, state_root=self.state)
+        self.assertEqual(undo_plan["eligible"], 1)
+        undone = wiki_gardener.undo_garden_batch(self.vault, applied["batch_id"], apply=True, state_root=self.state)
+        self.assertEqual(undone["undone"], 1, undone)
+        self.assertEqual((self.vault / pinlist_inbox).read_text(encoding="utf-8"), orig_pinlist)
+
+    def test_phase3_gardener_llm_validator_rejects_hallucinated_evidence_and_external_board(self) -> None:
+        sel = ProviderSelection(provider="ollama", model="qwen2.5:7b")
+
+        def fake_reply(_sel, messages, _sid):
+            user_data = json.loads(messages[1]["content"])
+            s1 = user_data["sources"][0]["id"]
+            c1 = user_data["canonical_homes"][0]["id"] if user_data["canonical_homes"] else "C1"
+            x1 = user_data["protected_external"][0]["id"] if user_data["protected_external"] else "X1"
+            return json.dumps({
+                "operations": [
+                    # Hallucinated evidence -> must be rejected!
+                    {"source": s1, "action": "set_parent", "target": c1, "verb": "part_of",
+                     "evidence": "This sentence does not appear anywhere in the note", "rationale": "bad"},
+                    # External-managed target -> must be rejected!
+                    {"source": s1, "action": "set_parent", "target": x1, "verb": "part_of",
+                     "evidence": user_data["sources"][0]["excerpt"][:40], "rationale": "board"},
+                ]
+            })
+
+        with patch.object(wiki_gardener, "text_reply", side_effect=fake_reply):
+            plan = wiki_gardener.plan_garden(self.vault, selection=sel, dry_run=True, state_root=self.state)
+        self.assertEqual(plan["operations"], [])
+        self.assertGreaterEqual(plan["rejected_count"], 2)
+
+    # ── Phase 4: Workspace bindings, Git worktrees, project context & map ─────
+
+    def test_phase4_bindings_longest_ancestor_worktrees_context_and_map(self) -> None:
+        ws_parent = self.root / "code"
+        ws_child = ws_parent / "pinlist-app"
+        ws_nested_dir = ws_child / "src" / "widgets"
+        ws_nested_dir.mkdir(parents=True)
+
+        # Refuses binding to external-managed board!
+        with self.assertRaises(ValueError):
+            project_bindings.add_binding(self.vault, ws_child, "Pinlist.md", state_root=self.state)
+
+        # Bind parent folder to CM1B and nested folder to Pinlist -> longest ancestor wins!
+        b_parent = project_bindings.add_binding(
+            self.vault, ws_parent, "wiki/projects/Cross-Memory One Brain.md", state_root=self.state,
+        )
+        b_child = project_bindings.add_binding(
+            self.vault, ws_child, "wiki/projects/Pinlist Projesi.md", state_root=self.state,
+        )
+        self.assertTrue(b_parent["id"] and b_child["id"])
+        # Zero files written inside code folders and zero local paths written inside vault Markdown!
+        self.assertEqual(list(ws_child.glob(".*")), [])
+        proj_md = (self.vault / "wiki/projects/Pinlist Projesi.md").read_text(encoding="utf-8")
+        self.assertNotIn(str(ws_child), proj_md)
+
+        resolved_child = project_bindings.resolve_workspace(self.vault, ws_nested_dir, state_root=self.state)
+        self.assertIsNotNone(resolved_child)
+        self.assertEqual(resolved_child["project_path"], "wiki/projects/Pinlist Projesi.md")
+        resolved_parent = project_bindings.resolve_workspace(self.vault, ws_parent, state_root=self.state)
+        self.assertEqual(resolved_parent["project_path"], "wiki/projects/Cross-Memory One Brain.md")
+
+        # Compact project context: includes active decision, rule, protected board, due review; EXCLUDES superseded decision!
+        ctx = project_bindings.build_project_context(
+            self.vault, workspace=str(ws_nested_dir), max_chars=1500, state_root=self.state,
+        )
+        self.assertTrue(ctx["bound"])
+        self.assertEqual(ctx["project"]["path"], "wiki/projects/Pinlist Projesi.md")
+        dec_paths = {d["path"] for d in ctx["active_decisions"]}
+        self.assertIn("wiki/decisions/Pinlist Bildirim Mimarisi.md", dec_paths)
+        self.assertNotIn("wiki/decisions/Pinlist Eski Bildirim Kararı.md", dec_paths)
+        self.assertTrue(any(p["path"] == "wiki/preferences/Pinlist Stil Kuralı.md" for p in ctx["rules_and_preferences"]))
+        self.assertTrue(any(b["path"] == "Pinlist.md" and b["read_only"] for b in ctx["protected_boards"]))
+        self.assertTrue(any(dr["path"] == "wiki/decisions/Pinlist Bildirim Mimarisi.md" for dr in ctx["due_reviews"]))
+        self.assertLessEqual(len(ctx["context_brief"]), 1500)
+
+        # Deterministic managed project map refresh: inserts <!-- cm1b:map:start/end --> without touching prose, idempotent!
+        m_res = project_bindings.refresh_project_map(self.vault, "wiki/projects/Pinlist Projesi.md")
+        self.assertTrue(m_res.get("written"), m_res)
+        updated_proj = (self.vault / "wiki/projects/Pinlist Projesi.md").read_text(encoding="utf-8")
+        self.assertIn("## Overview\n- Built with local storage and desktop overlay support.", updated_proj)
+        self.assertIn("<!-- cm1b:map:start -->", updated_proj)
+        self.assertIn("[[Pinlist Bildirim Mimarisi]]", updated_proj)
+        self.assertIn("[[Pinlist Stil Kuralı]]", updated_proj)
+        m_res2 = project_bindings.refresh_project_map(self.vault, "wiki/projects/Pinlist Projesi.md")
+        self.assertTrue(m_res2.get("noop"))
+
+        # Remove binding cleanly.
+        rem = project_bindings.remove_binding(self.vault, b_child["id"], state_root=self.state)
+        self.assertEqual(rem["removed"], 1)
+
+    def test_phase4_git_worktree_resolution(self) -> None:
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git not available")
+        repo_dir = self.root / "git-repo"
+        wt_dir = self.root / "git-worktree-feature"
+        repo_dir.mkdir()
+        addr = "test" + chr(64) + "example.invalid"
+        env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": addr,
+               "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": addr}
+        subprocess.run([git, "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True, env=env)
+        (repo_dir / "README.md").write_text("hello\n", encoding="utf-8")
+        subprocess.run([git, "add", "README.md"], cwd=repo_dir, check=True, capture_output=True, env=env)
+        subprocess.run([git, "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True, env=env)
+        subprocess.run([git, "worktree", "add", "-b", "feat", str(wt_dir)], cwd=repo_dir, check=True, capture_output=True, env=env)
+
+        rec = project_bindings.add_binding(
+            self.vault, repo_dir, "wiki/projects/Cross-Memory One Brain.md", state_root=self.state,
+        )
+        self.assertIsNotNone(rec["git_common_key"])
+        # Sibling Git worktree resolves automatically via git_common_key!
+        wt_hit = project_bindings.resolve_workspace(self.vault, wt_dir, state_root=self.state)
+        self.assertIsNotNone(wt_hit)
+        self.assertEqual(wt_hit["project_path"], "wiki/projects/Cross-Memory One Brain.md")
+        self.assertEqual(wt_hit["match_type"], "git_worktree")
+
+        # prepare_write also picks up workspace binding automatically!
+        prep = knowledge_router.prepare_write(
+            self.vault, "New worktree benchmark note", title="Benchmark Notes",
+            workspace=str(wt_dir), state_root=self.state,
+        )
+        self.assertIsNotNone(prep["project"])
+        self.assertEqual(prep["project"]["path"], "wiki/projects/Cross-Memory One Brain.md")
+        self.assertEqual(prep["project"]["source"], "workspace_binding")
+
+    def test_mcp_server_exposes_15_tools_and_enforces_closed_schemas(self) -> None:
+        prep_json = json.loads(server.obsidian_prepare_write("Pinlist ayarları", title="Pinlist Ayarı"))
+        self.assertIn("candidates", prep_json)
+        self.assertIn("protected_targets", prep_json)
+        ctx_json = json.loads(server.obsidian_project_context(project="wiki/projects/Pinlist Projesi.md"))
+        self.assertTrue(ctx_json["bound"])
+        self.assertEqual(ctx_json["project"]["path"], "wiki/projects/Pinlist Projesi.md")
+        tools = server.mcp._tool_manager.list_tools()
+        self.assertEqual(len(tools), 15)
+        for tool_name in ("obsidian_prepare_write", "obsidian_project_context", "obsidian_save_note", "obsidian_update_note"):
+            tool = server.mcp._tool_manager.get_tool(tool_name)
+            self.assertIs(tool.parameters.get("additionalProperties"), False, tool_name)
+            with self.assertRaises(Exception):
+                tool.fn_metadata.arg_model.model_validate({"unknown_extra_arg": 1})
+
+    # ── Hardening regressions (Astra 6.3 P0 / P1 / P2 audit coverage) ─────────
+
+    def test_hardening_managed_markers_fail_closed_and_yaml_comments_protected(self) -> None:
+        # Duplicated/malformed markers must fail closed and NEVER delete intervening user prose.
+        malformed = (
+            "## Notes\n\n"
+            "<!-- cm1b:relations:start -->\n- uses [[Video Workflow]]\n"
+            "IMPORTANT USER PROSE BETWEEN BROKEN MARKERS\n"
+            "<!-- cm1b:relations:start -->\n<!-- cm1b:relations:end -->\n"
+        )
+        with self.assertRaises(ValueError):
+            knowledge_schema.merge_managed_relations(malformed, [("relates_to", "[[Pinlist Projesi]]")])
+
+        # Markers inside fenced code blocks must be ignored!
+        fenced = (
+            "## Example\n\n```markdown\n<!-- cm1b:map:start -->\nexample\n<!-- cm1b:map:end -->\n```\n\n"
+            "Real prose stays intact.\n"
+        )
+        updated, changed = knowledge_schema.apply_managed_map(fenced, "<!-- cm1b:map:start -->\n### Related\n- [[Pinlist Projesi]]\n<!-- cm1b:map:end -->")
+        self.assertTrue(changed)
+        self.assertIn("```markdown\n<!-- cm1b:map:start -->\nexample\n<!-- cm1b:map:end -->\n```", updated)
+        self.assertIn("Real prose stays intact.", updated)
+
+        # Inline YAML comment after boolean protection flag must still mark note protected.
+        commented_ext = "---\ncm1b_external_managed: true # generated\n---\n\nBody\n"
+        self.assertTrue(knowledge_schema.is_external_managed("notes/gen.md", commented_ext))
+
+        # set_fields bypass on save_note/update_note and default external protection on update/replace/move.
+        bypass = vault_ops.save_note(
+            "Bypass Test", "Attempting set_fields project bypass.",
+            set_fields={"project": "[[Pinlist]]"},
+        )
+        self.assertIn("error", bypass)
+        self.assertFalse(bypass.get("written", True))
+
+        upd_board = vault_ops.update_note("Pinlist.md", append="- unauthorized edit")
+        self.assertIn("error", upd_board)
+        rep_board = vault_ops.replace_text("Pinlist.md", "Fix timer notification", "Hacked")
+        self.assertIn("error", rep_board)
+        mv_board = vault_ops.move_note("Pinlist.md", "Pinlist Moved.md")
+        self.assertIn("error", mv_board)
+
+        # Verbatim evidence check preserves punctuation such as negative signs.
+        self.assertFalse(knowledge_schema.verify_evidence_quote("Thermal limit -50 degrees C.", "Thermal limit 50 degrees"))
+        self.assertTrue(knowledge_schema.verify_evidence_quote("Thermal limit -50 degrees C.", "Thermal limit -50 degrees"))
+
+    def test_hardening_part_of_cycle_pem_redaction_and_unrelated_supersede(self) -> None:
+        # Managed `part_of` reverse edge creates a cycle that MUST be rejected!
+        r1 = vault_ops.update_note(
+            "wiki/projects/Cross-Memory One Brain.md",
+            relations=[{"verb": "part_of", "target": "wiki/projects/Pinlist Projesi.md"}],
+        )
+        self.assertTrue(r1.get("written"), r1)
+        r2 = vault_ops.update_note(
+            "wiki/projects/Pinlist Projesi.md",
+            project="wiki/projects/Cross-Memory One Brain.md",
+        )
+        self.assertIn("error", r2)
+        self.assertIn("cycle", r2["error"].lower())
+
+        # Complete AND unterminated PEM private keys are redacted completely (zero payload leaked).
+        pem_hdr = "-----BEG" + "IN RSA PRIVATE KEY-----"
+        pem_ftr = "-----E" + "ND RSA PRIVATE KEY-----"
+        pem_body = f"{pem_hdr}\nMIIEowIBAAKCAQEASECRETKEYBODY1234567890\n{pem_ftr}\nSafe text"
+        cleaned_pem = knowledge_router.redact_sensitive_text(pem_body)
+        self.assertNotIn("SECRETKEYBODY", cleaned_pem)
+        self.assertIn("Safe text", cleaned_pem)
+
+        unterm_hdr = "-----BEG" + "IN PRIVATE KEY-----"
+        unterm_pem = f"Intro\n{unterm_hdr}\nUNTERMINATEDSECRET99999\nMOREKEYBYTES"
+        cleaned_unterm = knowledge_router.redact_sensitive_text(unterm_pem)
+        self.assertNotIn("UNTERMINATEDSECRET", cleaned_unterm)
+        self.assertNotIn("MOREKEYBYTES", cleaned_unterm)
+
+        # Unrelated supersede proposal MUST stage instead of hiding an unrelated note.
+        q = Queue(self.vault)
+        unrelated_sup = {
+            "action": "supersede", "target": "C1", "project": "",
+            "title": "Klima Bakım Takvimi", "type": "decision",
+            "summary": "Klima filtresi yılda iki kez temizlenir.",
+            "facts": ["Klima filtresi yılda iki kez temizlenir"],
+            "relations": [], "related": [], "aliases": [],
+        }
+        outcome, _ = am.apply_proposal(
+            self.vault, q, unrelated_sup, "2026-12-27", "auto",
+            id_to_path={"C1": "wiki/decisions/Pinlist Bildirim Mimarisi.md"},
+        )
+        self.assertEqual(outcome, "staged")
+
+    def test_hardening_multi_note_grouped_undo_with_bookkeeping_and_dry_run_cli(self) -> None:
+        # Multi-note grouped apply + undo WITH bookkeeping enabled (both notes share log.md!).
+        pinlist_inbox = "Inbox/automatic-notes/Pinlist Widget Kısayol Ayarı.md"
+        cm1b_inbox = "Inbox/automatic-notes/CM1B Tanıtım Videosu Planı.md"
+        orig_pinlist = (self.vault / pinlist_inbox).read_text(encoding="utf-8")
+        orig_cm1b = (self.vault / cm1b_inbox).read_text(encoding="utf-8")
+        log_path = self.vault / "log.md"
+        orig_log = log_path.read_text(encoding="utf-8") if log_path.exists() else None
+
+        plan = wiki_gardener.plan_garden(self.vault, selection=None, state_root=self.state)
+        self.assertGreaterEqual(len(plan["operations"]), 2, plan)
+
+        # CLI --dry-run with --apply and --dismiss MUST NOT mutate vault or plan!
+        rc = wiki_gardener.main([
+            "--vault", str(self.vault), "--state-root", str(self.state),
+            "--apply", plan["plan_id"], "--dry-run",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual((self.vault / pinlist_inbox).read_text(encoding="utf-8"), orig_pinlist)
+        self.assertEqual((self.vault / cm1b_inbox).read_text(encoding="utf-8"), orig_cm1b)
+
+        # Apply BOTH operations in one batch (creating two sequential log.md edits!).
+        applied = wiki_gardener.apply_garden_plan(self.vault, plan["plan_id"], state_root=self.state)
+        self.assertGreaterEqual(applied["applied"], 2, applied)
+        self.assertTrue(log_path.is_file())
+
+        # Grouped undo MUST preflight cleanly across shared log.md and restore EVERY file byte-for-byte!
+        undo_plan = wiki_gardener.undo_garden_batch(self.vault, applied["batch_id"], apply=False, state_root=self.state)
+        self.assertEqual(undo_plan["eligible"], applied["applied"], undo_plan)
+        undone = wiki_gardener.undo_garden_batch(self.vault, applied["batch_id"], apply=True, state_root=self.state)
+        self.assertEqual(undone["undone"], applied["applied"], undone)
+        self.assertEqual((self.vault / pinlist_inbox).read_text(encoding="utf-8"), orig_pinlist)
+        self.assertEqual((self.vault / cm1b_inbox).read_text(encoding="utf-8"), orig_cm1b)
+        if orig_log is None:
+            self.assertFalse(log_path.exists())
+        else:
+            self.assertEqual(log_path.read_text(encoding="utf-8"), orig_log)
+
+        # Private state inside vault MUST be rejected!
+        with self.assertRaises(ValueError):
+            wiki_gardener.scan_inventory(self.vault, state_root=self.vault / "bad-state")
+        with self.assertRaises(ValueError):
+            project_bindings.list_bindings(self.vault, state_root=self.vault / "bad-state")
+
+    def test_hardening_large_project_map_no_truncation_and_obsolete_child_removal(self) -> None:
+        # Write a >24,000-char project note (exceeding read_note's 20,000-char page limit) and verify
+        # refresh_project_map preserves the entire file without truncation or duplicate blocks!
+        big_proj = self.vault / "wiki/projects/Big Project.md"
+        big_tail = "TAIL_MARKER_BEYOND_20K_BOUNDARY_INTACT"
+        _write(
+            big_proj,
+            "---\ntitle: Big Project\ntype: project\ndate: 2026-12-01\ntags:\n  - project\nai-first: true\n---\n\n"
+            "## For future agent\nLarge project summary.\n\n## Details\n"
+            + ("Long paragraph content line for size check.\n" * 600)
+            + f"\n{big_tail}\n",
+        )
+        child = self.vault / "wiki/decisions/Big Decision.md"
+        _write(
+            child,
+            "---\ntitle: Big Decision\ntype: decision\ndate: 2026-12-02\nstatus: active\n"
+            "project: \"[[Big Project]]\"\ntags:\n  - decision\nai-first: true\n---\n\n"
+            "## For future agent\nActive decision for Big Project.\n",
+        )
+        vault_ops.invalidate_entity_index()
+        res1 = project_bindings.refresh_project_map(self.vault, "wiki/projects/Big Project.md")
+        self.assertTrue(res1.get("written"), res1)
+        after1 = big_proj.read_text(encoding="utf-8")
+        self.assertIn(big_tail, after1)
+        self.assertEqual(after1.count("<!-- cm1b:map:start -->"), 1)
+        self.assertIn("[[Big Decision]]", after1)
+
+        # Archive the child -> refreshing map MUST NOT perpetuate [[Big Decision]] via generated map links,
+        # and MUST cleanly remove the now-empty managed map block!
+        _write(
+            child,
+            "---\ntitle: Big Decision\ntype: decision\ndate: 2026-12-02\nstatus: archived\n"
+            "project: \"[[Big Project]]\"\ntags:\n  - decision\nai-first: true\n---\n\n"
+            "## For future agent\nArchived decision.\n",
+        )
+        vault_ops.invalidate_entity_index()
+        res2 = project_bindings.refresh_project_map(self.vault, "wiki/projects/Big Project.md")
+        self.assertTrue(res2.get("written"), res2)
+        after2 = big_proj.read_text(encoding="utf-8")
+        self.assertIn(big_tail, after2)
+        self.assertNotIn("<!-- cm1b:map:start -->", after2)
+        self.assertNotIn("[[Big Decision]]", after2)
+
+    def test_hardening_live_capture_correct_accepts_project_after_related(self) -> None:
+        res = live_capture.capture(
+            "Cross-Memory One Brain memory budget is 256 MB on desktop.",
+            "project_fact",
+        )
+        self.assertEqual(res["status"], "saved", res)
+        # Simulate Wiki Gardener appending `project:` AFTER existing `related:`!
+        upd = vault_ops.update_note(
+            res["saved"],
+            project="wiki/projects/Cross-Memory One Brain.md",
+            expected_rev=res["rev"],
+        )
+        self.assertTrue(upd.get("written"), upd)
+        text_mid = (self.vault / res["saved"]).read_text(encoding="utf-8")
+        self.assertLess(text_mid.index("related:"), text_mid.index("project:"))
+
+        # Single-measurement _correct() MUST STILL SUCCEED and preserve `project:`!
+        corr = live_capture.capture(
+            "Cross-Memory One Brain memory budget is 512 MB on desktop.",
+            "project_fact",
+            replaces=res["saved"],
+            expected_rev=upd["rev"],
+        )
+        self.assertEqual(corr["status"], "updated", corr)
+        text_final = (self.vault / res["saved"]).read_text(encoding="utf-8")
+        self.assertIn("512 MB", text_final)
+        self.assertIn('project: "[[Cross-Memory One Brain]]"', text_final)
+
+    def test_hardening_mid_batch_failure_rollback_same_note_chain_and_closed_mcp_schemas(self) -> None:
+        from pydantic import ValidationError
+
+        # 1. Verify closed top-level schemas (`extra="forbid"`) reject unknown kwargs on the new MCP tools.
+        for tool_name, valid_args in (
+            ("obsidian_prepare_write", {"text": "Pinlist ayarları", "title": "Pinlist Ayarı"}),
+            ("obsidian_project_context", {"project": "wiki/projects/Pinlist Projesi.md"}),
+        ):
+            tool = server.mcp._tool_manager.get_tool(tool_name)
+            self.assertIsNotNone(tool)
+            self.assertEqual(tool.parameters.get("additionalProperties"), False, tool_name)
+            with self.assertRaises(ValidationError):
+                tool.fn_metadata.arg_model.model_validate({**valid_args, "unexpected_kwarg": "bad"})
+
+        # 2. Mid-batch failure automatically rolls back earlier writes cleanly!
+        pinlist_inbox = "Inbox/automatic-notes/Pinlist Widget Kısayol Ayarı.md"
+        cm1b_inbox = "Inbox/automatic-notes/CM1B Tanıtım Videosu Planı.md"
+        orig_pinlist = (self.vault / pinlist_inbox).read_text(encoding="utf-8")
+        orig_cm1b = (self.vault / cm1b_inbox).read_text(encoding="utf-8")
+        log_path = self.vault / "log.md"
+        orig_log = log_path.read_text(encoding="utf-8") if log_path.exists() else None
+
+        plan = wiki_gardener.plan_garden(self.vault, selection=None, state_root=self.state)
+        self.assertGreaterEqual(len(plan["operations"]), 2, plan)
+
+        real_update = vault_ops.update_note
+        calls = {"n": 0}
+
+        def fail_on_second(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return {"error": "simulated mid-batch I/O failure", "written": False}
+            return real_update(*args, **kwargs)
+
+        with patch.object(vault_ops, "update_note", side_effect=fail_on_second):
+            mid_res = wiki_gardener.apply_garden_plan(self.vault, plan["plan_id"], state_root=self.state)
+        self.assertEqual(mid_res["applied"], 0, mid_res)
+        self.assertEqual(mid_res["rolled_back"], 1, mid_res)
+        self.assertFalse(mid_res.get("rollback_errors"), mid_res)
+        self.assertEqual((self.vault / pinlist_inbox).read_text(encoding="utf-8"), orig_pinlist)
+        self.assertEqual((self.vault / cm1b_inbox).read_text(encoding="utf-8"), orig_cm1b)
+        if orig_log is None:
+            self.assertFalse(log_path.exists())
+        else:
+            self.assertEqual(log_path.read_text(encoding="utf-8"), orig_log)
+
+        # 3. Same-note chained operations (set_parent + add_relation on CM1B Tanıtım Videosu Planı)
+        # apply cleanly and roll back byte-for-byte via grouped undo!
+        cm1b_note = vault_ops.read_note(cm1b_inbox)
+        cm1b_proj = vault_ops.read_note("wiki/projects/Cross-Memory One Brain.md")
+        vid_conc = vault_ops.read_note("wiki/concepts/Video Workflow.md")
+        custom_plan_id = "garden-chain-test"
+        gdir = wiki_gardener._gardener_dir(self.vault, self.state)
+        plans_path = gdir / "garden-plans.json"
+        store = wiki_gardener._load_json(plans_path, {"version": 1, "plans": []})
+        store["plans"].insert(0, {
+            "plan_id": custom_plan_id,
+            "vault": str(self.vault),
+            "status": "pending",
+            "operations": [
+                {
+                    "op_id": "op-chain-1", "status": "pending", "action": "set_parent",
+                    "source_path": cm1b_inbox, "source_rev": cm1b_note["rev"],
+                    "target_path": "wiki/projects/Cross-Memory One Brain.md", "target_rev": cm1b_proj["rev"],
+                    "verb": "part_of", "evidence": "CM1B demo kaydı",
+                },
+                {
+                    "op_id": "op-chain-2", "status": "pending", "action": "add_relation",
+                    "source_path": cm1b_inbox, "source_rev": cm1b_note["rev"],
+                    "target_path": "wiki/concepts/Video Workflow.md", "target_rev": vid_conc["rev"],
+                    "verb": "uses", "evidence": "Video Workflow",
+                },
+            ],
+        })
+        wiki_gardener._save_json(plans_path, store)
+
+        chain_apply = wiki_gardener.apply_garden_plan(self.vault, custom_plan_id, state_root=self.state)
+        self.assertEqual(chain_apply["applied"], 2, chain_apply)
+        chained_text = (self.vault / cm1b_inbox).read_text(encoding="utf-8")
+        self.assertIn('project: "[[Cross-Memory One Brain]]"', chained_text)
+        self.assertIn("- uses [[Video Workflow]]", chained_text)
+
+        chain_undo = wiki_gardener.undo_garden_batch(self.vault, chain_apply["batch_id"], apply=True, state_root=self.state)
+        self.assertEqual(chain_undo["undone"], 2, chain_undo)
+        self.assertEqual((self.vault / cm1b_inbox).read_text(encoding="utf-8"), orig_cm1b)
+
+    def test_hardening_noncanonical_cycle_raw_append_pem_redact_and_dismiss_preflight(self) -> None:
+        # 1. Non-canonical `./` path self-cycle and raw append/replace_text cycle guards.
+        self_cycle = vault_ops.update_note(
+            "./wiki/projects/Pinlist Projesi.md",
+            project="wiki/projects/Pinlist Projesi.md",
+        )
+        self.assertIn("error", self_cycle)
+        self.assertIn("cycle", self_cycle["error"].lower())
+
+        raw_append_cycle = vault_ops.update_note(
+            "wiki/projects/Pinlist Projesi.md",
+            append="<!-- cm1b:relations:start -->\n- part_of [[Pinlist Projesi]]\n<!-- cm1b:relations:end -->",
+        )
+        self.assertIn("error", raw_append_cycle)
+        self.assertIn("cycle", raw_append_cycle["error"].lower())
+
+        raw_replace_cycle = vault_ops.replace_text(
+            "wiki/projects/Pinlist Projesi.md",
+            "## Overview",
+            "## Overview\n<!-- cm1b:relations:start -->\n- part_of [[Pinlist Projesi]]\n<!-- cm1b:relations:end -->",
+        )
+        self.assertIn("error", raw_replace_cycle)
+        self.assertIn("cycle", raw_replace_cycle["error"].lower())
+
+        # 2. archive_maintenance.redact_text fully strips unterminated multi-line PEM payloads.
+        unterm_hdr = "-----BEG" + "IN PRIVATE KEY-----"
+        unterm_pem = f"Prefix\n{unterm_hdr}\nLINE1SECRETKEYBODY\nLINE2SECRETKEYBODY"
+        redacted, redacted_count = am.redact_text(unterm_pem)
+        self.assertGreaterEqual(redacted_count, 1)
+        self.assertNotIn("LINE1SECRETKEYBODY", redacted)
+        self.assertNotIn("LINE2SECRETKEYBODY", redacted)
+        self.assertIn("Prefix", redacted)
+
+        # 3. Dismissed operation cannot be applied via an older saved plan, and strict JSON schema rejects bad types.
+        p1 = wiki_gardener.plan_garden(self.vault, selection=None, force_rescan=True, state_root=self.state)
+        p2 = wiki_gardener.plan_garden(self.vault, selection=None, force_rescan=True, state_root=self.state)
+        self.assertTrue(p1["operations"] and p2["operations"])
+        target_op = p2["operations"][0]
+        dis = wiki_gardener.dismiss_garden_operation(
+            self.vault, p2["plan_id"], target_op["op_id"], state_root=self.state,
+        )
+        self.assertTrue(dis["dismissed"])
+        older_op_id = next(
+            o["op_id"] for o in p1["operations"]
+            if o["source_path"] == target_op["source_path"] and o["target_path"] == target_op["target_path"]
+        )
+        blocked = wiki_gardener.apply_garden_plan(
+            self.vault, p1["plan_id"], op_ids=[older_op_id], state_root=self.state,
+        )
+        self.assertTrue(blocked.get("preflight_failed"), blocked)
+        self.assertEqual(blocked["applied"], 0)
+        self.assertTrue(any("dismissed" in str(e).lower() for e in blocked["errors"]), blocked)
+
+        bad_json = self.state / "bad-schema.json"
+        bad_json.write_text('{"version": 1, "plans": {"not": "a list"}}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            wiki_gardener._load_json(bad_json, {"version": 1, "plans": []}, strict=True, schema={"plans": list})
+
+
+if __name__ == "__main__":
+    unittest.main()

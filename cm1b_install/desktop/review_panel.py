@@ -17,6 +17,7 @@ from payload.scripts.osb_platform import hermes_home
 from payload.scripts.review_queue import ReviewError, target_path
 from ..guarded_review import ARCHIVE_WRITE_UNAVAILABLE, GuardedReview
 from ..review import Draft, Preview, Review, archive_title, draft_order, resulting_note
+from .. import wiki_gardener
 from .appearance import round_panel
 from .window import ASH, BRIGHT, CARD, COPPER, DARK_LINE, GRAPHITE, INK, MUTED, OBSIDIAN, PAPER, SELECTED
 
@@ -171,6 +172,281 @@ def new_destination(row: Draft) -> str:
     return f"{folder}/Capture {sha256(row.id.encode()).hexdigest()[:12]}.md"
 
 
+class GardenPlansDialog(tk.Toplevel):
+    """Review-first Wiki Gardener dialog for inspecting, approving, dismissing, and undoing link plans."""
+
+    def __init__(self, panel):
+        super().__init__(panel.root)
+        self.panel = panel
+        self.app = app = panel.app
+        self.vault = panel.vault
+        self.sandbox = app.desktop.sandbox is not None
+        self.state_root = app.desktop.state_dir if self.sandbox else None
+        self.plans: list[dict] = []
+        self.batches: list[dict] = []
+        self.op_index: dict[str, tuple[str, dict]] = {}
+        self.status_var = tk.StringVar(master=self)
+
+        px = app.px
+        self.configure(background=PAPER, padx=px(16), pady=px(14))
+        self.title(app.t("Wiki Gardener"))
+        self.transient(panel.root)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+
+        header = tk.Frame(self, background=PAPER)
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        app.label(header, "Wiki Gardener", size=19, display=True, background=PAPER).grid(row=0, column=0, sticky="w")
+        self.scan_btn = ttk.Button(header, text=app.t("Scan vault"), command=self.scan_vault, style="Primary.TButton")
+        self.scan_btn.grid(row=0, column=1, padx=(px(8), 0))
+        self.undo_btn = ttk.Button(header, text=app.t("Undo last batch"), command=self.undo_last_batch, style="Quiet.TButton")
+        self.undo_btn.grid(row=0, column=2, padx=(px(6), 0))
+
+        app.label(self, variable=self.status_var, size=10, color=MUTED, background=PAPER).grid(
+            row=1, column=0, sticky="w", pady=(px(4), px(8)))
+
+        body = tk.Frame(self, background=PAPER)
+        body.grid(row=2, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=2)
+        body.columnconfigure(1, weight=3)
+        body.rowconfigure(0, weight=1)
+
+        left = tk.Frame(body, background=PAPER)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, px(10)))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(0, weight=1)
+        self.op_list = tk.Listbox(left, font=(app.family, 10), exportselection=False,
+                                  background=CARD, foreground=INK, selectbackground=SELECTED, selectforeground=INK,
+                                  relief="flat", highlightthickness=1, selectmode="browse")
+        self.op_list.grid(row=0, column=0, sticky="nsew")
+        lscroll = ttk.Scrollbar(left, orient="vertical", command=self.op_list.yview)
+        lscroll.grid(row=0, column=1, sticky="ns")
+        self.op_list.configure(yscrollcommand=lscroll.set)
+        self.op_list.bind("<<ListboxSelect>>", self.show_selected)
+
+        right = tk.Frame(body, background=OBSIDIAN, padx=px(12), pady=px(10))
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(0, weight=1)
+        self.diff_view = tk.Text(right, wrap="word", font=(app.family, 10), background=GRAPHITE, foreground=BRIGHT,
+                                 relief="flat", padx=px(10), pady=px(8), state="disabled")
+        self.diff_view.grid(row=0, column=0, sticky="nsew")
+        rscroll = ttk.Scrollbar(right, orient="vertical", command=self.diff_view.yview)
+        rscroll.grid(row=0, column=1, sticky="ns")
+        self.diff_view.configure(yscrollcommand=rscroll.set)
+
+        footer = tk.Frame(self, background=PAPER)
+        footer.grid(row=3, column=0, sticky="ew", pady=(px(10), 0))
+        footer.columnconfigure(0, weight=1)
+        self.dismiss_btn = ttk.Button(footer, text=app.t("Dismiss"), command=self.dismiss_selected, style="Quiet.TButton")
+        self.dismiss_btn.grid(row=0, column=1, padx=(0, px(6)))
+        self.apply_one_btn = ttk.Button(footer, text=app.t("Apply selected"), command=self.apply_selected, style="Quiet.TButton")
+        self.apply_one_btn.grid(row=0, column=2, padx=(0, px(6)))
+        self.apply_all_btn = ttk.Button(footer, text=app.t("Apply all pending"), command=self.apply_all, style="Primary.TButton")
+        self.apply_all_btn.grid(row=0, column=3)
+
+        self.bind("<Escape>", lambda _: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.minsize(px(640), px(420))
+        self.geometry(f"{px(820)}x{px(520)}")
+        self.reload()
+
+    def _set_diff(self, text: str) -> None:
+        self.diff_view.configure(state="normal")
+        self.diff_view.delete("1.0", "end")
+        self.diff_view.insert("1.0", text)
+        self.diff_view.configure(state="disabled")
+
+    def reload(self) -> None:
+        if self.vault is None:
+            return
+        self.plans = wiki_gardener.list_garden_plans(self.vault, state_root=self.state_root)
+        self.batches = [b for b in wiki_gardener.list_garden_batches(self.vault, state_root=self.state_root)
+                        if b.get("status") == "applied"]
+        self.op_list.delete(0, "end")
+        self.op_index.clear()
+        keys: list[str] = []
+        for plan in self.plans:
+            pid = plan.get("plan_id", "")
+            for op in plan.get("operations") or ():
+                if op.get("status") != "pending":
+                    continue
+                oid = op.get("op_id", "")
+                key = f"{pid}:{oid}"
+                self.op_index[key] = (pid, op)
+                keys.append(key)
+                label = f"[{op.get('action')}] {op.get('source_title')} → {op.get('target_title')}"
+                self.op_list.insert("end", label)
+        self._ordered_keys = keys
+        pending = len(keys)
+        self.status_var.set(self.app.t(
+            "{pending} pending link proposals · {batches} undoable batches",
+            pending=pending, batches=len(self.batches),
+        ))
+        self.undo_btn.configure(state="normal" if (self.batches and not self.sandbox) else "disabled")
+        self.apply_all_btn.configure(state="normal" if (pending and not self.sandbox) else "disabled")
+        if pending:
+            self.op_list.selection_set(0)
+            self.show_selected()
+        else:
+            self._set_diff(self.app.t("No pending Wiki Gardener proposals. Select Scan vault to inspect disconnected notes."))
+            self.dismiss_btn.configure(state="disabled")
+            self.apply_one_btn.configure(state="disabled")
+
+    def _selected_entry(self):
+        sel = self.op_list.curselection()
+        if not sel:
+            return None, None
+        idx = sel[0]
+        if idx >= len(self._ordered_keys):
+            return None, None
+        return self.op_index[self._ordered_keys[idx]]
+
+    def show_selected(self, _event=None) -> None:
+        pid, op = self._selected_entry()
+        if op is None:
+            self.dismiss_btn.configure(state="disabled")
+            self.apply_one_btn.configure(state="disabled")
+            return
+        self.dismiss_btn.configure(state="normal" if not self.sandbox else "disabled")
+        self.apply_one_btn.configure(state="normal" if not self.sandbox else "disabled")
+        lines = [
+            f"Plan: {pid}",
+            f"Source: {op.get('source_path')} ({op.get('source_role')})",
+            f"Action: {op.get('action')} ({op.get('verb')}) -> {op.get('target_path')}",
+            f"Evidence: \"{op.get('evidence')}\"",
+            f"Rationale: {op.get('rationale')}",
+            "",
+            op.get("diff_preview") or "",
+        ]
+        self._set_diff("\n".join(lines))
+
+    def scan_vault(self) -> None:
+        if self.vault is None or self.app.busy:
+            return
+        vault = self.vault
+        state_root = self.state_root
+        sandbox = self.sandbox
+
+        def done(plan):
+            if not self.winfo_exists():
+                return
+            self.reload()
+            self.app.notice_text(
+                self.app.t("Wiki Gardener found {count} verified proposals.", count=len(plan.get("operations") or ()))
+            )
+
+        self.app.run(
+            lambda: wiki_gardener.plan_garden(vault, selection=None, dry_run=sandbox, state_root=state_root),
+            done,
+            "Scanning vault with Wiki Gardener…",
+            "Could not scan vault with Wiki Gardener.",
+        )
+
+    def dismiss_selected(self) -> None:
+        pid, op = self._selected_entry()
+        if op is None or self.vault is None or self.app.busy or self.sandbox:
+            return
+        wiki_gardener.dismiss_garden_operation(self.vault, pid, op["op_id"], state_root=self.state_root)
+        if self.winfo_exists():
+            self.reload()
+        self.app.notice_text("Proposal dismissed permanently for this note version.")
+
+    def apply_selected(self) -> None:
+        pid, op = self._selected_entry()
+        if op is None or self.vault is None or self.app.busy or self.sandbox:
+            return
+        vault, state_root, oid = self.vault, self.state_root, op["op_id"]
+        self.app.run(
+            lambda: wiki_gardener.apply_garden_plan(vault, pid, op_ids=[oid], state_root=state_root),
+            self._after_apply,
+            "Applying Wiki Gardener change…",
+            "Could not apply Wiki Gardener change.",
+        )
+
+    def apply_all(self) -> None:
+        if self.vault is None or self.app.busy or self.sandbox or not self.plans:
+            return
+        pending_plans = [
+            p["plan_id"] for p in self.plans
+            if any(o.get("status") == "pending" for o in p.get("operations") or ())
+        ]
+        if not pending_plans:
+            return
+        vault, state_root = self.vault, self.state_root
+
+        def work():
+            total_applied = 0
+            all_errors: list = []
+            preflight_failed = False
+            for pid in pending_plans:
+                res = wiki_gardener.apply_garden_plan(vault, pid, state_root=state_root)
+                total_applied += int(res.get("applied", 0))
+                if res.get("preflight_failed"):
+                    preflight_failed = True
+                if res.get("error"):
+                    all_errors.append(res["error"])
+                all_errors.extend(res.get("errors") or [])
+            return {
+                "applied": total_applied,
+                "preflight_failed": preflight_failed,
+                "errors": all_errors,
+            }
+
+        self.app.run(
+            work,
+            self._after_apply,
+            "Applying Wiki Gardener plan…",
+            "Could not apply Wiki Gardener plan.",
+        )
+
+    def _after_apply(self, res: dict) -> None:
+        if self.winfo_exists():
+            self.reload()
+        errs = res.get("errors") or []
+        if res.get("preflight_failed") and not res.get("applied"):
+            self.app.notice_text("Some notes changed since scanning. Scan vault again before applying.", error=True)
+        elif res.get("applied") and not errs and not res.get("preflight_failed"):
+            self.app.notice_text(self.app.t("Applied {count} Wiki Gardener changes.", count=res["applied"]))
+        elif res.get("applied"):
+            self.app.notice_text(
+                self.app.t("Applied {count} Wiki Gardener changes.", count=res["applied"]) + f" ({len(errs)} issues)",
+                error=True,
+            )
+        else:
+            self.app.notice_text(str(res.get("error") or (errs[0] if errs else "No changes applied.")), error=True)
+
+    def undo_last_batch(self) -> None:
+        if not self.batches or self.vault is None or self.app.busy or self.sandbox:
+            return
+        batch_id = self.batches[0]["batch_id"]
+        vault, state_root = self.vault, self.state_root
+
+        def done(res):
+            if self.winfo_exists():
+                self.reload()
+            self.app.notice_text(
+                self.app.t("Undid {count} Wiki Gardener changes.", count=res.get("undone", 0))
+                if not res.get("error") else str(res["error"]),
+                error=bool(res.get("error")),
+            )
+
+        self.app.run(
+            lambda: wiki_gardener.undo_garden_batch(vault, batch_id, apply=True, state_root=state_root),
+            done,
+            "Undoing Wiki Gardener batch…",
+            "Could not undo Wiki Gardener batch.",
+        )
+
+    def close(self) -> None:
+        self.panel.gardener_dialog = None
+        for widget in tuple(self.app._captions):
+            if str(widget).startswith(str(self) + "."):
+                self.app._captions.pop(widget)
+        self.destroy()
+
+
 class ReviewPanel(tk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, background=PAPER)
@@ -181,6 +457,7 @@ class ReviewPanel(tk.Frame):
         self.note_timer = None
         self.note_names = ()
         self.note_picker = None
+        self.gardener_dialog = None
         self.last_kind = "new"
         self.polling = False
         self.poll_timer = None
@@ -219,8 +496,10 @@ class ReviewPanel(tk.Frame):
         self.refresh_button = ttk.Button(heading, text="Refresh", command=lambda: self.refresh(force=True),
                                          style="Quiet.TButton")
         self.refresh_button.grid(row=0, column=1, rowspan=2, padx=(0, app.px(8)))
+        self.gardener_button = ttk.Button(heading, text="Wiki Gardener", command=self.open_gardener, style="Quiet.TButton")
+        self.gardener_button.grid(row=0, column=2, rowspan=2, padx=(0, app.px(8)))
         self.backup_button = ttk.Button(heading, text="Back up drafts", command=self.backup, style="Quiet.TButton")
-        self.backup_button.grid(row=0, column=2, rowspan=2)
+        self.backup_button.grid(row=0, column=3, rowspan=2)
         app.label(heading, variable=self.missing, size=11, color=MUTED, background=PAPER).grid(
             row=1, column=0, sticky="w", pady=(app.px(5), 0))
         self.hold_status = app.label(self, "", size=10, color=MUTED, background=PAPER)
@@ -325,7 +604,8 @@ class ReviewPanel(tk.Frame):
         self.approve_button.grid(row=0, column=2, padx=(0, px(6)))
         self.save_button = ttk.Button(actions, text="Save", command=self.save, style="Reader.TButton")
         self.save_button.grid(row=0, column=3)
-        for button, label in ((self.refresh_button, "Refresh"), (self.backup_button, "Back up drafts"),
+        for button, label in ((self.refresh_button, "Refresh"), (self.gardener_button, "Wiki Gardener"),
+                              (self.backup_button, "Back up drafts"),
                               (self.preview_button, "Review changes"), (self.approve_button, "Approve"),
                               (self.save_button, "Save")):
             app.caption(button, label)
@@ -642,6 +922,7 @@ class ReviewPanel(tk.Frame):
                                       and not self.read_error and bool(self.plan and self.plan.confirmation))
         for control, enable in (
             (self.refresh_button, not waiting and not self.polling and self.vault is not None),
+            (self.gardener_button, not waiting and self.vault is not None),
             (self.backup_button, not waiting and not self.polling and self.read_cancel is None and self.vault is not None),
             (self.preview_button, editable and has_destination and archive_idle),
             (self.approve_button, editable and not self.show_current and reviewed and can_confirm),
@@ -747,6 +1028,8 @@ class ReviewPanel(tk.Frame):
     def refresh(self, *, force=False, background=False) -> None:
         selected = self.app.vault
         if self.vault != selected:
+            if self.gardener_dialog is not None and self.gardener_dialog.winfo_exists():
+                self.gardener_dialog.close()
             self.cancel_read()
             self.read_error = ""
             if self.poll_cancel is not None:
@@ -889,7 +1172,17 @@ class ReviewPanel(tk.Frame):
     def transient_review_warning(warning: str) -> bool:
         return warning.startswith(("Guarded maintenance is running.", "Archive verification timed out."))
 
+    def open_gardener(self) -> None:
+        if self.vault is None or self.app.busy:
+            return
+        if self.gardener_dialog is not None and self.gardener_dialog.winfo_exists():
+            self.gardener_dialog.lift()
+            return
+        self.gardener_dialog = GardenPlansDialog(self)
+
     def close(self) -> None:
+        if self.gardener_dialog is not None and self.gardener_dialog.winfo_exists():
+            self.gardener_dialog.close()
         if self.note_picker is not None:
             self.note_picker.close()
         self.cancel_read()

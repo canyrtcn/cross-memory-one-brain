@@ -13,7 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from payload.scripts.review_queue import ReviewError
 from tools.build_supplemental_index import active_model
-from .. import drive_maintenance
+from .. import drive_maintenance, project_context
 from ..maintenance import backup_folder, manage, parse_day, parse_frequency, parse_time, parse_weekday
 from ..maintenance_model import ArchiveModel, model_settings
 from ..maintenance_scheduler import FREQUENCIES, WEEKDAYS
@@ -451,6 +451,232 @@ class DriveBackupPanel:
         set_widget_state(self.refresh_button, "normal" if idle and self.vault is not None else "disabled")
 
 
+class ProjectBindingsPanel:
+    """Bind local project directories to canonical vault project notes without touching project repos."""
+
+    def __init__(self, frame, app, wrap_label):
+        self.app = app
+        self.vault: Path | None = None
+        self.bindings: list[dict] = []
+        self.choices: list[dict] = []
+        self.examples: dict[Path, list[dict]] = {}
+        self.workspace_var = tk.StringVar()
+        self.project_var = tk.StringVar()
+        self.status_var = tk.StringVar()
+
+        px = app.px
+        frame.columnconfigure(0, weight=1)
+        app.label(frame, "Project workspace bindings", size=19, display=True).grid(row=0, column=0, sticky="w")
+        self.refresh_button = app.caption(
+            ttk.Button(frame, command=self.reload, style="CardQuiet.TButton"), "Refresh bindings"
+        )
+        self.refresh_button.grid(row=0, column=1, sticky="e")
+
+        intro = app.label(
+            frame,
+            "Map local code directories (and their Git worktrees) to canonical vault project notes. "
+            "Bindings stay private in CM1B state — no files are written into your repositories or Markdown notes.",
+            size=10, color=MUTED,
+        )
+        intro.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(5), px(8)))
+        wrap_label(intro)
+
+        form = tk.Frame(frame, background=CARD)
+        form.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, px(8)))
+        form.columnconfigure(0, weight=3)
+        form.columnconfigure(2, weight=2)
+        app.label(form, "Workspace folder", size=9, bold=True).grid(row=0, column=0, sticky="w")
+        app.label(form, "Vault project note", size=9, bold=True).grid(row=0, column=2, sticky="w", padx=(px(8), 0))
+        self.workspace_entry = ttk.Entry(form, textvariable=self.workspace_var, style="Backup.TEntry")
+        self.workspace_entry.grid(row=1, column=0, sticky="ew", pady=(px(3), 0))
+        self.browse_button = app.caption(
+            ttk.Button(form, command=self.browse_workspace, style="CardQuiet.TButton"), "Browse…"
+        )
+        self.browse_button.grid(row=1, column=1, padx=(px(6), 0), pady=(px(3), 0))
+        self.project_picker = ttk.Combobox(form, textvariable=self.project_var, state="readonly", style="Card.TCombobox")
+        self.project_picker.grid(row=1, column=2, sticky="ew", padx=(px(8), 0), pady=(px(3), 0))
+
+        btns = tk.Frame(frame, background=CARD)
+        btns.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, px(8)))
+        self.bind_button = app.caption(
+            ttk.Button(btns, command=self.bind_folder, style="Update.TButton"), "Bind folder"
+        )
+        self.bind_button.grid(row=0, column=0, sticky="w", padx=(0, px(6)))
+        self.remove_button = app.caption(
+            ttk.Button(btns, command=self.remove_selected, style="CardQuiet.TButton"), "Remove binding"
+        )
+        self.remove_button.grid(row=0, column=1, sticky="w", padx=(0, px(6)))
+        self.map_button = app.caption(
+            ttk.Button(btns, command=self.refresh_selected_map, style="CardQuiet.TButton"), "Refresh project map"
+        )
+        self.map_button.grid(row=0, column=2, sticky="w")
+
+        self.list_box = tk.Listbox(frame, height=4, font=(app.family, 10), exportselection=False,
+                                   background=PAPER, foreground=INK, relief="flat", highlightthickness=1,
+                                   selectmode="browse")
+        self.list_box.grid(row=4, column=0, columnspan=2, sticky="ew")
+        self.list_box.bind("<<ListboxSelect>>", lambda _: self.render())
+        status_lbl = app.label(frame, variable=self.status_var, size=9, color=MUTED)
+        status_lbl.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(px(4), 0))
+        wrap_label(status_lbl)
+
+        self.fields = [
+            self.refresh_button, self.workspace_entry, self.browse_button,
+            self.project_picker, self.bind_button, self.remove_button, self.map_button,
+        ]
+        self.render()
+
+    def _state_root(self) -> Path | None:
+        return self.app.desktop.state_dir if self.app.desktop.sandbox is not None else None
+
+    def reset_for_vault(self, vault):
+        self.vault = vault
+        self.bindings = []
+        self.choices = []
+        self.workspace_var.set("")
+        self.project_var.set("")
+
+    def read_data(self, vault: Path) -> tuple[list[dict], list[dict]]:
+        if self.app.desktop.sandbox is not None:
+            choices = project_context.canonical_project_choices(vault)
+            return list(self.examples.get(vault, [])), choices
+        return project_context.list_bindings(vault), project_context.canonical_project_choices(vault)
+
+    def apply_snapshot(self, vault, data) -> None:
+        if vault != self.vault:
+            return
+        if data is not None:
+            self.bindings, self.choices = data
+        self.render()
+
+    def reload(self) -> None:
+        vault = self.vault
+        if vault is None or self.app.busy:
+            return
+        self.app.run(
+            lambda: self.read_data(vault),
+            lambda res: self.apply_snapshot(vault, res),
+            "Reading project bindings…",
+            "Could not read project bindings.",
+        )
+
+    def browse_workspace(self) -> None:
+        if self.app.busy:
+            return
+        chosen = filedialog.askdirectory(parent=self.app.root, title=self.app.t("Choose workspace folder"))
+        if chosen:
+            self.workspace_var.set(chosen)
+
+    def _selected_project_path(self) -> str:
+        disp = self.project_var.get().strip()
+        for item in self.choices:
+            label = f"{item['title']} ({item['path']})"
+            if disp in (label, item["path"], item["title"]):
+                return item["path"]
+        return disp
+
+    def bind_folder(self) -> None:
+        vault = self.vault
+        if vault is None or self.app.busy:
+            return
+        ws = self.workspace_var.get().strip()
+        proj = self._selected_project_path()
+        if not ws or not proj:
+            self.app.notice_text("Choose both a workspace folder and a vault project note.", error=True)
+            return
+
+        def work():
+            if self.app.desktop.sandbox is not None:
+                rec = {"id": f"sb-{len(self.examples.get(vault, [])) + 1}", "workspace_path": ws,
+                       "project_path": proj, "project_title": Path(proj).stem}
+                self.examples.setdefault(vault, []).append(rec)
+                return self.read_data(vault)
+            project_context.add_binding(vault, ws, proj, state_root=self._state_root())
+            return self.read_data(vault)
+
+        def show(res):
+            self.workspace_var.set("")
+            self.apply_snapshot(vault, res)
+            self.app.notice_text("Project workspace binding saved.")
+
+        self.app.run(work, show, "Saving project binding…", "Could not save project binding.")
+
+    def remove_selected(self) -> None:
+        vault = self.vault
+        sel = self.list_box.curselection()
+        if vault is None or self.app.busy or not sel or sel[0] >= len(self.bindings):
+            return
+        bid = self.bindings[sel[0]]["id"]
+
+        def work():
+            if self.app.desktop.sandbox is not None:
+                self.examples[vault] = [b for b in self.examples.get(vault, []) if b.get("id") != bid]
+                return self.read_data(vault)
+            project_context.remove_binding(vault, bid, state_root=self._state_root())
+            return self.read_data(vault)
+
+        self.app.run(
+            work,
+            lambda res: (self.apply_snapshot(vault, res), self.app.notice_text("Project binding removed.")),
+            "Removing project binding…",
+            "Could not remove project binding.",
+        )
+
+    def refresh_selected_map(self) -> None:
+        vault = self.vault
+        if vault is None or self.app.busy:
+            return
+        sel = self.list_box.curselection()
+        proj = self.bindings[sel[0]]["project_path"] if (sel and sel[0] < len(self.bindings)) else self._selected_project_path()
+        if not proj:
+            self.app.notice_text("Select a project binding or project note first.", error=True)
+            return
+        dry = self.app.desktop.sandbox is not None
+        self.app.run(
+            lambda: project_context.refresh_project_map(vault, proj, dry_run=dry),
+            lambda res: self.app.notice_text(
+                self.app.t("Project map refreshed ({count} linked notes).", count=res.get("children", 0))
+                if not res.get("error") else str(res["error"]),
+                error=bool(res.get("error")),
+            ),
+            "Refreshing managed project map…",
+            "Could not refresh managed project map.",
+        )
+
+    def render(self) -> None:
+        t = self.app.t
+        idle = not self.app.busy
+        editable = idle and self.vault is not None
+        choice_labels = tuple(f"{c['title']} ({c['path']})" for c in self.choices)
+        if tuple(self.project_picker.cget("values")) != choice_labels:
+            self.project_picker.configure(values=choice_labels)
+        if choice_labels and self.project_var.get() not in choice_labels:
+            self.project_var.set(choice_labels[0])
+
+        selected_idx = self.list_box.curselection()[0] if self.list_box.curselection() else None
+        rows = [f"{b.get('project_title') or b.get('project_path')}  ←  {b.get('workspace_path')}" for b in self.bindings]
+        current_rows = list(self.list_box.get(0, "end"))
+        if current_rows != rows:
+            self.list_box.delete(0, "end")
+            for r in rows:
+                self.list_box.insert("end", r)
+            if selected_idx is not None and selected_idx < len(rows):
+                self.list_box.selection_set(selected_idx)
+
+        has_sel = bool(self.list_box.curselection())
+        self.status_var.set(
+            t("Select a vault above to bind project folders.") if self.vault is None
+            else t("{count} bound workspace folders", count=len(self.bindings))
+        )
+        set_widget_state(self.workspace_entry, "normal" if editable else "disabled")
+        set_widget_state(self.browse_button, "normal" if editable else "disabled")
+        set_widget_state(self.project_picker, "readonly" if editable and bool(choice_labels) else "disabled")
+        set_widget_state(self.bind_button, "normal" if editable and bool(choice_labels) else "disabled")
+        set_widget_state(self.remove_button, "normal" if editable and has_sel else "disabled")
+        set_widget_state(self.map_button, "normal" if editable and (has_sel or bool(choice_labels)) else "disabled")
+        set_widget_state(self.refresh_button, "normal" if editable else "disabled")
+
+
 class SettingsPanel(tk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, background=PAPER)
@@ -588,13 +814,14 @@ class SettingsPanel(tk.Frame):
         app.caption(self.off_button, "Turn off schedule").grid(row=1, column=4, sticky="w")
 
         self.drive_backup = DriveBackupPanel(self.section(content, 5), app, self.wrap_label)
+        self.project_bindings = ProjectBindingsPanel(self.section(content, 6), app, self.wrap_label)
 
         app.label(content, "Search", size=12, bold=True, background=PAPER).grid(
-            row=6, column=0, sticky="w", pady=(px(12), 0))
-        self.embedding = EmbeddingPanel(self.section(content, 7), app, self.wrap_label)
+            row=7, column=0, sticky="w", pady=(px(12), 0))
+        self.embedding = EmbeddingPanel(self.section(content, 8), app, self.wrap_label)
         if self.app.desktop.sandbox is not None:
             app.label(content, "Sandbox changes stay in this preview.", size=9, color=MUTED, background=PAPER).grid(
-                row=8, column=0, sticky="w", pady=px(8))
+                row=9, column=0, sticky="w", pady=px(8))
 
         # Keep keyboard-focused controls reachable in a short window without
         # jumping the canvas out from under a mouse click on a combobox.
@@ -602,6 +829,7 @@ class SettingsPanel(tk.Frame):
                         self.frequency_picker, self.weekday_picker, self.day_picker, self.time_entry,
                         self.save_button, self.off_button, *self.archive_model.fields, self.archive_model.save_button,
                         self.archive_model.refresh_button, *self.drive_backup.fields,
+                        *self.project_bindings.fields,
                         *self.embedding.fields, self.embedding.test_button,
                         self.embedding.enable_button, self.embedding.off_button, self.embedding.stop_button):
             control.bind("<ButtonPress-1>", self._mark_pointer_focus, add="+")
@@ -866,20 +1094,27 @@ class SettingsPanel(tk.Frame):
             except (OSError, ReviewError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 return None
 
+        def read_bindings():
+            try:
+                return self.project_bindings.read_data(vault)
+            except Exception:
+                return None
+
         if sandbox:
-            return (read_model(), read_archive_sched(), read_local_backup(), read_drive(), read_embedding())
-        with ThreadPoolExecutor(max_workers=5) as pool:
+            return (read_model(), read_archive_sched(), read_local_backup(), read_drive(), read_embedding(), read_bindings())
+        with ThreadPoolExecutor(max_workers=6) as pool:
             f_model = pool.submit(read_model)
             f_arch = pool.submit(read_archive_sched)
             f_local = pool.submit(read_local_backup)
             f_drive = pool.submit(read_drive)
             f_embed = pool.submit(read_embedding)
-            return (f_model.result(), f_arch.result(), f_local.result(), f_drive.result(), f_embed.result())
+            f_bind = pool.submit(read_bindings)
+            return (f_model.result(), f_arch.result(), f_local.result(), f_drive.result(), f_embed.result(), f_bind.result())
 
     def _apply_snapshot(self, vault: Path, result: tuple) -> None:
         if vault != self.vault:
             return
-        active, arch_sched, (folder, exists, status), drive_st, embed_val = result
+        active, arch_sched, (folder, exists, status), drive_st, embed_val, bind_data = result
         old_time = (self.status or {}).get("time") or "23:30"
         keep_edit = self.time.get() != old_time
         self.folder, self.folder_available, self.status = folder, exists, status
@@ -893,6 +1128,7 @@ class SettingsPanel(tk.Frame):
             self.day.set(str(self.status.get("day") or 1))
         self.archive_model.apply_snapshot(vault, active, arch_sched)
         self.drive_backup.apply_snapshot(vault, drive_st)
+        self.project_bindings.apply_snapshot(vault, bind_data)
         self.embedding.apply_snapshot(vault, embed_val)
         self.app.notice_text("")
         self.render()
@@ -946,6 +1182,7 @@ class SettingsPanel(tk.Frame):
             self.day.set("1")
             self.archive_model.reset_for_vault(self.vault)
             self.drive_backup.reset_for_vault(self.vault)
+            self.project_bindings.reset_for_vault(self.vault)
             self.embedding.reset_for_vault(self.vault)
         if self.needs_read and self.vault is not None and not self.app.busy:
             cached = self._prewarm_cache.pop(self.vault, None)
@@ -1182,3 +1419,4 @@ class SettingsPanel(tk.Frame):
             self.open_button.configure(text=open_text)
         set_widget_state(self.open_button, "normal" if idle and self.folder is not None else "disabled")
         self.drive_backup.render()
+        self.project_bindings.render()

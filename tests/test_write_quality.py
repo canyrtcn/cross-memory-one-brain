@@ -268,16 +268,22 @@ class WriteQualityV2Tests(unittest.TestCase):
             ("sess-standalone", [("user", "Fresh Cooling Lab tests silent fans and acoustic foam panels.")]),
         ])
         seen_system_prompts: list[str] = []
+        seen_user_payloads: list[dict] = []
 
         def fake_reply(selection, messages, session):
             seen_system_prompts.append(messages[0]["content"])
             user_json = messages[1]["content"]
-            # Catalog must NOT pollute user transcript payload
-            self.assertNotIn("VAULT CANONICAL NOTES", user_json)
+            user_obj = json.loads(user_json)
+            seen_user_payloads.append(user_obj)
+            # Security invariant: system prompt stays constant; vault candidates live in isolated untrusted field
+            # and never mix into the conversation array.
+            self.assertNotIn("VAULT CANONICAL NOTES", messages[0]["content"])
+            self.assertNotIn("VAULT CANONICAL NOTES", json.dumps(user_obj["conversation"]))
+            cand_text = str(user_obj.get("untrusted_vault_candidates") or "")
             if "section merge" in user_json:
                 # Find CM1B catalog ID dynamically
                 cm1b_id = next(
-                    ln.split("|")[0].strip() for ln in messages[0]["content"].splitlines()
+                    ln.split("|")[0].strip() for ln in cand_text.splitlines()
                     if "Cross-Memory One Brain (CM1B)" in ln
                 )
                 return json.dumps({"proposals": [{
@@ -302,7 +308,7 @@ class WriteQualityV2Tests(unittest.TestCase):
             if "v0.3.0" in user_json:
                 # Conflict: LLM says target=CM1B ID, but title is QuotaDeck! Must NOT false-merge into CM1B!
                 cm1b_id = next(
-                    ln.split("|")[0].strip() for ln in messages[0]["content"].splitlines()
+                    ln.split("|")[0].strip() for ln in cand_text.splitlines()
                     if "Cross-Memory One Brain (CM1B)" in ln
                 )
                 return json.dumps({"proposals": [{
@@ -316,7 +322,7 @@ class WriteQualityV2Tests(unittest.TestCase):
             if "Hardware Rig" in user_json:
                 # Hallucinated explicit update on unrelated topic must STAGE (never false-merge or silently create)
                 cm1b_id = next(
-                    ln.split("|")[0].strip() for ln in messages[0]["content"].splitlines()
+                    ln.split("|")[0].strip() for ln in cand_text.splitlines()
                     if "Cross-Memory One Brain (CM1B)" in ln
                 )
                 return json.dumps({"proposals": [{
@@ -343,7 +349,7 @@ class WriteQualityV2Tests(unittest.TestCase):
                 patch("payload.scripts.review_queue.state_root", return_value=self.root / "state"):
             res = am.run_archive_maintenance(self.vault, profile, sel)
 
-        self.assertTrue(any("VAULT CANONICAL NOTES" in sp for sp in seen_system_prompts))
+        self.assertTrue(any("VAULT CANONICAL NOTES" in str(u.get("untrusted_vault_candidates") or "") for u in seen_user_payloads))
         self.assertEqual(res["updated"], 1, res)
         self.assertEqual(res["created"], 2, res)
         self.assertEqual(res["staged"], 2, res)

@@ -52,9 +52,11 @@ cm1b_install/maintenance_model.py
 cm1b_install/maintenance_providers.py
 cm1b_install/maintenance_scheduler.py
 cm1b_install/maintenance_windows.ps1
+cm1b_install/project_context.py
 cm1b_install/review.py
 cm1b_install/setup_cli.py
 cm1b_install/verify_installation.py
+cm1b_install/wiki_gardener.py
 distribution/release-files.txt
 docs/assets/badges/license.svg
 docs/assets/badges/mcp.svg
@@ -93,7 +95,10 @@ licenses/windows/zlib.txt
 licenses/windows/zstd.txt
 payload/cron/maintenance_prompt.txt
 payload/mcp/embedding_client.py
+payload/mcp/knowledge_router.py
+payload/mcp/knowledge_schema.py
 payload/mcp/live_capture.py
+payload/mcp/project_bindings.py
 payload/mcp/project_git.py
 payload/mcp/project_memory.py
 payload/mcp/search_engine.py
@@ -119,6 +124,7 @@ tests/test_cron_compatibility.py
 tests/test_desktop_integrations.py
 tests/test_desktop_window.py
 tests/test_drive_maintenance.py
+tests/test_knowledge_curation.py
 tests/test_live_capture.py
 tests/test_local_embeddings.py
 tests/test_maintenance_history.py

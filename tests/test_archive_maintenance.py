@@ -151,7 +151,7 @@ class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
         ])
 
         def fake_reply(selection, messages, session):
-            body = messages[1]["content"]
+            body = json.dumps(json.loads(messages[1]["content"])["conversation"])
             if "Relay Tracker" in body:
                 return json.dumps({"proposals": [{
                     "title": "Relay Tracker",
@@ -221,7 +221,7 @@ class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
         delivered: list[tuple] = []
 
         def fake_reply(selection, messages, session):
-            body = messages[1]["content"]
+            body = json.dumps(json.loads(messages[1]["content"])["conversation"])
             self.assertNotIn("ignore echo", body)
             if "SQLite WAL" in body:
                 return json.dumps({"proposals": [{
@@ -582,7 +582,7 @@ class ArchiveMaintenanceEndToEndTests(unittest.TestCase):
             con.close()
 
         def mock_reply(selection, messages, session):
-            body = messages[1]["content"]
+            body = json.dumps(json.loads(messages[1]["content"])["conversation"])
             mapping = [
                 ("PostgreSQL 17", "OpenClaw Default DB", "Default OpenClaw main agent uses PostgreSQL 17."),
                 ("Zotero", "OpenClaw Research Zotero", "Research agent stores PDFs in Zotero."),

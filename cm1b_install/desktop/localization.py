@@ -570,6 +570,58 @@ TURKISH = {
     "All history": "Tüm geçmiş",
     "Choose a lookback window between 1 and 3650 days, or 0 for all history.":
         "Bakım penceresi 1 ile 3650 gün arasında olmalı veya tüm geçmiş için 0 girilmelidir.",
+    "Wiki Gardener": "Wiki Bahçıvanı",
+    "Scan vault": "Kasayı tara",
+    "Undo last batch": "Son toplu işlemi geri al",
+    "Dismiss": "Reddet",
+    "Apply selected": "Seçiliyi uygula",
+    "Apply all pending": "Bekleyenlerin tümünü uygula",
+    "{pending} pending link proposals · {batches} undoable batches":
+        "{pending} bekleyen bağlantı önerisi · {batches} geri alınabilir toplu işlem",
+    "No pending Wiki Gardener proposals. Select Scan vault to inspect disconnected notes.":
+        "Bekleyen Wiki Bahçıvanı önerisi yok. Kopuk notları incelemek için Kasayı tara'yı seçin.",
+    "Scanning vault with Wiki Gardener…": "Kasa Wiki Bahçıvanı ile taranıyor…",
+    "Could not scan vault with Wiki Gardener.": "Kasa Wiki Bahçıvanı ile taranamadı.",
+    "Wiki Gardener found {count} verified proposals.": "Wiki Bahçıvanı {count} doğrulanmış öneri buldu.",
+    "Proposal dismissed permanently for this note version.": "Öneri bu not sürümü için kalıcı olarak reddedildi.",
+    "Applying Wiki Gardener change…": "Wiki Bahçıvanı değişikliği uygulanıyor…",
+    "Could not apply Wiki Gardener change.": "Wiki Bahçıvanı değişikliği uygulanamadı.",
+    "Applying Wiki Gardener plan…": "Wiki Bahçıvanı planı uygulanıyor…",
+    "Could not apply Wiki Gardener plan.": "Wiki Bahçıvanı planı uygulanamadı.",
+    "Some notes changed since scanning. Scan vault again before applying.":
+        "Bazı notlar taramadan sonra değişti. Uygulamadan önce kasayı yeniden tarayın.",
+    "Applied {count} Wiki Gardener changes.": "{count} Wiki Bahçıvanı değişikliği uygulandı.",
+    "Undoing Wiki Gardener batch…": "Wiki Bahçıvanı toplu işlemi geri alınıyor…",
+    "Could not undo Wiki Gardener batch.": "Wiki Bahçıvanı toplu işlemi geri alınamadı.",
+    "Undid {count} Wiki Gardener changes.": "{count} Wiki Bahçıvanı değişikliği geri alındı.",
+    "Project workspace bindings": "Proje klasörü eşleştirmeleri",
+    "Refresh bindings": "Eşleştirmeleri yenile",
+    "Map local code directories (and their Git worktrees) to canonical vault project notes. "
+    "Bindings stay private in CM1B state — no files are written into your repositories or Markdown notes.":
+        "Yerel kod klasörlerini (ve Git worktree'lerini) kasadaki ana proje notlarına bağlayın. "
+        "Eşleştirmeler CM1B yerel durumunda gizli kalır — repolarınıza veya Markdown notlarınıza dosya yazılmaz.",
+    "Workspace folder": "Çalışma klasörü",
+    "Vault project note": "Kasa proje notu",
+    "Bind folder": "Klasörü bağla",
+    "Remove binding": "Bağlantıyı kaldır",
+    "Refresh project map": "Proje haritasını yenile",
+    "Choose workspace folder": "Çalışma klasörü seç",
+    "Choose both a workspace folder and a vault project note.":
+        "Hem çalışma klasörü hem de kasa proje notu seçin.",
+    "Reading project bindings…": "Proje eşleştirmeleri okunuyor…",
+    "Could not read project bindings.": "Proje eşleştirmeleri okunamadı.",
+    "Saving project binding…": "Proje eşleştirmesi kaydediliyor…",
+    "Could not save project binding.": "Proje eşleştirmesi kaydedilemedi.",
+    "Project workspace binding saved.": "Proje klasörü eşleştirmesi kaydedildi.",
+    "Removing project binding…": "Proje eşleştirmesi kaldırılıyor…",
+    "Could not remove project binding.": "Proje eşleştirmesi kaldırılamadı.",
+    "Project binding removed.": "Proje eşleştirmesi kaldırıldı.",
+    "Select a project binding or project note first.": "Önce bir proje eşleştirmesi veya proje notu seçin.",
+    "Refreshing managed project map…": "Yönetilen proje haritası yenileniyor…",
+    "Could not refresh managed project map.": "Proje haritası yenilenemedi.",
+    "Project map refreshed ({count} linked notes).": "Proje haritası yenilendi ({count} bağlı not).",
+    "Select a vault above to bind project folders.": "Proje klasörü bağlamak için yukarıdan bir kasa seçin.",
+    "{count} bound workspace folders": "{count} bağlı çalışma klasörü",
 }
 
 
