@@ -66,23 +66,23 @@ SECRET_PATTERNS = (
 
 _OPT_OUT_RE = re.compile(
     r"(?:"
-    r"\b(?:do not|don'?t|don t|dont|never)\s+(?:(?:ever|please|really|just)\s+)?(?:save|store|record|remember|log|persist|add|keep|write|put|place|commit)(?:\s+(?:this|that|it|anything|any of (?:this|that)))?(?:\s+(?:to|in|into)\s+(?:my\s+|your\s+|the\s+)?(?:memory|vault|notes|obsidian|brain))?\b"
+    r"\b(?:do not|don'?t|don t|dont|never)\s+(?:[a-z']+\s+){0,5}(?:save|store|record|remember|log|persist|add|keep|write|put|place|commit)(?:\s+(?:this|that|it|anything|any of (?:this|that)))?(?:\s+(?:to|in|into)\s+(?:my\s+|your\s+|the\s+)?(?:memory|vault|notes|obsidian|brain))?\b"
     r"|\boff the record\b"
     r"|\bkeep (?:it|this|that) private\b"
     r"|\baramizda kalsin\b"
-    r"|\b(?:bunu|sunu|bu bilgiyi|bu mesaji|bunu da)\s+(?:(?:hafizaya|hafizana|kasaya|notlara|obsidian'?a|oraya|buraya|sakin|kesinlikle|asla|hic|lutfen)\s+){0,3}(?:kaydetme|not alma|saklama|hafizaya alma|ekleme|yazma)(?:yin)?\b"
-    r"|\b(?:hafizaya|hafizana|kasaya|notlara)\s+(?:kaydetme|ekleme|yazma|alma)(?:yin)?\b"
-    r"|\baklinda tutma\b"
-    r"|\bkaydetme(?:yin)?(?:\s+lutfen)?(?=[.!?,;:\n]|$)"
+    r"|\b(?:bunu|sunu|bu bilgiyi|bu mesaji|bunu da)\s+(?:(?:hafizaya|hafizana|kasaya|notlara|obsidian'?a|oraya|buraya|sakin|kesinlikle|asla|hic|lutfen)\s+){0,3}(?:kaydetme|not alma|saklama|hafizaya alma|ekleme|yazma)(?:yin|yiniz)?\b"
+    r"|\b(?:hafizaya|hafizana|kasaya|notlara)\s+(?:kaydetme|ekleme|yazma|alma)(?:yin|yiniz)?\b"
+    r"|\baklinda tutma(?:yin|yiniz)?\b"
+    r"|\bkaydetme(?:yin|yiniz)?(?:\s+lutfen)?(?=[.!?,;:\n]|$)"
     r"|\b(?:bitte\s+)?nicht(?:\s+(?:in\s+(?:den\s+)?speicher|im\s+gedaechtnis))?\s+(?:speichern|merken|notieren|aufzeichnen|ablegen)\b"
-    r"|\b(?:bitte\s+)?(?:speichere|merke|notiere)\s+(?:dir\s+)?(?:das|dies|es)(?:\s+bitte)?\s+nicht\b"
+    r"|\b(?:bitte\s+)?(?:speichere|speichern\s+sie|merke|merken\s+sie|notiere|notieren\s+sie)\s+(?:dir\s+|sich\s+)?(?:das|dies|es)(?:\s+bitte)?\s+nicht\b"
     r"|\bvertraulich(?:\s+behalten)?\b"
     r"|\bne\s+(?:pas\s+|le\s+|la\s+|les\s+|l'?\s*|me\s+|m'?\s*)?(?:enregistrer|sauvegarder|noter|m[eé]moriser|memoriser|garder)\b"
-    r"|\bne\s+(?:le\s+|la\s+|les\s+|l'?\s*|me\s+|m'?\s*)?(?:m[eé]morise|memorise|sauvegarde|enregistre|note|garde)\s+(?:pas|jamais)\b"
-    r"|\bn['’]enregistre\s+(?:pas|jamais)\b"
-    r"|\bno\s+(?:lo\s+|la\s+|esto\s+)?(?:guardes|guardar|anotes|registres|almacenes|recuerdes|pongas)(?:\s+(?:esto|eso|lo))?(?:\s+en\s+(?:la\s+)?memoria)?\b"
+    r"|\bne\s+(?:le\s+|la\s+|les\s+|l'?\s*|me\s+|m'?\s*)?(?:m[eé]morise[zr]?|memorise[zr]?|sauvegarde[zr]?|enregistre[zr]?|note[zr]?|garde[zr]?)\s+(?:pas|jamais)\b"
+    r"|\bn['’](?:enregistre[zr]?|sauvegarde[zr]?|m[eé]morise[zr]?)\s+(?:pas|jamais)\b"
+    r"|\bno\s+(?:lo\s+|la\s+|esto\s+)?(?:guardes?|guardar|anotes?|registres?|almacenes?|recuerdes?|pongas?)(?:\s+(?:esto|eso|lo))?(?:\s+en\s+(?:la\s+)?memoria)?\b"
     r"|\bentre nosotros\b"
-    r"|не\s+(?:сохраняй|записывай|запоминай|добавляй)"
+    r"|не\s+(?:сохраняй(?:те)?|записывай(?:те)?|запоминай(?:те)?|добавляй(?:те)?)"
     r"|保存しないで|記録しないで|メモしないで|記憶しないで|メモリに入れないで"
     r")",
     re.IGNORECASE,
@@ -382,7 +382,8 @@ def _split_local_clauses(text: str) -> list[str]:
         if len(sentence) < 6:
             continue
         parts = [p.strip() for p in _COMPOUND_CLAUSE_SPLIT_RE.split(sentence) if p.strip()]
-        if len(parts) > 1 and all(len(_norm_words(p)) >= 2 and (_extract_numeric_literals(p) or _extract_days(p)) for p in parts):
+        value_parts = [p for p in parts if len(_norm_words(p)) >= 2 and (_extract_numeric_literals(p) or _extract_days(p))]
+        if len(value_parts) >= 2:
             out.extend(p for p in parts if len(p) >= 6)
         else:
             out.append(sentence)

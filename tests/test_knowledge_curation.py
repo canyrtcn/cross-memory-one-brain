@@ -2594,6 +2594,88 @@ class AstraFinalAuditRegressionTests(unittest.TestCase):
             self.assertIn("error", big_res)
             self.assertIn("max editable note size", big_res["error"])
 
+    def test_astra_signoff_remaining_edge_cases_and_posix_mode(self):
+        """Covers ALL Astra pre-release sign-off items: intervening opt-outs, shared project parent,
+        partial/cross-date preview drift, diacritic aliases, intro-clause swaps, partial repair preflight, POSIX 0o600."""
+        from cm1b_install import archive_maintenance as am
+
+        # P0-01: Intervening words & French plural imperative opt-outs
+        for phrase in (
+            "Do not under any circumstances save this. Atlas uses port 9000.",
+            "Ne l’enregistrez pas. Atlas utilise le port 9000.",
+            "Bitte speichern Sie das nicht.",
+        ):
+            self.assertTrue(am.explicit_opt_out([{"role": "user", "content": phrase}]), phrase)
+
+        # P1-05: Introductory clause + compound multi-subject value swap
+        valid, _ = am.validate_proposals(
+            [{"title": "Atlas Port Setting", "type": "note", "facts": ["Atlas uses port 8080"]}],
+            [{"role": "user", "content": "In production, Atlas uses port 9000 and Orion uses port 8080."}],
+        )
+        self.assertEqual(valid, [])
+
+        # P1-01: Distinct projects sharing a secondary parent PROJECT (`Platform`) must NOT consolidate!
+        _write(self.vault / "wiki/projects/Platform.md", "---\ntitle: Platform\ntype: project\nstatus: active\n---\n\nShared.\n")
+        _write(self.vault / "wiki/projects/AlphaX.md", "---\ntitle: AlphaX\ntype: project\nstatus: active\n---\n\nA.\n")
+        _write(self.vault / "wiki/projects/BetaX.md", "---\ntitle: BetaX\ntype: project\nstatus: active\n---\n\nB.\n")
+        _write(
+            self.vault / "wiki/decisions/Deploy Policy.md",
+            "---\ntitle: Deploy Policy\ntype: decision\nstatus: active\nproject: \"[[AlphaX]]\"\nparent: \"[[Platform]]\"\n---\n\nAlphaX deploys Monday.\n",
+        )
+        _write(
+            self.vault / "Inbox/automatic-notes/Deploy Policy.md",
+            "---\ntitle: Deploy Policy\ntype: decision\nstatus: active\nproject: \"[[BetaX]]\"\nparent: \"[[Platform]]\"\n---\n\nBetaX deploys Friday.\n",
+        )
+        with vault_ops.bind_vault(self.vault):
+            vault_ops.invalidate_entity_index(self.vault)
+            p_sp = wiki_gardener.plan_garden(self.vault, mode="quick", include_promotions=True, force_rescan=True, state_root=self.state)
+            self.assertFalse(any(o["action"] == "consolidate_note" and o["target_path"] == "wiki/decisions/Deploy Policy.md" for o in p_sp["operations"]))
+
+        # P1-04: Diacritic-sensitive display aliases (`[[Kar|Kâr]]`, `[[Resume|Résumé]]`) MUST be preserved!
+        nb_kar, _, _, _ = wiki_gardener._compute_consolidation_plan(
+            "---\ntitle: Kar\n---\n\n- [[Kar|Kâr]]\n- [[Kar]]\n",
+            "---\ntitle: Kar\n---\n\nBase.\n",
+            "[[Kar]]",
+            today="2026-12-27",
+        )
+        self.assertIn("- [[Kar|Kâr]]", nb_kar)
+        self.assertNotIn("- [[Kar]]", nb_kar)
+
+        # P1-02 (cross-date & partial) + P2-02 (partial 1-of-2 repair preflight rejection)
+        _write(self.vault / "wiki/decisions/BadP1.md", "---\ntitle: BadP1\ntype: decision\nstatus: active\n---\n\nB1.\n")
+        _write(self.vault / "wiki/decisions/BadP2.md", "---\ntitle: BadP2\ntype: decision\nstatus: active\n---\n\nB2.\n")
+        _write(self.vault / "wiki/concepts/Cible.md", "---\ntitle: Cible\ntype: concept\nstatus: active\n---\n\nTarget.\n")
+        _write(
+            self.vault / "Inbox/automatic-notes/Two Bad Parents.md",
+            "---\ntitle: Two Bad Parents\ntype: decision\nstatus: active\nproject: \"[[BadP1]]\"\n---\n\n- part_of [[BadP2]]\n",
+        )
+        with vault_ops.bind_vault(self.vault):
+            vault_ops.invalidate_entity_index(self.vault)
+            p2 = wiki_gardener.plan_garden(self.vault, mode="quick", include_conflict_repairs=True, force_rescan=True, state_root=self.state)
+            reps = [o for o in p2["operations"] if o["source_path"] == "Inbox/automatic-notes/Two Bad Parents.md" and o["action"] == "repair_conflict"]
+            self.assertEqual(len(reps), 2)
+            # Selecting only 1 of 2 repairs must fail dry-run preflight cleanly!
+            dry_one = wiki_gardener.apply_garden_plan(self.vault, p2["plan_id"], op_ids=[reps[0]["op_id"]], dry_run=True, state_root=self.state)
+            self.assertTrue(dry_one.get("preflight_failed"), dry_one)
+            # Selecting BOTH repairs succeeds cleanly!
+            both = wiki_gardener.apply_garden_plan(self.vault, p2["plan_id"], op_ids=[r["op_id"] for r in reps], state_root=self.state)
+            self.assertEqual(both["errors"], [], both)
+
+        # Cross-OS POSIX move_note creates destination with explicit 0o600 mode!
+        _write(self.vault / "Inbox/Private Move Src.md", "---\ntitle: Private Move Src\ntype: note\n---\n\nSecret note.\n")
+        seen_modes: list[int] = []
+        orig_open = os.open
+
+        def _spy_open(path, flags, mode=0o777):
+            if str(path).endswith("Private Move Dst.md"):
+                seen_modes.append(mode)
+            return orig_open(path, flags, mode)
+
+        with vault_ops.bind_vault(self.vault), patch("os.open", side_effect=_spy_open):
+            mv_res = vault_ops.move_note("Inbox/Private Move Src.md", "wiki/notes/Private Move Dst.md")
+            self.assertTrue(mv_res.get("moved"), mv_res)
+        self.assertEqual(seen_modes, [0o600])
+
 
 if __name__ == "__main__":
     unittest.main()

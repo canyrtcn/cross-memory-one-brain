@@ -3260,7 +3260,7 @@ def move_note(source: str, destination: str, *, expected_rev: Optional[str] = No
             return {"error": f"could not read source: {exc}"}
         try:
             _write_history.before_write(dst, data)
-            fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0))
+            fd = os.open(str(dst), os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
         except FileExistsError:
             return {"error": f"destination already exists: {destination}"}
         except OSError as exc:

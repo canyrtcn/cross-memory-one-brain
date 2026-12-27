@@ -600,7 +600,7 @@ def _format_link_for_eidx(
 
 
 def _owners_conflict_for_consolidation(src_path: str, tgt_path: str, eidx: dict) -> bool:
-    """True when source and target have conflicting ownership — comparing project owners independently of shared areas (P1-01)."""
+    """True when source and target have conflicting ownership — even if they share a secondary area or parent project (P1-01)."""
     graph = eidx["graph"]
     src_owners = set(graph.owners.get(src_path, ()))
     tgt_owners = set(graph.owners.get(tgt_path, ()))
@@ -608,7 +608,7 @@ def _owners_conflict_for_consolidation(src_path: str, tgt_path: str, eidx: dict)
         return False
     src_projects = {o for o in src_owners if graph.documents.get(o) and graph.documents[o].role == "project"}
     tgt_projects = {o for o in tgt_owners if graph.documents.get(o) and graph.documents[o].role == "project"}
-    if src_projects and tgt_projects and not (src_projects & tgt_projects):
+    if src_projects and tgt_projects and (src_projects - tgt_projects) and (tgt_projects - src_projects):
         return True
     return not bool(src_owners & tgt_owners)
 
@@ -888,7 +888,11 @@ def _compute_consolidation_plan(
             if "#" not in inner:
                 left, sep, disp = inner.partition("|")
                 disp_clean = disp.strip()
-                has_custom_alias = bool(sep and disp_clean and vault_ops._fold(disp_clean) != vault_ops._fold(tgt_stem))
+                has_custom_alias = bool(
+                    sep and disp_clean
+                    and unicodedata.normalize("NFC", disp_clean).casefold()
+                    != unicodedata.normalize("NFC", tgt_stem).casefold()
+                )
                 if not has_custom_alias:
                     lk = knowledge_schema._link_key(left)
                     if lk and lk in (tgt_link_key, tgt_stem_key):
@@ -2152,19 +2156,58 @@ def apply_garden_plan(
                         continue
                     batch_supersedes.setdefault(src_path, set()).add(op["target_path"])
 
-            # P1-02: Simulate selected in-place ops per source and verify against approved preview hash BEFORE any write!
+            # P1-02 + P2-02: Enforce preview link/hash parity (including partial & cross-date selections) AND full conflict coverage!
             today_str = datetime.now().strftime("%Y-%m-%d")
             plan_inplace_ids_by_src: dict[str, set[str]] = {}
             for p_op in (plan.get("operations") or ()):
                 if p_op.get("action") not in ("promote_note", "consolidate_note"):
                     plan_inplace_ids_by_src.setdefault(p_op["source_path"], set()).add(p_op["op_id"])
             selected_inplace_by_src: dict[str, list[dict]] = {}
+            selected_repair_targets_by_src: dict[str, set[str]] = {}
             for op in selected:
                 if op["action"] not in ("promote_note", "consolidate_note"):
                     selected_inplace_by_src.setdefault(op["source_path"], []).append(op)
+                if op["action"] == "repair_conflict":
+                    selected_repair_targets_by_src.setdefault(op["source_path"], set()).add(op["target_path"])
             expected_final_sha_by_src: dict[str, str] = {}
             if not stale and not preflight_errors:
+                # P2-02: Reject partial repair/edit on a source that leaves another incompatible parent conflict unresolved!
+                selected_sources = {op["source_path"] for op in selected}
+                for issue in eidx["graph"].issues:
+                    if issue.verb != "part_of" or not str(issue.reason).startswith("incompatible_parent_role:"):
+                        continue
+                    if issue.source not in selected_sources:
+                        continue
+                    resolved_t = issue.target if issue.target in eidx["graph"].documents else None
+                    if resolved_t is None:
+                        rc = eidx["graph"].resolve(issue.target, issue.source)
+                        resolved_t = next(iter(rc)) if len(rc) == 1 else issue.target
+                    if resolved_t not in selected_repair_targets_by_src.get(issue.source, set()):
+                        first_op = next(o for o in selected if o["source_path"] == issue.source)
+                        preflight_errors.append({
+                            "op_id": first_op["op_id"],
+                            "path": issue.source,
+                            "error": f"unresolved_parent_conflict_on_source:{issue.target}",
+                        })
                 for spath, sops in selected_inplace_by_src.items():
+                    # P1-02: Verify EVERY selected op's live formatted link still matches its approved target_link (partial & cross-date safe!).
+                    link_drifted = False
+                    for o in sops:
+                        approved_link = o.get("target_link") or ""
+                        if approved_link:
+                            live_link = _format_link_for_eidx(
+                                o["target_path"], eidx.get("stem_counts", {}), eidx, source_path=spath,
+                            )
+                            if live_link != approved_link:
+                                preflight_errors.append({
+                                    "op_id": o["op_id"],
+                                    "path": spath,
+                                    "error": "approved_preview_diverged",
+                                })
+                                link_drifted = True
+                                break
+                    if link_drifted:
+                        continue
                     _, sim_sha = preview_combined_source_diff(vault, spath, sops, eidx, today=today_str)
                     if sim_sha:
                         expected_final_sha_by_src[spath] = sim_sha
@@ -2531,8 +2574,9 @@ def apply_garden_plan(
                 if all(o.get("status") != "pending" for o in plan.get("operations") or ()):
                     plan["status"] = "applied"
                 batch_record["status"] = "applied"
+                physical_writes = sum(1 for r in applied_records if not r.get("noop"))
                 batch_record["applied_operations"] = len(selected)
-                batch_record["applied_writes"] = len(applied_records)
+                batch_record["applied_writes"] = physical_writes
                 _save_json(plans_path, {"version": 1, "plans": plans})
                 state["fingerprints"] = fps
                 _save_json(state_path, state)
@@ -2545,7 +2589,7 @@ def apply_garden_plan(
         "batch_id": batch_id,
         "applied": len(selected),
         "applied_operations": len(selected),
-        "applied_writes": len(applied_records),
+        "applied_writes": sum(1 for r in applied_records if not r.get("noop")),
         "operations": applied_records,
         "errors": [],
     }
