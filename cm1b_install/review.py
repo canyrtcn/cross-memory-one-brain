@@ -189,15 +189,26 @@ class Review:
         name = re.sub(r"[^\w .-]", "-", item["title"]).strip(" .-")[:96] or "Capture"
         default = f"Inbox/review/{key[:8]} - {name}.md"
         plan = item.get("approval") or {}
-        origin = "Hermes maintenance" if item["source"].get("kind") == "hermes" else "Local draft"
+        origin = "Hermes maintenance" if item["source"].get("kind") == "hermes" else (
+            "Archive maintenance" if item["source"].get("kind") == "archive" else "Local draft"
+        )
         if item["source"].get("kind") == "live":
             matches = tuple(target_path(path) for path in item["source"]["targets"])
             suggested = matches[0] if len(matches) == 1 else ""
             return Draft(key, item["title"], item["status"], "Live capture", plan.get("path", suggested),
                          item["body"], suggestions=matches, approved_kind=plan.get("kind", ""),
                          recommendation="existing" if suggested and not plan else "")
-        return Draft(key, item["title"], item["status"], origin, plan.get("path", default), item["body"],
-                     approved_kind=plan.get("kind", ""), recommendation="" if plan else "inbox")
+        routing = item["source"].get("routing") if isinstance(item["source"].get("routing"), dict) else {}
+        routed_target = ""
+        if isinstance(routing.get("target"), str) and routing["target"].strip():
+            try:
+                routed_target = target_path(routing["target"].strip())
+            except ReviewError:
+                routed_target = ""
+        suggestions = (routed_target,) if routed_target else ()
+        rec = "" if plan else ("existing" if routed_target and routing.get("action") == "update" else "inbox")
+        return Draft(key, item["title"], item["status"], origin, plan.get("path", routed_target or default),
+                     item["body"], suggestions=suggestions, approved_kind=plan.get("kind", ""), recommendation=rec)
 
     def _get(self, key: str, data=None) -> dict:
         data = self.queue.read() if data is None else data
@@ -211,6 +222,10 @@ class Review:
                 target_path(path)
             return
         if source == {"kind": "local"}:
+            return
+        if source.get("kind") == "archive" and (
+            isinstance(source.get("session"), str) or isinstance(source.get("operation"), str)
+        ):
             return
         if source.get("kind") != "hermes":
             raise ReviewError("This draft has no recognized source.")
@@ -390,9 +405,22 @@ class Review:
                 raise ReviewError("Open a new preview and approve this draft again.")
             title, body = clean_content(item["title"], item["body"])
             section = review_section(self.queue.key, key, path, body)
+            routing = item["source"].get("routing") if isinstance(item.get("source"), dict) and isinstance(item["source"].get("routing"), dict) else {}
             write = {"path": path, "append": section, "expected_rev": rev} if kind == "existing" else {
                 "path": path, "title": title, "content": section, "summary": title,
             }
+            if kind == "new" and isinstance(routing.get("note_type"), str) and routing["note_type"]:
+                write["note_type"] = routing["note_type"]
+            if isinstance(routing.get("project"), str) and routing["project"].strip():
+                write["project"] = routing["project"].strip()
+            if isinstance(routing.get("relations"), list) and routing["relations"]:
+                valid_rels = [
+                    {"verb": str(r["verb"]), "target": str(r["target"])}
+                    for r in routing["relations"][:6]
+                    if isinstance(r, dict) and r.get("verb") and r.get("target")
+                ]
+                if valid_rels:
+                    write["relations"] = valid_rels
 
             async def write_and_verify():
                 async with self._writer() as client:

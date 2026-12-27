@@ -226,7 +226,7 @@ def scan_inventory(
             rel = nf.relative
             if vault_ops._is_graph_hub(rel) or vault_ops._is_bookkeeping_surface(rel):
                 continue
-            text = vault_ops._read_safe(nf.path, limit=32_000)
+            text = vault_ops._read_safe(nf.path)
             if text is None or getattr(text, "read_truncated", False):
                 continue
             ext_managed = rel in eidx["external_managed_paths"]
@@ -890,6 +890,9 @@ def dismiss_garden_operation(
     return {"dismissed": True, "plan_id": plan_id, "op_id": op_id, "rejection_sig": sig}
 
 
+_UNFINISHED_BATCH_STATUSES = frozenset({"in_progress", "undo_in_progress", "reconcile_required"})
+
+
 def _verify_batch_undo_chain(vault: Path, undo_ops_chronological: list[dict]) -> tuple[bool, str, list[str]]:
     """Verify contiguous write_history hash chains per physical file across a multi-op batch.
 
@@ -902,7 +905,7 @@ def _verify_batch_undo_chain(vault: Path, undo_ops_chronological: list[dict]) ->
     ordered_uids: list[str] = []
     for rec in undo_ops_chronological:
         uid = rec.get("undo_operation")
-        if not uid or rec.get("noop"):
+        if not uid or rec.get("noop") or rec.get("undo_status") in ("undone", "noop_unwritten"):
             continue
         ordered_uids.append(uid)
         try:
@@ -930,21 +933,29 @@ def _verify_batch_undo_chain(vault: Path, undo_ops_chronological: list[dict]) ->
 
 
 def _rollback_applied_records(vault: Path, applied_records: list[dict]) -> tuple[int, list[str]]:
-    """Best-effort reverse-order rollback of already-applied records inside a failed batch."""
+    """Reverse-order rollback of already-applied records inside a failed batch, updating step status."""
     wh = vault_ops._write_history
     undone = 0
     errors: list[str] = []
     for rec in reversed(applied_records):
         uid = rec.get("undo_operation")
-        if not uid or rec.get("noop"):
+        if not uid or rec.get("noop") or rec.get("undo_status") in ("undone", "noop_unwritten"):
+            continue
+        # If process crashed before the manifest was written for a preallocated ID, treat cleanly as unwritten.
+        manifest_path = wh.history_base(vault) / uid / "manifest.json"
+        if not manifest_path.is_file():
+            rec["undo_status"] = "noop_unwritten"
             continue
         try:
             res = wh.rollback(vault, uid, apply=True)
             if res.get("error"):
+                rec["undo_status"] = "failed"
                 errors.append(f"{uid}: {res['error']}")
             else:
+                rec["undo_status"] = "undone"
                 undone += 1
         except Exception as exc:
+            rec["undo_status"] = "failed"
             errors.append(f"{uid}: {exc}")
     vault_ops.invalidate_entity_index(vault)
     return undone, errors
@@ -976,6 +987,25 @@ def apply_garden_plan(
             strict=True, schema={"fingerprints": dict, "rejected": dict},
         )
         rejected_sigs = set((state.get("rejected") or {}).keys())
+
+        # H5/H6: Refuse new plan applies while an interrupted or unreconciled batch is pending recovery!
+        existing_bstore = _load_json(batches_path, {"version": 1, "batches": []}, strict=True, schema={"batches": list})
+        unfinished = [
+            {"batch_id": b.get("batch_id"), "status": b.get("status"), "last_error": b.get("last_error", "")}
+            for b in (existing_bstore.get("batches") or [])
+            if isinstance(b, dict) and b.get("status") in _UNFINISHED_BATCH_STATUSES
+        ]
+        if unfinished and not dry_run:
+            return {
+                "plan_id": plan_id,
+                "applied": 0,
+                "preflight_failed": True,
+                "reconcile_required": True,
+                "unfinished_batches": unfinished,
+                "stale": [],
+                "errors": [{"error": "unfinished_batch_requires_reconcile", "batches": unfinished}],
+                "batch_id": None,
+            }
 
         wanted_ids = set(op_ids) if op_ids is not None else None
         selected = [
@@ -1091,112 +1121,141 @@ def apply_garden_plan(
             uncertain_records: list[dict] = []
             fps = dict(state.get("fingerprints") or {})
 
-            try:
-                for op in selected:
-                    src_path = op["source_path"]
-                    exp_rev = latest_rev_by_path.get(src_path, op["source_rev"])
-                    action = op["action"]
-                    if action == "set_parent":
-                        res = vault_ops.update_note(
-                            src_path, project=op["target_path"], expected_rev=exp_rev, protect_external=True,
-                        )
-                    elif action == "supersede":
-                        res = vault_ops.update_note(
-                            src_path,
-                            relations=[{"verb": "supersedes", "target": op["target_path"]}],
-                            expected_rev=exp_rev,
-                            protect_external=True,
-                        )
-                    elif action == "add_relation":
-                        res = vault_ops.update_note(
-                            src_path,
-                            relations=[{"verb": op.get("verb") or "relates_to", "target": op["target_path"]}],
-                            expected_rev=exp_rev,
-                            protect_external=True,
-                        )
-                    else:
-                        apply_errors.append({"op_id": op["op_id"], "error": f"unsupported_action:{action}"})
-                        break
+            # H5: Hold ONE vault_transaction lock across the entire batch + mid-batch rollback so
+            # concurrent MCP writers cannot interleave log.md or target notes mid-batch!
+            with vault_ops.vault_transaction(vault):
+                try:
+                    for op in selected:
+                        src_path = op["source_path"]
+                        exp_rev = latest_rev_by_path.get(src_path, op["source_rev"])
+                        action = op["action"]
+                        # Re-verify live rev inside the transaction before writing (prevents preflight->lock race).
+                        live_file = vault_ops._resolve_in_vault(vault, src_path)
+                        live_txt = vault_ops._read_safe(live_file) if live_file else None
+                        if live_txt is None or getattr(live_txt, "read_truncated", False) or vault_ops._text_rev(str(live_txt)) != exp_rev:
+                            apply_errors.append({"op_id": op["op_id"], "path": src_path, "error": "stale_revision_at_commit"})
+                            break
 
-                    # Strict verification check: `_unverified_write()` returns written=True, verified=False, rev=None!
-                    verified_ok = bool(
-                        (res.get("written") and res.get("rev") and res.get("verified") is not False and not res.get("error"))
-                        or res.get("noop")
-                    )
-                    # When single-op same-day apply matches plan_date, confirm committed content matches preview hash.
-                    if verified_ok and res.get("written") and op.get("expected_after_sha") and src_path not in latest_rev_by_path:
-                        if op.get("plan_date") == datetime.now().strftime("%Y-%m-%d"):
-                            chk_file = vault_ops._resolve_in_vault(vault, src_path)
-                            chk_txt = vault_ops._read_safe(chk_file, limit=32_000) if chk_file else None
-                            if chk_txt is not None:
-                                actual_sha = _note_sha(str(chk_txt).replace("\r\n", "\n").replace("\r", "\n"))
-                                if actual_sha != op["expected_after_sha"]:
-                                    verified_ok = False
-                                    res = {**res, "error": "applied output diverged from approved preview hash"}
-                    if verified_ok:
-                        rec = {
+                        # Pre-allocate and persist the undo_operation ID BEFORE physical mutation!
+                        pre_uid = uuid4().hex
+                        step_rec = {
                             "op_id": op["op_id"],
                             "source_path": src_path,
                             "target_path": op["target_path"],
                             "action": action,
-                            "undo_operation": res.get("undo_operation"),
-                            "noop": bool(res.get("noop")),
+                            "undo_operation": pre_uid,
+                            "noop": False,
+                            "undo_status": "pending",
+                            "committed": False,
                         }
-                        applied_records.append(rec)
+                        applied_records.append(step_rec)
                         batch_record["operations"] = list(applied_records)
                         _save_json(batches_path, {"version": 1, "batches": batches[:30]})
-                        if res.get("rev"):
-                            latest_rev_by_path[src_path] = res["rev"]
-                    else:
-                        if res.get("undo_operation") and not res.get("noop"):
-                            applied_records.append({
-                                "op_id": op["op_id"], "source_path": src_path, "target_path": op["target_path"],
-                                "action": action, "undo_operation": res.get("undo_operation"), "noop": False,
-                            })
+
+                        with vault_ops._write_history.preallocate_operation(pre_uid):
+                            if action == "set_parent":
+                                res = vault_ops.update_note(
+                                    src_path, project=op["target_path"], expected_rev=exp_rev, protect_external=True,
+                                )
+                            elif action == "supersede":
+                                res = vault_ops.update_note(
+                                    src_path,
+                                    relations=[{"verb": "supersedes", "target": op["target_path"]}],
+                                    expected_rev=exp_rev,
+                                    protect_external=True,
+                                )
+                            elif action == "add_relation":
+                                res = vault_ops.update_note(
+                                    src_path,
+                                    relations=[{"verb": op.get("verb") or "relates_to", "target": op["target_path"]}],
+                                    expected_rev=exp_rev,
+                                    protect_external=True,
+                                )
+                            else:
+                                applied_records.pop()
+                                apply_errors.append({"op_id": op["op_id"], "error": f"unsupported_action:{action}"})
+                                break
+
+                        # Strict verification check: `_unverified_write()` returns written=True, verified=False, rev=None!
+                        verified_ok = bool(
+                            (res.get("written") and res.get("rev") and res.get("verified") is not False and not res.get("error"))
+                            or res.get("noop")
+                        )
+                        # When single-op same-day apply matches plan_date, confirm committed content matches preview hash.
+                        if verified_ok and res.get("written") and op.get("expected_after_sha") and src_path not in latest_rev_by_path:
+                            if op.get("plan_date") == datetime.now().strftime("%Y-%m-%d"):
+                                chk_file = vault_ops._resolve_in_vault(vault, src_path)
+                                chk_txt = vault_ops._read_safe(chk_file) if chk_file else None
+                                if chk_txt is not None and not getattr(chk_txt, "read_truncated", False):
+                                    actual_sha = _note_sha(str(chk_txt).replace("\r\n", "\n").replace("\r", "\n"))
+                                    if actual_sha != op["expected_after_sha"]:
+                                        verified_ok = False
+                                        res = {**res, "error": "applied output diverged from approved preview hash"}
+                        if verified_ok:
+                            step_rec["undo_operation"] = res.get("undo_operation") or (None if res.get("noop") else pre_uid)
+                            step_rec["noop"] = bool(res.get("noop"))
+                            step_rec["committed"] = True
+                            if step_rec["noop"]:
+                                step_rec["undo_status"] = "noop"
                             batch_record["operations"] = list(applied_records)
                             _save_json(batches_path, {"version": 1, "batches": batches[:30]})
-                        if res.get("written") and res.get("verified") is False:
-                            uncertain_records.append({"op_id": op["op_id"], "path": src_path, "undo_operation": res.get("undo_operation")})
-                        apply_errors.append({"op_id": op["op_id"], "path": src_path, "error": res.get("error") or "write_unverified"})
-                        break
-            except Exception as exc:
-                apply_errors.append({"error": f"{type(exc).__name__}: {exc}"})
+                            if res.get("rev"):
+                                latest_rev_by_path[src_path] = res["rev"]
+                        else:
+                            actual_uid = res.get("undo_operation")
+                            if actual_uid and not res.get("noop"):
+                                step_rec["undo_operation"] = actual_uid
+                            else:
+                                # Confirm whether pre_uid produced a disk manifest; if not, remove phantom record.
+                                mpath = vault_ops._write_history.history_base(vault) / pre_uid / "manifest.json"
+                                if not mpath.is_file():
+                                    applied_records.pop()
+                            batch_record["operations"] = list(applied_records)
+                            _save_json(batches_path, {"version": 1, "batches": batches[:30]})
+                            if res.get("written") and res.get("verified") is False:
+                                uncertain_records.append({"op_id": op["op_id"], "path": src_path, "undo_operation": res.get("undo_operation")})
+                            apply_errors.append({"op_id": op["op_id"], "path": src_path, "error": res.get("error") or "write_unverified"})
+                            break
+                except Exception as exc:
+                    apply_errors.append({"error": f"{type(exc).__name__}: {exc}"})
 
-            # Atomic batch behavior: if ANY operation failed mid-batch, roll back earlier writes cleanly!
-            if apply_errors:
-                undone_cnt, rb_errs = _rollback_applied_records(vault, applied_records)
-                batch_record["status"] = "rolled_back" if not rb_errs and not uncertain_records else "reconcile_required"
-                batch_record["rollback_undone"] = undone_cnt
-                if rb_errs:
-                    batch_record["rollback_errors"] = rb_errs
-                if uncertain_records:
-                    batch_record["uncertain"] = uncertain_records
+                # Atomic batch behavior: if ANY operation failed mid-batch, roll back earlier writes inside the same lock!
+                if apply_errors:
+                    undone_cnt, rb_errs = _rollback_applied_records(vault, applied_records)
+                    batch_record["status"] = "rolled_back" if not rb_errs and not uncertain_records else "reconcile_required"
+                    batch_record["rollback_undone"] = undone_cnt
+                    if rb_errs:
+                        batch_record["rollback_errors"] = rb_errs
+                        batch_record["last_error"] = rb_errs[0]
+                    if uncertain_records:
+                        batch_record["uncertain"] = uncertain_records
+                    batch_record["operations"] = list(applied_records)
+                    _save_json(batches_path, {"version": 1, "batches": batches[:30]})
+                    return {
+                        "plan_id": plan_id,
+                        "batch_id": batch_id,
+                        "applied": 0,
+                        "rolled_back": undone_cnt,
+                        "reconcile_required": bool(rb_errs or uncertain_records),
+                        "errors": apply_errors,
+                        "rollback_errors": rb_errs,
+                    }
+
+                # All operations verified cleanly — finalize plan, fingerprints, and batch receipt.
+                for op in selected:
+                    op["status"] = "applied"
+                    src_file = vault_ops._resolve_in_vault(vault, op["source_path"])
+                    if src_file is not None:
+                        updated_text = vault_ops._read_safe(src_file) or ""
+                        if updated_text and not getattr(updated_text, "read_truncated", False):
+                            fps[vault_ops._link_key(op["source_path"])] = _note_sha(updated_text)
+                if all(o.get("status") != "pending" for o in plan.get("operations") or ()):
+                    plan["status"] = "applied"
+                batch_record["status"] = "applied"
+                _save_json(plans_path, {"version": 1, "plans": plans})
+                state["fingerprints"] = fps
+                _save_json(state_path, state)
                 _save_json(batches_path, {"version": 1, "batches": batches[:30]})
-                return {
-                    "plan_id": plan_id,
-                    "batch_id": batch_id,
-                    "applied": 0,
-                    "rolled_back": undone_cnt,
-                    "reconcile_required": bool(rb_errs or uncertain_records),
-                    "errors": apply_errors,
-                    "rollback_errors": rb_errs,
-                }
-
-            # All operations verified cleanly — finalize plan, fingerprints, and batch receipt.
-            for op in selected:
-                op["status"] = "applied"
-                src_file = vault_ops._resolve_in_vault(vault, op["source_path"])
-                if src_file is not None:
-                    updated_text = vault_ops._read_safe(src_file, limit=32_000) or ""
-                    if updated_text:
-                        fps[vault_ops._link_key(op["source_path"])] = _note_sha(updated_text)
-            if all(o.get("status") != "pending" for o in plan.get("operations") or ()):
-                plan["status"] = "applied"
-            batch_record["status"] = "applied"
-            _save_json(plans_path, {"version": 1, "plans": plans})
-            state["fingerprints"] = fps
-            _save_json(state_path, state)
-            _save_json(batches_path, {"version": 1, "batches": batches[:30]})
 
     return {
         "plan_id": plan_id,
@@ -1214,7 +1273,7 @@ def undo_garden_batch(
     apply: bool = False,
     state_root: Path | None = None,
 ) -> dict:
-    """Plan or execute reverse-order grouped rollback across shared bookkeeping files via write_history."""
+    """Plan or execute resumable reverse-order grouped rollback under a single vault transaction."""
     vault = vault.expanduser().resolve(strict=True)
     gdir = _gardener_dir(vault, state_root)
     batches_path = gdir / "garden-batches.json"
@@ -1226,44 +1285,92 @@ def undo_garden_batch(
         if batch is None:
             return {"error": f"batch not found: {batch_id}", "undone": 0}
 
-        chronological = [
-            op for op in (batch.get("operations") or [])
+        wh = vault_ops._write_history
+        all_ops = [op for op in (batch.get("operations") or []) if isinstance(op, dict)]
+        # Reconcile crash-interrupted preallocated ops that never wrote a disk manifest before terminating.
+        cleaned_unwritten = False
+        for op in all_ops:
+            uid = op.get("undo_operation")
+            if uid and not op.get("noop") and op.get("undo_status") not in ("undone", "noop_unwritten"):
+                if not (wh.history_base(vault) / uid / "manifest.json").is_file():
+                    op["undo_status"] = "noop_unwritten"
+                    cleaned_unwritten = True
+
+        remaining = [
+            op for op in all_ops
             if op.get("undo_operation") and not op.get("noop")
+            and op.get("undo_status") not in ("undone", "noop_unwritten")
         ]
-        if not chronological:
-            return {"batch_id": batch_id, "apply": apply, "undone": 0, "eligible": 0, "steps": []}
-
-        chain_ok, chain_reason, ordered_uids = _verify_batch_undo_chain(vault, chronological)
-        if not chain_ok:
-            return {"batch_id": batch_id, "apply": apply, "undone": 0, "eligible": 0, "error": chain_reason}
-
-        if not apply:
-            return {
-                "batch_id": batch_id,
-                "apply": False,
-                "eligible": len(ordered_uids),
-                "steps": [{"undo_operation": uid, "planned": True} for uid in reversed(ordered_uids)],
-            }
-
-        steps: list[dict] = []
-        undone = 0
-        for uid in reversed(ordered_uids):
-            try:
-                res = vault_ops._write_history.rollback(vault, uid, apply=True)
-                steps.append({"undo_operation": uid, "result": res})
-                if res.get("error"):
-                    batch["status"] = "reconcile_required"
-                    _save_json(batches_path, {"version": 1, "batches": batches})
-                    return {"batch_id": batch_id, "apply": True, "undone": undone, "error": res["error"], "steps": steps}
-                undone += 1
-            except Exception as exc:
-                batch["status"] = "reconcile_required"
+        if not remaining:
+            if apply and batch.get("status") != "undone":
+                batch["status"] = "undone"
+                batch["undone_at"] = datetime.now(timezone.utc).isoformat()
+                batch.pop("last_error", None)
                 _save_json(batches_path, {"version": 1, "batches": batches})
-                return {"batch_id": batch_id, "apply": True, "undone": undone, "error": str(exc), "steps": steps}
+            elif cleaned_unwritten:
+                _save_json(batches_path, {"version": 1, "batches": batches})
+            return {"batch_id": batch_id, "apply": apply, "undone": 0, "eligible": 0, "steps": [], "status": batch.get("status")}
 
-        batch["status"] = "undone"
-        batch["undone_at"] = datetime.now(timezone.utc).isoformat()
-        _save_json(batches_path, {"version": 1, "batches": batches})
+        with vault_ops.vault_transaction(vault):
+            chain_ok, chain_reason, ordered_uids = _verify_batch_undo_chain(vault, remaining)
+            if not chain_ok:
+                return {
+                    "batch_id": batch_id, "apply": apply, "undone": 0, "eligible": 0,
+                    "error": chain_reason, "reconcile_required": True,
+                }
+
+            if not apply:
+                return {
+                    "batch_id": batch_id,
+                    "apply": False,
+                    "eligible": len(ordered_uids),
+                    "already_undone": sum(1 for o in all_ops if o.get("undo_status") == "undone"),
+                    "steps": [{"undo_operation": uid, "planned": True} for uid in reversed(ordered_uids)],
+                }
+
+            batch["status"] = "undo_in_progress"
+            _save_json(batches_path, {"version": 1, "batches": batches})
+
+            steps: list[dict] = []
+            undone = 0
+            op_by_uid = {op["undo_operation"]: op for op in remaining if op.get("undo_operation")}
+            for uid in reversed(ordered_uids):
+                op_rec = op_by_uid.get(uid)
+                try:
+                    res = wh.rollback(vault, uid, apply=True)
+                    steps.append({"undo_operation": uid, "result": res})
+                    if res.get("error"):
+                        if op_rec is not None:
+                            op_rec["undo_status"] = "failed"
+                            op_rec["undo_error"] = str(res["error"])
+                        batch["status"] = "reconcile_required"
+                        batch["last_error"] = str(res["error"])
+                        _save_json(batches_path, {"version": 1, "batches": batches})
+                        return {
+                            "batch_id": batch_id, "apply": True, "undone": undone,
+                            "error": res["error"], "reconcile_required": True, "steps": steps,
+                        }
+                    if op_rec is not None:
+                        op_rec["undo_status"] = "undone"
+                        op_rec.pop("undo_error", None)
+                    undone += 1
+                    _save_json(batches_path, {"version": 1, "batches": batches})
+                except Exception as exc:
+                    if op_rec is not None:
+                        op_rec["undo_status"] = "failed"
+                        op_rec["undo_error"] = str(exc)
+                    batch["status"] = "reconcile_required"
+                    batch["last_error"] = str(exc)
+                    _save_json(batches_path, {"version": 1, "batches": batches})
+                    return {
+                        "batch_id": batch_id, "apply": True, "undone": undone,
+                        "error": str(exc), "reconcile_required": True, "steps": steps,
+                    }
+
+            batch["status"] = "undone"
+            batch["undone_at"] = datetime.now(timezone.utc).isoformat()
+            batch.pop("last_error", None)
+            _save_json(batches_path, {"version": 1, "batches": batches})
         vault_ops.invalidate_entity_index(vault)
     return {"batch_id": batch_id, "apply": True, "undone": undone, "steps": steps}
 

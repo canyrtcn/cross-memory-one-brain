@@ -25,6 +25,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import unicodedata
 import urllib.request
 from urllib.parse import urlsplit
@@ -4012,12 +4013,46 @@ def _write_atomic(path: Path, text: str, *, create_only: bool = False) -> bool:
     return True
 
 
+def _held_vault_locks() -> set[str]:
+    """Thread-local held vault lock registry immune to dual module imports (payload.mcp.vault_ops vs vault_ops)."""
+    th = threading.current_thread()
+    held = getattr(th, "_cm1b_held_vault_locks", None)
+    if held is None:
+        held = set()
+        setattr(th, "_cm1b_held_vault_locks", held)
+    return held
+
+
 def _lock_path(vault: Path) -> Path:
     return vault_lock_path(vault)
 
 
+@contextmanager
+def vault_transaction(vault: Path, *, timeout: float = 10.0):
+    """Hold the cross-process vault lock across an entire multi-operation batch."""
+    resolved = Path(vault).resolve()
+    key = os.path.normcase(str(resolved))
+    held = _held_vault_locks()
+    if key in held:
+        yield
+        return
+    with vault_write_lock(resolved, timeout=timeout):
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+
+
+@contextmanager
 def _vault_lock(vault: Path):
-    return vault_write_lock(vault, timeout=10.0)
+    resolved = Path(vault).resolve()
+    key = os.path.normcase(str(resolved))
+    if key in _held_vault_locks():
+        yield
+        return
+    with vault_write_lock(resolved, timeout=10.0):
+        yield
 
 
 # Mirrors scripts/note_io.NoteChangedError and write_exact_if_unchanged (#217).

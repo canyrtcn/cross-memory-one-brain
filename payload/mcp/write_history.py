@@ -4,11 +4,13 @@ Run as CLI: python write_history.py --vault PATH --operation ID [--apply]
 Without --apply this prints a metadata-only rollback plan. Never truncates history.
 """
 import argparse
+from contextlib import contextmanager
 import contextvars
 import functools
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import time
 import uuid
@@ -16,8 +18,21 @@ from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 _ACTIVE = contextvars.ContextVar('obsidian_write_history', default=None)
+_NEXT_OP_ID = contextvars.ContextVar('obsidian_write_history_next_op', default=None)
 _RECOVERY_FILE = 'undo-recovery.zip'
 _RECEIPT_FILE = 'undo_receipt.json'
+
+
+@contextmanager
+def preallocate_operation(operation_id):
+    """Bind a caller-persisted 32-hex operation ID to the next tracked write."""
+    if not isinstance(operation_id, str) or len(operation_id) != 32 or any(c not in '0123456789abcdef' for c in operation_id):
+        raise ValueError('invalid preallocated operation id')
+    token = _NEXT_OP_ID.set(operation_id)
+    try:
+        yield operation_id
+    finally:
+        _NEXT_OP_ID.reset(token)
 
 
 class UndoError(OSError):
@@ -50,11 +65,18 @@ def _atomic_bytes(path, data):
         Path(name).unlink(missing_ok=True)
 
 
+def _vault_ops_module():
+    mod = sys.modules.get('payload.mcp.vault_ops') or sys.modules.get('vault_ops')
+    if mod is not None:
+        return mod
+    import vault_ops as V
+    return V
+
+
 def history_base(vault, lock_path=None):
     # Use the SAME stable owner as vault_ops._lock_path, independent of TEMP.
     if lock_path is None:
-        import vault_ops as V
-        lock_path = V._lock_path
+        lock_path = _vault_ops_module()._lock_path
     key = hashlib.sha256(str(vault.resolve()).casefold().encode()).hexdigest()[:24]
     return lock_path(vault).parent / 'obsidian-undo' / key
 
@@ -64,7 +86,11 @@ def tracked(fn):
     def wrapped(*args, **kwargs):
         ops = fn.__globals__
         vault = ops['resolve_vault']().resolve()
-        state = {'operation': uuid.uuid4().hex, 'vault': str(vault),
+        pre_id = _NEXT_OP_ID.get()
+        if pre_id is not None:
+            _NEXT_OP_ID.set(None)
+        op_id = pre_id if pre_id is not None else uuid.uuid4().hex
+        state = {'operation': op_id, 'vault': str(vault),
                  'action': fn.__name__, 'entries': []}
         token = _ACTIVE.set((state, ops))
         try:
@@ -108,7 +134,7 @@ def before_write(path, intended_bytes):
 
 
 def _load_operation(vault, operation):
-    import vault_ops as V
+    V = _vault_ops_module()
     if len(operation) != 32 or any(c not in '0123456789abcdef' for c in operation):
         raise ValueError('invalid operation id')
     base = history_base(vault) / operation
@@ -304,7 +330,7 @@ def _apply(vault, base, operation, grouped, plan, public):
 
 
 def rollback(vault, operation, apply=False):
-    import vault_ops as V
+    V = _vault_ops_module()
     vault = Path(vault).resolve()
     with V._vault_lock(vault):
         base, grouped = _retry_io(_load_operation, vault, operation)

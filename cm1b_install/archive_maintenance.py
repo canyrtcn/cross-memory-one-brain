@@ -238,18 +238,68 @@ def is_verbatim_echo(fact: str, user_turns: list[str]) -> bool:
     return False
 
 
-def is_grounded(fact: str, evidence_tokens: set[str]) -> bool:
-    """Verify proposed fact shares meaningful anchor tokens with source evidence."""
+_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"do\s+not|does\s+not|did\s+not|will\s+not|cannot|can\s+not|should\s+not|must\s+not"
+    r"|don'?t|doesn'?t|didn'?t|won'?t|can'?t|shouldn'?t|mustn'?t|never|no\s+longer"
+    r"|avoid|cancel(?:led|ed)?|stop(?:ped)?|disable[ds]?|refuse[ds]?|reject(?:ed)?|skip(?:ped)?"
+    r"|degil|olmaz|olmasin|yapma(?:yin)?|iptal|biraktik|vazgectik|istemiyorum|hayir|yasak"
+    r"|yayinlama(?:yin)?|cikma(?:yin)?|cikartma(?:yin)?|kullanma(?:yin)?|etme(?:yin)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _has_negation(text: str) -> bool:
+    return bool(_NEGATION_RE.search(vault_ops._fold(text)))
+
+
+def _polarity_contradicts(fact: str, source_turns: list[str]) -> bool:
+    """Detect direct polarity reversal between a source sentence and an extracted fact."""
+    fact_tokens = _anchor_tokens(fact)
+    if not fact_tokens:
+        return False
+    fact_neg = _has_negation(fact)
+    best_overlap = 0
+    best_clauses: list[str] = []
+    for turn in source_turns:
+        for clause in re.split(r"[\n.!?;]+", turn):
+            clause = clause.strip()
+            if len(clause) < 6:
+                continue
+            ov = len(fact_tokens & _anchor_tokens(clause))
+            if ov <= 0:
+                continue
+            if ov > best_overlap:
+                best_overlap = ov
+                best_clauses = [clause]
+            elif ov == best_overlap:
+                best_clauses.append(clause)
+    if best_overlap < min(2, len(fact_tokens)):
+        return False
+    # If every best-matching source clause has the OPPOSITE polarity from the fact, flag contradiction!
+    return all(_has_negation(cl) != fact_neg for cl in best_clauses)
+
+
+def is_grounded(fact: str, evidence_tokens: set[str], source_turns: list[str] | None = None) -> bool:
+    """Verify proposed fact shares meaningful multi-anchor grounding without contradicting source polarity."""
     fact_tokens = _anchor_tokens(fact)
     if not fact_tokens or not evidence_tokens:
         return False
-    return bool(fact_tokens & evidence_tokens)
+    shared = fact_tokens & evidence_tokens
+    min_required = 2 if len(fact_tokens) >= 2 else 1
+    if len(shared) < min_required:
+        return False
+    if source_turns and _polarity_contradicts(fact, source_turns):
+        return False
+    return True
 
 
 def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[list[dict], list[str]]:
     """Gate 3: practical schema, echo, secret, and source-grounding filter."""
     user_turns = [str(r.get("content") or "") for r in records if r.get("role") == "user"]
-    evidence_text = "\n".join(str(r.get("content") or "") for r in records if r.get("role") in ("user", "assistant"))
+    source_turns = [str(r.get("content") or "") for r in records if r.get("role") in ("user", "assistant")]
+    evidence_text = "\n".join(source_turns)
     evidence_tokens = _anchor_tokens(evidence_text)
     accepted: list[dict] = []
     rejected_reasons: list[str] = []
@@ -282,8 +332,8 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
             if is_verbatim_echo(fact, user_turns):
                 rejected_reasons.append("verbatim_echo")
                 continue
-            if not is_grounded(fact, evidence_tokens):
-                rejected_reasons.append("ungrounded")
+            if not is_grounded(fact, evidence_tokens, source_turns):
+                rejected_reasons.append("polarity_contradiction" if _polarity_contradicts(fact, source_turns) else "ungrounded")
                 continue
             if fact not in clean_facts:
                 clean_facts.append(fact)
@@ -340,15 +390,21 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
             "related": related_ids,
             "aliases": clean_aliases,
         })
-    # Merge proposals within the same batch that normalize to the same entity key
-    # so non-Hermes runs never collide on the same filename or emit duplicate notes.
-    merged_by_key: dict[str, dict] = {}
+    # Merge proposals within the same batch ONLY when project, target, action, and normalized title match
+    # so identically titled notes across different projects (e.g. "Release schedule") never merge!
+    merged_by_key: dict[tuple[str, str, str, str], dict] = {}
     ordered_merged: list[dict] = []
     for prop in accepted:
         ekey = vault_ops._entity_key(prop["title"]) or prop["title"].casefold()
-        existing = merged_by_key.get(ekey)
+        merge_key = (
+            str(prop.get("project") or ""),
+            str(prop.get("target") or ""),
+            str(prop.get("action") or ""),
+            ekey,
+        )
+        existing = merged_by_key.get(merge_key)
         if existing is None:
-            merged_by_key[ekey] = prop
+            merged_by_key[merge_key] = prop
             ordered_merged.append(prop)
             continue
         for f in prop["facts"]:
@@ -452,7 +508,51 @@ def _format_bullets(facts: list[str], today: str) -> str:
     return "\n".join(lines)
 
 
-def _stage_proposal(queue: Queue, profile: Path, oid: str, proposal: dict, today: str) -> str | None:
+def _compact_routing_meta(
+    proposal: dict,
+    *,
+    id_to_path: dict[str, str] | None = None,
+    candidate_revs: dict[str, str] | None = None,
+    plan: dict | None = None,
+) -> dict:
+    """Persist validated structured routing metadata on staged Pending Notes drafts (M10)."""
+    lookup = id_to_path or {}
+    meta: dict = {
+        "note_type": str(proposal.get("type") or "note"),
+        "action": str(proposal.get("action") or ""),
+    }
+    proj_path = (plan or {}).get("parent_path") or lookup.get(str(proposal.get("project") or ""))
+    if isinstance(proj_path, str) and proj_path.strip():
+        meta["project"] = proj_path.strip()
+    tgt_path = (plan or {}).get("target") or lookup.get(str(proposal.get("target") or ""))
+    if isinstance(tgt_path, str) and tgt_path.strip():
+        meta["target"] = tgt_path.strip()
+    rels: list[dict[str, str]] = []
+    if plan and plan.get("typed_relations"):
+        rels = [
+            {"verb": str(r["verb"]), "target": str(r["target"])}
+            for r in plan["typed_relations"][:6]
+            if isinstance(r, dict) and r.get("verb") and r.get("target")
+        ]
+    else:
+        for r in (proposal.get("relations") or [])[:6]:
+            if isinstance(r, dict):
+                rpath = lookup.get(str(r.get("target") or ""))
+                if r.get("verb") and rpath:
+                    rels.append({"verb": str(r["verb"]), "target": rpath})
+    if rels:
+        meta["relations"] = rels
+    if candidate_revs:
+        pinned = {p: str(candidate_revs[p]) for p in (meta.get("target"), meta.get("project")) if p and p in candidate_revs}
+        if pinned:
+            meta["candidate_revs"] = pinned
+    return meta
+
+
+def _stage_proposal(
+    queue: Queue, profile: Path, oid: str, proposal: dict, today: str, *,
+    routing: dict | None = None,
+) -> str | None:
     title = _sanitize_for_queue(proposal["title"])
     body = _sanitize_for_queue(_format_bullets(proposal["facts"], today))
     try:
@@ -462,6 +562,8 @@ def _stage_proposal(queue: Queue, profile: Path, oid: str, proposal: dict, today
             source = {"kind": "hermes", "profile": str(profile), "operation": oid, "sha256": proof}
         except dedupe.StateError:
             source = {"kind": "archive", "operation": oid}
+        if routing:
+            source["routing"] = routing
         return queue.add(clean_title, clean_body, source)
     except ReviewError:
         return None
@@ -574,7 +676,10 @@ def _proposal_overlaps_entity(proposal: dict, target_rel: str, eidx: dict) -> bo
     """Strict guard against hallucinated target IDs: require strong distinctive entity overlap before merging."""
     meta = eidx["by_path"].get(target_rel)
     if not meta:
-        return False
+        # Non-canonical target (e.g. Inbox/automatic-notes/*): allow ONLY exact normalized stem match!
+        stem_key = vault_ops._entity_key(Path(target_rel).stem)
+        title_key = vault_ops._entity_key(proposal.get("title") or "")
+        return bool(stem_key and title_key and stem_key == title_key)
     # Never let LLM-authored aliases smuggle overlap on their own; verify against title + facts.
     combined = "\n".join([proposal["title"], *proposal["facts"]])
     hits = vault_ops._match_spans(
@@ -652,6 +757,10 @@ def _resolve_proposal_plan(
         llm_meta and knowledge_schema.effective_status(llm_meta.get("status")) != "active"
     )
 
+    # H4: Explicit update/supersede referencing an unknown catalog ID (e.g. C99) MUST stage — never fall back to create!
+    if action in ("update", "supersede") and llm_target_id and not llm_target:
+        return {"decision": "stage", "reason": "unknown_target_id"}
+
     # Guard: NEVER mutate or parent onto an external-managed file (kanban/task-board/dashboard).
     if llm_target and llm_target in ext_paths:
         if action in ("update", "supersede"):
@@ -660,6 +769,36 @@ def _resolve_proposal_plan(
     if llm_project and llm_project in ext_paths:
         llm_project = None
 
+    def _update_enrichments(update_target: str) -> dict:
+        """Compute safe optional project/relations enrichments to preserve during archive update (M9)."""
+        out: dict = {}
+        tgt_role = note_roles.get(update_target) or (by_path.get(update_target) or {}).get("role") or "note"
+        existing_owners = set(idx["graph"].owners.get(update_target, ()))
+        if (llm_project and llm_project != update_target and llm_project not in ext_paths
+                and not existing_owners and llm_project in by_path
+                and knowledge_schema.effective_status(by_path[llm_project].get("status")) == "active"):
+            proj_role = note_roles.get(llm_project) or by_path[llm_project].get("role") or "note"
+            if knowledge_schema.can_be_parent(proj_role, tgt_role, target_external_managed=False):
+                out["parent_path"] = llm_project
+        rels_out: list[dict[str, str]] = []
+        seen_r: set[tuple[str, str]] = set()
+        for rel_spec in proposal.get("relations") or []:
+            if not isinstance(rel_spec, dict):
+                continue
+            verb = str(rel_spec.get("verb") or "").strip().lower()
+            rpath = id_to_path.get(str(rel_spec.get("target") or "").strip())
+            if not rpath or rpath == update_target or rpath not in by_path:
+                continue
+            r_ext = rpath in ext_paths
+            r_role = note_roles.get(rpath) or by_path[rpath].get("role") or "note"
+            ok, _ = knowledge_schema.validate_relation(tgt_role, r_role, verb, target_external_managed=r_ext)
+            if ok and (verb, vault_ops._link_key(rpath)) not in seen_r:
+                seen_r.add((verb, vault_ops._link_key(rpath)))
+                rels_out.append({"verb": verb, "target": rpath})
+        if rels_out:
+            out["typed_relations"] = rels_out[:5]
+        return out
+
     # 1. Explicit LLM update targeting a valid non-external catalog ID
     if llm_target and action == "update":
         if llm_target_stale:
@@ -667,7 +806,7 @@ def _resolve_proposal_plan(
         if exact_entity["status"] == "unique" and exact_path != llm_target:
             return {"decision": "stage", "reason": "target_conflict"}
         if exact_path == llm_target or _proposal_overlaps_entity(proposal, llm_target, idx):
-            return {"decision": "update", "target": llm_target}
+            return {"decision": "update", "target": llm_target, **_update_enrichments(llm_target)}
         # Explicit update failed overlap check -> stage for review rather than creating a duplicate!
         return {"decision": "stage", "reason": "unverified_llm_target"}
 
@@ -683,7 +822,7 @@ def _resolve_proposal_plan(
         exact_meta = by_path.get(exact_path)
         if exact_meta and knowledge_schema.effective_status(exact_meta.get("status")) != "active":
             return {"decision": "stage", "reason": "stale_canonical_target"}
-        return {"decision": "update", "target": exact_path}
+        return {"decision": "update", "target": exact_path, **_update_enrichments(exact_path)}
 
     # 3. Non-canonical exact title/stem match via search (excluding hubs, external-managed, bookkeeping, live-captures, stale notes)
     if action != "supersede":
@@ -707,7 +846,7 @@ def _resolve_proposal_plan(
             ):
                 exact_hits.append(h)
         if len(exact_hits) == 1:
-            return {"decision": "update", "target": exact_hits[0]["path"]}
+            return {"decision": "update", "target": exact_hits[0]["path"], **_update_enrichments(exact_hits[0]["path"])}
         if len(exact_hits) > 1:
             return {"decision": "stage", "reason": "ambiguous_exact_matches"}
 
@@ -821,14 +960,18 @@ def _resolve_proposal_plan(
 
 
 def _stage_any(queue: Queue, proposal: dict, today: str, *,
-               profile: Path | None = None, oid: str = "", sid: str = "") -> str | None:
+               profile: Path | None = None, oid: str = "", sid: str = "",
+               routing: dict | None = None) -> str | None:
     if profile is not None and oid:
-        return _stage_proposal(queue, profile, oid, proposal, today)
+        return _stage_proposal(queue, profile, oid, proposal, today, routing=routing)
     title = _sanitize_for_queue(proposal["title"])
     body = _sanitize_for_queue(_format_bullets(proposal["facts"], today))
     try:
         clean_title, clean_body = clean_content(title, body)
-        return queue.add(clean_title, clean_body, {"kind": "archive", "session": sid or oid or "archive"})
+        source: dict = {"kind": "archive", "session": sid or oid or "archive"}
+        if routing:
+            source["routing"] = routing
+        return queue.add(clean_title, clean_body, source)
     except ReviewError:
         return None
 
@@ -861,8 +1004,10 @@ def apply_proposal(
     """Unified proposal writer for Hermes and all non-Hermes harnesses via vault_ops."""
     use_dedupe = profile is not None and bool(oid)
 
+    base_routing = _compact_routing_meta(proposal, id_to_path=id_to_path, candidate_revs=candidate_revs)
+
     if write_mode == "review":
-        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=base_routing)
         return ("staged", proposal["title"]) if staged else ("skipped", "stage_rejected")
 
     # Privacy/secret/local-path guard parity on direct-write path: never write credentials, private keys,
@@ -870,14 +1015,17 @@ def apply_proposal(
     if (contains_secret(proposal["title"]) or _EMAIL_OR_PATH_RE.search(proposal["title"])
             or contains_secret(proposal.get("summary") or "") or _EMAIL_OR_PATH_RE.search(proposal.get("summary") or "")
             or any(contains_secret(f) or _EMAIL_OR_PATH_RE.search(f) for f in proposal["facts"])):
-        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=base_routing)
         return ("staged", proposal["title"]) if staged else ("skipped", "sensitive_content")
 
     with _bind_vault(vault):
         idx = eidx if eidx is not None else vault_ops.build_entity_index(vault)
         plan = _resolve_proposal_plan(vault, proposal, id_to_path or {}, eidx=idx)
+        plan_routing = _compact_routing_meta(
+            proposal, id_to_path=id_to_path, candidate_revs=candidate_revs, plan=plan,
+        )
         if plan["decision"] == "stage":
-            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
             return ("staged", proposal["title"]) if staged else ("skipped", plan.get("reason", "stage_rejected"))
 
         target = plan["target"]
@@ -900,12 +1048,12 @@ def apply_proposal(
         if plan["decision"] == "update":
             note = vault_ops.read_note(target)
             if note.get("error") or note.get("read_truncated") or not note.get("rev"):
-                staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+                staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
                 return ("staged", proposal["title"]) if staged else ("skipped", "read_failed")
             # Honor pinned candidate revision when available: if the target changed after routing, stage!
             pinned_rev = (candidate_revs or {}).get(target)
             if pinned_rev and note["rev"] != pinned_rev:
-                staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+                staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
                 return ("staged", proposal["title"]) if staged else ("skipped", "stale_routed_target")
             existing_body = str(note.get("content") or "")
             existing_bkeys = _existing_bullet_keys(existing_body)
@@ -913,7 +1061,9 @@ def apply_proposal(
                 f for f in clean_facts
                 if vault_ops._top_bullet_dedup_key(f"- {f}") not in existing_bkeys
             ]
-            if not fresh_facts:
+            upd_project = plan.get("parent_path")
+            upd_relations = plan.get("typed_relations") or None
+            if not fresh_facts and not upd_project and not upd_relations:
                 return "noop", ""
             if use_dedupe:
                 op = _call_dedupe(dedupe.operation, oid, step_key, "begin", target=target, note="update")
@@ -922,8 +1072,10 @@ def apply_proposal(
             heading = _choose_update_heading(existing_body)
             res = vault_ops.update_note(
                 target,
-                append=_format_bullets(fresh_facts, today),
-                heading=heading,
+                append=_format_bullets(fresh_facts, today) if fresh_facts else None,
+                heading=heading if fresh_facts else None,
+                project=upd_project,
+                relations=upd_relations,
                 expected_rev=note["rev"],
                 protect_external=True,
             )
@@ -937,8 +1089,24 @@ def apply_proposal(
                 if candidate_revs is not None:
                     candidate_revs[target] = str(res["rev"])
                 return "updated", target
-            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
             return ("staged", proposal["title"]) if staged else ("skipped", "update_unverified_or_failed")
+
+        # M11: Pin supersede target revision before creating a successor note!
+        typed_relations: list[dict[str, str]] = list(plan.get("typed_relations") or [])
+        for rel_spec in typed_relations:
+            if rel_spec.get("verb") == "supersedes" and rel_spec.get("target"):
+                sup_target = str(rel_spec["target"])
+                sup_file = vault_ops._resolve_in_vault(vault, sup_target)
+                sup_raw = vault_ops._read_safe(sup_file) if (sup_file and sup_file.is_file()) else None
+                if sup_raw is None or getattr(sup_raw, "read_truncated", False):
+                    staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
+                    return ("staged", proposal["title"]) if staged else ("skipped", "supersede_target_unreadable")
+                live_sup_rev = vault_ops._text_rev(str(sup_raw))
+                pinned_sup_rev = (candidate_revs or {}).get(sup_target)
+                if pinned_sup_rev and live_sup_rev != pinned_sup_rev:
+                    staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
+                    return ("staged", proposal["title"]) if staged else ("skipped", "stale_supersede_target")
 
         # Create path: Inbox/automatic-notes/<cleaned>.md with verified parent + ## Related section
         if use_dedupe:
@@ -947,7 +1115,6 @@ def apply_proposal(
                 return "noop", ""
         body_text = _format_bullets(clean_facts, today)
         related_links: list[str] = list(plan.get("related_links") or [])
-        typed_relations: list[dict[str, str]] = list(plan.get("typed_relations") or [])
         parent_path: str | None = plan.get("parent_path")
         set_fields: dict[str, str] = {}
         if plan.get("parent_link"):
@@ -977,9 +1144,9 @@ def apply_proposal(
                 _call_dedupe(dedupe.operation, oid, step_key, "done", target=target, note="create")
             return "created", target
         if res.get("blocked") or res.get("duplicate_candidates"):
-            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+            staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
             return ("staged", proposal["title"]) if staged else ("skipped", "duplicate_blocked")
-        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid)
+        staged = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=plan_routing)
         return ("staged", proposal["title"]) if staged else ("skipped", str(res.get("error") or "save_failed")[:80])
 
 
@@ -2135,7 +2302,7 @@ def run_client_archive_maintenance(
                         staged_any = True
                         if note_ref:
                             summary["staged_notes"].append(note_ref)
-            if not staged_any:
+            if not staged_any and "skipped" not in outcomes:
                 cursor[sid] = {
                     "bytes": size,
                     "last_line": max_line,

@@ -1218,5 +1218,227 @@ class GraphIntegrityTests(unittest.TestCase):
         self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
 
 
+class Stage2GroundingAndRecoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory(prefix="cm1b-stage2-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.vault = self.root / "vault"
+        self.state = self.root / "state"
+        self.vault.mkdir()
+        self.state.mkdir()
+        _build_realistic_vault(self.vault)
+        self._env = patch.dict(
+            os.environ,
+            {
+                "OBSIDIAN_VAULT_PATH": str(self.vault),
+                "OBSIDIAN_LIVE_CAPTURE": "1",
+                "OBSIDIAN_SEARCH_SEMANTIC": "0",
+            },
+        )
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        vault_ops.invalidate_entity_index()
+
+    def test_h4_negation_contradiction_cross_project_merge_and_unknown_target_staging(self) -> None:
+        # 1. Polarity/negation reversal MUST be rejected instead of auto-committed!
+        records = [{"id": 1, "role": "user", "content": "Please do not release Pinlist tomorrow."}]
+        valid, reasons = am.validate_proposals([
+            {"title": "Pinlist Release", "type": "decision", "summary": "Release timing",
+             "facts": ["Pinlist will ship tomorrow"]},
+        ], records)
+        self.assertEqual(valid, [])
+        self.assertIn("polarity_contradiction", reasons)
+
+        # 2. Same-title proposals across DIFFERENT projects must NOT merge together!
+        records2 = [{"id": 1, "role": "user", "content": (
+            "Pinlist release schedule targets Friday morning. "
+            "CM1B release schedule targets Monday evening."
+        )}]
+        valid2, _ = am.validate_proposals([
+            {"action": "create", "project": "P1", "title": "Release schedule", "type": "note",
+             "summary": "Pinlist schedule", "facts": ["Pinlist release schedule targets Friday morning"]},
+            {"action": "create", "project": "P2", "title": "Release schedule", "type": "note",
+             "summary": "CM1B schedule", "facts": ["CM1B release schedule targets Monday evening"]},
+        ], records2)
+        self.assertEqual(len(valid2), 2)
+        self.assertEqual({p["project"] for p in valid2}, {"P1", "P2"})
+
+        # 3. Unknown target ID (e.g. C99) on update MUST stage, NEVER fall back to create!
+        q = Queue(self.vault, root=self.state)
+        unknown_prop = {
+            "action": "update", "target": "C99", "project": "P1",
+            "title": "Brand New Unrelated Title", "type": "decision",
+            "summary": "Unknown target test",
+            "facts": ["Pinlist uses SQLite WAL mode for local persistence"],
+            "relations": [], "related": [], "aliases": [],
+        }
+        outcome, _ = am.apply_proposal(
+            self.vault, q, unknown_prop, "2026-12-27", "auto",
+            id_to_path={"P1": "wiki/projects/Pinlist Projesi.md"},
+        )
+        self.assertEqual(outcome, "staged")
+        # M10: Staged draft preserves structured routing metadata!
+        drafts = list(q.read()["drafts"].values())
+        self.assertEqual(len(drafts), 1)
+        self.assertEqual(drafts[0]["source"]["routing"]["project"], "wiki/projects/Pinlist Projesi.md")
+
+    def test_m9_m11_archive_update_preserves_ownership_and_supersede_pins_target_rev(self) -> None:
+        q = Queue(self.vault, root=self.state)
+        # M9: Updating an isolated Inbox note with a validated project attaches the project too!
+        iso_path = "Inbox/automatic-notes/Pinlist Widget Kısayol Ayarı.md"
+        prop_upd = {
+            "action": "update", "target": "N1", "project": "P1",
+            "title": "Pinlist Widget Kısayol Ayarı", "type": "note",
+            "summary": "Shortcut details",
+            "facts": ["Pinlist widget hotkey supports Ctrl+Alt+P customization"],
+            "relations": [], "related": [], "aliases": [],
+        }
+        outcome, target = am.apply_proposal(
+            self.vault, q, prop_upd, "2026-12-27", "auto",
+            id_to_path={"N1": iso_path, "P1": "wiki/projects/Pinlist Projesi.md"},
+        )
+        self.assertEqual(outcome, "updated")
+        self.assertEqual(target, iso_path)
+        updated_txt = (self.vault / iso_path).read_text(encoding="utf-8")
+        self.assertIn('project: "[[Pinlist Projesi]]"', updated_txt)
+
+        # M11: Supersede with stale pinned target rev MUST stage instead of silently superseding!
+        dec_path = "wiki/decisions/Pinlist Bildirim Mimarisi.md"
+        sup_prop = {
+            "action": "supersede", "target": "D1", "project": "P1",
+            "title": "Pinlist Bildirim Mimarisi v2", "type": "decision",
+            "summary": "New notification bus",
+            "facts": ["Pinlist Bildirim Mimarisi moves from named pipe IPC to WebSocket"],
+            "relations": [], "related": [], "aliases": [],
+        }
+        sup_outcome, _ = am.apply_proposal(
+            self.vault, q, sup_prop, "2026-12-27", "auto",
+            id_to_path={"D1": dec_path, "P1": "wiki/projects/Pinlist Projesi.md"},
+            candidate_revs={dec_path: "000000000000"},
+        )
+        self.assertEqual(sup_outcome, "staged")
+
+    def test_m5_m6_m17_mention_separation_captured_decisions_and_post_updated_project_correction(self) -> None:
+        # M5: Decision owned by Orion that incidentally mentions [[Pinlist Projesi]] must NOT pollute Pinlist active decisions!
+        _write(
+            self.vault / "wiki/projects/Orion Tools.md",
+            "---\ntitle: Orion Tools\ntype: project\ndate: 2026-12-01\ntags:\n  - project\nai-first: true\n---\n\n"
+            "## For future agent\nOrion CLI toolset.\n",
+        )
+        _write(
+            self.vault / "wiki/decisions/Orion Polling Decision.md",
+            "---\ntitle: Orion Polling Decision\ntype: decision\ndate: 2026-12-10\nstatus: active\n"
+            "project: \"[[Orion Tools]]\"\ntags:\n  - decision\nai-first: true\n---\n\n"
+            "## For future agent\nOrion uses polling instead of the IPC style seen in [[Pinlist Projesi]].\n",
+        )
+        # M6: Live-captured decision attached to Pinlist surfaces in `recent_captured_decisions`!
+        cap = live_capture.capture(
+            "Pinlist notification timeout is fixed at 250 ms for toast popups.",
+            "decision",
+            project_ref="wiki/projects/Pinlist Projesi.md",
+        )
+        self.assertEqual(cap["status"], "saved", cap)
+        vault_ops.invalidate_entity_index()
+        ctx = project_bindings.build_project_context(
+            self.vault, project="wiki/projects/Pinlist Projesi.md", state_root=self.state,
+        )
+        active_paths = {d["path"] for d in ctx["active_decisions"]}
+        captured_paths = {d["path"] for d in ctx["recent_captured_decisions"]}
+        self.assertNotIn("wiki/decisions/Orion Polling Decision.md", active_paths)
+        self.assertIn(cap["saved"], captured_paths)
+        self.assertNotIn(cap["saved"], active_paths)
+        self.assertIn("Recently captured decisions", ctx["context_brief"])
+
+        # M17: First measurement correction adds `updated:`, then Gardener appends `project:` AFTER `updated:`,
+        # and a SECOND measurement correction MUST STILL SUCCEED!
+        cap2 = live_capture.capture(
+            "Cross-Memory One Brain desktop cache uses 128 MB RAM.",
+            "project_fact",
+        )
+        self.assertEqual(cap2["status"], "saved", cap2)
+        corr1 = live_capture.capture(
+            "Cross-Memory One Brain desktop cache uses 256 MB RAM.",
+            "project_fact",
+            replaces=cap2["saved"],
+            expected_rev=cap2["rev"],
+        )
+        self.assertEqual(corr1["status"], "updated", corr1)
+        upd = vault_ops.update_note(
+            cap2["saved"],
+            project="wiki/projects/Cross-Memory One Brain.md",
+            expected_rev=corr1["rev"],
+        )
+        self.assertTrue(upd.get("written"), upd)
+        text_after_gardener = (self.vault / cap2["saved"]).read_text(encoding="utf-8")
+        self.assertLess(text_after_gardener.index("updated:"), text_after_gardener.index("project:"))
+        corr2 = live_capture.capture(
+            "Cross-Memory One Brain desktop cache uses 512 MB RAM.",
+            "project_fact",
+            replaces=cap2["saved"],
+            expected_rev=upd["rev"],
+        )
+        self.assertEqual(corr2["status"], "updated", corr2)
+        final_txt = (self.vault / cap2["saved"]).read_text(encoding="utf-8")
+        self.assertIn("512 MB", final_txt)
+        self.assertIn('project: "[[Cross-Memory One Brain]]"', final_txt)
+
+    def test_h5_h6_m1_large_note_gardener_and_resumable_session_undo_recovery(self) -> None:
+        # M1: >33 KB note is scanned without truncation and rev matches full file.
+        huge_inbox = "Inbox/automatic-notes/CM1B Huge Architecture Dump.md"
+        _write(
+            self.vault / huge_inbox,
+            "---\ntitle: CM1B Huge Architecture Dump\ntype: note\ndate: 2026-12-20\ntags:\n  - note\nai-first: true\n---\n\n"
+            "## Details\nCross-Memory One Brain notes.\n" + ("Long line for size test.\n" * 1500),
+        )
+        vault_ops.invalidate_entity_index()
+        inv = wiki_gardener.scan_inventory(self.vault, force_rescan=True, state_root=self.state)
+        packet_sources = {s["path"] for pkt in inv["packets"] for s in pkt["sources"]}
+        self.assertIn(huge_inbox, packet_sources)
+
+        # H5 & H6: Mid-undo failure marks batch reconcile_required, blocks new apply, and retry resumes cleanly!
+        pinlist_inbox = "Inbox/automatic-notes/Pinlist Widget Kısayol Ayarı.md"
+        cm1b_inbox = "Inbox/automatic-notes/CM1B Tanıtım Videosu Planı.md"
+        orig_pinlist = (self.vault / pinlist_inbox).read_text(encoding="utf-8")
+        orig_cm1b = (self.vault / cm1b_inbox).read_text(encoding="utf-8")
+
+        plan = wiki_gardener.plan_garden(self.vault, selection=None, force_rescan=True, state_root=self.state)
+        op_ids = [o["op_id"] for o in plan["operations"] if o["source_path"] in (pinlist_inbox, cm1b_inbox)]
+        self.assertEqual(len(op_ids), 2, plan)
+        applied = wiki_gardener.apply_garden_plan(self.vault, plan["plan_id"], op_ids=op_ids, state_root=self.state)
+        self.assertEqual(applied["applied"], 2, applied)
+        bid = applied["batch_id"]
+
+        real_rollback = vault_ops._write_history.rollback
+        calls = {"n": 0}
+
+        def fail_second_undo(vault, uid, apply=False):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("transient disk error during undo step 2")
+            return real_rollback(vault, uid, apply=apply)
+
+        with patch.object(vault_ops._write_history, "rollback", side_effect=fail_second_undo):
+            partial_undo = wiki_gardener.undo_garden_batch(self.vault, bid, apply=True, state_root=self.state)
+        self.assertTrue(partial_undo.get("reconcile_required"), partial_undo)
+        self.assertEqual(partial_undo["undone"], 1)
+
+        # While reconcile_required, new plan applies MUST be refused!
+        plan2 = wiki_gardener.plan_garden(self.vault, selection=None, force_rescan=True, state_root=self.state)
+        if plan2["operations"]:
+            blocked = wiki_gardener.apply_garden_plan(self.vault, plan2["plan_id"], state_root=self.state)
+            self.assertTrue(blocked.get("preflight_failed") and blocked.get("reconcile_required"), blocked)
+
+        # Resume undo -> skips already-undone step 1, finishes remaining step cleanly, restores exact bytes!
+        plan_resume = wiki_gardener.undo_garden_batch(self.vault, bid, apply=False, state_root=self.state)
+        self.assertEqual(plan_resume["eligible"], 1, plan_resume)
+        self.assertEqual(plan_resume["already_undone"], 1, plan_resume)
+        resumed = wiki_gardener.undo_garden_batch(self.vault, bid, apply=True, state_root=self.state)
+        self.assertEqual(resumed["undone"], 1, resumed)
+        self.assertFalse(resumed.get("error"), resumed)
+        self.assertEqual((self.vault / pinlist_inbox).read_text(encoding="utf-8"), orig_pinlist)
+        self.assertEqual((self.vault / cm1b_inbox).read_text(encoding="utf-8"), orig_cm1b)
+
+
 if __name__ == "__main__":
     unittest.main()

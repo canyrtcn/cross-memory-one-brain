@@ -387,6 +387,7 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
             proj_out_targets.add(next(iter(cands)))
 
     decisions: List[Dict[str, str]] = []
+    recent_captured_decisions: List[Dict[str, str]] = []
     preferences: List[Dict[str, str]] = []
     related: List[Dict[str, str]] = []
     protected_boards: List[Dict[str, Any]] = []
@@ -402,23 +403,42 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
         role = knowledge_schema.classify_document_role(rel, text) if knowledge_schema else "note"
         fm = knowledge_schema.parse_frontmatter_scalars(text) if knowledge_schema else {}
         status = graph.statuses[rel]
+        raw_status = (fm.get("status") or "").strip().casefold()
+        fm_type = (fm.get("type") or fm.get("kind") or "").strip().casefold()
+        is_live_capture = (
+            (fm.get("origin") or "").strip().casefold() == "live-capture"
+            or rel.casefold().startswith("inbox/live-captures/")
+        )
         title = fm.get("title") or PurePosixPath(rel).stem
         link = vault_ops.format_canonical_link(rel, stem_counts=stem_counts)
 
-        # Check explicit attachment to this project.
-        attached = rel in proj_out_targets or project_rel in graph.owners.get(rel, ())
-        if not attached:
+        # Separate explicit ownership / applicability from incidental prose mentions (M5).
+        owners = set(graph.owners.get(rel, ()))
+        owned_by_project = project_rel in owners
+        other_owners = owners - {project_rel}
+        explicit_rel_to_project = False
+        applicable_rel_to_project = False
+        if knowledge_schema is not None:
+            for rel_verb, raw_t in knowledge_schema.parse_relations(text):
+                cands = graph.resolve(raw_t, rel)
+                if cands == {project_rel}:
+                    explicit_rel_to_project = True
+                    if rel_verb in ("part_of", "applies_to", "depends_on"):
+                        applicable_rel_to_project = True
+        linked_by_project = rel in proj_out_targets
+        body_mentions_project = False
+        if not owned_by_project and not explicit_rel_to_project and not linked_by_project:
             for lnk in vault_ops._wikilinks(text):
                 cands = graph.resolve(lnk, rel)
                 if cands == {project_rel}:
-                    attached = True
+                    body_mentions_project = True
                     break
-        if not attached and knowledge_schema is not None:
-            for _, raw_t in knowledge_schema.parse_relations(text):
-                cands = graph.resolve(raw_t, rel)
-                if cands == {project_rel}:
-                    attached = True
-                    break
+        attached = owned_by_project or explicit_rel_to_project or linked_by_project or body_mentions_project
+        belongs_for_decision_or_rule = (
+            owned_by_project
+            or applicable_rel_to_project
+            or ((linked_by_project or body_mentions_project) and not other_owners)
+        )
 
         if is_ext:
             # Surface matching external-managed boards (e.g. Pinlist.md for Pinlist Projesi.md) as read-only!
@@ -434,7 +454,25 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
         if not attached:
             continue
 
+        entry = {
+            "path": rel,
+            "title": _clean_brief_text(title, 80),
+            "link": link,
+            "role": role,
+            "summary": _opening_summary(text, max_chars=120),
+        }
+
+        # M6: Live-captured decisions stay distinguishable from promoted canonical active decisions.
+        if is_live_capture and fm_type == "decision" and raw_status in ("captured", "active", ""):
+            if belongs_for_decision_or_rule:
+                recent_captured_decisions.append({**entry, "origin": "live-capture", "status": raw_status or "captured"})
+            continue
+
         if status != "active":
+            continue
+
+        # Incidental mention from a note owned by a DIFFERENT project should not pollute this project's decisions/rules.
+        if not belongs_for_decision_or_rule and not explicit_rel_to_project:
             continue
 
         review_raw = fm.get("review_at", "")
@@ -443,23 +481,17 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
             if dm and dm.group(1) <= today:
                 due_reviews.append({"path": rel, "title": title, "review_at": dm.group(1)})
 
-        entry = {
-            "path": rel,
-            "title": _clean_brief_text(title, 80),
-            "link": link,
-            "role": role,
-            "summary": _opening_summary(text, max_chars=120),
-        }
         map_children.append((role, link))
-        if role == "decision":
+        if role == "decision" and belongs_for_decision_or_rule:
             decisions.append(entry)
-        elif role == "preference":
+        elif role == "preference" and belongs_for_decision_or_rule:
             preferences.append(entry)
         else:
             related.append(entry)
 
     return {
         "active_decisions": decisions,
+        "recent_captured_decisions": recent_captured_decisions,
         "rules_and_preferences": preferences,
         "related_notes": related,
         "protected_boards": protected_boards,
@@ -528,6 +560,7 @@ def build_project_context(
                 "resolution_source": "unassigned",
                 "project": None,
                 "active_decisions": [],
+                "recent_captured_decisions": [],
                 "rules_and_preferences": [],
                 "related_notes": [],
                 "protected_boards": [],
@@ -567,6 +600,10 @@ def build_project_context(
             lines.append("Active decisions:")
             for d in children["active_decisions"][:6]:
                 lines.append(f"- {d['title']} ({d['path']}): {d['summary']}")
+        if children["recent_captured_decisions"]:
+            lines.append("Recently captured decisions (awaiting consolidation):")
+            for d in children["recent_captured_decisions"][:4]:
+                lines.append(f"- {d['title']} ({d['path']}): {d['summary']}")
         if children["rules_and_preferences"]:
             lines.append("Preferences & rules:")
             for p in children["rules_and_preferences"][:5]:
@@ -605,6 +642,7 @@ def build_project_context(
             },
             "supersession_conflicts": eidx["graph"].diagnostics(verb="supersedes"),
             "active_decisions": children["active_decisions"][:8],
+            "recent_captured_decisions": children["recent_captured_decisions"][:6],
             "rules_and_preferences": children["rules_and_preferences"][:6],
             "related_notes": children["related_notes"][:12],
             "protected_boards": children["protected_boards"][:4],

@@ -622,6 +622,12 @@ TURKISH = {
     "Project map refreshed ({count} linked notes).": "Proje haritası yenilendi ({count} bağlı not).",
     "Select a vault above to bind project folders.": "Proje klasörü bağlamak için yukarıdan bir kasa seçin.",
     "{count} bound workspace folders": "{count} bağlı çalışma klasörü",
+    "Resume recovery": "Kurtarmaya devam et",
+    "Inspect conflict": "Çakışmayı incele",
+    "recovery pending": "kurtarma bekliyor",
+    "Recovered {count} Wiki Gardener steps.": "{count} Wiki Gardener adımı kurtarıldı.",
+    "Resuming Wiki Gardener recovery…": "Wiki Gardener kurtarması sürdürülüyor…",
+    "Could not complete Wiki Gardener recovery.": "Wiki Gardener kurtarması tamamlanamadı.",
 }
 
 

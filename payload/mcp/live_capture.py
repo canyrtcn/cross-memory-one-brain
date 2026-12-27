@@ -266,7 +266,7 @@ def _capture(text, kind, replaces, expected_rev, project_ref=None):
                     return existing
         except OSError:
             return {"status": "needs_review", "reason": "capture_unavailable", "written": False}
-    extra_fields = {"source": SOURCE, "status": "captured", "capture-digest": digest}
+    extra_fields = {"origin": "live-capture", "source": SOURCE, "status": "captured", "capture-digest": digest}
     # The entity graph now includes capture metadata. Avoid reading an existing
     # capture during enrichment, before the duplicate check has acquired its lock.
     target = vault_ops._resolve_in_vault(vault, path)
@@ -277,8 +277,9 @@ def _capture(text, kind, replaces, expected_rev, project_ref=None):
         related_links = _resolve_capture_related(vault, sentence, kind)
         if related_links:
             extra_fields["related"] = related_links
+    capture_note_type = "decision" if kind == "decision" else ("preference" if kind == "preference" else "note")
     result = vault_ops.save_note(
-        title, sentence, note_type="decision" if kind == "decision" else "note",
+        title, sentence, note_type=capture_note_type,
         path=path, tags=["live-capture", kind.replace("_", "-")],
         set_fields=extra_fields,
         review_similar=True, _live_capture=True,
@@ -319,7 +320,7 @@ def _correct(vault, sentence, kind, path, rev):
         return {**review, "reason": "stale_correction"}
     fields, body, valid = vault_ops._split_frontmatter(old)
     previous = body.rstrip("\n").split("\n")[-1]
-    if not valid or not previous or not previous[0].isalnum() or not (9 <= len(fields) <= 13):
+    if not valid or not previous or not previous[0].isalnum() or not (9 <= len(fields) <= 15):
         return review
     old_digest = sha256(_identity(previous).encode()).hexdigest()
     valid_titles = {
@@ -328,49 +329,61 @@ def _correct(vault, sentence, kind, path, rev):
     }
     if fields[0] not in valid_titles:
         return review
-    # Allow optional server-managed `project:` and/or `related:` lines in EITHER order
-    # immediately after `capture-digest:`, at most once each, with strict [[wikilink]] values.
-    core_fields = list(fields)
+    # Validate optional server-managed metadata (`origin:`, `project:`, `related:`, `updated:`)
+    # by key name regardless of ordering (e.g. Gardener appending `project:` after `updated:`).
+    core_fields: list[str] = []
     preserved_project: str | None = None
+    saw_origin = False
     saw_project = False
     saw_related = False
-    if len(core_fields) >= 11 and core_fields[9].startswith("capture-digest: "):
-        while len(core_fields) >= 11 and core_fields[10].startswith(("project:", "related:")):
-            line = core_fields[10]
-            if line.startswith("project:"):
-                if saw_project:
-                    return review
-                proj_val = vault_ops._alias_text(line.partition(":")[2])
-                if not _SINGLE_LINK_VALUE_RE.fullmatch(proj_val):
-                    return review
-                preserved_project = proj_val
-                saw_project = True
-                del core_fields[10]
-            elif line.startswith("related:"):
-                if saw_related:
-                    return review
-                rel_val = vault_ops._alias_text(line.partition(":")[2])
-                if not _RELATED_VALUE_RE.fullmatch(rel_val):
-                    return review
-                saw_related = True
-                del core_fields[10]
-    if any(ln.startswith(("related:", "project:")) for ln in core_fields) or len(core_fields) not in (9, 10, 11):
+    saw_updated = False
+    for line in fields:
+        if line.startswith("origin:"):
+            if saw_origin or line.strip() != "origin: live-capture":
+                return review
+            saw_origin = True
+            continue
+        if line.startswith("project:"):
+            if saw_project:
+                return review
+            proj_val = vault_ops._alias_text(line.partition(":")[2])
+            if not _SINGLE_LINK_VALUE_RE.fullmatch(proj_val):
+                return review
+            preserved_project = proj_val
+            saw_project = True
+            continue
+        if line.startswith("related:"):
+            if saw_related:
+                return review
+            rel_val = vault_ops._alias_text(line.partition(":")[2])
+            if not _RELATED_VALUE_RE.fullmatch(rel_val):
+                return review
+            saw_related = True
+            continue
+        if line.startswith("updated:"):
+            if saw_updated or not re.fullmatch(r"updated: \d{4}-\d{2}-\d{2}", line):
+                return review
+            saw_updated = True
+            continue
+        core_fields.append(line)
+    if len(core_fields) not in (9, 10):
         return review
-    expected = [core_fields[0],
-                "type: " + ("decision" if kind == "decision" else "note"), core_fields[2],
+    allowed_types = {"type: decision"} if kind == "decision" else (
+        {"type: preference", "type: note"} if kind == "preference" else {"type: note"}
+    )
+    if core_fields[1] not in allowed_types:
+        return review
+    expected = [core_fields[0], core_fields[1], core_fields[2],
                 "tags:", "  - live-capture", "  - " + kind.replace("_", "-"),
                 "ai-first: true", "source: " + SOURCE, "status: captured"]
     if len(core_fields) == 9:
-        if not legacy_match or legacy_match[1] != old_digest:
-            return review
-    elif len(core_fields) == 10:
-        expected.append("capture-digest: " + old_digest)
-        if not ((legacy_match and legacy_match[1] == old_digest)
-                or path.endswith(f" - {old_digest[:12]}.md")):
+        if saw_updated or saw_project or saw_related or not legacy_match or legacy_match[1] != old_digest:
             return review
     else:
-        expected.extend(["capture-digest: " + old_digest, core_fields[10]])
-        if not re.fullmatch(r"updated: \d{4}-\d{2}-\d{2}", core_fields[10]):
+        expected.append("capture-digest: " + old_digest)
+        # First correction verifies filename digest; subsequent corrections preserve the original filename.
+        if not saw_updated and not ((legacy_match and legacy_match[1] == old_digest)
+                or path.endswith(f" - {old_digest[:12]}.md")):
             return review
     if (core_fields != expected or not re.fullmatch(r"date: \d{4}-\d{2}-\d{2}", core_fields[2])
             or old != "---\n" + "\n".join(fields) + "\n---\n\n" + vault_ops._prepare_note_content(previous)
@@ -390,7 +403,10 @@ def _correct(vault, sentence, kind, path, rev):
             or previous[:field.start()].rstrip().endswith("%")):
         return review
     new_title = _short_title(sentence)
-    new_fields = list(core_fields[:9])
+    new_fields = list(core_fields[:7])
+    if saw_origin:
+        new_fields.append("origin: live-capture")
+    new_fields.extend(core_fields[7:9])
     new_fields.append("capture-digest: " + sha256(_identity(sentence).encode()).hexdigest())
     if preserved_project:
         new_fields.append("project: " + vault_ops._yaml_scalar(preserved_project))

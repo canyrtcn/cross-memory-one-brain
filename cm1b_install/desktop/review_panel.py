@@ -184,6 +184,7 @@ class GardenPlansDialog(tk.Toplevel):
         self.state_root = app.desktop.state_dir if self.sandbox else None
         self.plans: list[dict] = []
         self.batches: list[dict] = []
+        self.recovery_batches: list[dict] = []
         self.op_index: dict[str, tuple[str, dict]] = {}
         self.status_var = tk.StringVar(master=self)
 
@@ -200,8 +201,12 @@ class GardenPlansDialog(tk.Toplevel):
         app.label(header, "Wiki Gardener", size=19, display=True, background=PAPER).grid(row=0, column=0, sticky="w")
         self.scan_btn = ttk.Button(header, text=app.t("Scan vault"), command=self.scan_vault, style="Primary.TButton")
         self.scan_btn.grid(row=0, column=1, padx=(px(8), 0))
+        self.recover_btn = ttk.Button(header, text=app.t("Resume recovery"), command=self.resume_recovery, style="Quiet.TButton")
+        self.recover_btn.grid(row=0, column=2, padx=(px(6), 0))
+        self.inspect_conflict_btn = ttk.Button(header, text=app.t("Inspect conflict"), command=self.inspect_conflict, style="Quiet.TButton")
+        self.inspect_conflict_btn.grid(row=0, column=3, padx=(px(6), 0))
         self.undo_btn = ttk.Button(header, text=app.t("Undo last batch"), command=self.undo_last_batch, style="Quiet.TButton")
-        self.undo_btn.grid(row=0, column=2, padx=(px(6), 0))
+        self.undo_btn.grid(row=0, column=4, padx=(px(6), 0))
 
         app.label(self, variable=self.status_var, size=10, color=MUTED, background=PAPER).grid(
             row=1, column=0, sticky="w", pady=(px(4), px(8)))
@@ -262,8 +267,12 @@ class GardenPlansDialog(tk.Toplevel):
         if self.vault is None:
             return
         self.plans = wiki_gardener.list_garden_plans(self.vault, state_root=self.state_root)
-        self.batches = [b for b in wiki_gardener.list_garden_batches(self.vault, state_root=self.state_root)
-                        if b.get("status") == "applied"]
+        all_batches = wiki_gardener.list_garden_batches(self.vault, state_root=self.state_root)
+        self.batches = [b for b in all_batches if b.get("status") == "applied"]
+        self.recovery_batches = [
+            b for b in all_batches
+            if b.get("status") in ("reconcile_required", "undo_in_progress", "in_progress")
+        ]
         self.op_list.delete(0, "end")
         self.op_index.clear()
         keys: list[str] = []
@@ -280,12 +289,17 @@ class GardenPlansDialog(tk.Toplevel):
                 self.op_list.insert("end", label)
         self._ordered_keys = keys
         pending = len(keys)
-        self.status_var.set(self.app.t(
+        status_msg = self.app.t(
             "{pending} pending link proposals · {batches} undoable batches",
             pending=pending, batches=len(self.batches),
-        ))
+        )
+        if self.recovery_batches:
+            status_msg += f" · {len(self.recovery_batches)} " + self.app.t("recovery pending")
+        self.status_var.set(status_msg)
         self.undo_btn.configure(state="normal" if (self.batches and not self.sandbox) else "disabled")
-        self.apply_all_btn.configure(state="normal" if (pending and not self.sandbox) else "disabled")
+        self.recover_btn.configure(state="normal" if (self.recovery_batches and not self.sandbox) else "disabled")
+        self.inspect_conflict_btn.configure(state="normal" if self.recovery_batches else "disabled")
+        self.apply_all_btn.configure(state="normal" if (pending and not self.sandbox and not self.recovery_batches) else "disabled")
         if pending:
             self.op_list.selection_set(0)
             self.show_selected()
@@ -416,6 +430,48 @@ class GardenPlansDialog(tk.Toplevel):
             )
         else:
             self.app.notice_text(str(res.get("error") or (errs[0] if errs else "No changes applied.")), error=True)
+
+    def inspect_conflict(self) -> None:
+        if not self.recovery_batches or self.vault is None:
+            return
+        batch = self.recovery_batches[0]
+        bid = batch.get("batch_id", "")
+        plan_info = wiki_gardener.undo_garden_batch(self.vault, bid, apply=False, state_root=self.state_root)
+        lines = [
+            f"Recovery batch: {bid}",
+            f"Status: {batch.get('status')}",
+            f"Last error: {batch.get('last_error') or plan_info.get('error') or 'none'}",
+            f"Remaining undoable steps: {plan_info.get('eligible', 0)}",
+            "",
+            "Operations:",
+        ]
+        for op in batch.get("operations") or ():
+            lines.append(
+                f"- {op.get('source_path')} ({op.get('action')}) -> undo_status={op.get('undo_status', 'pending')}"
+                + (f" [{op.get('undo_error')}]" if op.get("undo_error") else "")
+            )
+        self._set_diff("\n".join(lines))
+
+    def resume_recovery(self) -> None:
+        if not self.recovery_batches or self.vault is None or self.app.busy or self.sandbox:
+            return
+        batch_id = self.recovery_batches[0]["batch_id"]
+        vault, state_root = self.vault, self.state_root
+
+        def done(res):
+            if self.winfo_exists():
+                self.reload()
+            if res.get("error"):
+                self.app.notice_text(str(res["error"]), error=True)
+            else:
+                self.app.notice_text(self.app.t("Recovered {count} Wiki Gardener steps.", count=res.get("undone", 0)))
+
+        self.app.run(
+            lambda: wiki_gardener.undo_garden_batch(vault, batch_id, apply=True, state_root=state_root),
+            done,
+            "Resuming Wiki Gardener recovery…",
+            "Could not complete Wiki Gardener recovery.",
+        )
 
     def undo_last_batch(self) -> None:
         if not self.batches or self.vault is None or self.app.busy or self.sandbox:
