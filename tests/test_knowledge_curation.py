@@ -1727,13 +1727,13 @@ class Phase5AIntegrityTests(unittest.TestCase):
         self.assertEqual(ok_day, [])
         self.assertEqual(reasons_day.count("value_contradiction"), 2, reasons_day)
 
-        # 3. Assistant-only unconfirmed proposal rejected, confirmed proposal accepted
+        # 3. Assistant-only unconfirmed proposal rejected (even when user's QUESTION shares 2 words!), confirmed accepted
         recs_unconf = [
-            {"role": "user", "content": "Which database should we consider for Boreal?"},
-            {"role": "assistant", "content": "You could try CockroachDB cluster for Boreal storage."},
+            {"role": "user", "content": "What backend should Boreal consider?"},
+            {"role": "assistant", "content": "You could try CockroachDB backend for Boreal."},
         ]
         ok_u, reasons_u = am.validate_proposals(
-            [{"title": "Boreal DB", "type": "decision", "facts": ["Boreal uses CockroachDB cluster storage"]}],
+            [{"title": "Boreal DB", "type": "decision", "facts": ["Boreal uses CockroachDB backend"]}],
             recs_unconf,
         )
         self.assertEqual(ok_u, [])
@@ -1741,7 +1741,7 @@ class Phase5AIntegrityTests(unittest.TestCase):
 
         recs_conf = recs_unconf + [{"role": "user", "content": "Tamam onayliyorum, oyle yapalim."}]
         ok_c, _ = am.validate_proposals(
-            [{"title": "Boreal DB", "type": "decision", "facts": ["Boreal uses CockroachDB cluster storage"]}],
+            [{"title": "Boreal DB", "type": "decision", "facts": ["Boreal uses CockroachDB backend"]}],
             recs_conf,
         )
         self.assertEqual(len(ok_c), 1)

@@ -361,15 +361,28 @@ def _value_contradicts(fact: str, source_turns: list[str]) -> bool:
     return False
 
 
+def _non_question_clauses(text: str) -> str:
+    """Keep declarative user clauses while excluding open questions (e.g. 'What backend should Loom consider?')."""
+    kept: list[str] = []
+    for raw_line in (text or "").splitlines():
+        for chunk in re.split(r"(?<=[.!?])\s+", raw_line.strip()):
+            c = chunk.strip()
+            if c and not c.endswith("?"):
+                kept.append(c)
+    return "\n".join(kept)
+
+
 def _confirmed_source_turns(records: list[dict]) -> list[str]:
-    """Return user turns plus ONLY assistant turns followed by an affirmative non-negated user confirmation (H2)."""
+    """Return declarative user clauses plus ONLY assistant turns followed by an affirmative non-negated user confirmation (H2)."""
     turns: list[str] = []
     relevant = [r for r in records if r.get("role") in ("user", "assistant")]
     for idx, row in enumerate(relevant):
         role = str(row.get("role") or "")
         content = str(row.get("content") or "")
         if role == "user":
-            turns.append(content)
+            decl = _non_question_clauses(content)
+            if decl:
+                turns.append(decl)
         elif role == "assistant":
             # Look ahead to the next user turn for explicit confirmation without negation.
             confirmed = False
@@ -403,8 +416,7 @@ def validate_proposals(raw_proposals: list[dict], records: list[dict]) -> tuple[
     """Gate 3: practical schema, echo, secret, and user-confirmed source-grounding filter."""
     user_turns = [str(r.get("content") or "") for r in records if r.get("role") == "user"]
     all_turns = [str(r.get("content") or "") for r in records if r.get("role") in ("user", "assistant")]
-    confirmed_turns = _confirmed_source_turns(records) if user_turns else all_turns
-    evidence_turns = confirmed_turns if confirmed_turns else all_turns
+    evidence_turns = _confirmed_source_turns(records) if user_turns else all_turns
     evidence_text = "\n".join(evidence_turns)
     evidence_tokens = _anchor_tokens(evidence_text)
     all_evidence_tokens = _anchor_tokens("\n".join(all_turns))
