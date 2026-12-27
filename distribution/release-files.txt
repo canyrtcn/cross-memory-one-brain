@@ -66,6 +66,8 @@ docs/assets/badges/python.svg
 docs/assets/benchmarks/v1.30.0/locomo.png
 docs/assets/benchmarks/v1.30.0/longmemeval-s.png
 docs/assets/benchmarks/v1.30.0/memoryagentbench.png
+docs/assets/benchmarks/v1.31.0/writing-governance-v1.31.0.png
+docs/assets/benchmarks/v1.31.0/writing-latency-scale-v1.31.0.png
 docs/assets/cm1b-brand-hero.svg
 docs/assets/cm1b-system-map.svg
 docs/assets/obsidian-graph-example.svg

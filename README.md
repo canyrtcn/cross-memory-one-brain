@@ -14,7 +14,7 @@
 
 CM1B is a shared **second brain** for project decisions and the plans, routines, and commitments of everyday life. Hermes, Codex, Google Antigravity, Claude Code, Claude Desktop, OpenCode, DeepSeek Harness, and OpenClaw connect to one Obsidian vault. Save a note in one client, find it in another, and edit the same Markdown file in Obsidian.
 
-**Fast, accurate recall and cohesive graph writing are central to CM1B.** On the read path, its pure-stdlib multilingual retrieval engine combines incremental BM25F indexing (titles, aliases, incoming `[[wikilink]]` anchors, and body), Turkish/English/CJK morphology, typo recovery, atomic micro-block proximity, and optional **TM2C2 aligned-chunk hybrid fusion** across local or API embedding models. On the write path, a shared canonical entity index and deterministic link verifier route updates into existing project/decision notes via smart section-merge (`obsidian_update_note`), attach verified `parent` and `## Related` links to standalone notes and live captures (zero broken wikilinks), and surface `peer_isolated` / `graph_cohesion_pct` diagnostics in `obsidian_vault_health`. Each result points directly to the source note so agents can verify what they retrieve.
+**Fast, accurate recall and governed, cohesive graph writing are central to CM1B.** On the read path, its pure-stdlib multilingual retrieval engine combines incremental BM25F indexing (titles, aliases, incoming `[[wikilink]]` anchors, and body), Turkish/English/CJK morphology, typo recovery, atomic micro-block proximity, and optional **TM2C2 aligned-chunk hybrid fusion** across local or API embedding models. On the write path, CM1B combines `obsidian_prepare_write`, `obsidian_project_context`, `obsidian_vault_triage`, and the incremental review-first **Wiki Gardener** to route updates into existing canonical notes, protect external Kanban/task boards, resolve self-confirmed project acronyms and custom active lifecycle statuses, enforce write-time cycle/supersession/concurrency guards (`expected_rev` + `expected_replacements`), and back every batch edit with byte-exact physical undo. Each result points directly to the source note so agents can verify what they retrieve.
 
 [Desktop downloads](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Benchmarks](#benchmarks) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Verify the handoff](#verify-the-handoff) · [Troubleshooting](#troubleshooting) · [Data and backups](#data-and-backups)
 
@@ -67,6 +67,14 @@ CM1B v1.30.0 leads every configuration at **98.55% All@5** and **81.82%–87.27%
 CM1B v1.30.0 reaches **100.00% All@5** (**30/30**) with both the **BGE-small** (**93.33% Hit@1**) and **Qwen3-Embedding-0.6B** (**90.00% Hit@1**) embedding models, and **96.67% All@5 / 90.00% Hit@1 / 100.00% All@10** at **21.8 ms** median latency with **no embedding model**.
 
 [![LongMemEval-S retrieval results for CM1B v1.30.0 (BGE-small embedding model, Qwen3-0.6B embedding model, and pure lexical with no embedding model) vs comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.30.0/longmemeval-s.png)](docs/assets/benchmarks/v1.30.0/longmemeval-s.png)
+
+### Writing, Governance & Scale (v1.31.0 · 16 live dimensions · 6 multilingual vaults)
+
+Evaluated live across six independent multilingual vaults (**EN** wiki, **DE** PARA, **FR** flat, **JA** Zettelkasten, **ES** Kanban, **RU** Cyrillic) with zero invalid runs and strict payload equivalence at 100 and 1,000 notes. **CM1B v1.31.0** passes **16/16** write-safety, curation, and governance dimensions while running 1,000-note MCP stdio search at **94.5 ms** p50, prewarmed triage at **75.2 ms** (`36×` faster than cold), and unbound session-hook orientation at **1.9 ms** (`O(1)`). Missing features outside a competitor's tool surface are explicitly labeled `N/A · absent` rather than `FAIL`.
+
+[![Writing & Governance live benchmark comparing CM1B v1.31.0 (16/16 PASS) against AvenoxBeyin V3, Basic Memory, and MCPVault across 16 write-safety, curation, and multi-vault dimensions.](docs/assets/benchmarks/v1.31.0/writing-governance-v1.31.0.png)](docs/assets/benchmarks/v1.31.0/writing-governance-v1.31.0.png)
+
+[![Scale & Latency live benchmark comparing CM1B v1.31.0 against MCPVault, Basic Memory, and AvenoxBeyin V3 at 100 and 1,000 notes with strict transport separation.](docs/assets/benchmarks/v1.31.0/writing-latency-scale-v1.31.0.png)](docs/assets/benchmarks/v1.31.0/writing-latency-scale-v1.31.0.png)
 
 *Development is ongoing. Results may change as the software and evaluation methods improve.*
 

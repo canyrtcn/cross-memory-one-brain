@@ -69,6 +69,21 @@ MemoryAgentBench evaluates **275 labeled questions** across two splits: **Confli
 | 6 | MCPVault (0.18.9 · stored) | No embedding support | 73.33% | 86.67% | 86.67% | 80.00% | 92.78% | 92.78% | 33.0 ms |
 | 7 | Mem0 · raw (2.2.1 · stored) | With embedding · BGE-small | 80.00% | 80.00% | 96.67% | 73.33% | 87.22% | 98.33% | 11.4 ms |
 
+### Writing, Governance & Scale (v1.31.0)
+
+Live-executed 16-dimension evaluation across six fresh multilingual vaults (**EN** wiki, **DE** PARA, **FR** flat, **JA** Zettelkasten, **ES** Kanban, **RU** Cyrillic) plus transport-separated latency scaling at **100** and **1,000** notes with strict result equivalence (`Component-0017` / `partition 17`, commit `acbd19e`, `0` invalid runs). Capabilities not exposed by a competitor's live MCP/CLI tool surface are marked `N/A · absent` rather than `FAIL`.
+
+[![Writing & Governance live benchmark comparing CM1B v1.31.0 (16/16 PASS) against AvenoxBeyin V3, Basic Memory, and MCPVault across 16 write-safety, curation, and multi-vault dimensions.](assets/benchmarks/v1.31.0/writing-governance-v1.31.0.png)](assets/benchmarks/v1.31.0/writing-governance-v1.31.0.png)
+
+[![Scale & Latency live benchmark comparing CM1B v1.31.0 against MCPVault, Basic Memory, and AvenoxBeyin V3 at 100 and 1,000 notes with strict transport separation.](assets/benchmarks/v1.31.0/writing-latency-scale-v1.31.0.png)](assets/benchmarks/v1.31.0/writing-latency-scale-v1.31.0.png)
+
+| System | PASS | PARTIAL | FAIL | N/A (absent) | 100-Note p50 | 1,000-Note p50 | Cold Setup (1K notes) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **CM1B v1.31.0** | **16** | 0 | 0 | 0 | `17.7 ms` *(MCP search)* / `26.7 ms` *(prewarm triage)* | **`94.5 ms`** *(MCP search)* / **`75.2 ms`** *(prewarm triage)* | **`279 ms`** *(entity index)* |
+| **AvenoxBeyin V3 (3.21.0)** | 3 | 8 | 1 | 4 | `315.8 ms` *(CLI context)* / `414.5 ms` *(CLI triage)* | `955.7 ms` *(CLI context)* / `406.5 ms` *(CLI triage)* | `1.47 s` *(SQLite sync)* |
+| **Basic Memory (1.0.0)** | 3 | 1 | 1 | 11 | `63.5 ms` *(MCP search)* | `174.4 ms` *(MCP search)* | `123.0 s` *(full reindex)* |
+| **MCPVault (0.18.9)** | 2 | 2 | 2 | 10 | `11.8 ms` *(MCP bare search)* | `108.4 ms` *(MCP bare search)* | `0 ms` *(stateless)* |
+
 ### Metric definitions
 
 - **Hit@1** counts questions where the first returned note is a labeled source.
