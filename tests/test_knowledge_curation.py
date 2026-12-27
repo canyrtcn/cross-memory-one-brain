@@ -1610,6 +1610,26 @@ class Stage3PlacementFeedbackAndConsolidationTests(unittest.TestCase):
         self.assertEqual((self.vault / dup_inbox).read_text(encoding="utf-8"), orig_dup)
         self.assertEqual((self.vault / canon_dec).read_text(encoding="utf-8"), orig_canon)
 
+    def test_write_history_rollback_works_without_mcp_dir_on_sys_path(self) -> None:
+        # Regression: write_history._check_undo_path must resolve vault_ops via _vault_ops_module()
+        # so Desktop/CLI grouped undo works when `payload/mcp` is NOT on sys.path!
+        note_rel = "Inbox/automatic-notes/Pinlist Widget Kısayol Ayarı.md"
+        orig = (self.vault / note_rel).read_text(encoding="utf-8")
+        upd = vault_ops.update_note(note_rel, project="wiki/projects/Pinlist Projesi.md")
+        self.assertTrue(upd.get("written") and upd.get("undo_operation"), upd)
+        uid = upd["undo_operation"]
+        saved_top = sys.modules.pop("vault_ops", None)
+        mcp_dir = str(Path(vault_ops.__file__).resolve().parent)
+        clean_path = [p for p in sys.path if os.path.normcase(os.path.abspath(p or ".")) != os.path.normcase(mcp_dir)]
+        try:
+            with patch.object(sys, "path", clean_path):
+                rb = vault_ops._write_history.rollback(self.vault, uid, apply=True)
+            self.assertTrue(rb.get("applied"), rb)
+            self.assertEqual((self.vault / note_rel).read_text(encoding="utf-8"), orig)
+        finally:
+            if saved_top is not None:
+                sys.modules["vault_ops"] = saved_top
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -186,7 +186,7 @@ def _retry_io(action, *args, **kwargs):
 
 
 def _check_undo_path(vault, rel, path):
-    import vault_ops as V
+    V = _vault_ops_module()
     if V._resolve_in_vault(vault, rel) != path:
         raise ValueError(f'unsafe undo path: {rel}')
 
