@@ -67,9 +67,25 @@ class DesktopWindowTests(unittest.TestCase):
 
     def invoke(self, button, label):
         self.assertEqual(button.winfo_manager(), "grid")
+        if self.app.compact and button in self.app.navigation.values():
+            label = {"Wiki Gardener": "Wiki", "Pending Notes": "Drafts", "Integrations": "Connect"}.get(label, label)
         self.assertEqual(button.cget("text"), label)
         button.invoke()
         self.wait()
+
+    def test_navigation_captions_follow_width_and_preserve_counts(self):
+        from types import SimpleNamespace
+        app = self.app
+        app.show_pending_count(6)
+        app.navigation[app.updates].configure(text="Updates (1)")
+        for width, expected in (
+            (1180, ("Pending Notes (6)", "Wiki Gardener", "Integrations", "Updates (1)")),
+            (715, ("Drafts (6)", "Wiki", "Connect", "Updates (1)")),
+            (980, ("Pending Notes (6)", "Wiki Gardener", "Integrations", "Updates (1)")),
+        ):
+            app.resize_workspace(SimpleNamespace(widget=self.window, width=app.px(width), height=app.px(690)))
+            pages = (app.review, app.gardener, app.integrations, app.updates)
+            self.assertEqual(tuple(app.navigation[page].cget("text") for page in pages), expected)
 
     def open_review_fixture(self):
         # These tests supply archive rows themselves and drive refreshes explicitly.
@@ -175,7 +191,7 @@ class DesktopWindowTests(unittest.TestCase):
         panel.set_vault(None)
         self.wait()
         self.assertEqual(panel._cards, {})
-        self.assertEqual(self.app.navigation[panel].cget("text"), "Wiki Gardener")
+        self.assertEqual(self.app.navigation[panel].cget("text"), "Wiki" if self.app.compact else "Wiki Gardener")
 
     def test_github_profile_opens_in_browser(self):
         self.assertTrue(self.app.github_button.cget("image"))
@@ -509,7 +525,7 @@ class DesktopWindowTests(unittest.TestCase):
         panel.refresh(force=True)
         self.wait()
         self.assertIn("1 to review", panel.missing.get())
-        self.assertEqual(app.navigation[panel].cget("text"), "Pending Notes (1)")
+        self.assertEqual(app.navigation[panel].cget("text"), "Drafts (1)" if app.compact else "Pending Notes (1)")
         self.assertEqual(panel.preview_button.cget("style"), "Primary.TButton")
         self.assertFalse(panel.approve_button.instate(["!disabled"]))
         self.assertIn("portable setup", panel.body.get("1.0", "end"))
@@ -575,7 +591,7 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual(panel.reject_button.cget("style"), "Reader.TButton")
         self.invoke(panel.reject_button, "Reject")
         self.assertEqual(self.app.feedback.get(), "Draft rejected.")
-        self.assertEqual(self.app.navigation[panel].cget("text"), "Pending Notes")
+        self.assertEqual(self.app.navigation[panel].cget("text"), "Drafts" if self.app.compact else "Pending Notes")
         self.assertEqual(panel.list_badge.cget("text"), "0")
         self.assertIn("1 rejected", panel.missing.get())
         self.assertIsNone(panel.plan)
@@ -1499,9 +1515,9 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertIs(app.active_view, view)
         self.assertEqual(view.vault, expected)
         app.show_pending_count(6)
-        self.assertEqual(app.navigation[app.review].cget("text"), "Bekleyen Notlar (6)")
+        self.assertEqual(app.navigation[app.review].cget("text"), "Notlar (6)" if app.compact else "Bekleyen Notlar (6)")
         app.navigation[app.updates].configure(text="Updates (1)")
-        self.assertEqual(app.navigation[app.updates].cget("text"), "Güncellemeler (1)")
+        self.assertEqual(app.navigation[app.updates].cget("text"), "Sürüm (1)" if app.compact else "Güncellemeler (1)")
         view.language_picker.current(0)
         view.language_picker.event_generate("<<ComboboxSelected>>")
         self.wait()

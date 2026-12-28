@@ -144,7 +144,7 @@
     "tests/test_archive_maintenance.py": "92ac26d1d186895d3ccd3fedb96058e79f233d76ba78d6fcb09015d0fbe010e4",
     "tests/test_cron_compatibility.py": "bfdafcc57ec80ff2ceb89b6477b5591bb95544063e5a90079cf8bdf8d1eeb903",
     "tests/test_desktop_integrations.py": "ce973891903057cbaff9e8a7c7cd5be3b241e226f50cb79a9bd028319020830d",
-    "tests/test_desktop_window.py": "445c5e7922f94ec49e18b694bd42cc717d95799c001933acb8e45fd20aec1fcb",
+    "tests/test_desktop_window.py": "2ce2e1203cbca5ec205bb9d2861a4cb8f0b8da12ca9138aec9e580572676caf3",
     "tests/test_drive_maintenance.py": "d1388745a11e7e6c3c2f415aa98eafa1cd071d83d412ad19c03ecd279977a1cb",
     "tests/test_knowledge_curation.py": "76aa1400529929d0e93ca1a78282890d67e89712e8dd510cfe43d849dbef6954",
     "tests/test_live_capture.py": "bba0865fe250b89ea728c542054d00329cd6e1f9a9583fc8a6ce705c37ced48f",
