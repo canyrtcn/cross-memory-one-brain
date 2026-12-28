@@ -18,6 +18,18 @@ from tools.release_manifest import check_manifest
 
 from . import setup_cli as setup
 
+EXPECTED_TOOLS = {
+    "obsidian_search", "obsidian_read_note", "obsidian_save_note", "obsidian_update_note",
+    "obsidian_replace_text", "obsidian_capture", "obsidian_move_note", "obsidian_backlinks",
+    "obsidian_validate_note", "obsidian_vault_health", "obsidian_list_skills", "obsidian_get_skill",
+    "obsidian_undo_operation", "obsidian_prepare_write", "obsidian_project_context",
+}
+EXPECTED_RO_TOOLS = {
+    "obsidian_search", "obsidian_read_note", "obsidian_backlinks", "obsidian_validate_note",
+    "obsidian_vault_health", "obsidian_list_skills", "obsidian_get_skill",
+    "obsidian_prepare_write", "obsidian_project_context",
+}
+
 results: list[bool] = []
 
 
@@ -57,18 +69,6 @@ async def smoke(exe: str, server: Path, root: Path, env: dict[str, str]) -> None
     content = "Example content from İstanbul."
     note = {"title": "Temporary test note", "content": f"- {content}",
             "aliases": [alias], "path": path}
-
-    EXPECTED_TOOLS = {
-        "obsidian_search", "obsidian_read_note", "obsidian_save_note", "obsidian_update_note",
-        "obsidian_replace_text", "obsidian_capture", "obsidian_move_note", "obsidian_backlinks",
-        "obsidian_validate_note", "obsidian_vault_health", "obsidian_list_skills", "obsidian_get_skill",
-        "obsidian_undo_operation", "obsidian_prepare_write", "obsidian_project_context",
-    }
-    EXPECTED_RO_TOOLS = {
-        "obsidian_search", "obsidian_read_note", "obsidian_backlinks", "obsidian_validate_note",
-        "obsidian_vault_health", "obsidian_list_skills", "obsidian_get_skill",
-        "obsidian_prepare_write", "obsidian_project_context",
-    }
 
     with anyio.fail_after(45):
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:

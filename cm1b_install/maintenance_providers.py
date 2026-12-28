@@ -680,7 +680,7 @@ def _agy_reply(cli: Path, selection: ProviderSelection, directory: str, prompt: 
     return _agy_text(lines, selection.model)
 
 
-def text_reply(selection: ProviderSelection, messages: list[dict], session: str, *, scratch=None) -> str:
+def text_reply(selection: ProviderSelection, messages: list[dict], session: str, *, scratch=None, usage=None) -> str:
     selection.checked()
     if selection.provider in API_PROVIDERS:
         payload = {"model": selection.model, "messages": messages, "stream": False}
@@ -691,7 +691,12 @@ def text_reply(selection: ProviderSelection, messages: list[dict], session: str,
             raise ProviderError("OpenCode Go requires a stable archive session identifier.")
         response = request_json(selection.endpoint + "/chat/completions", payload=payload,
                                 key=api_key(selection, required=True), session=session if opencode else "", timeout=120)
-        return _assistant_text(response, selection.model)
+        reply = _assistant_text(response, selection.model)
+        if usage is not None and isinstance(response.get("usage"), dict):
+            total = response["usage"].get("total_tokens")
+            if type(total) is int and total >= 0:
+                usage["total_tokens"] = total
+        return reply
     cli = native_cli(selection.provider)
     if cli is None:
         raise ProviderError("The selected command-line provider is unavailable.")

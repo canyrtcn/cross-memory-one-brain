@@ -275,7 +275,7 @@ class Queue:
         key, _ = self.add_with_status(title, body, source)
         return key
 
-    def add_with_status(self, title: str, body: str, source: dict) -> tuple[str, str]:
+    def add_with_status(self, title: str, body: str, source: dict, *, reason: str = "") -> tuple[str, str]:
         """Return the actual decision for a retry under the same queue lock."""
         title, body = clean_content(title, body)
         key = digest([title, body, source])
@@ -291,6 +291,8 @@ class Queue:
                 raise ReviewError("This source interval already has a draft. Review it before replacing it.")
             data["drafts"][key] = {"title": title, "body": body, "source": source, "status": "pending",
                                    "created_at": timestamp()}
+            if reason:
+                data["drafts"][key]["review_reason"] = reason
         return key, "pending"
 
     def record_capture(self, outcome: str, reason: str = "") -> None:

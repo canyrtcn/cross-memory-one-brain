@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.32.0 (2026-12-28)
+
+- Review selected pending notes with the configured maintenance model inside Pending Notes. Keep uncertain decisions for manual review.
+- Add optional login startup, tray controls and close-to-tray behavior.
+- Apply or skip selected suggestions, open the last decision from a draft card and archive or reopen rejected drafts.
+- Separate Wiki Gardener priorities, recent changes and backup status. Match connection menus to the desktop theme.
+- Update changed embedding entries from Settings and check model compatibility before reusing existing vectors.
+
+### Integration changes from the 1.31.5 candidate
+
+- Enforce review decisions across local automatic connections to the same vault. Block Turkish privacy requests, tentative statements and retractions before queuing or writing.
+
+- Verify the local MCP handshake, ping, version, tool list and access hints from Integrations. Separate configuration, historical client discovery and the local probe.
+- Add read-only access and review-first capture. Preserve rejected drafts, flag uncertain statements and refuse unresolved or conflicting project targets.
+- Keep recent project facts and captured decisions visible alongside active decisions in compact project briefs. Signal when the brief ran out of space. Opt in per binding to report Markdown file counts without reading document contents.
+- Report the CM1B package version and use CM1B for new Codex registrations. Preserve existing names unless the user selects the migration.
+- Preserve comments in supported OpenCode and OpenClaw profiles. Respect OpenClaw state paths and the enabled flag.
+- Add a reproducible local [integration comparison](docs/integration-benchmarks.md) and isolated profile tests.
+
 ## 1.31.0
 
 - **Desktop review** ? Open Wiki Gardener directly from the sidebar. The redesigned Pending Notes cards include a Reject action and an embedded Find Note picker for choosing an existing target.

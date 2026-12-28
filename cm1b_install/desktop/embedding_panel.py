@@ -111,6 +111,15 @@ class EmbeddingPanel:
             setattr(self, ("test_button", "enable_button", "off_button", "stop_button")[idx], button)
             button.grid(row=0, column=idx, sticky="w", padx=(0, px(6)))
         self.stop_button.grid_remove()
+        self.incremental_button = app.caption(
+            ttk.Button(btns, command=lambda: self.enable(incremental=True), style="CardQuiet.TButton"),
+            "Update changed notes only",
+        )
+        self.incremental_button.grid(row=1, column=0, columnspan=3, sticky="w", pady=(px(5), 0))
+        self.incremental_button.grid_remove()
+        self.disclosure = app.label(frame, "", color=MUTED, size=9)
+        self.disclosure.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(px(5), 0))
+        wrap_label(self.disclosure)
 
         self.fields = [
             self.provider_picker,
@@ -151,6 +160,7 @@ class EmbeddingPanel:
 
     def provider_changed(self, _event=None) -> None:
         key = self.provider_key()
+        self.api_key.set("")
         if self.active and self.active.get("provider") == key:
             self.endpoint.set(self.active.get("endpoint") or str(PROVIDERS[key]["default_endpoint"]))
             self.model.set(self.active.get("model") or str(PROVIDERS[key]["default_model"]))
@@ -228,10 +238,16 @@ class EmbeddingPanel:
         set_widget_state(self.list_button, "normal" if enabled else "disabled")
         set_widget_state(self.format_picker, "readonly" if enabled else "disabled")
         set_visible(self.api_row, self._is_api_provider(prov_key))
+        self.disclosure.configure(text=app.t(
+            "Test uses example text. Indexing sends eligible note content to this API."
+            if self._is_api_provider(prov_key) else
+            "Test uses example text. Indexing runs on the local server."))
 
         for button in (self.test_button, self.enable_button):
             set_widget_state(button, "normal" if enabled else "disabled")
         set_widget_state(self.off_button, "normal" if enabled and self.active else "disabled")
+        set_visible(self.incremental_button, bool(self.active) and stop is None)
+        set_widget_state(self.incremental_button, "normal" if enabled and self.active else "disabled")
         set_visible(self.stop_button, stop is not None)
         if stop is not None:
             set_widget_state(self.stop_button, "disabled" if stop.is_set() else "normal")
@@ -306,11 +322,16 @@ class EmbeddingPanel:
             "Model test failed.",
         )
 
-    def enable(self):
+    def enable(self, *, incremental=False):
         vault, state = self.vault, self.app.desktop.state_dir
         if vault is None or self.app.busy:
             return
         prov, endpoint, model, style, api_key, key_env = self.settings()
+        if incremental and (not self.active or self.active["provider"] != prov
+                or self.active["model"] != model.removeprefix("models/") or self.active["format"] != style
+                or self.active["endpoint"] != (endpoint or PROVIDERS[prov]["default_endpoint"])):
+            self.app.notice_text("Model settings changed or the index needs a full rebuild.", error=True)
+            return
         cancelled = self.stop = Event()
 
         def build():
@@ -318,6 +339,7 @@ class EmbeddingPanel:
                 return configure_model(
                     vault, state, endpoint, model, style,
                     cancelled=cancelled.is_set,
+                    incremental=incremental,
                     provider=prov, api_key=api_key, key_env=key_env,
                 )
             finally:
@@ -333,13 +355,18 @@ class EmbeddingPanel:
                 "endpoint": endpoint or str(PROVIDERS[prov]["default_endpoint"]),
                 "format": style,
                 "key_env": key_env,
-                "has_saved_key": bool(api_key or (self.active and self.active.get("has_saved_key"))),
+                "has_saved_key": bool(self._is_api_provider(prov) and (api_key or
+                                      (self.active and self.active.get("has_saved_key")
+                                       and self.active.get("provider") == prov and self.active.get("endpoint") == endpoint))),
                 "dimensions": result.get("dimensions"),
                 "indexed": result["indexed"],
             }
             self.active = saved
             self.api_key.set("")
-            self.app.notice_text("The embedding model is enabled.")
+            reused = result.get("reused", 0)
+            self.app.notice_text(self.app.t("Updated {updated} notes · Reused {reused}",
+                                            updated=result["indexed"] - reused, reused=reused)
+                                 if incremental else "The embedding model is enabled.")
 
         self.app.run(build, finish, "Building the embedding index…", "Could not enable the embedding model.")
 

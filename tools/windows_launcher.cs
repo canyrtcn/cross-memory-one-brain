@@ -27,7 +27,7 @@ internal static class WindowsLauncher
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Length > 1 || (args.Length == 1 && args[0] != "--sandbox" && args[0] != "--sandbox-smoke"))
+        if (args.Length > 1 || (args.Length == 1 && args[0] != "--sandbox" && args[0] != "--sandbox-smoke" && args[0] != "--login"))
             return Error("Open CM1B.exe without arguments or use --sandbox for a disposable preview.");
 
         try { SetCurrentProcessExplicitAppUserModelID("com.cm1b.desktop"); } catch { }

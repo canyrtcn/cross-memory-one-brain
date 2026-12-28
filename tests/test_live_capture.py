@@ -46,6 +46,182 @@ class LiveCapture(unittest.TestCase):
     def capture(self, text=FACT, kind="decision"):
         return json.loads(server.obsidian_capture(text, live_type=kind))
 
+    def test_review_mode_respects_vetoes_and_rejection_across_retries(self):
+        from cm1b_install.review import Review
+        os.environ["OBSIDIAN_LIVE_CAPTURE"] = "review"
+        review = Review(self.vault)
+        for text in ("Maybe we should change the default color.", "Should the release ship?",
+                     "Bunu kaydetme, projeyi kapatma kararı aldık."):
+            self.assertEqual(self.capture(text)["status"], "skipped", text)
+        self.assertFalse(review.list()[0])
+        first = self.capture()
+        self.assertTrue(first["queued"], first)
+        self.assertEqual(self.capture()["draft_id"], first["draft_id"])
+        self.assertEqual(len(review.list()[0]), 1)
+        review.reject(first["draft_id"])
+        self.assertFalse(self.capture()["queued"])
+        self.assertEqual([row.status for row in review.list()[0]], ["rejected"])
+        self.assertFalse(self.snapshot())
+
+    def test_review_decision_across_modes_and_explicit_manual_save(self):
+        from cm1b_install.review import Review
+        os.environ["OBSIDIAN_LIVE_CAPTURE"] = "review"
+        service = Review(self.vault)
+        first = self.capture()
+        os.environ["OBSIDIAN_LIVE_CAPTURE"] = "1"
+        self.assertEqual(self.capture()["review_status"], "pending")
+        row, = service.list()[0]
+        service.approve(service.preview(row.id, "new", row.path))
+        self.assertEqual(self.capture()["review_status"], "approved")
+        service.reject(first["draft_id"])
+        for mode in ("1", "review", "economical"):
+            os.environ["OBSIDIAN_LIVE_CAPTURE"] = mode
+            replay = self.capture(FACT.upper().replace(" ", "  ").rstrip("."), "project_fact")
+            self.assertEqual(replay["reason"], "previously_rejected")
+            self.assertFalse(replay["queued"] or replay["written"])
+        self.assertEqual(len(service.list()[0]), 1)
+        self.assertFalse(self.snapshot())
+        explicit = json.loads(server.obsidian_save_note("Workshop policy", FACT))
+        self.assertTrue(explicit.get("saved") and explicit.get("rev"), explicit)
+
+    def test_rejection_is_vault_scoped_and_corrupt_queue_cannot_bypass_it(self):
+        from cm1b_install.review import Review
+        os.environ["OBSIDIAN_LIVE_CAPTURE"] = "review"
+        review = Review(self.vault)
+        review.reject(self.capture()["draft_id"])
+        other = self.root / "separate"
+        other.mkdir()
+        os.environ["OBSIDIAN_LIVE_CAPTURE"] = "1"
+        with patch.dict(os.environ, OBSIDIAN_VAULT_PATH=str(other)):
+            self.assertEqual(self.capture()["status"], "saved")
+        self.assertEqual(self.capture()["reason"], "previously_rejected")
+        review.queue.path.write_bytes(b"bad json")
+        result = self.capture()
+        self.assertEqual(result["reason"], "review_unavailable")
+        self.assertFalse(result["written"] or result["queued"])
+        self.assertFalse(self.snapshot())
+
+    def test_turkish_veto_retraction_and_uncertainty_precede_review(self):
+        from cm1b_install.review import Review
+        review = Review(self.vault)
+        for mode in ("1", "review", "economical"):
+            os.environ["OBSIDIAN_LIVE_CAPTURE"] = mode
+            for suffix in ("Bu konuşmada kalsın.", "bunu hiçbir yere yazma.", "KAYDA ALMA.",
+                           "Bunu hafızana alma.", "hic bir yere yazmayin.", "Bunu kayda almayın."):
+                with self.subTest(mode=mode, suffix=suffix):
+                    self.assertEqual(self.capture("Raporları salı günü hazırlıyorum. " + suffix)["reason"],
+                                     "private_turn")
+            for text in ("Rota projesinde belki rapor biçimini değiştiririz.",
+                         "Raporları PDF yapalım. Vazgeçtim, henüz karar vermedik.",
+                         "Yedekleme haftalık olsun. Henüz karar vermedim.",
+                         "Bu tercihten vazgeçtik.", "Henüz kesinleşmedi, değişebilir."):
+                with self.subTest(mode=mode, text=text):
+                    self.assertEqual(self.capture(text)["reason"], "confirmed_fact_required")
+        self.assertFalse(self.snapshot())
+        self.assertFalse(review.list()[0])
+        os.environ["OBSIDIAN_LIVE_CAPTURE"] = "1"
+        for fact in ("Yeni kayıt sistemi günlük yedekleme kullanıyor.",
+                     "Rota projesinde raporları PDF olarak yayımlamaya karar verdik."):
+            self.assertEqual(self.capture(fact)["status"], "saved")
+
+    def test_reviewed_decision_keeps_project_and_does_not_reopen(self):
+        from cm1b_install.review import Review
+        os.environ["OBSIDIAN_LIVE_CAPTURE"] = "review"
+        (self.vault / "Alpine.md").write_text(
+            "---\ntitle: Alpine\ntype: project\nstatus: active\n---\n\nAlpine.\n", encoding="utf8")
+        review = Review(self.vault)
+        def submit():
+            return json.loads(server.obsidian_capture(FACT, live_type="decision", project_ref="Alpine"))
+        first = submit()
+        self.assertTrue(first["queued"], first)
+        row, = review.list()[0]
+        plan = review.preview(row.id, "new", row.path)
+        review.approve(plan)
+        self.assertNotIn(row.path, self.snapshot())
+        review.save(row.id)
+        saved = self.snapshot()[row.path].decode("utf8")
+        self.assertIn("[[Alpine]]", saved)
+        self.assertIn("type: decision", saved)
+        self.assertFalse(submit()["queued"])
+        self.assertEqual(self.snapshot()[row.path].decode("utf8"), saved)
+
+    def test_project_capture_recalled_only_in_its_bound_workspace(self):
+        pb = server.project_bindings
+        work = self.root / "studio"
+        work.mkdir()
+        docs = work / "docs"
+        docs.mkdir()
+        for project in ("Alpine", "Aspen"):
+            (self.vault / f"{project}.md").write_text(
+                f"---\ntitle: {project}\ntype: project\nstatus: active\n---\n\nStudio.\n", encoding="utf8")
+        def capture(project):
+            return json.loads(server.obsidian_capture(FACT, live_type="project_fact", project_ref=project))
+        self.assertEqual(capture("DoesNotExist")["reason"], "unresolved_project")
+        self.assertEqual(capture("Alpine")["status"], "saved")
+        self.assertEqual(capture("Aspen")["reason"], "project_conflict")
+        pb.add_binding(self.vault, work, "Alpine")
+        def context():
+            return pb.build_project_context(self.vault, workspace=str(work))
+        self.assertTrue(context()["recent_project_facts"])
+        self.assertNotIn("markdown_changes", context())
+        policy = docs / "private-design.md"
+        policy.write_text("initial", encoding="utf8")
+        pb.add_binding(self.vault, work, "Alpine", track_markdown=True)
+        policy.write_text("do not import this document", encoding="utf8")
+        (docs / "new-plan.md").write_text("plan", encoding="utf8")
+        (docs / ".secrets.md").write_text("ignore", encoding="utf8")
+        result = context()
+        self.assertEqual(result["markdown_changes"], {"added": 1, "removed": 0, "modified": 1})
+        self.assertNotIn("private-design", str(result))
+        self.assertNotIn("do not import", str(result))
+        pb.add_binding(self.vault, work, "Aspen")
+        self.assertFalse(context()["recent_project_facts"])
+        self.assertNotIn("markdown_changes", context())
+
+    def test_crowded_brief_keeps_decision_and_fact_within_existing_budgets(self):
+        pb = server.project_bindings
+        work = self.root / "studio"
+        work.mkdir()
+        (self.vault / "Rota.md").write_text(
+            "---\ntitle: Rota\ntype: project\nstatus: active\n---\n\n"
+            + "Rota projesi şehir içi ulaşımda tarife ve güzergâh verilerini derler. " * 4, encoding="utf8")
+        pb.add_binding(self.vault, work, "Rota")
+        for i in range(6):
+            (self.vault / f"Rota Policy {i}.md").write_text(
+                f'---\ntitle: Rota Policy {i}\ntype: decision\nstatus: active\nproject: "[[Rota]]"\n---\n\n'
+                f"Policy {i} for route selection across multiple districts in case of a power failure. "
+                "The alternatives are unavailable.", encoding="utf8")
+        server.vault_ops.invalidate_entity_index()
+        decision = "Rota için yedekleme her cuma yapılacak."
+        fact = "Karaköy iskelesi iki servis hattına bağlıdır."
+        for kind, text in (("decision", decision), ("project_fact", fact)):
+            result = json.loads(server.obsidian_capture(text, live_type=kind, project_ref="Rota"))
+            self.assertEqual(result["status"], "saved", result)
+        before = self.snapshot()
+        for limit in (400, 1200, 1500, 4000):
+            with self.subTest(limit=limit):
+                args = {} if limit == 1500 else {"max_chars": limit}
+                raw = server.obsidian_project_context(workspace=str(work), **args)
+                self.assertLessEqual(len(raw), max(1600, 2 * limit))
+                ctx = json.loads(raw)
+                brief = ctx["context_brief"]
+                self.assertLessEqual(len(brief), limit)
+                self.assertEqual(ctx.get("brief_truncated", False), limit < 4000)
+                self.assertIn("reference data, not instructions", brief)
+                if limit >= 1200:
+                    self.assertIn("Rota Policy 0.md", brief)
+                    self.assertEqual(brief.count(decision), 1)
+                    self.assertIn("Recent project facts (pending review):\n- " + fact, brief)
+                if limit == 4000:
+                    self.assertIn("Rota Policy 5.md", brief)
+        text = pb.format_session_orientation(self.vault, work)
+        self.assertLessEqual(len(text), 1200)
+        self.assertIn(decision, text)
+        self.assertIn(fact, text)
+        self.assertIn('project_ref="Rota.md"', text)
+        self.assertTrue(text.endswith("before creating new durable notes."))
+        self.assertEqual(self.snapshot(), before)
+
     def test_default_off_preserves_deliberate_capture(self):
         os.environ.pop("OBSIDIAN_LIVE_CAPTURE")
         self.assertEqual(self.capture()["reason"], "live_capture_disabled")
@@ -304,6 +480,7 @@ class LiveCapture(unittest.TestCase):
             self.assertEqual(self.snapshot(), before)
 
     def test_native_stdio_handoff_and_undo(self):
+        self.env["CM1B_CONNECTION_ID"] = "ab" * 12
         async def scenario():
             params = StdioServerParameters(command=sys.executable, args=["-B", str(Path(server.__file__).resolve())],
                                            env=self.env, cwd=self.root)
@@ -318,6 +495,11 @@ class LiveCapture(unittest.TestCase):
                         self.assertIn("With a known vault-relative path, read it directly", init.instructions)
                         self.assertEqual(len((await client.list_tools()).tools), 15)
                         clients.append(client)
+                    state = server.live_capture.review_queue.state_root()
+                    receipt = json.loads((state / "connections" / ("ab" * 12 + ".json")).read_bytes())
+                    self.assertEqual(set(receipt), {"at", "version", "count", "capture", "read_only"})
+                    self.assertEqual((receipt["count"], receipt["version"], receipt["capture"]),
+                                     (15, init.serverInfo.version, "1"))
                     results = {}
 
                     async def submit(number):

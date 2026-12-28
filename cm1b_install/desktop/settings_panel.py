@@ -514,6 +514,12 @@ class ProjectBindingsPanel:
             ttk.Button(btns, command=self.refresh_selected_map, style="CardQuiet.TButton"), "Refresh project map"
         )
         self.map_button.grid(row=0, column=3, sticky="w")
+        self.track_docs = tk.BooleanVar(value=False)
+        self.workspace_var.trace_add("write", lambda *_: self.track_docs.set(False))
+        self.track_docs_button = app.caption(
+            ttk.Checkbutton(btns, variable=self.track_docs),
+            "Report Markdown changes since binding (metadata only)")
+        self.track_docs_button.grid(row=1, column=0, columnspan=4, sticky="w", pady=(px(4), 0))
 
         self.list_box = tk.Listbox(frame, height=4, font=(app.family, 10), exportselection=False,
                                    background=PAPER, foreground=INK, relief="flat", highlightthickness=1,
@@ -525,7 +531,7 @@ class ProjectBindingsPanel:
         wrap_label(status_lbl)
 
         self.fields = [
-            self.refresh_button, self.workspace_entry, self.browse_button,
+            self.refresh_button, self.workspace_entry, self.browse_button, self.track_docs_button,
             self.project_picker, self.bind_button, self.remove_button, self.preview_map_button, self.map_button,
         ]
         self.render()
@@ -538,6 +544,7 @@ class ProjectBindingsPanel:
         self.bindings = []
         self.choices = []
         self.workspace_var.set("")
+        self.track_docs.set(False)
         self.project_var.set("")
 
     def read_data(self, vault: Path) -> tuple[list[dict], list[dict]]:
@@ -584,6 +591,7 @@ class ProjectBindingsPanel:
         if vault is None or self.app.busy:
             return
         ws = self.workspace_var.get().strip()
+        track_docs = self.track_docs.get()
         proj = self._selected_project_path()
         if not ws or not proj:
             self.app.notice_text("Choose both a workspace folder and a vault project note.", error=True)
@@ -595,11 +603,12 @@ class ProjectBindingsPanel:
                        "project_path": proj, "project_title": Path(proj).stem}
                 self.examples.setdefault(vault, []).append(rec)
                 return self.read_data(vault)
-            project_context.add_binding(vault, ws, proj, state_root=self._state_root())
+            project_context.add_binding(vault, ws, proj, state_root=self._state_root(), track_markdown=track_docs)
             return self.read_data(vault)
 
         def show(res):
             self.workspace_var.set("")
+            self.track_docs.set(False)
             self.apply_snapshot(vault, res)
             self.app.notice_text("Project workspace binding saved.")
 
@@ -630,6 +639,8 @@ class ProjectBindingsPanel:
         sel = self.list_box.curselection()
         if sel and sel[0] < len(self.bindings):
             bpath = self.bindings[sel[0]].get("project_path", "")
+            self.workspace_var.set(self.bindings[sel[0]].get("workspace_path", ""))
+            self.track_docs.set("markdown_baseline" in self.bindings[sel[0]])
             matched = next((f"{c['title']} ({c['path']})" for c in self.choices if c["path"] == bpath), "")
             # M34: Clear picker if bound project is archived/missing instead of leaving a stale unrelated project!
             self.project_var.set(matched)
@@ -735,6 +746,7 @@ class ProjectBindingsPanel:
             else t("{count} bound workspace folders", count=len(self.bindings))
         )
         set_widget_state(self.workspace_entry, "normal" if editable else "disabled")
+        set_widget_state(self.track_docs_button, "normal" if editable else "disabled")
         set_widget_state(self.browse_button, "normal" if editable else "disabled")
         set_widget_state(self.project_picker, "readonly" if editable and bool(choice_labels) else "disabled")
         set_widget_state(self.bind_button, "normal" if editable and bool(choice_labels) else "disabled")
@@ -814,6 +826,21 @@ class SettingsPanel(tk.Frame):
                                             state="readonly", width=13, style="Card.TCombobox")
         self.language_picker.grid(row=0, column=1, rowspan=2, sticky="e", padx=(px(10), 0))
         self.language_picker.bind("<<ComboboxSelected>>", self.change_language)
+        from .background import LABELS
+        app.label(application, "Startup and tray", size=11, bold=True).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(px(15), px(4)))
+        self.background_vars = {}
+        self.background_controls = {}
+        for row, (key, caption) in enumerate(LABELS.items(), 3):
+            var = self.background_vars[key] = tk.BooleanVar(self, value=app.background.prefs[key])
+            control = self.background_controls[key] = app.caption(ttk.Checkbutton(
+                application, variable=var, command=self.apply_background, style="Card.TCheckbutton"), caption)
+            control.grid(row=row, column=0, columnspan=2, sticky="w", padx=(px(20) if key == "hidden" else 0, 0),
+                         pady=px(2))
+        note = app.label(application, "Tray options require a supported desktop. Scheduled jobs run independently.",
+                         size=9, color=MUTED)
+        note.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(px(5), 0))
+        self.wrap_label(note)
 
         self.system_title = app.label(content, "System", size=12, bold=True, background=PAPER)
         self.system_title.grid(row=2, column=0, sticky="w", pady=(px(12), 0))
@@ -892,7 +919,7 @@ class SettingsPanel(tk.Frame):
 
         # Keep keyboard-focused controls reachable in a short window without
         # jumping the canvas out from under a mouse click on a combobox.
-        for control in (self.language_picker, self.reset_button, location, self.open_button,
+        for control in (self.language_picker, *self.background_controls.values(), self.reset_button, location, self.open_button,
                         self.frequency_picker, self.weekday_picker, self.day_picker, self.time_entry,
                         self.save_button, self.off_button, *self.archive_model.fields, self.archive_model.save_button,
                         self.archive_model.refresh_button, *self.drive_backup.fields,
@@ -1296,6 +1323,13 @@ class SettingsPanel(tk.Frame):
             "last_result": None,
         }
 
+    def apply_background(self):
+        prefs = {k: v.get() for k, v in self.background_vars.items()}
+        if not prefs["login"]:
+            prefs["hidden"] = False
+        self.app.background.apply(prefs)
+        self.render()
+
     def change_language(self, _event):
         index = self.language_picker.current()
         if index < 0 or self.app.busy:
@@ -1430,6 +1464,10 @@ class SettingsPanel(tk.Frame):
         if self.language.get() != lang_label:
             self.language.set(lang_label)
         set_widget_state(self.language_picker, "readonly" if idle else "disabled")
+        for key, widget in self.background_controls.items():
+            self.background_vars[key].set(self.app.background.prefs[key])
+            enabled = idle and (key != "hidden" or self.app.background.prefs["login"])
+            set_widget_state(widget, "normal" if enabled else "disabled")
         self.vault_name.set((self.vault.name or str(self.vault)) if self.vault else t("No vault selected"))
         self.location.set(str(self.folder) if self.folder else "")
         hint = ("This folder is created on the first backup." if self.folder else

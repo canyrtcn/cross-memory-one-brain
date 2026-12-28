@@ -770,9 +770,27 @@ def _compact_routing_meta(
     return meta
 
 
+REJECTION_LABELS = {
+    "invalid_item": ("Invalid format", "Geçersiz biçim"),
+    "invalid_title_or_facts": ("Invalid title or facts", "Geçersiz başlık veya bilgi"),
+    "fact_bounds": ("Length limit", "Uzunluk sınırı"),
+    "fact_secret": ("Sensitive content", "Hassas içerik"),
+    "verbatim_echo": ("Verbatim quote", "Birebir alıntı"),
+    "polarity_contradiction": ("Contradiction", "Çelişki"),
+    "value_contradiction": ("Conflicting value", "Çelişen değer"),
+    "assistant_unconfirmed": ("Unconfirmed statement", "Onaysız ifade"),
+    "ungrounded": ("Insufficient evidence", "Yetersiz kanıt"),
+}
+
+
+def _rejection_counts(runs):
+    return {key: count for key in REJECTION_LABELS
+            if (count := sum(run.get("rejection_counts", {}).get(key, 0) for run in runs))}
+
+
 def _stage_proposal(
     queue: Queue, profile: Path, oid: str, proposal: dict, today: str, *,
-    routing: dict | None = None,
+    reason: str = "", routing: dict | None = None,
 ) -> str | None:
     title = _sanitize_for_queue(proposal["title"])
     body = _sanitize_for_queue(_format_bullets(proposal["facts"], today))
@@ -785,7 +803,7 @@ def _stage_proposal(
             source = {"kind": "archive", "operation": oid}
         if routing:
             source["routing"] = routing
-        _, status = queue.add_with_status(clean_title, clean_body, source)
+        _, status = queue.add_with_status(clean_title, clean_body, source, reason=reason)
         return status
     except ReviewError:
         return None
@@ -1253,9 +1271,9 @@ def _resolve_proposal_plan(
 
 def _stage_any(queue: Queue, proposal: dict, today: str, *,
                profile: Path | None = None, oid: str = "", sid: str = "",
-               routing: dict | None = None) -> str | None:
+               routing: dict | None = None, reason: str = "") -> str | None:
     if profile is not None and oid:
-        return _stage_proposal(queue, profile, oid, proposal, today, routing=routing)
+        return _stage_proposal(queue, profile, oid, proposal, today, routing=routing, reason=reason)
     title = _sanitize_for_queue(proposal["title"])
     body = _sanitize_for_queue(_format_bullets(proposal["facts"], today))
     try:
@@ -1263,7 +1281,7 @@ def _stage_any(queue: Queue, proposal: dict, today: str, *,
         source: dict = {"kind": "archive", "session": sid or oid or "archive"}
         if routing:
             source["routing"] = routing
-        _, status = queue.add_with_status(clean_title, clean_body, source)
+        _, status = queue.add_with_status(clean_title, clean_body, source, reason=reason)
         return status
     except ReviewError:
         return None
@@ -1300,7 +1318,12 @@ def apply_proposal(
     base_routing = _compact_routing_meta(proposal, id_to_path=id_to_path, candidate_revs=candidate_revs)
 
     def stage(routing: dict, failure: str) -> tuple[str, str]:
-        status = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid, routing=routing)
+        reason = failure if failure in {
+            "sensitive_content", "duplicate_blocked", "read_failed", "stale_routed_target",
+            "update_unverified_or_failed", "supersede_target_unreadable", "stale_supersede_target",
+        } else ("review" if write_mode == "review" else "destination")
+        status = _stage_any(queue, proposal, today, profile=profile, oid=oid, sid=sid,
+                            routing=routing, reason=reason)
         if status is None:
             return "skipped", failure
         # Identical retries of completed decisions must not hold the source
@@ -1677,6 +1700,10 @@ def run_archive_maintenance(
 
             valid, rejected = validate_proposals(raw_proposals, safe_records)
             summary["rejected_proposals"] += len(rejected)
+            counts = summary.setdefault("rejection_counts", {})
+            for reason in rejected:
+                if reason in REJECTION_LABELS:
+                    counts[reason] = counts.get(reason, 0) + 1
             if not valid:
                 summary["noop"] += 1
                 _call_dedupe(dedupe.mark, [sid], note="NOOP", seen_upto_id=upto_id)
@@ -1770,6 +1797,11 @@ def format_maintenance_report(
 ) -> str:
     """Render a concise, secret-free maintenance summary in the active UI language."""
     lang = language if language in ("en", "tr") else _detect_report_language()
+    reasons = summary.get("rejection_counts") or {}
+    detail = ", ".join(f"{labels[lang == 'tr']} ({reasons[k]})" for k, labels in REJECTION_LABELS.items()
+                       if type(reasons.get(k)) is int and reasons[k] > 0)
+    if detail:
+        detail = ("\n- Elenen öneriler — " if lang == "tr" else "\n- Filtered proposals — ") + detail
     status = summary.get("status", "completed")
     model_line = f"{summary.get('provider', '')} / {summary.get('model', '')}"
     if summary.get("effort"):
@@ -1806,7 +1838,7 @@ def format_maintenance_report(
             lines.append(f"- Hata sayısı: {len(errs)}")
         if summary.get("finished_at"):
             lines.append(f"- Bitiş: {summary['finished_at']}")
-        return "\n".join(lines)
+        return "\n".join(lines) + detail
 
     lines = [
         f"# CM1B Archive Maintenance Report ({status})",
@@ -1832,7 +1864,7 @@ def format_maintenance_report(
         lines.append(f"- Errors: {len(errs)}")
     if summary.get("finished_at"):
         lines.append(f"- Finished: {summary['finished_at']}")
-    return "\n".join(lines)
+    return "\n".join(lines) + detail
 
 
 def _write_receipt_and_report(
@@ -1977,6 +2009,7 @@ def run_all_profiles_maintenance(
         "opted_out": sum(int(r.get("opted_out", 0)) for r in runs),
         "noop": sum(int(r.get("noop", 0)) for r in runs),
         "redactions": sum(int(r.get("redactions", 0)) for r in runs),
+        "rejection_counts": _rejection_counts(runs),
         "rejected_proposals": sum(int(r.get("rejected_proposals", 0)) for r in runs),
         "created_notes": [p for r in runs for p in (r.get("created_notes") or [])],
         "updated_notes": [p for r in runs for p in (r.get("updated_notes") or [])],
@@ -2635,6 +2668,10 @@ def run_client_archive_maintenance(
                 continue
             valid, rejected = validate_proposals(raw_proposals, safe_records)
             summary["rejected_proposals"] += len(rejected)
+            counts = summary.setdefault("rejection_counts", {})
+            for reason in rejected:
+                if reason in REJECTION_LABELS:
+                    counts[reason] = counts.get(reason, 0) + 1
             if not valid:
                 summary["noop"] += 1
                 cursor[sid] = {"bytes": size, "last_line": max_line, "note": "NOOP", "at": today}
@@ -2787,6 +2824,7 @@ def run_configured_maintenance(
         "opted_out": sum(int(r.get("opted_out", 0)) for r in runs),
         "noop": sum(int(r.get("noop", 0)) for r in runs),
         "redactions": sum(int(r.get("redactions", 0)) for r in runs),
+        "rejection_counts": _rejection_counts(runs),
         "rejected_proposals": sum(int(r.get("rejected_proposals", 0)) for r in runs),
         "created_notes": [p for r in runs for p in (r.get("created_notes") or [])],
         "updated_notes": [p for r in runs for p in (r.get("updated_notes") or [])],

@@ -189,7 +189,8 @@ def find_clients(desktop: Desktop) -> list[Client]:
     dsh = (executable("DeepSeek Harness", "DeepSeek Harness") or mac_app("DeepSeek Harness")
            or "deepseek harness" in names or (profile / "cordis.yml").is_file())
     clients.append(Client("deepseek", "DeepSeek Harness", "Desktop profile", profile / "cordis.patch.yml", dsh))
-    openclaw_home = Path(env.get("OPENCLAW_HOME") or env.get("OPENCLAW_STATE_DIR") or home / ".openclaw").expanduser().absolute()
+    claw_home = Path(env.get("OPENCLAW_HOME") or home).expanduser()
+    openclaw_home = Path(env.get("OPENCLAW_STATE_DIR") or claw_home / ".openclaw").expanduser().absolute()
     openclaw_cfg = (
         Path(env["OPENCLAW_CONFIG_PATH"]).expanduser().absolute()
         if env.get("OPENCLAW_CONFIG_PATH")

@@ -123,3 +123,5 @@ Set `OBSIDIAN_READ_ONLY=1` in a server connection's environment to expose only t
 
 
 Review deferred drafts and verify their local backup from [Pending Notes](pending-notes.md). The daily local backup receipt records draft snapshot errors separately from the vault archive.
+
+Maintenance History and new archive reports include aggregate reasons for proposals filtered during validation. These counts can include several facts in one proposal. Older receipts without a breakdown retain their original totals. Filtered text stays out of the report.

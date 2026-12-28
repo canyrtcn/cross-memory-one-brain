@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 import tkinter as tk
 from tkinter import font, ttk
 
-from .window import (ASH, BRIGHT, CARD, CLAY, COPPER, DARK_LINE, DARK_WELL,
+from .window import (ASH, BRIGHT, CARD, CLAY, CLAY_DEEP, COPPER, DARK_LINE, DARK_WELL,
                      GRAPHITE, INK, MUTED, RULE, SELECTED)
 
 
@@ -137,6 +137,8 @@ class CardList(tk.Frame):
             title = wrapped_title(row.title, self.title_font, width)
             self.titles[key] = title
             height = self.small.metrics("linespace") + line * (1 + title.count("\n")) + px(26)
+            if row.last_decision:
+                height += self.small.metrics("linespace") + px(9)
             if row.verified and (row.path or row.excerpt or row.body):
                 height += detail + px(3)
             self.offsets.append(self.offsets[-1] + height + 1)
@@ -297,14 +299,26 @@ class CardList(tk.Frame):
             card.origin.grid(row=0, column=2, sticky="e", padx=(0, pad), pady=(px(9), 0))
             card.title.configure(text=self.titles[key], fg=INK)
             card.title.grid(row=1, column=1, columnspan=2, sticky="ew", padx=pad, pady=(px(5), 0))
+            if row.last_decision:
+                from ..ai_review import LABELS
+                tr = self.app.language == "tr"
+                caption = ("Son AI önerisi" if tr else "Last AI suggestion")
+                if row.last_reason == "sensitive" and row.last_decision == "keep":
+                    caption = "Gizlilik kontrolü" if tr else "Privacy check"
+                meaning = LABELS.get(row.last_decision, LABELS["verify"])[tr]
+                pill = tk.Label(card, text=caption + " · " + meaning, font=self.small, fg=CLAY_DEEP,
+                                bg="#F8EADC", padx=px(7), pady=px(1), bd=0)
+                pill.grid(row=3, column=1, columnspan=2, padx=pad, pady=(px(4), 0), sticky="w")
             detail = (row.path or row.excerpt or row.body[:180]) if row.verified else ""
         if detail:
             text = self.app.fit_path(" ".join(detail.split()), max(1, self.width - px(28)))
             card.subtitle.configure(text=text, fg=ASH if self.dark else MUTED)
             card.subtitle.grid(row=2, column=1, columnspan=2, sticky="ew", padx=pad, pady=(px(3), 0))
         tk.Frame(card, height=1, bg=DARK_LINE if self.dark else RULE).place(rely=1, relwidth=1, anchor="sw")
-        card.rowconfigure(3, weight=1)
+        card.rowconfigure(4, weight=1)
         card.bind("<Enter>", lambda _: self._hover(key))
         card.bind("<Leave>", lambda _: self._hover(None))
         self._bind_pointer(card)
+        if not self.dark and self.items[key].last_decision:
+            pill.bind("<Button-1>", lambda _: self.app.review.open_latest(key))
         return card

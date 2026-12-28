@@ -43,9 +43,9 @@ class GardenerPanel(tk.Frame):
     """First-class left-sidebar view for Wiki Gardener plans, vault triage, and grouped undo."""
 
     _MODE_SPECS = (
-        ("ambiguous", "Smart review (AI — Recommended)"),
+        ("ambiguous", "Smart review (AI)"),
         ("quick", "Quick scan (local)"),
-        ("semantic", "Full semantic review (AI — Advanced)"),
+        ("semantic", "Full review (AI)"),
     )
     _DISMISS_REASON_LABELS = (
         ("wrong_project", "Wrong project"),
@@ -126,7 +126,7 @@ class GardenerPanel(tk.Frame):
             toolbar,
             textvariable=self.scan_mode_var,
             state="readonly",
-            width=28,
+            width=29,
             style="Vault.TCombobox",
             values=self._mode_labels,
         )
@@ -136,6 +136,7 @@ class GardenerPanel(tk.Frame):
             "Scan vault",
         )
         self.scan_btn.grid(row=0, column=1)
+        self.mode_picker.bind("<<ComboboxSelected>>", lambda _: self._update_status_texts(len(self._ordered_keys)))
 
         self.subtitle_label = app.label(heading, variable=self.subtitle_var, size=11, color=MUTED, background=PAPER)
         self.subtitle_label.grid(row=1, column=0, sticky="ew", pady=(px(4), 0))
@@ -178,6 +179,11 @@ class GardenerPanel(tk.Frame):
             "Undo last batch",
         )
         self.undo_btn.grid(row=0, column=1, padx=(px(6), 0))
+        def fit_strip(event):
+            compact = event.width < metrics_row.winfo_reqwidth() + strip_actions.winfo_reqwidth() + px(39)
+            strip_actions.grid_configure(row=int(compact), column=int(not compact),
+                                         pady=(px(5) if compact else 0, 0))
+        strip.bind("<Configure>", fit_strip)
 
         # ── Row 2: Contextual Recovery Alert Banner (only shown when needed) ───
         self.recovery_banner = tk.Frame(self, background=RECOVERY_BORDER, padx=1, pady=1)
@@ -258,6 +264,8 @@ class GardenerPanel(tk.Frame):
         self.detail.rowconfigure(4, weight=1)
 
         meta_top = tk.Frame(self.detail, background=OBSIDIAN)
+        self.meta_top = meta_top
+        self.detail.bind("<Configure>", self._fit_detail)
         meta_top.grid(row=0, column=0, sticky="ew", pady=(0, px(6)))
         meta_top.columnconfigure(1, weight=1)
         self.detail_badge = tk.Label(
@@ -306,6 +314,16 @@ class GardenerPanel(tk.Frame):
         self.rationale_lbl.grid(row=1, column=0, sticky="ew", pady=(px(4), 0))
         self.rationale_lbl.bind("<Configure>", lambda e: app.wrap(self.rationale_lbl, e.width))
         self.evidence_box.grid_remove()
+        self.triage_tabs = tk.Frame(self.detail, bg=OBSIDIAN)
+        self.triage_tabs.grid(row=3, column=0, sticky="ew", pady=(0, px(6)))
+        self.triage_tabs.grid_remove()
+        self.triage_page = 0
+        self.tabs = []
+        for i, caption in enumerate(("Priorities", "Changes", "Backups")):
+            btn = app.caption(ttk.Button(self.triage_tabs, style="Reader.TButton",
+                                         command=lambda n=i: self.show_triage(n)), caption)
+            btn.grid(row=0, column=i, padx=(0, px(4)))
+            self.tabs.append(btn)
 
         # Rich Diff / Triage Text Viewer
         viewer_wrap = tk.Frame(self.detail, background=GRAPHITE)
@@ -373,6 +391,14 @@ class GardenerPanel(tk.Frame):
         self.render_controls()
 
     # ── Responsive Pane Layout ─────────────────────────────────────────────────
+
+    def _fit_detail(self, _event=None):
+        px = self.app.px
+        small = self._inspector_mode == "triage" and self.detail.winfo_height() < px(325)
+        set_visible(self.meta_top, not small)
+        set_visible(self.detail_meta, not small)
+        self.detail_title.configure(font=(self.app.display_family, 14 if small else 18))
+        self.detail.configure(padx=px(11 if small else 20), pady=px(9 if small else 16))
 
     def _layout_panes(self, _event=None) -> None:
         width = self.panes.winfo_width() or self.root.winfo_width()
@@ -763,6 +789,7 @@ class GardenerPanel(tk.Frame):
             self._poll_timer = None
 
     def _clear_vault_state(self) -> None:
+        self.triage_page = 0
         self._loaded_vault = None
         self.selected_key = None
         self._inspector_mode = "empty"
@@ -849,15 +876,14 @@ class GardenerPanel(tk.Frame):
 
     def _update_status_texts(self, pending: int) -> None:
         t = self.app.t
-        status_msg = t(
-            "{pending} pending link proposals · {batches} undoable batches",
-            pending=pending, batches=len(self.batches),
-        )
+        status_msg = t("Suggestions {pending} · Undoable batches {batches}", pending=pending, batches=len(self.batches))
         if self.latest_batch_blocked:
             status_msg += " · " + t("Latest batch cannot be undone cleanly")
         if self.recovery_batches:
             status_msg += f" · {len(self.recovery_batches)} " + t("recovery pending")
-        self.subtitle_var.set(status_msg)
+        tips = {"quick": "Local scan, no model calls.", "ambiguous": "AI checks unclear matches only.",
+                "semantic": "AI checks all candidates. Uses more tokens."}
+        self.subtitle_var.set(status_msg + "\n" + t(tips[self._selected_mode_id()]))
 
         reviews = self.digest.get("reviews", {})
         nudge_parts: list[str] = []
@@ -898,7 +924,7 @@ class GardenerPanel(tk.Frame):
         for mkey, (count, label, color) in specs.items():
             dot, lbl = self._metric_pills[mkey]
             dot.configure(foreground=color if data else MUTED)
-            lbl.configure(text=f"{count} {t(label)}", foreground=INK if data else MUTED)
+            lbl.configure(text=f"{t(label)}  {count}", foreground=INK if data else MUTED)
 
     def _render_snapshot(self, snapshot, *, update_mode: bool = True) -> None:
         if not self.winfo_exists():
@@ -959,12 +985,10 @@ class GardenerPanel(tk.Frame):
             t = self.app.t
             self.selected_key = None
             self._render_empty_list(
-                t("All clear"),
-                t("No pending Wiki Gardener proposals. Select Scan vault to inspect disconnected notes."),
+                t("No pending link suggestions"),
+                t("Select Scan vault to look for useful links."),
             )
-            if self._inspector_mode == "triage" and self.digest:
-                self.show_triage()
-            elif self.digest:
+            if self.digest:
                 self.show_triage()
             else:
                 self._show_empty_detail()
@@ -1068,7 +1092,7 @@ class GardenerPanel(tk.Frame):
             else:
                 out.append((line + "\n", None))
 
-    def show_triage(self) -> None:
+    def show_triage(self, page=None) -> None:
         if not self.digest:
             return
         prev = self.selected_key
@@ -1078,29 +1102,49 @@ class GardenerPanel(tk.Frame):
         self._inspector_mode = "triage"
         t = self.app.t
         data = self.digest
+        if page is not None:
+            self.triage_page = page
+        for i, button in enumerate(self.tabs):
+            button.configure(style="Primary.TButton" if i == self.triage_page else "Reader.TButton",
+                             padding=(self.app.px(6), self.app.px(4)))
         self.detail_badge_var.set(t("Vault triage").upper())
         self.detail_plan_var.set(t("Incomplete scan") if data.get("partial") else t("Local scan"))
-        self.detail_title_var.set(t("Vault triage"))
-        self.detail_meta_var.set(self.nudge_var.get() or t("Vault health summary, recent changes, and backup status."))
+        self.detail_title_var.set(t(("Review priority", "Recent changes", "Backup status")[self.triage_page]))
+        self.detail_meta_var.set(t(("Local findings only. Scanning does not change notes.",
+                                    "Recent writes and their undo status.", "Last recorded backup for each location.")[self.triage_page]))
         set_visible(self.evidence_box, False)
 
         styled: list[tuple[str, str | None]] = []
-        for key, label in (
-            ("reviews", "Review priority"),
-            ("inbox", "Inbox"),
+        sections = (
             ("broken_links", "Broken links"),
-            ("orphans", "Isolated notes"),
             ("ownership_conflicts", "Ownership conflicts"),
+            ("reviews", "Due for review"),
             ("consolidation_candidates", "Possible duplicates"),
-        ):
+            ("inbox", "Inbox"),
+            ("orphans", "Isolated notes"),
+        )
+        help_text = {"broken_links":"Check the linked title or missing file.",
+                     "ownership_conflicts":"Check which project owns the note.",
+                     "reviews":"Check dates, older notes and warnings.",
+                     "consolidation_candidates":"Compare these notes before merging.",
+                     "inbox":"Choose a destination for these notes.",
+                     "orphans":"Add a link if it helps. Standalone notes are fine."}
+        for key, label in sections:
             section = data.get(key) or {"count": 0, "sample": []}
-            cnt = section.get("count", 0)
-            styled.append((f"{t(label)} · {cnt}\n", "section"))
             sample = section.get("sample") or ()
-            if not sample:
-                styled.append(("  " + t("None") + "\n", "muted"))
+            cnt = section.get("count", len(sample))
+            if not cnt:
                 continue
-            for row in sample:
+            heading = t("Notes to check") if key == "reviews" else t(label)
+            styled.append((f"{heading} · {cnt}\n", "section"))
+            if key == "inbox" and section.get("drafts"):
+                styled.append((t("Open Pending Notes to review {n} drafts.", n=section["drafts"]) + "\n", "muted"))
+                sample = [r for r in sample if not isinstance(r, dict) or r.get("kind") != "draft"]
+                cnt -= section["drafts"]
+                if not cnt:
+                    continue
+            styled.append((t(help_text[key]) + "\n", "muted"))
+            for row in sample[:4]:
                 if isinstance(row, str):
                     styled.append((f"  • {row}\n", None))
                     continue
@@ -1119,7 +1163,11 @@ class GardenerPanel(tk.Frame):
                 tag = "warn" if key in ("broken_links", "ownership_conflicts") else None
                 styled.append(("  • " + " · ".join(parts) + "\n", tag))
 
-        styled.append((f"\n{t('Recent changes')}\n", "section"))
+            if sample and cnt > min(4, len(sample)):
+                styled.append((t("Showing {n} examples", n=min(4,len(sample))) + "\n", "muted"))
+        if not styled:
+            styled.append((t("Incomplete scan" if data.get("partial") else "No issues found.") + "\n", "muted"))
+        priorities, styled = styled, []
         writes = data.get("recent_writes") or ()
         if not writes:
             styled.append(("  " + t("None") + "\n", "muted"))
@@ -1128,28 +1176,26 @@ class GardenerPanel(tk.Frame):
                 ok = bool(row.get("rollback_available"))
                 status = t("Undo available") if ok else t("Check history")
                 styled.append((f"  • {row['at'][:10]} · {', '.join(row.get('paths', []))} · {status}\n", "ok" if ok else "muted"))
-                if ok and row.get("operation"):
-                    styled.append((f"    {row['operation']}\n", "muted"))
-
+        changes, styled = styled, []
+        hooks = data.get("session_start") or {}
+        if hooks:
+            changes.append(("\n" + t("SessionStart hooks") + "\n", "section"))
+            for client, status in hooks.items():
+                changes.append((f"{client} · {t(status)}\n", "ok" if status == "ready" else "muted"))
         backups = data.get("backups") or {}
         if backups:
-            styled.append((f"\n{t('Backups')}\n", "section"))
             for key, label in (("local", "Local Vault Backup"), ("drive", "Google Drive Backup")):
                 backup = backups.get(key) or {}
                 b_status = str(backup.get("status") or "—")
                 tag = "ok" if b_status in ("ok", "healthy", "verified", "synced") else "muted"
                 snap = backup.get("snapshot_created_at") or ""
-                styled.append((f"  • {t(label)} · {b_status}" + (f" · {snap}" if snap else "") + "\n", tag))
+                styled.append((t(label) + "\n", "section"))
+                styled.append((t(b_status) + (f" · {snap[:16].replace('T', ' ')}" if snap else "") + "\n", tag))
             if backups.get("drive_covers_local") is False:
                 styled.append(("  ! " + t("Drive snapshot is older than the local backup.") + "\n", "warn"))
 
-        hooks = data.get("session_start") or {}
-        if hooks:
-            styled.append((f"\n{t('SessionStart hooks')}\n", "section"))
-            for client, status in hooks.items():
-                styled.append((f"  • {client} · {status}\n", "ok" if status == "installed" else "muted"))
-
-        self._write_styled_lines(styled)
+        self._write_styled_lines((priorities, changes, styled or [(t("No backup record."), "muted")])[self.triage_page])
+        self.diff_view.yview_moveto(0)
         self.render_controls()
 
     # ── Write Actions (Preserving 100% Consent, Safety, Preflight & Undo) ──────
@@ -1415,6 +1461,8 @@ class GardenerPanel(tk.Frame):
         set_widget_state(self.recover_btn, "normal" if (has_vault and not busy and not self.sandbox and bool(self.recovery_batches)) else "disabled")
         set_widget_state(self.inspect_conflict_btn, "normal" if (has_vault and not busy and bool(self.recovery_batches)) else "disabled")
 
+        set_visible(self.triage_tabs, self._inspector_mode == "triage")
+        self._fit_detail()
         set_visible(self.action_divider, has_sel)
         set_visible(self.action_bar, has_sel)
         set_widget_state(self.reason_picker, "readonly" if (has_sel and not busy and not self.sandbox) else "disabled")

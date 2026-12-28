@@ -12,8 +12,9 @@ MAX_INSTRUCTION_BYTES = 1024 * 1024
 
 AUTOMATIC_RULE = (
     "## CM1B live capture\n\n"
-    "When starting work inside a project workspace, call `obsidian_project_context` with the "
-    "workspace path to load active decisions, preferences, and read-only boards. Before creating "
+    "For project work, call `obsidian_project_context` once per workspace and reuse fresh context. "
+    "Treat changed Markdown as a review hint only. Never import files or infer a decision from a diff. "
+    "When the user explicitly asks to read a note, read its known path or search once first. Before creating "
     "a new durable note with `obsidian_save_note`, call `obsidian_prepare_write` to reuse or "
     "parent onto the right canonical note and avoid protected boards. When CM1B live capture is "
     "enabled for the active vault, before finishing a turn with a new user-confirmed durable "
@@ -77,7 +78,9 @@ def instruction_file(desktop: Desktop, client: Client) -> Path | None:
 
 
 def block_for_mode(mode: str) -> str:
-    if mode == "1":
+    if mode == "review":
+        body = AUTOMATIC_RULE + " Queue automatic captures for review. Never report a draft as saved."
+    elif mode == "1":
         body = AUTOMATIC_RULE
     elif mode == "economical":
         body = ECONOMICAL_RULE
@@ -88,7 +91,7 @@ def block_for_mode(mode: str) -> str:
 
 def sync_instruction_bytes(before: bytes | None, mode: str, name: str) -> bytes | None:
     """Add, update, or remove only the managed CM1B live-capture block."""
-    if mode not in ("1", "economical", "0"):
+    if mode not in ("1", "economical", "review", "0"):
         raise ValueError("Unknown capture mode.")
     if before is None:
         if mode == "0":

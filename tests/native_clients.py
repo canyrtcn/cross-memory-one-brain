@@ -165,13 +165,14 @@ def connect_manually(kind, command, project, entry):
         path.write_text(json.dumps({"mcpServers": {"cm1b": entry}}), encoding="utf-8")
 
 
-def verify_native(kind, command, project) -> set[str] | None:
+def verify_native(kind, command, project, codex_id="cm1b") -> set[str] | None:
     if kind == "codex":
         with native_rpc([command, "app-server"], project) as send:
             send("initialize", {"clientInfo": {"name": "cm1b-native-check", "version": "1"}}, request=1)
             send("initialized")
-            status = send("mcpServerStatus/list", {"serverName": "cm1b"}, request=2)
-        return set(status["data"][0]["tools"])
+            status = send("mcpServerStatus/list", {"serverName": codex_id}, request=2)
+        server = next(row for row in status["data"] if row["name"] == codex_id)
+        return set(server["tools"])
     if kind == "hermes":
         # A new profile may provision its isolated Hermes runtime before MCP starts.
         result = run([command, "mcp", "test", "obsidian"], project, timeout=180)
@@ -270,25 +271,28 @@ def register_from_desktop(clients: dict, desktop: Desktop) -> None:
             with patch("cm1b_install.desktop.window.messagebox.askyesnocancel", return_value=True):
                 app.primary.invoke()
             settle()
-            assert app.app_state.get() == "Connected", app.feedback.get()
+            assert app.app_state.get() == "Configured", app.feedback.get()
             app.disable.invoke()
             settle()
             assert app.app_state.get() == "Disabled", app.feedback.get()
             app.primary.invoke()
             settle()
-            assert app.app_state.get() == "Connected", app.feedback.get()
+            assert app.app_state.get() == "Configured", app.feedback.get()
     finally:
         app.worker.shutdown()
         root.destroy()
 
 
-async def handoff(entries: dict, project: Path, vault: Path) -> dict[str, set[str]]:
+async def handoff(entries: dict, project: Path, vault: Path, desktop=False) -> dict[str, set[str]]:
     inventories = {}
     with anyio.fail_after(105):
         for index, (kind, entry) in enumerate(entries.items()):
-            params = StdioServerParameters(command=entry["command"], args=entry["args"], cwd=project,
-                                           env={**os.environ, **entry.get("env", {}),
-                                                "OBSIDIAN_LIVE_CAPTURE": "1"})
+            env = {**os.environ, **entry.get("env", {})}
+            if desktop:
+                assert env.get("OBSIDIAN_LIVE_CAPTURE") == "1", kind
+            else:
+                env["OBSIDIAN_LIVE_CAPTURE"] = "1"
+            params = StdioServerParameters(command=entry["command"], args=entry["args"], cwd=project, env=env)
             async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
                 greeting = await client.initialize()
                 assert "live capture is enabled" in (greeting.instructions or "")
@@ -351,7 +355,8 @@ def run_route(route: str, root: Path, commands: dict[str, str]) -> tuple[dict[st
             run([*hermes_setup, "--dry-run"], PKG)
             run([*hermes_setup, "--apply"], PKG)
 
-        native = {kind: verify_native(kind, command, project) for kind, command in commands.items()}
+        codex_id = "CM1B" if route == "desktop" else "cm1b"
+        native = {kind: verify_native(kind, command, project, codex_id) for kind, command in commands.items()}
         entries = {}
         for kind, client in clients.items():
             if kind == "claude-code" and route != "desktop":
@@ -359,9 +364,10 @@ def run_route(route: str, root: Path, commands: dict[str, str]) -> tuple[dict[st
                 servers = next(row["mcpServers"] for row in data.values() if "cm1b" in row.get("mcpServers", {}))
             else:
                 servers = Configuration(client).servers
-            entries[kind] = servers["obsidian" if kind == "hermes" else "cm1b"]
-        inventories = anyio.run(handoff, entries, project, vault)
-        tools = inventories["codex"]
+            entries[kind] = servers[{"hermes": "obsidian", "codex": codex_id}.get(kind, "cm1b")]
+        assert clients.keys() == commands.keys()
+        inventories = anyio.run(handoff, entries, project, vault, route == "desktop")
+        tools = next(iter(inventories.values()))
         results = {}
         for kind, inventory in inventories.items():
             assert inventory == tools, (kind, inventory ^ tools)

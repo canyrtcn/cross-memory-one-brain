@@ -106,6 +106,12 @@ class DesktopWindowTests(unittest.TestCase):
             self.assertIn("Due.md", panel.nudge_var.get())
             panel.show_triage()
             self.assertIn("Missing", panel.diff_view.get("1.0", "end"))
+            panel.tabs[2].invoke()
+            self.assertEqual(panel.detail_title_var.get(), "Backup status")
+            panel.tabs[1].invoke()
+            self.assertEqual(panel.detail_title_var.get(), "Recent changes")
+            panel.tabs[0].invoke()
+            self.assertIn("Missing", panel.diff_view.get("1.0", "end"))
             self.assertTrue(panel.apply_all_btn.instate(["disabled"]))
             self.assertTrue(threads)
             self.assertNotIn(threading.current_thread(), threads)
@@ -292,13 +298,18 @@ class DesktopWindowTests(unittest.TestCase):
         with patch.object(menu, "index", side_effect=tk.TclError('expected integer but got ""')):
             self.invoke(self.app.primary, "Install connection")
             self.assertEqual(self.app.selected()[2].capture, "1")
-            commands = [menu.entrycget(i, "command") for i in (0, 1, 2, 4)]
+            commands = [menu.entrycget(i, "command") for i in (0, 1, 2, 3, 5, 7, 8)]
             self.app.render_inspector()
-            self.assertEqual(commands, [menu.entrycget(i, "command") for i in (0, 1, 2, 4)])
-        self.app.capture_menu.invoke(1)
+            self.assertEqual(commands, [menu.entrycget(i, "command") for i in (0, 1, 2, 3, 5, 7, 8)])
+        self.assertEqual(self.app.capture_button.cget("style"), "Vault.TCombobox")
+        self.app.capture_button.current(1)
+        self.app.capture_button.event_generate("<<ComboboxSelected>>")
         self.wait()
         self.assertEqual(self.app.selected()[2].capture, "economical")
         self.app.capture_menu.invoke(2)
+        self.wait()
+        self.assertEqual(self.app.selected()[2].capture, "review")
+        self.app.capture_menu.invoke(3)
         self.wait()
         self.assertEqual(self.app.selected()[2].capture, "0")
 
@@ -308,7 +319,7 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual(self.app.app_state.get(), "Ready to install")
         self.assertIn("Personal Vault", self.app.hint.get())
         self.invoke(self.app.primary, "Install connection")
-        self.assertEqual(self.app.app_state.get(), "Connected")
+        self.assertEqual(self.app.app_state.get(), "Configured")
         self.assertEqual(self.app.linked_vault_path.get(), str(self.personal))
         self.select_vault(self.project)
         self.invoke(self.app.primary, "Switch vault")
@@ -317,7 +328,7 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual(self.app.app_state.get(), "Disabled")
         self.assertNotIn("cm1b", Configuration(client).servers)
         self.invoke(self.app.primary, "Enable")
-        self.assertEqual(self.app.app_state.get(), "Connected")
+        self.assertEqual(self.app.app_state.get(), "Configured")
         self.assertEqual(Configuration(client).value["theme"], "system")
         self.invoke(self.app.refresh_button, "Refresh apps")
         self.assertEqual(self.app.selected()[1], client)
@@ -332,7 +343,7 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual(self.app.app_state.get(), "Disabled")
         self.assertEqual(self.app.primary.cget("text"), "Connect to target")
         self.invoke(self.app.primary, "Connect to target")
-        self.assertEqual(self.app.app_state.get(), "Connected")
+        self.assertEqual(self.app.app_state.get(), "Configured")
         self.assertEqual(self.app.linked_vault_path.get(), str(self.project))
 
     def test_browse_cancel_invalid_and_duplicate_names(self):
@@ -362,7 +373,7 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual(client.config.read_bytes(), original)
         self.assertEqual(list(self.personal.iterdir()), [self.personal / ".obsidian"])
         self.invoke(self.app.primary, "Install connection")
-        self.assertEqual(self.app.app_state.get(), "Connected")
+        self.assertEqual(self.app.app_state.get(), "Configured")
 
         client.config.write_text("{broken", encoding="utf-8")
         self.invoke(self.app.refresh_button, "Refresh apps")
@@ -371,6 +382,121 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual(self.app.config_path.get(), str(client.config))
         self.assertEqual(self.app.primary.winfo_manager(), "")
         self.assertEqual(self.app.disable.winfo_manager(), "")
+
+    def test_ai_review_and_login_toggles_stay_in_the_same_window(self):
+        from cm1b_install.review import Review
+        from cm1b_install.maintenance_providers import ProviderSelection
+        from cm1b_install.desktop import background
+        from cm1b_install import ai_review
+        service = Review(self.personal, root=self.desktop.state_dir)
+        for i in range(3):
+            service.queue.add(f"Choice {i}", f"Decision number {i} for the workshop.", {"kind": "local"})
+        app, panel = self.app, self.app.review
+        self.window.deiconify()
+        app.open_view(panel)
+        panel.refresh(force=True)
+        self.wait()
+        app.change_language("tr")
+        self.wait()
+        panel.ai_button.invoke()
+        self.wait()
+        ai = panel.ai
+        self.assertEqual(len(ai.chosen), 1)
+        ai.select_all.invoke()
+        self.assertEqual(len(ai.chosen), 3)
+        ai.toggle(next(iter(ai.rows)))
+        self.assertEqual(len(ai.chosen), 2)
+        self.assertTrue(ai.primary.instate(["disabled"]))
+        self.assertIs(ai.winfo_toplevel(), self.window)
+        self.window.geometry(f"{app.px(715)}x{app.px(612)}")
+        self.window.update()
+        self.assertFalse(panel.heading.winfo_ismapped())
+        self.assertLessEqual(ai.primary.winfo_rootx()+ai.primary.winfo_width(), self.window.winfo_rootx()+self.window.winfo_width())
+        self.assertTrue(all(w.winfo_x()+w.winfo_width() <= app.rail.winfo_width() for w in app.navigation.values()))
+        ai.model = ProviderSelection("agy", "fixture")
+        ai.update_count()
+        with patch.object(ai_review, "model_for", return_value=ai.model), patch.object(
+                ai_review, "text_reply", return_value='[{"id":1,"action":"keep","target":0,"reason":"uncertain"}]'):
+            ai.primary.invoke()
+            self.wait()
+        self.assertEqual(ai.screen, "result")
+        self.assertEqual(len(ai.list.get_children()), 2)
+        self.assertIn("2/2 taslak incelendi", ai.title.cget("text"))
+        self.assertIn("Token sayısı bildirilmedi", ai.info.cget("text"))
+        self.assertNotIn("inceleniyor", app.feedback.get())
+        ai.history.invoke()
+        self.assertEqual(len(ai.list.get_children()), 1)
+        import weakref
+        resources = [weakref.ref(widget) for widget in [ai.auto, *ai.icons]]
+        ai.dismiss()
+        self.assertIsNone(panel.ai)
+        self.assertTrue(all(resource() is None for resource in resources))
+        app.open_view(app.settings)
+        self.wait()
+        controls = app.settings.background_controls
+        self.assertTrue(controls["hidden"].instate(["disabled"]))
+        with patch.object(background, "set_login") as registry:
+            controls["login"].invoke()
+            controls["hidden"].invoke()
+            self.assertTrue(app.background.prefs["hidden"])
+            controls["login"].invoke()
+            self.assertFalse(app.background.prefs["hidden"])
+            registry.assert_not_called()
+
+    def test_decide_subset_reopen_latest_and_archive_inline(self):
+        from cm1b_install import ai_review as ai
+        from cm1b_install.review import Review
+        from cm1b_install.maintenance_providers import ProviderSelection
+        self.select_vault(self.personal)
+        service = Review(self.personal, root=self.desktop.state_dir)
+        keys = [service.queue.add(f"Draft {i}", f"Workshop idea number {i}.", {"kind":"local"}) for i in range(2)]
+        self.app.open_view(self.app.review)
+        panel = self.app.review
+        panel.refresh(force=True)
+        self.wait()
+        panel.review_all()
+        view = panel.ai
+        self.assertEqual(set(keys), view.chosen)
+        view.model = ProviderSelection("agy", "fixture")
+        view.update_count()
+        with patch.object(ai, "model_for", return_value=view.model), patch.object(
+                ai, "text_reply", return_value='[{"id":1,"action":"reject","target":0,"reason":"temporary"}]') as call:
+            view.primary.invoke()
+            self.wait()
+            self.assertEqual(set(keys), view.eligible)
+            view.toggle(keys[0])
+            view.primary.invoke()
+            self.assertTrue(view.confirming)
+            view.primary.invoke()
+            self.wait()
+            self.assertEqual(call.call_count, 2)
+        self.assertEqual(panel.rows[keys[0]].status, "rejected")
+        self.assertEqual(panel.rows[keys[1]].last_decision, "reject")
+        view.dismiss()
+        panel.open_latest(keys[1])
+        view = panel.ai
+        self.assertEqual(view.screen, "result")
+        view.select_all.invoke()
+        self.assertEqual(view.chosen, {keys[1]})
+        view.alt.invoke()
+        self.wait()
+        self.assertEqual(panel.rows[keys[1]].status, "pending")
+        view.dismiss()
+        panel.list.selection_set(keys[0])
+        panel.manage_button.invoke()
+        view = panel.ai
+        self.assertEqual(view.chosen, {keys[0]})
+        view.primary.invoke()
+        self.wait()
+        self.assertNotIn(keys[0], panel.rows)
+        view.history.invoke()
+        self.assertEqual(view.screen, "archive")
+        view.select_all.invoke()
+        view.alt.invoke()
+        self.wait()
+        self.assertEqual(panel.rows[keys[0]].status, "pending")
+        self.assertFalse([w for w in self.window.winfo_children() if w.winfo_class() == "Toplevel"])
+        self.assertEqual(self.callback_errors, [])
 
     def test_review_tab_approves_then_saves_in_disposable_vault(self):
         from cm1b_install.review import Review

@@ -39,6 +39,8 @@ class Draft:
     fingerprint: tuple[str, str] | None = field(default=None, repr=False)
     recommendation: str = ""
     suggested_preview: Preview | None = field(default=None, repr=False)
+    last_decision: str = ""
+    last_reason: str = ""
 
 
 def archive_title(key: str) -> str:
@@ -245,7 +247,16 @@ class Review:
         return self._list_rows(self.queue.read(), records, verified=verified), warning, verified
 
     def _list_rows(self, data: dict, guarded: dict, *, verified: bool) -> list[Draft]:
-        rows = [self._draft(key, value) for key, value in data["drafts"].items()]
+        rows = []
+        latest = latest_reviews(data)
+        for key, value in data["drafts"].items():
+            if value["status"] == "rejected" and value.get("archived_at"):
+                continue
+            row = self._draft(key, value)
+            record = latest.get(key, ("", {}))[1]
+            if record and record.get("result") not in ("undone", "skipped"):
+                row = replace(row, last_decision=record.get("action", ""), last_reason=record.get("reason", ""))
+            rows.append(row)
         for key, value in guarded.items():
             draft_id = "guarded:" + key
             title, excerpt = draft_description(value.get("draft_excerpt", "") if verified else "", archive_title(key))
@@ -282,6 +293,8 @@ class Review:
         origin = "Hermes maintenance" if item["source"].get("kind") == "hermes" else (
             "Archive maintenance" if item["source"].get("kind") == "archive" else "Local draft"
         )
+        if item["source"].get("kind") == "capture-review":
+            origin = "Live capture"
         if item["source"].get("kind") == "live":
             matches = tuple(target_path(path) for path in item["source"]["targets"])
             suggested = matches[0] if len(matches) == 1 else ""
@@ -312,6 +325,9 @@ class Review:
                 target_path(path)
             return
         if source == {"kind": "local"}:
+            return
+        if source.get("kind") == "capture-review" and source.get("type") in (
+                "decision", "project_fact", "preference", "personal_context"):
             return
         if source.get("kind") == "archive" and (
             isinstance(source.get("session"), str) or isinstance(source.get("operation"), str)
@@ -440,6 +456,27 @@ class Review:
                 item.pop("approval", None)
                 item.update(status="rejected", rejected_at=timestamp())
 
+    def manage_rejected(self, selected, action):
+        """One atomic queue edit. Archived items still suppress capture retries."""
+        if not selected or action not in ("archive", "unarchive", "reopen"):
+            raise ReviewError("Select rejected drafts.")
+        with self.queue.edit() as data:
+            for key, expected in selected.items():
+                item = data["drafts"].get(key)
+                if (not item or item["status"] != "rejected" or digest(item) != expected
+                        or (action == "archive" and item.get("archived_at"))
+                        or (action == "unarchive" and not item.get("archived_at"))):
+                    raise ReviewError("The draft changed. Check it again.")
+                if action == "archive":
+                    item["archived_at"] = timestamp()
+                else:
+                    item.pop("archived_at", None)
+                    if action == "reopen":
+                        item.pop("rejected_at", None)
+                        item.pop("approval", None)
+                        item.update(status="pending", reopened_at=timestamp())
+                        data["notified"] = [i for i in data["notified"] if i != key]
+
     def _reviewable(self, key: str, data=None) -> dict:
         item = self._get(key, data)
         if item["status"] == "saved":
@@ -498,9 +535,21 @@ class Review:
                         "rev": fresh.rev, "confirmation": fresh.confirmation,
                         "routing": fresh.routing or {}, "at": timestamp()})
 
-    def save(self, key: str) -> bool:
+    def save(self, key: str, *, delegated: Preview | None = None, batch: str = "", expected_item="") -> bool:
         with self.queue.edit() as data:
             item = self._get(key, data)
+            if delegated is not None:
+                # A single-use approval, never persisted on failure. A manual decision wins.
+                if (not batch or item["status"] != "pending" or delegated.id != key
+                        or (expected_item and digest(item) != expected_item)
+                        or delegated.body != item["body"] or delegated.title != item["title"]
+                        or not delegated.confirmation or not delegated.section
+                        or delegated.section != review_section(self.queue.key, key, delegated.path, item["body"])):
+                    raise ReviewError("The draft changed. Check it again.")
+                item.update(status="approved", approval={
+                    "kind": delegated.kind, "path": delegated.path, "rev": delegated.rev,
+                    "confirmation": delegated.confirmation, "routing": delegated.routing or {}, "at": timestamp(),
+                })
             if item["status"] == "saved":
                 return bool(item.get("bookkeeping_warning"))
             plan = item.get("approval")
@@ -537,7 +586,9 @@ class Review:
                     before, current = await self._read(client, path)
                     if before and ("\n" + section + "\n") in ("\n" + current + "\n"):
                         # A previous write committed before its queue receipt reached disk.
-                        return before, False
+                        if delegated is not None:
+                            raise ReviewError("Check the existing change before saving again.")
+                        return before, False, None
                     if before != rev:
                         raise ReviewError("The target changed after approval. Review it again before saving.")
                     # H4: Verify pinned candidate revisions before applying routed project/relations.
@@ -557,10 +608,12 @@ class Review:
                         raise ReviewError("CM1B could not verify the saved note. Refresh before trying again.")
                     warning = bool(outcome.get("bookkeeping_error") or outcome.get("write_warning")
                                    or outcome.get("error"))
-                    return after, warning
+                    return after, warning, outcome.get("undo_operation")
 
-            verified, warning = run_writer(write_and_verify)
+            verified, warning, operation = run_writer(write_and_verify)
             item.update(status="saved", saved_at=timestamp(), saved_rev=verified, bookkeeping_warning=warning)
+            if delegated is not None:
+                item.update(ai_batch=batch, undo_operation=operation)
         return warning
 
     def notify(self, rows: list[Draft], sender=notify_desktop) -> dict:
@@ -574,6 +627,17 @@ class Review:
         if self.guarded:
             result["guarded_snapshot"] = self.guarded.backup()
         return result
+
+
+def latest_reviews(data):
+    """Use only the newest review since the user last reopened each draft."""
+    latest = {}
+    jobs = data.get("ai_reviews", {})
+    for batch, job in sorted(jobs.items(), key=lambda pair: pair[1]["started"]):
+        for key, record in job["results"].items():
+            if job["started"] > data["drafts"].get(key, {}).get("reopened_at", ""):
+                latest[key] = (batch, record)
+    return latest
 
 
 def run_writer(operation):

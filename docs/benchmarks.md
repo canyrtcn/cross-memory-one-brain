@@ -1,5 +1,7 @@
 # Benchmarks
 
+[Integration checks and local product comparison for 1.31.5](integration-benchmarks.md)
+
 ## Benchmark scorecards
 
 All **CM1B v1.30.0** scorecards measure **retrieval only** live over the real MCP stdio server (`payload/mcp/server.py`) on frozen read-only Markdown vaults, with no answer-generation LLM. Each benchmark tests CM1B in three explicit setups:

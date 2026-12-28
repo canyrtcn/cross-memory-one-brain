@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import ttk
 
 from payload.scripts.osb_platform import hermes_home
 from .. import archive_maintenance, archive_schedule, maintenance
@@ -114,6 +114,16 @@ class HistoryPanel(tk.Frame):
         self.subtitle.bind("<Configure>", lambda e: app.wrap(self.subtitle, e.width))
 
         toolbar = tk.Frame(self, background=PAPER)
+        self.confirmation = tk.Frame(self, background=CARD, padx=px(10), pady=px(7))
+        self.confirmation.columnconfigure(0, weight=1)
+        self.confirm_target = None
+        self.description = app.label(self.confirmation, "", size=10)
+        self.description.grid(row=0, column=0, sticky="ew", padx=(0, px(5)))
+        self.description.bind("<Configure>", lambda event: app.wrap(self.description, event.width))
+        app.caption(ttk.Button(self.confirmation, style="CardQuiet.TButton",
+                               command=self.cancel_run), "Cancel").grid(row=0, column=1)
+        app.caption(ttk.Button(self.confirmation, style="Update.TButton",
+                               command=self.confirm_run), "Run now").grid(row=0, column=2, padx=(px(5), 0))
         toolbar.grid(row=1, column=0, sticky="ew", pady=(0, px(10)))
         toolbar.columnconfigure(2, weight=1)
         app.label(toolbar, "Filter", size=9, bold=True, background=PAPER).grid(
@@ -575,6 +585,7 @@ class HistoryPanel(tk.Frame):
         vault = self.app.vault
         changed = vault != self.vault
         if changed:
+            self.cancel_run()
             self.vault = vault
             self.entries = []
         if vault is None:
@@ -721,19 +732,29 @@ class HistoryPanel(tk.Frame):
         except OSError:
             self.app.notice_text("Could not open the maintenance report.", error=True)
 
-    def run_manual_maintenance(self) -> None:
+    def cancel_run(self):
+        self.confirm_target = None
+        self.confirmation.grid_remove()
+
+    def confirm_run(self):
+        vault = self.confirm_target
+        self.cancel_run()
+        if vault and vault == self.app.vault:
+            self.run_manual_maintenance(confirmed=True)
+
+    def run_manual_maintenance(self, *, confirmed=False) -> None:
         vault = self.app.vault
-        if vault is None or self.app.busy:
+        if vault is None or (self.app.busy and confirmed):
             return
         t = self.app.t
-        if self.app.desktop.sandbox is None:
-            if not messagebox.askyesno(
-                t("Run archive maintenance now?"),
-                t("CM1B will scan unprocessed conversations from your selected sources and update {vault}.",
-                  vault=vault.name),
-                parent=self.app.root,
-            ):
-                return
+        if self.app.desktop.sandbox is None and not confirmed:
+            self.confirm_target = vault
+            self.description.configure(text=t(
+                "CM1B will scan unprocessed conversations from your selected sources and update {vault}.",
+                vault=vault.name))
+            self.confirmation.grid(row=1, column=0, sticky="ew")
+            self.confirmation.lift()
+            return
 
         def work():
             if self.app.desktop.sandbox is not None:

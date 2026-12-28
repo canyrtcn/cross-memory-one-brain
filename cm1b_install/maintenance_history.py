@@ -100,6 +100,11 @@ def normalize_entry(kind: str, raw: dict, *, trigger: str | None = None) -> dict
             val = raw.get(key)
             if isinstance(val, list):
                 entry[key] = [str(v) for v in val[:100] if v]
+        if isinstance(raw.get("rejection_counts"), dict):
+            from .archive_maintenance import REJECTION_LABELS
+            counts = raw["rejection_counts"]
+            entry["rejection_counts"] = {key: counts[key] for key in REJECTION_LABELS
+                                         if type(counts.get(key)) is int and counts[key] > 0}
         entry["errors"] = _clean_errors(raw.get("errors"))
         if raw.get("error") and not entry["errors"]:
             entry["errors"].append({"error": str(raw["error"])[:200], "detail": str(raw.get("detail") or "")[:300]})
@@ -403,6 +408,13 @@ def detail_segments(entry: dict, language: str = "en") -> list[tuple[str, str]]:
         created_n = int(entry.get("created") or len(created_notes))
         updated_n = int(entry.get("updated") or len(updated_notes))
         staged_n = int(entry.get("staged") or len(staged_notes))
+        counts = entry.get("rejection_counts")
+        if isinstance(counts, dict) and counts:
+            from .archive_maintenance import REJECTION_LABELS
+            out.append(("Elenen öneriler\n" if tr else "Filtered proposals\n", "label"))
+            for key, labels in REJECTION_LABELS.items():
+                if type(counts.get(key)) is int and counts[key] > 0:
+                    out.append((f"    {labels[tr]} ({counts[key]})\n", "normal"))
         if not (created_n or updated_n or staged_n):
             out.append((("Bu bakımda kasada hiçbir not oluşturulmadı veya güncellenmedi.\n" if tr
                          else "No vault notes were created, updated, or queued in this run.\n"), "muted"))

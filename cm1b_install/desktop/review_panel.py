@@ -223,12 +223,18 @@ class ReviewPanel(tk.Frame):
         self.refresh_button.grid(row=0, column=1, rowspan=2, padx=(0, app.px(8)))
         self.backup_button = ttk.Button(heading, text="Back up drafts", command=self.backup, style="Quiet.TButton")
         self.backup_button.grid(row=0, column=2, rowspan=2)
-        app.label(heading, variable=self.missing, size=11, color=MUTED, background=PAPER).grid(
-            row=1, column=0, sticky="w", pady=(app.px(5), 0))
+        self.archive_button = app.caption(ttk.Button(heading, command=self.open_rejected,
+                                                      style="Quiet.TButton"), "Rejected & archive")
+        self.archive_button.grid(row=0, column=3, padx=(app.px(6), 0))
+        for button in (self.refresh_button, self.backup_button):
+            button.grid_configure(rowspan=1)
+        summary = app.label(heading, variable=self.missing, size=10, color=MUTED, background=PAPER)
+        summary.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(app.px(4), 0))
+        summary.bind("<Configure>", lambda e: app.wrap(summary, e.width))
         self.hold_status = app.label(self, "", size=10, color=MUTED, background=PAPER)
         self.hold_status.grid(row=1, column=0, sticky="ew", pady=(0, app.px(8)))
         self.hold_status.grid_remove()
-        hint = app.label(self, variable=self.meta, color=MUTED, background=PAPER, size=9)
+        self.hint = hint = app.label(self, variable=self.meta, color=MUTED, background=PAPER, size=9)
         hint.grid(row=3, column=0, sticky="ew", pady=(app.px(5), 0))
         hint.bind("<Configure>", lambda event: app.wrap(hint, event.width))
 
@@ -246,8 +252,14 @@ class ReviewPanel(tk.Frame):
         self.list_badge = tk.Label(header, text="0", fg=CLAY_DEEP, bg=SELECTED,
                                    font=(app.family, 8, "bold"), padx=px(8), pady=px(2))
         self.list_badge.grid(row=0, column=1, sticky="e")
+        self.ai = None
+        self.ai_button = app.caption(ttk.Button(header, command=self.open_ai, style="CardQuiet.TButton"), "AI review")
+        self.ai_button.grid(row=0, column=2, padx=(px(6), 0))
         tk.Frame(self.inbox, height=1, bg=RULE).grid(row=1, column=0, columnspan=2, sticky="ew")
         self.list = CardList(self.inbox, app, select=self.select)
+        self.list.bind("<Control-a>", self.review_all)
+        if self.list.aqua:
+            self.list.bind("<Command-a>", self.review_all)
         self.list.grid(row=2, column=0, sticky="nsew")
         self.list.scroll.grid(row=2, column=1, sticky="ns")
         self.list.set_items(self.rows)
@@ -354,6 +366,10 @@ class ReviewPanel(tk.Frame):
         actions.columnconfigure(0, weight=1)
         self.reject_button = app.caption(ttk.Button(actions, command=self.reject, style="Reader.TButton"), "Reject")
         self.reject_button.grid(row=0, column=0, sticky="w")
+        self.manage_button = app.caption(ttk.Button(actions, command=self.open_rejected,
+                                                    style="Reader.TButton"), "Manage rejection")
+        self.manage_button.grid(row=0, column=0, columnspan=4, sticky="w")
+        self.manage_button.grid_remove()
         self.preview_button = ttk.Button(actions, text="Review changes", command=self.preview, style="Reader.TButton")
         self.preview_button.grid(row=0, column=1, padx=(0, px(6)))
         self.approve_button = ttk.Button(actions, text="Approve", command=self.approve, style="Reader.TButton")
@@ -369,7 +385,37 @@ class ReviewPanel(tk.Frame):
         self.reset_detail()
         self.refresh_controls()
 
+    def review_all(self, event=None):
+        self.open_ai()
+        if self.ai:
+            self.ai.select_everything(event)
+        return "break"
+
+    def open_latest(self, key):
+        if not self.ai and not self.app.busy:
+            self.open_ai()
+            if self.ai:
+                self.ai.open_latest(key)
+        return "break"
+
+    def open_rejected(self):
+        self.open_ai(rejected=True)
+
+    def open_ai(self, *, rejected=False):
+        if self.app.busy or not self.vault or self.ai is not None:
+            return
+        from .ai_panel import ReviewAssistant
+        self.cancel_read()
+        if self.note_picker is not None:
+            self.note_picker.close()
+        self.ai = ReviewAssistant(self, rejected=rejected)
+        self.ai.grid(row=2, column=0, sticky="nsew")
+        self.ai.lift()
+        self.app.notice_text("")
+
     def relabel(self) -> None:
+        if self.ai:
+            self.ai.dismiss()
         selection = max(0, self.kind_picker.current())
         self.setting_destination = True
         try:
@@ -693,6 +739,8 @@ class ReviewPanel(tk.Frame):
 
     def refresh_controls(self) -> None:
         waiting = self.app.busy
+        self.ai_button.configure(state="normal" if self.vault and not waiting else "disabled")
+        self.archive_button.configure(state="normal" if self.vault and not waiting else "disabled")
         row = self.rows.get(self.selected_id)
         hint = self.explain_destination(row) if row is not None else self.app.t("Destination")
         if hint != self.destination_hint.get():
@@ -725,10 +773,16 @@ class ReviewPanel(tk.Frame):
             style = "Primary.TButton" if control is next_action else "Reader.TButton"
             if control.cget("style") != style:
                 control.configure(style=style)
-        if guarded and self.save_button.winfo_manager():
-            self.save_button.grid_remove()
-        elif not guarded and not self.save_button.winfo_manager():
-            self.save_button.grid()
+        rejected = bool(row and row.status == "rejected")
+        for button in (self.reject_button, self.preview_button, self.approve_button, self.save_button):
+            show = not rejected and not (guarded and button is self.save_button)
+            if show != bool(button.winfo_manager()):
+                button.grid() if show else button.grid_remove()
+        if rejected:
+            self.manage_button.grid()
+            self.manage_button.configure(state="disabled" if waiting else "normal")
+        else:
+            self.manage_button.grid_remove()
         for picker, state in ((self.path_picker, "normal"), (self.kind_picker, "readonly")):
             target = state if editable else "disabled"
             if str(picker.cget("state")) != target:
@@ -769,6 +823,7 @@ class ReviewPanel(tk.Frame):
         saved = sum(row.status == "saved" for row in rows)
         rejected = sum(row.status == "rejected" for row in rows)
         self.list_badge.configure(text=str(pending))
+        self.app.background.update_pending(pending)
         summary = self.app.t("{pending} to review   ·   {approved} approved   ·   {saved} saved",
                              pending=pending, approved=approved, saved=saved)
         if rejected:
@@ -809,6 +864,8 @@ class ReviewPanel(tk.Frame):
     def refresh(self, *, force=False, background=False) -> None:
         selected = self.app.vault
         if self.vault != selected:
+            if self.ai:
+                self.ai.dismiss()
             self.cancel_read()
             self.read_error = ""
             if self.poll_cancel is not None:
@@ -871,10 +928,10 @@ class ReviewPanel(tk.Frame):
                 self.read_archive(warning=warning, automatic=True)
             if service is not None and self.app.desktop.sandbox is None:
                 pending = tuple(row.id for row in rows if row.verified and row.status == "pending")
-                if pending and pending != self.alerts:
+                if self.app.background.prefs["pending"] and pending and pending != self.alerts:
                     safe_rows = [row for row in rows if row.verified]
                     self.poll_worker.submit(service.notify, safe_rows)
-                self.alerts = pending
+                self.alerts = pending if self.app.background.prefs["pending"] else ()
 
         def checked(result, service, signature, same_authority):
             rows, warning, verified = result

@@ -14,6 +14,7 @@ from payload.scripts.review_queue import Queue, ReviewError
 from .appearance import button_style, combobox_style, glyph, refresh_surface, round_panel, set_visible, set_widget_state
 from .clients import Client, Desktop, find_clients
 from .connections import Status, change_integration, client_status, validate_vault
+from .diagnostics import diagnose
 from .localization import read_language, read_startup_view, save_language, save_startup_view, translate
 
 # The paper and clay of the README system map, and the obsidian and copper of its hero.
@@ -89,7 +90,7 @@ def next_step(client: Client, status: Status, target: Path | None, vaults: list[
         if saved is None:
             return t("The saved vault folder is unavailable. Choose a target vault to reconnect."), choose
         return t("Enable this connection to use its saved vault again."), Action("Enable", "enable", saved)
-    return t("To switch vaults, choose a different target vault above."), None
+    return t("Test the local server, then confirm its tools in your client."), None
 
 
 def vault_order(vault: Path) -> tuple[str, str]:
@@ -123,6 +124,7 @@ class NavigationButton(ttk.Button):
 
     def __init__(self, app, title, **options):
         self.app, self.caption = app, title
+        self.full_image = options.get("image", "")
         super().__init__(app.rail, text=app.t(title), style="Navigation.TButton", **options)
 
     def configure(self, cnf=None, **kw):
@@ -133,6 +135,12 @@ class NavigationButton(ttk.Button):
 
     def localized_caption(self):
         title, suffix = self.caption.split(" (", 1) if " (" in self.caption else (self.caption, "")
+        if self.app.compact:
+            short = {"Pending Notes": ("Drafts", "Notlar"), "Wiki Gardener": ("Wiki", "Wiki"),
+                     "Maintenance History": ("History", "Geçmiş"), "Integrations": ("Connect", "Bağlantı"),
+                     "Updates": ("Updates", "Sürüm"), "Settings": ("Settings", "Ayarlar")}
+            if title in short:
+                return short[title][self.app.language == "tr"] + (f" ({suffix}" if suffix else "")
         return self.app.t(title) + (f" ({suffix}" if suffix else "")
 
     def relabel(self):
@@ -169,7 +177,9 @@ class IntegrationWindow:
         root.geometry(f"{width}x{height}")
         root.minsize(min(width, self.px(690)), min(height, self.px(600)))
         root.configure(background=PAPER)
-        root.protocol("WM_DELETE_WINDOW", self.close)
+        from .background import Background
+        self.background = Background(self)
+        root.protocol("WM_DELETE_WINDOW", self.background.hide_or_close)
         self.styles()
         # Tk reads the original brand PNG from base64, keeping the release asset text-based.
         logo = tk.PhotoImage(master=root, data=APP_ICON.read_text(encoding="ascii"), format="png")
@@ -220,6 +230,7 @@ class IntegrationWindow:
 
     def window_destroyed(self, event) -> None:
         if event.widget is self.root:
+            self.background.stop()
             self.root.after_cancel(self.review_timer)
             self.review.close()
             self.gardener.close()
@@ -250,6 +261,9 @@ class IntegrationWindow:
 
         def changed(_):
             self.language = language
+            if self.background.process:
+                self.background.disconnect()
+                self.background.connect()
             self.window_title()
             for widget, text in self._captions.items():
                 widget.configure(text=self.t(text))
@@ -267,7 +281,7 @@ class IntegrationWindow:
             full = self.root.attributes("-fullscreen")
             self.fullscreen_button.configure(text=self.t("Exit full screen" if full else "Full screen"))
             for item, (_, status) in self.rows.items():
-                self.apps.set(item, "status", self.t(status.state))
+                self.apps.set(item, "status", self.status_text(status))
             self.app_count.set(self.t("{count} detected", count=sum(client.installed for client, _ in self.rows.values())))
             self.notice_text("Display language changed.")
 
@@ -522,6 +536,8 @@ class IntegrationWindow:
             self.views.grid_configure(pady=(self.px(9 if short else 12), 0))
             for heading in (self.integrations_heading, self.review.heading, self.gardener.heading,
                             self.history.heading, self.updates.heading, self.settings.heading):
+                if heading is self.review.heading and self.review.ai:
+                    continue
                 heading.grid_configure(pady=(self.px(3 if short else 5), self.px(11 if short else 17)))
         self.main.configure(pady=self.px(9 if short else 12 if compact else 16))
         if compact == self.compact:
@@ -544,11 +560,14 @@ class IntegrationWindow:
                         pady=(0, 0 if compact else self.px(25)))
         if compact:
             self.brand_subtitle.grid_remove()
+            self.brand.grid_remove()
         else:
             self.brand_subtitle.grid()
         for index, button in enumerate(self.navigation.values(), start=1):
+            button.configure(image="" if compact else button.full_image)
+            button.relabel()
             button.grid(row=0 if compact else index, column=index if compact else 0, sticky="ew",
-                        padx=(self.px(12) if compact else 0, 0), pady=(0, 0 if compact else self.px(5)))
+                        padx=(self.px(3) if compact else 0, 0), pady=(0, 0 if compact else self.px(5)))
 
     def page_takefocus(self, page: str, original: str, widget: str) -> str:
         if str(self.active_view) != page:
@@ -702,16 +721,33 @@ class IntegrationWindow:
         self.primary.grid(row=1, column=0, sticky="w", padx=(0, self.px(8)))
         self.disable = self.caption(ttk.Button(self.actions, style="Reader.TButton"), "Disable")
         self.disable.grid(row=1, column=1, sticky="w")
-        self.capture_button = ttk.Menubutton(self.actions)
+        self.check_button = self.caption(ttk.Button(self.actions, style="Primary.TButton",
+                                                   command=self.test_connection), "Test connection")
+        self.check_button.grid(row=1, column=0, sticky="w", padx=(0, self.px(8)))
+        self.capture_button = ttk.Combobox(self.actions, width=1, state="readonly", style="Vault.TCombobox",
+                                           exportselection=False, height=10)
+        self.capture_button.bind("<<ComboboxSelected>>", self.capture_selected)
         self.capture_menu = tk.Menu(self.capture_button, tearoff=False)
         self.capture_modes = (("Automatic", "1", True), ("Decisions and projects only", "economical", "economical"),
-                              ("Manual", "0", False))
+                              ("Review first", "review", "review"), ("Manual", "0", False))
         for label, _, value in self.capture_modes:
             self.capture_menu.add_command(label=self.t(label), command=lambda mode=value: self.choose_capture(mode))
         self.capture_menu.add_separator()
         self.capture_menu.add_command(label=self.t("Last vault capture"), command=self.choose_capture)
-        self.capture_button.configure(menu=self.capture_menu)
+        self.capture_menu.add_separator()
+        self.capture_menu.add_command(label=self.t("Test connection"), command=self.test_connection)
+        self.capture_menu.add_command(label=self.t("Read-only"), command=self.toggle_access)
+        self.capture_menu.add_command(label=self.t("Refresh connection settings"),
+                                      command=lambda: self.change_access("refresh_profile"))
+        self.has_codex_name_action = False
         self.capture_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(self.px(5), 0))
+
+    def capture_selected(self, _event=None):
+        index = self.capture_button.current()
+        self.capture_button.set(self.capture_label)
+        self.capture_button.selection_clear()
+        if not self.busy and 0 <= index < len(self.capture_choices):
+            self.capture_menu.invoke(self.capture_choices[index])
 
     def path_field(self, parent, *, dark=False) -> tuple[tk.StringVar, tk.Entry]:
         value = tk.StringVar()
@@ -821,7 +857,7 @@ class IntegrationWindow:
             self.rows[item] = client, status
             name = client.name if name_counts[client.name] == 1 else f"{client.name} · {client.scope.removesuffix(' settings')}"
             self.apps.insert("", "end", item, text=name, image=self.images.get((client.kind, False), self.images["link", False]),
-                             values=(self.t(status.state),))
+                             values=(self.status_text(status),))
             if client.installed and first_installed is None:
                 first_installed = item
             if selected and client.config == selected[1].config and client.kind == selected[1].kind:
@@ -858,7 +894,7 @@ class IntegrationWindow:
     def render_inspector(self) -> None:
         selected = self.selected()
         if selected is None:
-            for widget in (self.primary, self.disable, self.capture_button, self.actions,
+            for widget in (self.primary, self.check_button, self.disable, self.capture_button, self.actions,
                            self.config, self.linked_vault_group):
                 set_visible(widget, False)
             self.app_name.set(self.t("Connections"))
@@ -869,7 +905,7 @@ class IntegrationWindow:
 
         item, client, status = selected
         self.app_name.set(client.name)
-        self.app_state.set(self.t(status.state))
+        self.app_state.set(self.status_text(status))
         self.app_scope.set(self.t(client.scope))
         connected = status.state == "Connected"
         self.state_label.configure(foreground=BRIGHT if connected else COPPER)
@@ -877,7 +913,7 @@ class IntegrationWindow:
         self.hint.set(guide)
         show_linked = status.vault is not None
         if show_linked:
-            labels = {"Connected": "Connected vault", "Disabled": "Saved vault", "Needs repair": "Configured vault"}
+            labels = {"Connected": "Configured vault", "Disabled": "Saved vault", "Needs repair": "Configured vault"}
             self.linked_vault_label.set(f"{self.t(labels.get(status.state, 'Vault'))}  ·  {status.vault.name or status.vault}")
             self.linked_vault_path.set(str(status.vault))
         set_visible(self.linked_vault_group, show_linked)
@@ -889,23 +925,83 @@ class IntegrationWindow:
             command = self.choose_vault if action.operation == "choose" else lambda: self.apply(item, action)
             self.primary.configure(text=self.t(action.label), state=state, command=command)
         set_visible(self.primary, show_primary)
+        show_test = connected and not show_primary
+        set_visible(self.check_button, show_test)
+        self.check_button.configure(state=state)
         show_capture = connected and status.vault is not None
         if show_capture:
             mode = next((name for name, code, _ in self.capture_modes if status.capture == code), "Profile default")
-            self.capture_button.configure(text=self.t("Chat capture") + " · " + self.t(mode), state=state)
+            self.capture_label = self.t("Chat capture") + " · " + self.t("Read-only" if status.read_only else mode)
+            self.capture_button.set(self.capture_label)
             for i, (label, _, _) in enumerate(self.capture_modes):
-                self.capture_menu.entryconfigure(i, label=self.t(label))
+                self.capture_menu.entryconfigure(i, label=self.t(label),
+                                                 state="disabled" if status.read_only else "normal")
             self.capture_menu.entryconfigure(len(self.capture_modes) + 1, label=self.t("Last vault capture"))
+            check_index = len(self.capture_modes) + 3
+            self.capture_menu.entryconfigure(check_index, label=self.t("Test connection"),
+                                             state="disabled" if status.upgrade_available else "normal")
+            self.capture_menu.entryconfigure(check_index + 1,
+                                             label=self.t("Read and write" if status.read_only else "Read-only"))
+            self.capture_menu.entryconfigure(check_index + 2, label=self.t("Refresh connection settings"),
+                                             state="disabled" if status.upgrade_available else "normal")
+            rename = client.kind == "codex" and status.server_name == "cm1b"
+            if rename and not self.has_codex_name_action:
+                self.capture_menu.add_command(command=lambda: self.change_access("codex_name"))
+            if rename:
+                self.capture_menu.entryconfigure(check_index + 3, label=self.t("Use CM1B in Codex"))
+            elif self.has_codex_name_action:
+                self.capture_menu.delete(check_index + 3)
+            self.has_codex_name_action = rename
+            # Use the same themed dropdown as other pages. Keep the existing
+            # command state and disabled checks in a single dispatcher.
+            self.capture_choices = [i for i in range(check_index + 3 + int(rename))
+                                    if self.capture_menu.type(i) == "command"
+                                    and self.capture_menu.entrycget(i, "state") != "disabled"]
+            labels = [self.capture_menu.entrycget(i, "label") for i in self.capture_choices]
+            self.capture_button.configure(values=labels, state="disabled" if state == "disabled" else "readonly")
         set_visible(self.capture_button, show_capture)
         show_disable = status.state in ("Connected", "Needs repair")
         if show_disable:
             self.disable.configure(state=state, command=lambda: self.apply(item, Action("Disable", "disable")))
-            target_col = 0 if action is None else 1
+            target_col = 1 if show_primary or show_test else 0
             if not self.disable.winfo_manager() or int(self.disable.grid_info().get("column", -1)) != target_col:
                 self.disable.grid(column=target_col)
         else:
             set_visible(self.disable, False)
         set_visible(self.actions, show_primary or show_capture or show_disable)
+
+    def status_text(self, status):
+        return self.t("Configured" if status.state == "Connected" else status.state)
+
+    def test_connection(self):
+        selected = self.selected()
+        if not selected or self.busy:
+            return
+        _, client, status = selected
+        if status.state != "Connected" or status.vault is None:
+            return
+        self.run(lambda: diagnose(self.desktop, client, status.vault, self.language),
+                 lambda report: messagebox.showinfo(self.t("Connection report"), report, parent=self.root),
+                 self.t("Checking MCP tools…"), self.t("Connection check failed."))
+
+    def toggle_access(self):
+        selected = self.selected()
+        if selected:
+            self.change_access("read_write" if selected[2].read_only else "read_only")
+
+    def change_access(self, operation):
+        selected = self.selected()
+        if not selected or self.busy:
+            return
+        item, client, status = selected
+        prompt = {
+            "codex_name": "Rename the server to CM1B? Update any external rules that refer to cm1b, then restart Codex.",
+            "refresh_profile": "Refresh managed instructions and local discovery tracking? Access and capture settings stay unchanged.",
+            "read_write": "Allow manual writes? Chat capture will stay off.",
+            "read_only": "Limit this connection to read-only tools and turn off chat capture?",
+        }[operation]
+        if messagebox.askyesno(client.name, self.t(prompt), parent=self.root):
+            self.apply(item, Action("", operation, status.vault))
 
     def notice_text(self, message: str, *, error=False) -> None:
         self.feedback.set(self.t(message))
@@ -1021,6 +1117,9 @@ class IntegrationWindow:
             labels = {"saved": "Saved", "updated": "Updated", "already_recorded": "Already recorded",
                       "needs_review": "Review needed", "skipped": "Skipped"}
             reasons = {"similar_note": "Similar note", "check_correction": "Check the previous value",
+                       "review_mode": "Review first", "unresolved_project": "Check the project link",
+                       "project_conflict": "A different project owns this note",
+                       "previously_rejected": "Previously rejected in this vault",
                        "stale_correction": "Check the previous value",
                        "review_unavailable": "Review queue unavailable", "economical_mode": "Outside selected mode",
                        "confirmed_fact_required": "Unconfirmed fact", "one_short_sentence_required": "Check the text",
@@ -1040,13 +1139,13 @@ class IntegrationWindow:
 
         def show(status: Status) -> None:
             self.rows[item] = client, status
-            self.apps.set(item, "status", self.t(status.state))
+            self.apps.set(item, "status", self.status_text(status))
             stays_disabled = action.operation == "upgrade" and previous.state == "Disabled"
             expected = "Disabled" if action.operation == "disable" or stays_disabled else "Connected"
             if status.state != expected:
                 raise RuntimeError(status.detail or f"{client.name} reports {status.state}. Refresh apps to review.")
             self.notice_text(self.t("{client} · {state}. Reopen the app or reload its MCP servers.",
-                                    client=client.name, state=self.t(status.state)))
+                                    client=client.name, state=self.status_text(status)))
 
         options = {}
         if action.operation == "capture":

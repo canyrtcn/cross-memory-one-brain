@@ -44,6 +44,7 @@ def sandbox_desktop(root: Path) -> Desktop:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m cm1b_install.desktop", description=__doc__)
     parser.add_argument("--sandbox", action="store_true", help="Use disposable app settings and vault folders")
+    parser.add_argument("--login", action="store_true", help="Apply the saved sign-in preferences")
     parser.add_argument("--sandbox-smoke", action="store_true", help="Verify the packaged GUI in a disposable vault and exit")
     args = parser.parse_args()
     try:
@@ -84,8 +85,17 @@ def main() -> int:
                 root.after(200, window.close)
             root.mainloop()
     else:
-        IntegrationWindow(root, Desktop.current())
-        root.update_idletasks()
-        root.deiconify()
-        root.mainloop()
+        from .background import instance, options
+        desktop = Desktop.current()
+        if args.login and not options(desktop)["login"]:
+            root.destroy()
+            return 0
+        with instance(desktop, args.login) as first:
+            if not first:
+                root.destroy()
+                return 0
+            window = IntegrationWindow(root, desktop)
+            root.update_idletasks()
+            window.background.start(args.login)
+            root.mainloop()
     return 0

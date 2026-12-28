@@ -4,13 +4,22 @@ CM1B can save a short takeaway before a response finishes. The connected agent s
 
 ## Choose a mode
 
+All connections sharing the local review queue for a vault honor pending and approved review-first drafts and rejected automatic takeaways. Matching ignores case, extra spaces, the classification and terminal periods or exclamation marks. A rejected sentence stays blocked even after switching clients. A deliberate manual note is still possible. A paraphrase or a client on a different machine with separate review storage can escape that match. If the queue cannot be verified, automatic capture stops.
+
+The agent must check the entire turn for privacy and later corrections. The server can only check the sentence that reaches it. It skips common Turkish privacy requests, uncertain wording and retractions before writing a note or creating a draft.
+
 Install a connection in **Integrations** and answer the one-time question for the selected vault. Choose Yes for automatic capture or No for manual tools. Cancel leaves the connection unchanged. The application asks again when switching vaults. For an existing connection, open **Chat capture**. Reload the MCP server after a change.
 
 | Mode | Environment value | Scope |
 | --- | --- | --- |
 | Automatic | `1` | Confirmed decisions, preferences, project facts and personal device context |
 | Decisions and projects only | `economical` | Decisions and project facts |
+| Review first | `review` | Queue eligible takeaways outside the vault for Pending Notes approval. Explicit manual saves remain available. |
 | Manual | `0` | Explicit saves only |
+
+**Read-only** removes the write tools and turns off automatic capture. Returning to read and write keeps automatic capture off until you choose it again. Review mode applies to automatic takeaways. A correction that needs a previous revision requires a separate review. A rejected draft stays rejected when the same sentence, type and project are submitted again.
+
+New Codex connections use **CM1B**. For a previously installed lowercase entry, close the client and choose **Chat capture** then **Use CM1B in Codex**. Check custom rules that refer to the old server name before restarting. The host controls its own notification text.
 
 **Profile default** means this entry has no explicit override. Without a managed preference, capture is off. **Last vault capture** reports the latest non-private attempt across clients for this vault. It records a timestamp, outcome and reason outside the vault. Private turns are excluded. A connection alone does not mean an agent has called the tool.
 
@@ -20,7 +29,9 @@ Add `OBSIDIAN_LIVE_CAPTURE` with the string value `1` to the `env` mapping of th
 
 | Client | Environment setting |
 | --- | --- |
-| Codex | `[mcp_servers.cm1b.env]` in the active TOML configuration |
+| Codex | `[mcp_servers.CM1B.env]` in the active TOML configuration, matching the exact registered name |
+| Claude Desktop | env on the local server in claude_desktop_config.json |
+| OpenClaw | env on mcp.servers.cm1b in openclaw.json |
 | Claude Code | `env` on the `cm1b` stdio server in the active MCP configuration |
 | Hermes | `mcp_servers.obsidian.env` in the selected Hermes profile |
 | OpenCode v2 | environment on mcp.servers.cm1b in opencode.json |
@@ -32,6 +43,8 @@ CM1B supplies instructions at MCP initialization when this setting is enabled. W
 | Client | Local instruction file |
 | --- | --- |
 | Codex | `AGENTS.md` in `$CODEX_HOME` (default `~/.codex/AGENTS.md`) |
+| Claude Desktop | env on the local server in claude_desktop_config.json |
+| OpenClaw | env on mcp.servers.cm1b in openclaw.json |
 | Claude Code | `CLAUDE.md` in `$CLAUDE_CONFIG_DIR` or `~/.claude/CLAUDE.md` |
 | Hermes | `SOUL.md` in the selected Hermes profile |
 | Antigravity | `~/.gemini/config/GEMINI.md` (or `~/.gemini/GEMINI.md` for Legacy IDE settings) |

@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -32,7 +33,7 @@ FORMATS = {"codex": "toml", "hermes": "yaml"}
 # server in CM1B's local state, outside the client's active server list.
 DISABLE_FLAGS = {
     "opencode": ("disabled", True),
-    "openclaw": ("disabled", True),
+    "openclaw": ("enabled", False),
     "codex": ("enabled", False),
     "hermes": ("enabled", False),
     "antigravity": ("disabled", True),
@@ -48,6 +49,8 @@ class Status:
     upgrade_available: bool = False
     guarded_upgrade: bool = False
     capture: str = "profile"
+    read_only: bool = False
+    server_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -77,8 +80,8 @@ class Configuration:
         self.namespace = "mcpServers" if self.format == "json" else "mcp_servers"
         if client.kind == "opencode":
             self.namespace = "servers"
-            if client.config.suffix == ".jsonc" or (client.config.parent / "opencode.jsonc").exists():
-                raise ValueError("OpenCode uses JSONC. Add the MCP entry manually to preserve comments.")
+            if client.config.name != "opencode.jsonc" and (client.config.parent / "opencode.jsonc").exists():
+                raise ValueError("Multiple OpenCode profiles found. Select the active file first.")
         elif client.kind == "openclaw":
             self.namespace = "servers"
         self.before = setup.read_existing(client.config)
@@ -96,6 +99,10 @@ class Configuration:
                 # Reflowing quoted scalars can change long Windows paths.
                 self.editor.width = sys.maxsize
                 self.document = self.editor.load(self.text)
+            elif self.kind in ("opencode", "openclaw"):
+                from .profile_json import ProfileJSON
+                self.profile = ProfileJSON(self.text or "{}", allow_keys=self.kind == "openclaw")
+                self.document = self.profile.value
             else:
                 self.document = json.loads(self.text or "{}", object_pairs_hook=json_object)
             self.value = self.parse(self.text)
@@ -125,6 +132,9 @@ class Configuration:
             value = tomlkit.parse(text).unwrap()
         elif self.format == "yaml":
             value = yaml.safe_load(text)
+        elif self.kind in ("opencode", "openclaw"):
+            from .profile_json import ProfileJSON
+            value = ProfileJSON(text or "{}", allow_keys=self.kind == "openclaw").value
         else:
             value = json.loads(text or "{}", object_pairs_hook=json_object)
         if value is None and self.format == "yaml":
@@ -145,7 +155,15 @@ class Configuration:
             expected[name] = entry
         if expected == self.servers:
             return self.before
-        section = self.document.setdefault("mcp", {}) if self.kind in ("opencode", "openclaw") else self.document
+        if self.kind in ("opencode", "openclaw"):
+            if entry is None:
+                raise ValueError("Disable the connection in the client.")
+            text = self.profile.merge(("mcp", "servers", name), entry)
+            verified = {**self.value, "mcp": {**self.value.get("mcp", {}), "servers": expected}}
+            if self.parse(text) != verified:
+                raise ValueError("This edit would change settings outside the CM1B entry. Review the app settings.")
+            return (codecs.BOM_UTF8 if (self.before or b"").startswith(codecs.BOM_UTF8) else b"") + text.encode("utf-8")
+        section = self.document
         if section.get(self.namespace) is None:
             section[self.namespace] = {}
         servers = section[self.namespace]
@@ -170,12 +188,21 @@ class Configuration:
         if "\r\n" in self.text:
             text = text.replace("\r\n", "\n").replace("\n", "\r\n")
         verified = {**self.value, self.namespace: expected}
-        if self.kind in ("opencode", "openclaw"):
-            verified = {**self.value, "mcp": {**self.value.get("mcp", {}), self.namespace: expected}}
         if self.parse(text) != verified:
             raise ValueError("This edit would change settings outside the CM1B entry. Review the app settings.")
         bom = codecs.BOM_UTF8 if (self.before or b"").startswith(codecs.BOM_UTF8) else b""
         return bom + text.encode("utf-8")
+
+    def codex_display_name(self) -> bytes:
+        """Opt-in only. Keep TOML comments, scoped tool settings and the user's other tables."""
+        if self.kind != "codex" or "cm1b" not in self.servers or "CM1B" in self.servers:
+            raise ValueError("Check the existing CM1B server name before connecting.")
+        expected = dict(self.servers)
+        expected["CM1B"] = expected.pop("cm1b")
+        updated = re.sub(r"(?m)^(\s*\[\s*mcp_servers\s*\.\s*)cm1b(?=\s*[.\]])", r"\1CM1B", self.text)
+        if self.parse(updated) != {**self.value, "mcp_servers": expected}:
+            raise ValueError("Review the Codex server name manually.")
+        return (codecs.BOM_UTF8 if self.before.startswith(codecs.BOM_UTF8) else b"") + updated.encode("utf-8")
 
 
 def existing_connection(client: Client, name: str, entry) -> Connection | None:
@@ -190,19 +217,27 @@ def existing_connection(client: Client, name: str, entry) -> Connection | None:
     parts = tuple(part.casefold() for part in script.parts)
     from_checkout = setup.checkout_server(script) or (
         parts[-3:] == ("payload", "mcp", "server.py")
-        and not script.is_file() and (parts[-4:-3] == ("cross-memory-one-brain",) or name == "cm1b")
+        and not script.is_file() and (parts[-4:-3] == ("cross-memory-one-brain",) or name.casefold() == "cm1b")
     )
     from_profile = client.kind == "hermes" and script == setup.payload_mapping(client.config.parent)[0][1]
     if not (from_checkout or from_profile):
         return None
     key, value = DISABLE_FLAGS.get(client.kind, (None, None))
     enabled = key is None or entry.get(key) is not value
+    if client.kind == "openclaw" and entry.get("disabled") is True:
+        enabled = False  # Respect the legacy CM1B switch until explicit re-enable.
     return Connection(name, entry, vault, script, enabled)
 
 
 def parked_path(desktop: Desktop, client: Client) -> Path:
     scope = sha256(os.path.normcase(str(client.config)).encode("utf-8")).hexdigest()[:16]
     return desktop.state_dir / f"{client.kind}-{scope}.json"
+
+
+def connection_id(client: Client, vault: Path) -> str:
+    scope = "\0".join((client.kind, os.path.normcase(str(client.config.resolve())),
+                        os.path.normcase(str(vault.resolve()))))
+    return sha256(scope.encode("utf-8")).hexdigest()[:24]
 
 
 def launcher_available(desktop: Desktop, connection: Connection) -> bool:
@@ -217,8 +252,9 @@ def launcher_available(desktop: Desktop, connection: Connection) -> bool:
 
 
 def locate_connection(client: Client, config: Configuration, parked: bytes | None) -> tuple[str, Connection | None]:
-    primary = "obsidian" if client.kind == "hermes" else "cm1b"
-    matches = [match for key in ("cm1b", "obsidian") if key in config.servers
+    primary = {"hermes": "obsidian", "codex": "CM1B"}.get(client.kind, "cm1b")
+    names = ("CM1B", "cm1b", "obsidian") if client.kind == "codex" else ("cm1b", "obsidian")
+    matches = [match for key in names if key in config.servers
                if (match := existing_connection(client, key, config.servers[key])) is not None]
     if len(matches) > 1:
         raise ValueError("Two CM1B entries are present. Choose the entry to keep in the app settings.")
@@ -236,6 +272,8 @@ def locate_connection(client: Client, config: Configuration, parked: bytes | Non
             if match is None:
                 raise ValueError("Check the saved integration settings.")
             return name, Connection(name, match.entry, match.vault, match.script, False)
+    if client.kind == "codex" and any(k.casefold() == "cm1b" for k in config.servers):
+        raise ValueError("Check the existing CM1B server name before connecting.")
     if primary not in config.servers:
         return primary, None
     if client.kind == "hermes" and "cm1b" not in config.servers:
@@ -292,6 +330,8 @@ def client_status(desktop: Desktop, client: Client) -> Status:
             mode = connection.entry.get("env", {}).get("OBSIDIAN_LIVE_CAPTURE", "profile")
             state = "Connected" if has_vault and launcher_available(desktop, connection) else "Needs repair"
             return Status(state, connection.vault, backup_vault=backup, capture=mode,
+                          read_only=connection.entry.get("env", {}).get("OBSIDIAN_READ_ONLY") == "1",
+                          server_name=connection.name,
                           upgrade_available=update, guarded_upgrade=guarded)
         if not client.installed:
             return Status("App not detected")
@@ -337,7 +377,7 @@ def integration_entry(client: Client, vault: Path, connection: Connection | None
 
 
 def _instruction_change(rule: Path | None, mode: str | None) -> setup.FileChange | None:
-    if rule is None or mode not in ("1", "economical", "0"):
+    if rule is None or mode not in ("1", "economical", "review", "0"):
         return None
     before = setup.read_existing(rule)
     after = sync_instruction_bytes(before, mode, rule.name)
@@ -357,7 +397,7 @@ def upgrade_hermes(desktop: Desktop, client: Client, vault: Path, folders: list[
     skip_soul = not any(mark.encode("utf-8") in soul for mark in (setup.MARK_BEGIN, setup.MARK_END))
     python = str(integration_python())
     changes, backup = setup.plan_files(home, vault, python, upgrade=True, skip_soul=skip_soul)
-    if capture_mode in ("1", "economical"):
+    if capture_mode in ("1", "economical", "review"):
         soul_index = next((index for index, change in enumerate(changes) if change.path == soul_path), None)
         if soul_index is not None:
             existing = changes[soul_index]
@@ -389,7 +429,8 @@ def _hermes_with_capture_tool(data: bytes | None, server_name: str) -> bytes | N
 
 def change_integration(desktop: Desktop, client: Client, action: str, vault: Path | None = None,
                        *, live_capture: bool | str | None = None) -> Status:
-    if action not in ("install", "connect", "enable", "disable", "upgrade", "capture"):
+    if action not in ("install", "connect", "enable", "disable", "upgrade", "capture",
+                      "read_only", "read_write", "codex_name", "refresh_profile"):
         raise ValueError("Choose an integration action.")
     state = parked_path(desktop, client)
     rule = instruction_file(desktop, client)
@@ -430,9 +471,39 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
         parked = setup.read_existing(state) if flag is None else None
         name, connection = locate_connection(client, config, parked)
         changes = []
-        if live_capture is not None and type(live_capture) is not bool and live_capture != "economical":
+        if action in ("read_only", "read_write", "codex_name", "refresh_profile"):
+            if not connection or not connection.enabled or connection.vault != vault:
+                raise ValueError("Refresh apps and choose the enabled connection for this vault.")
+            if action == "codex_name":
+                if name != "cm1b":
+                    raise ValueError("Review the Codex server name manually.")
+                after = config.codex_display_name()
+            elif action == "refresh_profile":
+                if needs_upgrade(client, connection):
+                    raise ValueError("Update the connection before testing it.")
+                env = {**connection.entry.get("env", {}), "CM1B_CONNECTION_ID": connection_id(client, vault)}
+                after = config.edit(name, {**connection.entry, "env": env})
+                mode = env.get("OBSIDIAN_LIVE_CAPTURE")
+                if env.get("OBSIDIAN_READ_ONLY") == "1":
+                    mode = "0"
+                rule_change = _instruction_change(rule, mode)
+                if rule_change:
+                    changes.append(rule_change)
+            else:
+                env = {**connection.entry.get("env", {}), "OBSIDIAN_READ_ONLY": "1" if action == "read_only" else "0",
+                       "OBSIDIAN_LIVE_CAPTURE": "0", "CM1B_CONNECTION_ID": connection_id(client, vault)}
+                after = config.edit(name, {**connection.entry, "env": env})
+                rule_change = _instruction_change(rule, "0")
+                if rule_change:
+                    changes.append(rule_change)
+            if after != config.before:
+                changes.append(setup.FileChange(client.config, config.before, after))
+            if changes:
+                setup.apply_install(None, [], changes, None, set(), [], None)
+            return client_status(desktop, client)
+        if live_capture is not None and type(live_capture) is not bool and live_capture not in ("economical", "review"):
             raise ValueError("Unknown capture mode.")
-        mode = "economical" if live_capture == "economical" else ("1" if live_capture else "0")
+        mode = live_capture if isinstance(live_capture, str) else ("1" if live_capture else "0")
         if action == "capture":
             if (live_capture is None or connection is None or not connection.enabled or connection.vault != vault):
                 raise ValueError("Refresh apps and choose the enabled connection for this vault.")
@@ -440,9 +511,9 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             env = entry.get("env", {})
             if not isinstance(env, dict) or (mode != "0" and env.get("OBSIDIAN_READ_ONLY") == "1"):
                 raise ValueError("Check the server environment before enabling chat capture.")
-            entry["env"] = {**env, "OBSIDIAN_LIVE_CAPTURE": mode}
+            entry["env"] = {**env, "OBSIDIAN_LIVE_CAPTURE": mode, "CM1B_CONNECTION_ID": connection_id(client, vault)}
             after = config.edit(name, entry)
-            if client.kind == "hermes" and mode in ("1", "economical"):
+            if client.kind == "hermes" and mode in ("1", "economical", "review"):
                 after = _hermes_with_capture_tool(after, name)
             capture_changes = []
             if after != config.before:
@@ -509,11 +580,17 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             if not isinstance(env, dict) or (mode != "0" and env.get("OBSIDIAN_READ_ONLY") == "1"):
                 raise ValueError("Check the server environment before enabling chat capture.")
             entry["env"] = {**env, "OBSIDIAN_LIVE_CAPTURE": mode}
+        if action in ("install", "connect") or (action == "upgrade" and connection.enabled):
+            entry["env"] = {**entry.get("env", {}), "CM1B_CONNECTION_ID": connection_id(client, vault)}
+        if client.kind == "openclaw" and "disabled" in entry:
+            legacy_off = entry.pop("disabled") is True
+            if action not in ("connect", "enable", "install") and legacy_off:
+                entry["enabled"] = False
         is_parked_upgrade = action == "upgrade" and not connection.enabled and flag is None
         after = config.before if is_parked_upgrade else config.edit(name, entry)
         if (not is_parked_upgrade and client.kind == "hermes"
                 and action in ("install", "connect") and live_capture is not None
-                and mode in ("1", "economical")):
+                and mode in ("1", "economical", "review")):
             after = _hermes_with_capture_tool(after, name)
         if after != config.before:
             changes.append(setup.FileChange(client.config, config.before, after))
@@ -525,9 +602,9 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             env = entry.get("env", {}) if isinstance(entry, dict) else {}
             configured_mode = env.get("OBSIDIAN_LIVE_CAPTURE") if isinstance(env, dict) else None
             if action == "upgrade":
-                rule_mode = configured_mode if configured_mode in ("1", "economical") else None
+                rule_mode = configured_mode if configured_mode in ("1", "economical", "review") else None
             else:
-                rule_mode = configured_mode if configured_mode in ("1", "economical", "0") else None
+                rule_mode = configured_mode if configured_mode in ("1", "economical", "review", "0") else None
         rule_change = _instruction_change(rule, rule_mode)
         if rule_change is not None:
             changes.append(rule_change)

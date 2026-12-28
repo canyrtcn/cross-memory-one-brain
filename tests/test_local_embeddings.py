@@ -75,6 +75,41 @@ class LocalEmbeddingTests(TestCase):
         self.assertIsNone(active_model(self.vault, self.state))
         self.assertEqual(self.note.read_bytes(), before)
 
+    def test_incremental_only_reuses_matching_notes_and_same_model(self):
+        another = self.vault / "Kitchen.md"
+        another.write_text("Shopping checklist.", encoding="utf8")
+        def run(model="example", incremental=True):
+            return configure_model(self.vault, self.state, self.endpoint, model, "plain",
+                                   provider="local-openai", incremental=incremental)
+        self.assertEqual(run(incremental=False)["indexed"], 2)
+        self.requests.clear()
+        self.assertEqual(run()["reused"], 2)
+        self.assertEqual(len(self.requests), 1)
+        self.note.write_text("The relay now uses a sensor.", encoding="utf8")
+        self.assertEqual(run()["reused"], 1)
+        with self.assertRaisesRegex(ValueError, "full rebuild"):
+            run("changed")
+        target = V.managed_embedding_index(self.vault, self.state)
+        before = target.read_bytes()
+        with mock.patch("tools.build_supplemental_index._embed_batch", return_value=[[0.0,1.0]]):
+            with self.assertRaisesRegex(ValueError, "full rebuild"):
+                run()
+        self.assertEqual(before, target.read_bytes())
+        another.unlink()
+        self.assertEqual(run()["indexed"], 1)
+
+    def test_saved_key_not_reused_on_new_provider_or_endpoint(self):
+        from tools import build_supplemental_index as builder
+        from payload.mcp import embedding_client as ec
+        url = ec.PROVIDERS["gemini"]["default_endpoint"]
+        with mock.patch.object(ec, "embed_texts", return_value=[[1.0,0.0]]):
+            configure_model(self.vault, self.state, url, "example", "plain", provider="gemini", api_key="fixture")
+        with mock.patch.object(ec, "list_models", return_value=[]) as models:
+            for provider, endpoint, expected in (("gemini", url, True), ("gemini", "https://example.invalid", False),
+                                                  ("custom-api", url, False), ("local-openai", self.endpoint, False)):
+                builder.list_available_models(provider, endpoint, vault=self.vault, state=self.state)
+                self.assertEqual(bool(models.call_args.kwargs["index_path"]), expected)
+
     def test_failed_or_cancelled_index_keeps_the_previous_model(self):
         configure_model(self.vault, self.state, self.endpoint, "example", "plain")
         target = V.managed_embedding_index(self.vault, self.state)

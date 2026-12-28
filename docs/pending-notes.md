@@ -1,5 +1,29 @@
 # Pending Notes
 
+## Optional AI review
+
+Choose **AI review** in Pending Notes. The current pending draft starts selected. Click rows or press Space to change the selection, or use **Select all**. The selection is a snapshot of local pending drafts in one vault. Guarded archive entries, approvals, saved notes and rejections stay outside this flow.
+
+**Get suggestions** is the default. It records decisions in local review history without changing vault notes. Before starting, check the provider and model shown above the list. AI review uses the portable maintenance model in Settings. An installation with only a legacy Hermes provider must first configure a supported maintenance model. The sandbox never sends requests.
+
+Selected draft text and titles, dates, source categories, short excerpts from relevant notes and project rules, and counts of previous matching decisions can reach that provider. Even a local CLI may use a remote service. Common private requests and credential patterns are filtered locally. These checks cannot detect every secret. Keep confidential drafts unselected. The model receives numbered candidates and may return only predefined decisions and reason codes. Full conversation histories and credentials are excluded from the review prompt.
+
+Enable **Apply safe changes after backup** for this run to allow creation under `Inbox/review/` or a verified append. CM1B snapshots the local queue and verifies a separate vault backup under the private review directory before writing. An empty or inaccessible vault can prevent backup. The original draft is preserved. The model cannot replace text, choose an arbitrary path, reject a draft, or merge notes on its own. Conflicts and uncertain cases stay pending. Select a result and press Enter to return to the ordinary draft review.
+
+Use **Pause** to stop between requests. **History** shows decisions, the model, request count and reported token totals when available. Resume requires the same configured route. Saved changes are skipped on resume. **Undo batch** checks the write history before reverting and returns reverted drafts to pending. This removes files created by that batch and restores appended files. If the current files differ, CM1B stops to protect subsequent edits.
+
+### Apply or skip suggestions
+
+On the results page, tick one or more eligible suggestions. **Select all** or Ctrl+A (Command+A on Mac) selects only the eligible rows. **Apply selected** shows how many drafts will be saved or rejected. Confirm in the same panel. CM1B rechecks the current draft, source, local routing and target revisions without another model request. A rejection-only action backs up the queue. A write also requires a verified vault backup. **Skip selected** leaves those drafts pending. **Open draft** lets you decide manually, including when every suggestion is on hold.
+
+Select the last suggestion on a draft card to reopen its report. Local privacy checks can hold a draft before a provider call. Reports created before verifiable suggestions were introduced are for reference only. Run a new review to apply a decision from those reports.
+
+### Rejected drafts
+
+Open **Rejected & archive**. Select drafts and choose **Archive selected** to hide them from the main list. In **Archive**, **Unarchive** restores the rejected state to the list. **Undo rejection** returns the selection to pending from either tab. Previous approvals and AI suggestions cannot be reused after reopening. These actions only change the local review queue.
+
+## Manual review
+
 Chat capture can send a similar fact here instead of silently dropping it. A suggested existing note is a candidate. Review its content before approving an append. No scheduled maintenance is needed to see local drafts.
 
 Open CM1B and choose a **Vault**. **Integrations** manages client connections. **Pending Notes** shows drafts for the same vault, including drafts that still need a decision and those approved or saved. In a narrow window, the sidebar moves to the top. Use Control–Tab to switch views from the keyboard.

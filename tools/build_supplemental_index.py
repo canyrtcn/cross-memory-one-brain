@@ -13,12 +13,26 @@ import tempfile
 from payload.mcp import embedding_client as ec
 from payload.mcp import vault_ops
 from payload.scripts.osb_platform import file_lock
-from payload.scripts.review_queue import filesafe, private_directory
+from payload.scripts.review_queue import digest, filesafe, private_directory
 
 FORMATS = ec.FORMATS
 MODEL_NAME = ec.MODEL_NAME
 PROVIDERS = ec.PROVIDERS
 PROVIDER_ORDER = ec.PROVIDER_ORDER
+
+
+def _saved_key_index(target, provider, endpoint):
+    """Never reuse the vault's saved key on a different service or URL."""
+    if not target or not provider or provider in ec.LOCAL_PROVIDERS or not target.is_file():
+        return None
+    try:
+        index = vault_ops._load_index_cached(target)
+        if (index.get("provider") == provider
+                and ec.validate_endpoint(index["endpoint"], provider) == ec.validate_endpoint(endpoint, provider)):
+            return target
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        pass
+    return None
 
 
 def list_available_models(
@@ -31,7 +45,8 @@ def list_available_models(
     state: Path | None = None,
 ) -> list[str]:
     index_path = filesafe(vault_ops.managed_embedding_index(vault, state)) if (vault and state) else None
-    return ec.list_models(provider, endpoint, api_key=api_key, key_env=key_env, index_path=index_path)
+    return ec.list_models(provider, endpoint, api_key=api_key, key_env=key_env,
+                          index_path=_saved_key_index(index_path, provider, endpoint))
 
 
 def _embed_batch(
@@ -73,6 +88,7 @@ def probe_model(
     key_env: str = "",
     vault: Path | None = None,
     state: Path | None = None,
+    signature: dict | None = None,
 ) -> int:
     """Confirm the API and model with example text before indexing any notes."""
     clean_model = (model or "").strip().removeprefix("models/")
@@ -86,11 +102,13 @@ def probe_model(
     vector, = _embed_batch(
         endpoint, clean_model, ["CM1B connection test"],
         style=style, purpose="query", provider=provider,
-        api_key=api_key, key_env=key_env, index_path=index_path,
+        api_key=api_key, key_env=key_env, index_path=_saved_key_index(index_path, provider, endpoint),
         timeout=15.0 if provider and provider not in ec.LOCAL_PROVIDERS else 8.0,
     )
     if not vault_ops._unit(vector):
         raise ValueError("The model returned an empty embedding.")
+    if signature is not None:
+        signature["probe"] = digest([round(n, 5) for n in vault_ops._unit(vector)])
     return len(vector)
 
 
@@ -130,6 +148,8 @@ def build_index(
     provider: str | None = None,
     api_key: str = "",
     key_env: str = "",
+    incremental: bool = False,
+    probe: str = "",
 ) -> dict:
     """Replace the index only after all selected note revisions are verified."""
     clean_model = (model or "").strip().removeprefix("models/")
@@ -147,6 +167,8 @@ def build_index(
     if dimensions is not None:
         metadata["endpoint"] = endpoint
         metadata["dimensions"] = dimensions
+        if probe:
+            metadata["probe"] = probe
     if provider is not None:
         metadata["provider"] = provider
     if key_env:
@@ -155,7 +177,11 @@ def build_index(
     if use_contextual:
         metadata["chunking"] = "contextual-v2"
     # An explicit managed rebuild also covers a model updated under the same name.
-    previous = _load_previous(target, clean_model, style, provider) if dimensions is None else {}
+    previous = _load_previous(target, clean_model, style, provider) if dimensions is None or incremental else {}
+    if incremental and (not probe or not previous or any(previous.get(k) != metadata[k]
+                                                         for k in ("endpoint", "dimensions", "probe"))):
+        raise ValueError("Model settings changed or the index needs a full rebuild.")
+    key_index = _saved_key_index(target, provider, endpoint)
 
     def check_cancellation():
         if cancelled is not None and cancelled():
@@ -214,7 +240,7 @@ def build_index(
                     endpoint, clean_model, chunks[offset:offset + batch_size],
                     style=style, purpose="document", title=embed_title,
                     provider=provider, api_key=api_key, key_env=key_env,
-                    index_path=target, timeout=30.0,
+                    index_path=key_index, timeout=30.0,
                 )
                 for vec in batch_vecs:
                     if len(vec) >= 64:
@@ -295,25 +321,31 @@ def configure_model(
     provider: str | None = None,
     api_key: str = "",
     key_env: str = "",
+    incremental: bool = False,
 ) -> dict | None:
     clean_model = (model or "").strip().removeprefix("models/")
     target = filesafe(vault_ops.managed_embedding_index(vault, state))
+    signature = {}
     dimensions = probe_model(
         endpoint, clean_model, style,
         provider=provider, api_key=api_key, key_env=key_env,
-        vault=vault, state=state,
+        vault=vault, state=state, signature=signature,
     )
     private_directory(target.parent)
     with file_lock(filesafe(target.with_suffix(".lock"))):
         try:
+            same_service = _saved_key_index(target, provider, endpoint) is not None
             res = build_index(
                 vault, endpoint, clean_model, style,
                 target=target, dimensions=dimensions, cancelled=cancelled,
                 provider=provider, api_key=api_key, key_env=key_env,
+                incremental=incremental, probe=signature["probe"],
             )
             if provider and provider not in ec.LOCAL_PROVIDERS:
                 if api_key.strip():
                     ec.save_secret(target, provider, api_key.strip())
+                elif not same_service:
+                    ec.clear_secret(target)
             else:
                 ec.clear_secret(target)
             return res

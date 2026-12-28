@@ -55,3 +55,15 @@ For a bound checkout and an explicitly enabled connection, add `--capture-events
 - UserPromptSubmit supplies a short reminder to respect capture settings and private turns.
 - PreCompact and SessionEnd back up existing nonempty local draft queues for the bound vault. Claude also receives summary guidance before compaction. No Stop hook blocks a reply.
 - The hook ignores transcript paths and never writes conversation text into the vault. A client must deliver the event and the agent must call the tool. Other clients can use MCP capture without these hooks.
+
+## Compact project context
+
+`obsidian_project_context` defaults to a 1,500-character brief. It accepts `max_chars` from 400 to 4,000. The plain-text session hook defaults to 1,200 characters including its routing reminder. These are character limits on local context. The client controls model generation.
+
+The brief reserves room for one entry each from active decisions, captured decisions, pending project facts and preferences before adding more entries. Warnings stay ahead of these groups. Read `context_brief` even when a structured list is empty, since the JSON size limit can remove duplicate details. If `brief_truncated` is true and relevant detail is missing, request a larger brief or read the specific note. A brief is a selection, even when it fits.
+
+## Optional Markdown change counts
+
+When binding a workspace, select **Report Markdown changes since binding (metadata only)**. A project context request compares the root, docs and docs/decisions against that snapshot. It reports added, modified and removed counts. Selecting the binding and saving again resets the snapshot. Leave the box clear to stop tracking.
+
+The check reads directory entries and file metadata. It skips dotfiles, links and other directories and stops at 512 entries per directory. A timestamp change can count as a modification. A content edit with unchanged metadata can be missed. Each linked worktree needs its own opt-in. A change is a prompt to review the document locally. CM1B never imports the file or creates a decision from this signal.

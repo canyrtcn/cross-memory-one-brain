@@ -354,15 +354,15 @@ class KnowledgeCurationTests(unittest.TestCase):
         self.assertIn("<!-- cm1b:relations:start -->", created_text)
 
     def test_phase2_live_capture_project_ref_and_measurement_correction(self) -> None:
-        # External-managed project_ref is ignored (never links task board as project).
+        # An explicitly requested protected board must not become an unscoped capture.
         res_ext = live_capture.capture(
             "Pinlist desktop monitor refresh stays at 120 Hz on battery.",
             "project_fact",
             project_ref="Pinlist.md",
         )
-        self.assertEqual(res_ext["status"], "saved", res_ext)
-        txt_ext = (self.vault / res_ext["saved"]).read_text(encoding="utf-8")
-        self.assertNotIn("project:", txt_ext)
+        self.assertEqual(res_ext["reason"], "unresolved_project", res_ext)
+        self.assertFalse(res_ext["written"])
+        self.assertFalse(res_ext["queued"])
 
         # Valid canonical project_ref writes `project: "[[Pinlist Projesi]]"` and survives `_correct()`!
         res = live_capture.capture(

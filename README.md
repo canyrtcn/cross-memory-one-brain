@@ -76,6 +76,18 @@ Evaluated live across six independent multilingual vaults (**EN** wiki, **DE** P
 
 [![Scale & Latency live benchmark comparing CM1B v1.31.0 against MCPVault, Basic Memory, and AvenoxBeyin V3 at 100 and 1,000 notes with strict transport separation.](docs/assets/benchmarks/v1.31.0/writing-latency-scale-v1.31.0.png)](docs/assets/benchmarks/v1.31.0/writing-latency-scale-v1.31.0.png)
 
+### MCP integrations and tool use
+
+CM1B passed **12 of 13 tasks on the first attempt** and **13 of 13 across attempts**. The first pass allowed four model requests per task and 800 output tokens per response for every product. Only budget-limited attempts got one retry with up to eight requests and 2,000 output tokens per response. CM1B's retry completed the retraction task without calling a tool.
+
+[![Tool choices, first-pass results, retries and model usage for CM1B, Basic Memory, MCPVault and AvenoxBeyin](docs/assets/benchmarks/v1.31.5/integration-tasks-v1.31.5.png)](docs/assets/benchmarks/v1.31.5/integration-tasks-v1.31.5.png)
+
+CM1B's integration checks improved from **11/17 to 17/17**. All four products found the expected note on **60/60** literal lookups per snapshot. MCPVault had the fastest median MCP lookup at 10.49 ms, followed by CM1B at 12.97 ms. The CLI figures include process startup.
+
+[![CM1B regression checks and Windows lookup latency across two snapshots](docs/assets/benchmarks/v1.31.5/integration-latency-v1.31.5.png)](docs/assets/benchmarks/v1.31.5/integration-latency-v1.31.5.png)
+
+The [method and results](docs/integration-benchmarks.md) cover Windows tests of the **1.31.5 development build** with Muse Ember 1.1 and a separate timing comparison against 1.31.0. These measurements predate the 1.32.0 desktop changes.
+
 *Development is ongoing. Results may change as the software and evaluation methods improve.*
 
 [See the full tables, metric definitions, and evaluation setup](docs/benchmarks.md).
@@ -102,11 +114,14 @@ uv run --locked python -B -m cm1b_install.desktop
 
 1. Select a **Target vault** or use **Choose folder** to browse for an Obsidian vault.
 2. Open **Integrations** and select an app to see its connection and next step. Use **Install connection** to set it up, **Switch vault** to change an active connection, or **Disable** and **Enable** to pause and restore it.
-3. Reopen the app or reload its MCP servers.
+3. Reopen the app or reload its MCP servers. Select **Test connection** and confirm the tools in the client. **Configured** means the entry exists. The test opens a separate process and reports the last recorded tool discovery when available. [Connection checks and benchmarks](docs/integration-benchmarks.md)
+4. Use **Chat capture** to switch to **Review first** for drafts or **Read-only** to remove all write tools. [Capture modes](docs/live-capture.md)
 
 The window manages local MCP settings for Codex, Claude Desktop, Claude Code, Hermes, Antigravity, OpenCode, DeepSeek Harness, and OpenClaw. It uses user settings for Codex, Claude Code, Antigravity, and OpenClaw, and the initialized profile selected by `HERMES_HOME` or the platform default for Hermes. Use a separate Hermes profile when connecting another vault alongside a managed profile with backup settings. Use the [client instructions](#connect-a-client) for project-specific settings or optional Hermes maintenance and direct tool loading.
 
 Open **Pending Notes** in the same window to review a maintenance draft, choose its destination, and track whether it has been saved, and open **Maintenance History** to inspect scheduled and manual backup/archive runs, created or updated notes, and structured error details. The [review guide](docs/pending-notes.md) covers the terminal menu, notifications, window controls, and backup recovery.
+
+[AI review](docs/pending-notes.md#optional-ai-review) lets you ask the selected maintenance model about one, several or all local pending drafts. Start with suggestions, or explicitly allow verified writes after backup. [Startup and tray settings](docs/launchers.md#sign-in-and-system-tray) control sign-in, closing the window and notifications.
 
 Open **Settings** for language, independent **Local vault backup** and **Google Drive backup** schedules, **Maintenance model** (with configurable lookback window and multi-source conversation selection across Hermes, OpenClaw, Codex, Claude Code, Antigravity, and OpenCode), and **Additional embedding model** (local or API). Use **Updates** to check for a stable release and upgrade cleanly in place. [Maintenance model guide](docs/maintenance.md#choose-the-archive-model) · [Upgrade and rollback guide](docs/upgrading.md)
 
@@ -176,18 +191,18 @@ CI runs on Windows, Ubuntu, and Apple Silicon macOS with Python 3.10 and 3.14. I
 
 ## Connect a client
 
-Both vault setup routes print an `obsidian` entry under `mcpServers`. For the commands below, take `PYTHON_PATH` from `command` and take `SERVER_PATH` and `VAULT_PATH` from `args`. Use the literal paths in your shell and preserve the generated escaping when editing JSON. The client examples call the connection `cm1b`. Hermes uses the installer-managed name `obsidian`.
+Both vault setup routes print an `obsidian` entry under `mcpServers`. For the commands below, take `PYTHON_PATH` from `command` and take `SERVER_PATH` and `VAULT_PATH` from `args`. Use the literal paths in your shell and preserve the generated escaping when editing JSON. New Codex entries use CM1B. Most other clients use cm1b. Hermes uses the installer-managed name `obsidian`.
 
 [Codex CLI](#codex-cli) · [Google Antigravity](#google-antigravity-cli-and-ide) · [Claude Code](#claude-code) · [Claude Desktop](#other-stdio-mcp-clients) · [Hermes](#hermes) · [OpenCode, DeepSeek Harness, and OpenClaw](docs/platform-support.md#opencode-deepseek-harness-and-openclaw)
 
 ### Codex CLI
 
 ```text
-codex mcp add cm1b -- "PYTHON_PATH" -B "SERVER_PATH" --vault "VAULT_PATH"
-codex mcp get cm1b
+codex mcp add CM1B -- "PYTHON_PATH" -B "SERVER_PATH" --vault "VAULT_PATH"
+codex mcp get CM1B
 ```
 
-Open a new session and check `/mcp`. The command writes a user-level entry. For a trusted project's own entry, use `[mcp_servers.cm1b]` in its `.codex/config.toml` with the same executable and argument array. Keep machine-specific paths private. [Codex MCP setup](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
+Open a new session and check `/mcp`. The command writes a user-level entry. For a trusted project's own entry, use `[mcp_servers.CM1B]` in its `.codex/config.toml` with the same executable and argument array. Keep machine-specific paths private. [Codex MCP setup](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 
 ### Google Antigravity CLI and IDE
 
@@ -262,7 +277,7 @@ For a specific claim, request a focused excerpt with `"passage": {"person": "Ril
 
 Open **Integrations** to connect **Codex**, **Claude Code**, **Claude Desktop**, **Hermes**, **Antigravity**, **OpenCode** (v2), **DeepSeek Harness** (desktop profile), or **OpenClaw**, choose whether to allow confirmed takeaways, then restart that client. [Platform setup and rollback](docs/platform-support.md#opencode-deepseek-harness-and-openclaw)
 
-In **Integrations**, select a connected client and open **Chat capture**. Choose **Automatic** to let the agent save confirmed takeaways, **Decisions and projects only** for a narrower scope, or **Manual** to pause it. CM1B also manages a matching marker-bounded English live-capture rule block in each supported client's local instruction file (`AGENTS.md`, `CLAUDE.md`, `SOUL.md`, or `GEMINI.md`) and removes only that block when capture is paused or disabled. Restart the client. Ambiguous matches appear in **Pending Notes**. [Live capture and corrections](docs/live-capture.md).
+In **Integrations**, select a connected client and open **Chat capture**. Choose **Automatic** to let the agent save confirmed takeaways, **Decisions and projects only** for a narrower scope, **Review first** to queue takeaways, or **Manual** to pause it. CM1B also manages a matching marker-bounded English live-capture rule block in each supported client's local instruction file (`AGENTS.md`, `CLAUDE.md`, `SOUL.md`, or `GEMINI.md`) and removes only that block when capture is paused or disabled. Restart the client. Ambiguous matches appear in **Pending Notes**. [Live capture and corrections](docs/live-capture.md).
 
 ### Project memory in a shared vault
 
@@ -284,7 +299,7 @@ Schedule independent **Local vault backup**, **Google Drive backup**, and **Conv
 
 | Client | Disable | Remove the connection |
 | --- | --- | --- |
-| Codex CLI | Set `enabled = false` in the active `[mcp_servers.cm1b]` table, then start a new session. | For a CLI-added user entry, run `codex mcp remove cm1b`. For a manual entry, remove its table in the same scope. |
+| Codex CLI | Set `enabled = false` in the active `[mcp_servers.CM1B]` table, then start a new session. | Use the original name on older profiles. For a CLI-added user entry, run `codex mcp remove CM1B`. For a manual entry, remove its table in the same scope. |
 | Antigravity | Set `"disabled": true` on the `cm1b` entry and reload MCP. | Remove that entry from the config you edited and reload. |
 | Claude Code | Toggle the server off in `/mcp` for the current project. | From the project, run `claude mcp remove cm1b --scope local`, or use `--scope user` for a user entry. |
 | Hermes | Set `enabled: false` under `mcp_servers.obsidian` and reload MCP or restart the profile session and gateway. Pause the CM1B jobs by ID if you enabled scheduling. | Remove the CM1B server entry and the installed block between the `OBSIDIAN-BRAIN` markers in `SOUL.md`, if present. Remove the CM1B jobs by ID if you enabled scheduling. |

@@ -1,6 +1,7 @@
 """Check client configuration edits, rollback, and an isolated MCP handoff."""
 from dataclasses import replace
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import yaml
 
 from cm1b_install.desktop.app import sandbox_desktop
 from cm1b_install.desktop.clients import Client, find_clients
+from cm1b_install.desktop.diagnostics import diagnose, filtered_tools
 from cm1b_install.desktop.connections import Configuration, change_integration, client_status, parked_path
 from cm1b_install.desktop.live_instructions import (
     AUTOMATIC_RULE, ECONOMICAL_RULE, MARK_BEGIN as CAPTURE_BEGIN, MARK_END as CAPTURE_END,
@@ -34,6 +36,129 @@ class DesktopIntegrations(unittest.TestCase):
         self.vault = self.desktop.sandbox / "Project Notes"
         self.other_vault = self.desktop.sandbox / "My vault's café"
         self.other_vault.mkdir()
+
+    def test_probe_registered_profiles_and_client_policies(self):
+        from cm1b_install.desktop.connections import locate_connection
+        from tests.native_clients import handoff, isolated_environment
+        entries = {}
+        self.clients["claude-desktop"] = Client(
+            "claude-desktop", "Claude", "Desktop app", self.desktop.roaming / "Claude/config.json", True)
+        self.clients["codex"].config.write_text("# other preferences\n", encoding="utf8")
+        self.assertEqual(len(self.clients), 8)
+        for kind, client in self.clients.items():
+            with self.subTest(client=kind):
+                change_integration(self.desktop, client, "connect", self.vault, live_capture="review")
+                if kind == "codex":
+                    self.assertIn("CM1B", Configuration(client).servers)
+                report = diagnose(self.desktop, client, self.vault)
+                self.assertIn("15 tools", report)
+                self.assertIn("Review first", report)
+                self.assertIn("No tool discovery recorded", report)
+                self.assertNotIn(str(self.vault), report)
+                with self.assertRaises(ValueError):
+                    diagnose(self.desktop, client, self.other_vault)
+                change_integration(self.desktop, client, "capture", self.vault, live_capture=True)
+                _, connection = locate_connection(client, Configuration(client), None)
+                entries[kind] = connection.entry
+        self.assertEqual(len(entries), 8)
+        (self.root / "separate").mkdir()
+        with patch.dict(os.environ, isolated_environment(self.root / "separate", {}), clear=True):
+            inventories = anyio.run(handoff, entries, self.root, self.vault, True)
+        self.assertEqual(inventories.keys(), entries.keys())
+        self.assertEqual(filtered_tools("hermes", {"tools": {"include": ["a"]}}, {"a", "b"}), ["b"])
+        self.assertEqual(filtered_tools("codex", {"disabled_tools": ["b"]}, {"a", "b"}), ["b"])
+        self.assertEqual(filtered_tools("antigravity", {"disabledTools": ["a"]}, {"a", "b"}), ["a"])
+
+    def test_same_path_refresh_preserves_consent_and_ignores_disabled_connection(self):
+        from cm1b_install.desktop.connections import connection_id
+        client = self.clients["codex"]
+        before = Configuration(client).servers["cm1b"]
+        vault = client_status(self.desktop, client).vault
+        change_integration(self.desktop, client, "refresh_profile", vault)
+        self.assertEqual(Configuration(client).servers["cm1b"], {
+            **before, "env": {"CM1B_CONNECTION_ID": connection_id(client, vault)}})
+        change_integration(self.desktop, client, "disable")
+        disabled = client.config.read_bytes()
+        with self.assertRaises(ValueError):
+            change_integration(self.desktop, client, "refresh_profile", vault)
+        self.assertEqual(disabled, client.config.read_bytes())
+
+    def test_last_discovery_is_historical_and_scoped_to_the_current_vault(self):
+        from cm1b_install.desktop.connections import connection_id
+        from cm1b_install.desktop.diagnostics import last_discovery
+        from payload.scripts import review_queue
+        client = self.clients["codex"]
+        change_integration(self.desktop, client, "connect", self.vault, live_capture="review")
+        receipt = self.desktop.state_dir / "connections" / (connection_id(client, self.vault) + ".json")
+        previous = {"version": "1.30.1", "at": review_queue.timestamp(), "read_only": False,
+                    "capture": "1", "count": 15}
+        review_queue.replace_private(receipt, review_queue.encode(previous))
+        self.assertIsNone(last_discovery(self.desktop, client, self.other_vault))
+        original = receipt.read_bytes()
+        report = diagnose(self.desktop, client, self.vault)
+        self.assertIn("Reload the client", report)
+        self.assertIn("1.30.1", report)
+        self.assertEqual(receipt.read_bytes(), original)
+        review_queue.replace_private(receipt, b"[]")
+        self.assertIsNone(last_discovery(self.desktop, client, self.vault))
+
+    def test_branded_codex_entry_preserves_restrictions_and_limits_read_only_tools(self):
+        client = self.clients["codex"]
+        change_integration(self.desktop, client, "connect", self.vault, live_capture=True)
+        with client.config.open("a", encoding="utf8") as f:
+            f.write('\n# independent settings\n[mcp_servers.cm1b.tools.obsidian_capture]\napproval_mode = "ask"\n')
+        before = Configuration(client).servers["cm1b"]
+        change_integration(self.desktop, client, "codex_name", self.vault)
+        self.assertEqual(Configuration(client).servers, {"CM1B": before})
+        self.assertIn("# independent settings", client.config.read_text(encoding="utf8"))
+        status = change_integration(self.desktop, client, "read_only", self.vault)
+        self.assertTrue(status.read_only)
+        self.assertIn("9 tools", diagnose(self.desktop, client, self.vault))
+        with self.assertRaises(ValueError):
+            change_integration(self.desktop, client, "capture", self.vault, live_capture=True)
+        change_integration(self.desktop, client, "read_write", self.vault)
+        self.assertEqual(Configuration(client).servers["CM1B"]["env"]["OBSIDIAN_LIVE_CAPTURE"], "0")
+
+    def test_comments_survive_openclaw_and_opencode_updates(self):
+        for kind, text in [
+            ("openclaw", "{ // keep\n  theme: 'blue', mcp: {servers: {},},\n}"),
+            ("opencode", '{ // keep\n "theme": "blue", "mcp": {"servers": {},},\n}'),
+        ]:
+            with self.subTest(client=kind):
+                client = self.clients[kind]
+                client.config.parent.mkdir(parents=True, exist_ok=True)
+                client.config.write_text(text, encoding="utf8")
+                change_integration(self.desktop, client, "install", self.vault)
+                change_integration(self.desktop, client, "disable")
+                if kind == "openclaw":
+                    self.assertFalse(Configuration(client).servers["cm1b"]["enabled"])
+                change_integration(self.desktop, client, "enable", self.vault)
+                self.assertIn("// keep", client.config.read_text(encoding="utf8"))
+                self.assertEqual(Configuration(client).value["theme"], "blue")
+
+    def test_custom_homes_on_each_platform(self):
+        home = self.desktop.home
+        profile = home / "CLAUDE_CONFIG_DIR"
+        profile.mkdir()
+        (profile / ".claude.json").write_text("{}", encoding="utf8")
+        for platform in ("win32", "darwin", "linux"):
+            with self.subTest(platform=platform):
+                env = {key: str(home / key) for key in ("CODEX_HOME", "HERMES_HOME", "CLAUDE_CONFIG_DIR",
+                                                        "XDG_CONFIG_HOME", "DSH_HOME", "OPENCLAW_HOME")}
+                def profiles():
+                    desktop = replace(self.desktop, platform=platform, env=env)
+                    return {c.kind: c.config for c in find_clients(desktop)}
+                paths = profiles()
+                self.assertEqual(paths["codex"], home / "CODEX_HOME/config.toml")
+                self.assertEqual(paths["claude-code"], home / "CLAUDE_CONFIG_DIR/.claude.json")
+                self.assertEqual(paths["hermes"], home / "HERMES_HOME/config.yaml")
+                self.assertEqual(paths["opencode"], home / "XDG_CONFIG_HOME/opencode/opencode.json")
+                self.assertEqual(paths["deepseek"], home / "DSH_HOME/profiles/desktop/cordis.patch.yml")
+                self.assertEqual(paths["openclaw"], home / "OPENCLAW_HOME/.openclaw/openclaw.json")
+                env["OPENCLAW_STATE_DIR"] = str(home / "state")
+                self.assertEqual(profiles()["openclaw"], home / "state/openclaw.json")
+                env["OPENCLAW_CONFIG_PATH"] = str(home / "chosen.json")
+                self.assertEqual(profiles()["openclaw"], home / "chosen.json")
 
     def test_windows_detection_uses_real_config_scopes(self):
         desktop = replace(self.desktop, platform="win32", sandbox=None)

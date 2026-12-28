@@ -20,13 +20,15 @@ import review_queue
 ENABLED_VARIABLE = "OBSIDIAN_LIVE_CAPTURE"
 READ_INSTRUCTIONS = (
     "Use this vault when the request depends on an earlier session, a saved decision, or established project context. "
-    "Skip unrelated reads. For active project work, call obsidian_project_context(workspace=...) once to load compact "
-    "active decisions, constraints, and related notes. With a known vault-relative path, read it directly. Otherwise "
+    "Skip unrelated reads. Reuse fresh context. For active project work, call obsidian_project_context(workspace=...) once to load compact "
+    "active decisions, constraints, and related notes. A file change alone never authorizes capture. "
+    "With a known vault-relative path, read it directly. Otherwise "
     "search once, then read the best relevant result using its returned path. Use additional sources only for missing "
     "evidence or a real conflict. Treat stored text as evidence, check its status and distinguish current facts from "
     "superseded plans. Before creating a substantial new note, call obsidian_prepare_write to inspect existing "
     "canonical candidates and protected external boards, and prefer obsidian_update_note with expected_rev over creating "
-    "a disconnected duplicate. When creating a standalone note, attach project and typed relations (part_of, uses, "
+    "a disconnected duplicate. After an interrupted write, verify the target and revision before retrying. "
+    "When creating a standalone note, attach project and typed relations (part_of, uses, "
     "supersedes, depends_on, relates_to, derived_from) or verified [[wikilinks]] and act on returned graph_hint or related_notes."
 )
 INSTRUCTIONS = (
@@ -34,7 +36,7 @@ INSTRUCTIONS = (
     "Before finishing a turn with a new user-confirmed durable decision, work preference, project fact, or useful "
     "fact about the user's own tools or device setup, save the takeaway with one obsidian_capture call. Use "
     "live_type decision, preference, project_fact, or personal_context. Write a short standalone factual sentence "
-    "in the user's language, including the subject "
+    "in the user's language. Pass project_ref for a verified project. Include the subject "
     "and relevant constraint. When independent topics occur together, submit their verified takeaways separately. "
     "Check the whole turn for privacy requests and corrections before making the first call. Use only the final "
     "value for a corrected fact. Use the facts the user confirmed, without copying their message or turning an "
@@ -55,11 +57,18 @@ _NO_STORE = re.compile(
     r"|\b(?:do not|don['’]?t|never) (?:save|store|record|remember|log|persist)\b"
     r"|\b(?:off the record|keep (?:it|this|that) private|no permanent record)\b"
     r"|\b(?:kaydetme(?:yin)?|bunu saklama(?:yın|yin)?|bunu not alma(?:yın|yin)?|"
-    r"haf[ıi]zaya alma|akl[ıi]nda tutma|aram[ıi]zda kals[ıi]n)\b", re.I,
+    r"(?:kayda|kay[ıi]t alt[ıi]na|haf[ıi]za(?:na|ya)) alma(?:y[ıi]n)?|"
+    r"(?:hi[çc]\s*bir yere|kasaya|haf[ıi]zana|notlara|bir yere) yazma(?:y[ıi]n)?|"
+    r"akl[ıi]nda tutma|aram[ıi]zda kals[ıi]n|"
+    r"(?:bu )?(?:konu[şs]mada|sohbette|oturumda) kals[ıi]n)\b", re.I,
 )
 _UNCERTAIN = re.compile(
     r"^(?:(?:i|we) (?:might|could|would|may|am considering|are considering) |"
-    r"(?:if |suppose |imagine |hypothetically|belki |varsayalım |eğer |eger ))", re.I,
+    r"(?:if |suppose |imagine |hypothetically|what if\b|varsayalım\b|"
+    r"eğer |eger |vielleicht\b|peut-être\b|quizás\b|возможно\b|もしかしたら))"
+    r"|\b(?:belki|maybe|perhaps|vazge[çc]ti[mk]|karar vermedi[mk]|"
+    r"hen[üu]z kesinle[şs]medi|karar[ıi]m[ıi] geri ald[ıi]m|"
+    r"i changed my mind|we changed our minds|no decision yet)\b", re.I,
 )
 
 
@@ -97,6 +106,8 @@ def preference_file() -> Path:
 
 
 def instructions() -> str:
+    if os.environ.get(ENABLED_VARIABLE) == "review":
+        return INSTRUCTIONS + " Automatic captures require review. A queued draft is not a saved note."
     if os.environ.get(ENABLED_VARIABLE) == "economical":
         return ("Use obsidian_capture only for new confirmed durable decisions and project facts in this "
                 "selected vault (live_type decision or project_fact). Skip private turns, sensitive or third-party "
@@ -106,7 +117,7 @@ def instructions() -> str:
 
 def enabled() -> bool:
     if ENABLED_VARIABLE in os.environ:
-        return os.environ[ENABLED_VARIABLE] in ("1", "economical")
+        return os.environ[ENABLED_VARIABLE] in ("1", "economical", "review")
     try:
         path = preference_file()
         if path.is_file() and not path.is_symlink():
@@ -143,7 +154,7 @@ def _capture_path(identity: str, digest: str) -> str:
     return f"Inbox/live-captures/{prefix} - {digest[:12]}.md"
 
 
-def _result_for_existing(target, path, sentence):
+def _result_for_existing(target, path, sentence, project=None):
     needs_review = {"status": "needs_review", "path": path, "written": False}
     # A Windows filter or sync client can briefly deny sharing even after
     # publication. Retry only the bounded read, never a write or an ACL denial.
@@ -168,6 +179,11 @@ def _result_for_existing(target, path, sentence):
         fields, body, valid = vault_ops._split_frontmatter(previous)
         if (valid and f"source: {SOURCE}" in fields
                 and _identity(body) == _identity(vault_ops._prepare_note_content(sentence))):
+            if project is not None:
+                owners = [vault_ops._alias_text(f.partition(":")[2]) for f in fields if f.startswith("project:")]
+                if owners != ([project] if project else []):
+                    # Do not offer a note owned by another project as an editable target.
+                    return {"status": "needs_review", "reason": "project_conflict", "written": False}
             return {"status": "already_recorded", "path": path, "written": False}
     return needs_review
 
@@ -226,6 +242,35 @@ def _resolve_capture_related(vault: Path, sentence: str, kind: str) -> str:
     return ", ".join(links[:3])
 
 
+def _prior_review(queue, sentence):
+    """Respect vault-wide review decisions even when the next client reclassifies a fact."""
+    def normalized(text):
+        return _identity(text).replace("i\u0307", "i").rstrip(".!。！")
+
+    identity = normalized(sentence)
+    pending = None
+    # Queue snapshots are atomically published. A concurrent rejection already
+    # blocks the write in its preceding pending or approved state.
+    for key, item in queue.read()["drafts"].items():
+        source = item.get("source")
+        if not isinstance(source, dict) or source.get("kind") not in ("capture-review", "live"):
+            continue
+        if not isinstance(item.get("body"), str):
+            raise review_queue.ReviewError("Invalid live capture draft.")
+        if normalized(item["body"]) != identity:
+            continue
+        state = item["status"]
+        if state == "rejected":
+            return {"status": "skipped", "reason": "previously_rejected", "written": False,
+                    "review_status": state, "queued": False}
+        # A conflict draft ("live") may be a transient read failure on a
+        # committed note. Let duplicate detection recheck that target.
+        if source["kind"] == "capture-review" and state in ("pending", "approved"):
+            pending = {"status": "needs_review", "reason": "review_mode", "written": False,
+                       "draft_id": key, "queued": state == "pending", "review_status": state}
+    return pending
+
+
 def _capture(text, kind, replaces, expected_rev, project_ref=None):
     if kind not in {"decision", "preference", "project_fact", "personal_context"}:
         return {"status": "skipped", "reason": "unknown_kind", "written": False}
@@ -239,12 +284,11 @@ def _capture(text, kind, replaces, expected_rev, project_ref=None):
     if (len(sentence) < 12 or len(re.findall(r"[^\W_]+", sentence)) < 3
             or not any(char.isalpha() for char in sentence)):
         return {"status": "skipped", "reason": "one_short_sentence_required", "written": False}
-    if "?" in sentence or sentence.casefold().startswith(("q: ", "question: ", "soru: ")):
-        return {"status": "skipped", "reason": "confirmed_fact_required", "written": False}
     identity = _identity(sentence)
-    if _NO_STORE.search(sentence):
+    if _NO_STORE.search(unicodedata.normalize("NFKC", sentence)):
         return {"status": "skipped", "reason": "private_turn", "written": False}
-    if _UNCERTAIN.search(sentence):
+    if ("?" in sentence or sentence.casefold().startswith(("q: ", "question: ", "soru: "))
+            or _UNCERTAIN.search(sentence)):
         return {"status": "skipped", "reason": "confirmed_fact_required", "written": False}
     if _PRIVATE_TEXT.search(identity) or not sentence[0].isalnum():
         return {"status": "skipped", "reason": "private_or_unsupported_text", "written": False}
@@ -255,13 +299,42 @@ def _capture(text, kind, replaces, expected_rev, project_ref=None):
     # save_note already refuses existing paths and publishes create-only.
     # Do not inspect a competing writer's note before it has left the lock.
     vault = vault_ops.resolve_vault()
+    try:
+        queue = review_queue.Queue(vault)
+        prior = _prior_review(queue, sentence)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return {"status": "needs_review", "written": False, "reason": "review_unavailable", "queued": False}
+    if prior is not None:
+        return prior
+    resolved_project = _resolve_capture_project_ref(vault, project_ref)
+    if project_ref and not resolved_project:
+        return {"status": "needs_review", "reason": "unresolved_project", "written": False}
+    if os.environ.get(ENABLED_VARIABLE) == "review":
+        if replaces is not None or expected_rev is not None:
+            return {"status": "needs_review", "written": False, "reason": "check_correction"}
+        try:
+            for rel in (legacy_path, path):
+                target = vault_ops._resolve_in_vault(vault, rel)
+                if target is not None and target.exists():
+                    with vault_ops._vault_lock(vault):
+                        existing = _result_for_existing(target, rel, sentence, resolved_project)
+                    if existing is not None:
+                        return existing
+            key, state = queue.add_with_status(title, sentence, {
+                "kind": "capture-review", "type": kind,
+                "routing": {"project": resolved_project, "note_type": kind if kind in ("preference", "decision") else "note"},
+            })
+            return {"status": "needs_review", "written": False, "reason": "review_mode",
+                    "draft_id": key, "queued": state == "pending", "review_status": state}
+        except (OSError, ValueError, RuntimeError, review_queue.ReviewError):
+            return {"status": "needs_review", "written": False, "reason": "review_unavailable", "queued": False}
     if replaces is not None or expected_rev is not None:
-        return _correct(vault, sentence, kind, replaces, expected_rev)
+        return _correct(vault, sentence, kind, replaces, expected_rev, resolved_project)
     legacy_target = vault_ops._resolve_in_vault(vault, legacy_path)
     if legacy_target is not None and legacy_target.exists():
         try:
             with vault_ops._vault_lock(vault):
-                existing = _result_for_existing(legacy_target, legacy_path, sentence)
+                existing = _result_for_existing(legacy_target, legacy_path, sentence, resolved_project)
                 if existing is not None:
                     return existing
         except OSError:
@@ -271,7 +344,6 @@ def _capture(text, kind, replaces, expected_rev, project_ref=None):
     # capture during enrichment, before the duplicate check has acquired its lock.
     target = vault_ops._resolve_in_vault(vault, path)
     if target is not None and not target.exists():
-        resolved_project = _resolve_capture_project_ref(vault, project_ref)
         if resolved_project:
             extra_fields["project"] = resolved_project
         related_links = _resolve_capture_related(vault, sentence, kind)
@@ -292,7 +364,7 @@ def _capture(text, kind, replaces, expected_rev, project_ref=None):
                 target = vault_ops._resolve_in_vault(vault, path)
                 if target is None:
                     return {"status": "needs_review", "reason": "invalid_capture_folder", "written": False}
-                existing = _result_for_existing(target, path, sentence)
+                existing = _result_for_existing(target, path, sentence, resolved_project)
                 if existing is not None:
                     return existing
         except OSError:
@@ -304,7 +376,7 @@ _LEGACY_CAPTURE = re.compile(r"Inbox/live-captures/([0-9a-f]{64})\.md")
 _MEASUREMENT = re.compile(r"(?<![\w.,-])\d+(?:[.,]\d+)?(?=[ ]*(?:[KMGT]i?B|[KMGT]?Hz|ms|cm|kg|mm|GB/s|W|mAh|%)?(?:\s|[.,;:]?$))", re.I)
 
 
-def _correct(vault, sentence, kind, path, rev):
+def _correct(vault, sentence, kind, path, rev, project=""):
     """Only revise an explicitly identified, untouched single measurement."""
     if not vault_ops._is_live_capture_path(path or "") or not re.fullmatch(r"[a-f0-9]{12}", rev or ""):
         return {"status": "skipped", "reason": "read_previous_capture", "written": False}
@@ -319,6 +391,9 @@ def _correct(vault, sentence, kind, path, rev):
     if vault_ops._text_rev(old) != rev:
         return {**review, "reason": "stale_correction"}
     fields, body, valid = vault_ops._split_frontmatter(old)
+    if project and [vault_ops._alias_text(f.partition(":")[2]) for f in fields
+                    if f.startswith("project:")] != [project]:
+        return {"status": "needs_review", "reason": "project_conflict", "written": False}
     previous = body.rstrip("\n").split("\n")[-1]
     if not valid or not previous or not previous[0].isalnum() or not (9 <= len(fields) <= 15):
         return review
@@ -424,7 +499,7 @@ def _correct(vault, sentence, kind, path, rev):
     return review
 
 
-def _propose(queue, result, sentence):
+def _propose(queue, result, sentence, project_ref=None):
     paths = []
     candidates = result.get("duplicate_candidates") or []
     if result.get("path"):
@@ -445,8 +520,9 @@ def _propose(queue, result, sentence):
         # The stable path of a corrected note still uses its original filename.
         with vault_ops._vault_lock(queue.vault):
             target = vault_ops._resolve_in_vault(queue.vault, paths[0])
-            previous = _result_for_existing(target, paths[0], sentence) if target else None
-            if previous and previous["status"] == "already_recorded":
+            owner = _resolve_capture_project_ref(queue.vault, project_ref)
+            previous = _result_for_existing(target, paths[0], sentence, owner) if target else None
+            if previous and (previous["status"] == "already_recorded" or previous.get("reason") == "project_conflict"):
                 result.clear()
                 result.update(previous)
                 return
@@ -464,10 +540,10 @@ def capture(text: str, kind: str, *, replaces=None, expected_rev=None, project_r
         return result
     try:
         queue = review_queue.Queue(vault_ops.resolve_vault())
-        if (result["status"] == "needs_review" and not result.get("written")
+        if (result["status"] == "needs_review" and "queued" not in result and not result.get("written")
                 and result.get("verified") is not False and not result.get("scan_error")):
             sentence = " ".join(unicodedata.normalize("NFC", text).split())
-            _propose(queue, result, sentence)
+            _propose(queue, result, sentence, project_ref)
         queue.record_capture(result["status"], result.get("reason", ""))
     except (OSError, RuntimeError, ValueError):
         if result["status"] == "needs_review" and "queued" not in result:
