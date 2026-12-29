@@ -479,7 +479,17 @@ class LiveCapture(unittest.TestCase):
             self.assertEqual(result["status"], status)
             self.assertEqual(self.snapshot(), before)
 
+    def test_discovery_process_unavailable(self):
+        import psutil
+        from cm1b_install.desktop.connections import _server_alive
+
+        with patch.object(psutil, "Process", side_effect=psutil.AccessDenied()):
+            self.assertEqual(server._discovery_process(), {})
+        self.assertFalse(_server_alive({"version": server.SERVER_VERSION}))
+
     def test_native_stdio_handoff_and_undo(self):
+        from cm1b_install.desktop.connections import _server_alive
+
         self.env["CM1B_CONNECTION_ID"] = "ab" * 12
         async def scenario():
             params = StdioServerParameters(command=sys.executable, args=["-B", str(Path(server.__file__).resolve())],
@@ -497,7 +507,12 @@ class LiveCapture(unittest.TestCase):
                         clients.append(client)
                     state = server.live_capture.review_queue.state_root()
                     receipt = json.loads((state / "connections" / ("ab" * 12 + ".json")).read_bytes())
-                    self.assertEqual(set(receipt), {"at", "version", "count", "capture", "read_only"})
+                    # Keep the local receipt limited to discovery metadata, never tool arguments.
+                    self.assertEqual(set(receipt), {
+                        "at", "version", "count", "capture", "read_only", "server_pid", "server_start",
+                    })
+                    self.assertTrue(_server_alive(receipt))
+                    self.assertFalse(_server_alive(dict(receipt, server_start=receipt["server_start"] - 1)))
                     self.assertEqual((receipt["count"], receipt["version"], receipt["capture"]),
                                      (15, init.serverInfo.version, "1"))
                     results = {}
@@ -523,6 +538,7 @@ class LiveCapture(unittest.TestCase):
                     })
                     self.assertTrue(result["applied"], result)
                     self.assertFalse(self.snapshot())
+                self.assertFalse(_server_alive(receipt))
         anyio.run(scenario)
 
     def test_read_only_stdio_omits_write_tools_and_rejects_direct_calls(self):

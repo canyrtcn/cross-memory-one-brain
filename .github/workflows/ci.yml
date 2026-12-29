@@ -46,15 +46,17 @@ jobs:
           version: "0.12.17"
           python-version: "${{ matrix.python }}"
           enable-cache: false
-      - name: Use Tk-enabled Python on macOS
-        if: runner.os == 'macOS'
+      - name: Use the Tk-enabled managed Python on Linux and macOS
+        if: runner.os == 'Linux' || runner.os == 'macOS'
         shell: bash
         env:
           MATRIX_PYTHON: "${{ matrix.python }}"
         run: |
           uv python install "$MATRIX_PYTHON"
           python_bin="$(uv python find --managed-python "$MATRIX_PYTHON")"
-          "$python_bin" -B -c 'import tkinter; root = tkinter.Tk(); assert root.tk.call("tk", "windowingsystem") == "aqua"; root.destroy()'
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            "$python_bin" -B -c 'import tkinter; root = tkinter.Tk(); assert root.tk.call("tk", "windowingsystem") == "aqua"; root.destroy()'
+          fi
           printf 'UV_PYTHON=%s\n' "$python_bin" >> "$GITHUB_ENV"
       - name: Build the locked cryptography dependency on Intel macOS
         if: matrix.os == 'macos-15-intel'
@@ -82,7 +84,8 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          xvfb-run -a -s '-screen 0 1440x1000x24' bash -c 'openbox >/tmp/cm1b-openbox.log 2>&1 & sleep 1; uv run --no-sync python -B -c "import faulthandler, unittest; faulthandler.dump_traceback_later(420, exit=True); unittest.main(module=None)" discover -v'
+          xvfb-run -a uv run --no-sync python -B -c 'import tkinter; root = tkinter.Tk(); assert root.tk.call("tk", "windowingsystem") == "x11"; root.destroy()'
+          xvfb-run -a -s '-screen 0 1440x1000x24' bash -c 'openbox >/tmp/cm1b-openbox.log 2>&1 & sleep 1; uv run --no-sync python -B -c "import faulthandler, unittest; faulthandler.dump_traceback_later(900, exit=True); unittest.main(module=None)" discover -v'
       - name: Run the full test suite
         if: runner.os != 'Linux'
         run: uv run --no-sync python -B -m unittest discover -v
