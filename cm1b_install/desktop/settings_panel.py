@@ -844,11 +844,11 @@ class SettingsPanel(tk.Frame):
             var = self.background_vars[key] = tk.BooleanVar(self, value=app.background.prefs[key])
             control = self.background_controls[key] = app.caption(ttk.Checkbutton(
                 application, variable=var, command=self.apply_background, style="Card.TCheckbutton"), caption)
-            control.grid(row=row, column=0, columnspan=2, sticky="w", padx=(px(20) if key in ("hidden", "pending", "maintenance") else 0, 0),
+            control.grid(row=row, column=0, columnspan=2, sticky="w", padx=(px(20) if key in ("hidden", "pending", "maintenance", "connections") else 0, 0),
                          pady=px(2))
         note = app.label(application, "While CM1B is open, alerts show counts or status only. "
                          "Your system controls how they appear. Scheduled jobs run independently.", size=9, color=MUTED)
-        note.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(px(5), 0))
+        note.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(px(5), 0))
         self.wrap_label(note)
 
         self.system_title = app.label(content, "System", size=12, bold=True, background=PAPER)
@@ -1341,6 +1341,7 @@ class SettingsPanel(tk.Frame):
         if not prefs["login"]:
             prefs["hidden"] = False
         self.app.background.apply(prefs)
+        self.app.updates.announce_connections()
         self.render()
 
     def change_language(self, _event):
@@ -1481,7 +1482,7 @@ class SettingsPanel(tk.Frame):
             if self.background_vars[key].get() != self.app.background.prefs[key]:
                 self.background_vars[key].set(self.app.background.prefs[key])
             enabled = idle and (key != "hidden" or self.app.background.prefs["login"])
-            if key in ("pending", "maintenance"):
+            if key in ("pending", "maintenance", "connections"):
                 enabled = enabled and self.app.background.prefs["notifications"]
             set_widget_state(widget, "normal" if enabled else "disabled")
         can_test = idle and self.app.background.prefs["notifications"] and not self.app.desktop.sandbox

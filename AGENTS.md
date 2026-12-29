@@ -10,6 +10,12 @@ Follow this guide when the user asks you to install CM1B. Use the terminal on th
 
 ## Update an existing installation
 
+For the desktop app, see [connection buttons and consent](docs/upgrading.md#connection-steps) · [Bağlantılar ve onaylar](docs/upgrading.md#masaüstü-bağlantıları). Ask before enabling chat capture or restarting Hermes. A shared gateway needs separate approval for all affected profiles. **Update all** never grants restart permission. Use the on-screen action names. **Keep running** retains the saved connection and skips the shared restart.
+
+Sohbet kaydını açmadan veya Hermes’i yeniden başlatmadan önce kullanıcıya sorun. Paylaşılan ağ geçidi için ayrıca onay alın. **Tümünü güncelle** yeniden başlatma izni vermez. Ekrandaki düğme adlarını kullanın. **Açık bırak** kaydedilen bağlantıyı korur ve ortak hizmeti yeniden başlatmaz.
+
+The following steps cover command-line upgrades.
+
 Identify the current vault and client configuration scope. Back up the vault and the selected client settings or Hermes profile, keep the previous package, and close the clients and Hermes gateway that use the vault before applying changes.
 
 For an existing Hermes profile, use the two Hermes commands below with `--upgrade` and the original installation options on both invocations. Review the preview for the same vault and profile. For an existing stdio registration, run the stdio preview and apply commands below using the same vault. Update the recognized entry in place using the new Python executable and server path, while preserving its existing name, vault arguments, environment, and other settings. Keep a disabled connection disabled.

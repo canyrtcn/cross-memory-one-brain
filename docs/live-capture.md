@@ -8,7 +8,7 @@ All connections sharing the local review queue for a vault honor pending and app
 
 The agent must check the entire turn for privacy and later corrections. The server can only check the sentence that reaches it. It skips common Turkish privacy requests, uncertain wording and retractions before writing a note or creating a draft.
 
-Install a connection in **Integrations** and answer the one-time question for the selected vault. Choose Yes for automatic capture or No for manual tools. Cancel leaves the connection unchanged. The application asks again when switching vaults. For an existing connection, open **Chat capture**. Reload the MCP server after a change.
+In **Integrations**, choose **Connect** for the selected vault. Choose **Connect only** to save on request or **Connect with auto-save** to allow automatic capture of confirmed takeaways. **Go back** leaves the connection unchanged. The application asks again when switching vaults. For an existing connection, open **Chat capture**. Reload the MCP server after a change.
 
 | Mode | Environment value | Scope |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ Install a connection in **Integrations** and answer the one-time question for th
 
 **Read-only** removes the write tools and turns off automatic capture. Returning to read and write keeps automatic capture off until you choose it again. Review mode applies to automatic takeaways. A correction that needs a previous revision requires a separate review. A rejected draft stays rejected when the same sentence, type and project are submitted again.
 
-New Codex connections use **CM1B**. For a previously installed lowercase entry, close the client and choose **Chat capture** then **Use CM1B in Codex**. Check custom rules that refer to the old server name before restarting. The host controls its own notification text.
+New Codex connections use **CM1B**. Automatic connection updates can migrate a standard lowercase registration after Codex closes. If **Integrations** still shows **Update name**, Codex has an enabled `cm1b` entry. Restarting alone keeps that name. Close Codex, select its configured vault, choose **Use CM1B in Codex** and confirm with **Rename to CM1B**. Check external rules that refer to the old server name before restarting. CM1B backs up the configuration and preserves nested tool settings. The host controls the final display text.
 
 **Profile default** means this entry has no explicit override. Without a managed preference, capture is off. **Last vault capture** reports the latest non-private attempt across clients for this vault. It records a timestamp, outcome and reason outside the vault. Private turns are excluded. A connection alone does not mean an agent has called the tool.
 

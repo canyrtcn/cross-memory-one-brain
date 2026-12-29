@@ -43,7 +43,8 @@ from payload.scripts.review_queue import read_private, replace_private
 
 MAX_PACKET_SOURCES = 8
 MAX_PACKET_HOMES = 6
-MAX_SCAN_SOURCES = 120
+MAX_PREWARM_SOURCES = 120
+_AI_SCOPE = "all-groups-v1"
 MAX_GARDENER_RESPONSE = 28_000
 _REF_ID_FULL_RE = re.compile(r"^[A-Z]\d{1,3}$", re.IGNORECASE)
 DISMISSAL_REASONS = (
@@ -75,13 +76,18 @@ GARDENER_SYSTEM_PROMPT = (
     "assignments, or supersession edges.\n"
     "- Standalone troubleshooting records (one-off errors/fixes) may stay standalone (`action: noop`).\n"
     "- Allowed relation verbs ONLY: part_of, uses, supersedes, depends_on, relates_to, derived_from.\n"
-    "- EVERY non-noop operation MUST include a short VERBATIM quote (`evidence`) copied directly "
-    "from the corresponding source note (`S*`) excerpt justifying the connection.\n"
+    "- Review each source independently. Use ONLY its candidate_refs. Prefer noop unless both notes "
+    "share a concrete decision, task, procedure or incident. A common app, industry, general preference, "
+    "word or similar purpose alone is insufficient. Do not link unrelated projects. "
+    "A parent requires explicit membership, not a mention. Do not repeat an existing link.\n"
+    "- For a change quote a short specific phrase (8+ characters) VERBATIM from the source excerpt "
+    "(evidence) AND the target excerpt or title (target_evidence). Explain the specific link in the "
+    "source language. Omit unchanged sources.\n"
     "- NEVER invent paths; use ONLY exact `S*` and `C*` IDs from the packet.\n\n"
     "Reply with STRICT JSON:\n"
     '{"operations": [{"source": "S1", "action": "set_parent|add_relation|supersede|noop", '
     '"target": "C1 or null", "verb": "part_of|uses|supersedes|depends_on|relates_to|derived_from", '
-    '"evidence": "verbatim quote from S1", "rationale": "short reason"}]}'
+    '"evidence": "quote from S1", "target_evidence": "quote from C1", "rationale": "short reason"}]}'
 )
 
 
@@ -190,27 +196,38 @@ def _peer_link_sets(vault: Path, eidx: dict) -> tuple[dict[str, set[str]], dict[
     return peer_out, peer_in
 
 
-def _distinctive_topic_key(title: str, body: str) -> str:
-    """Compute a conservative topic bucket key for orphan notes that lack a canonical home."""
-    generic = vault_ops._GENERIC_ENTITY_KEYS | vault_ops._STOPWORDS | {
-        "automatic", "notes", "capture", "live", "inbox", "wiki", "durum", "rapor",
-        "degisiklik", "karari", "sorunu", "cozumu", "ayari", "ayarlari", "icin", "ile",
-    }
-    toks = [
-        t for t in vault_ops._entity_key(title).split()
-        if len(t) >= 4 and not t.isdigit() and t not in generic
-    ]
-    if toks:
-        return toks[0]
-    body_toks = [
-        t for t in vault_ops._entity_key(body[:400]).split()
-        if len(t) >= 5 and not t.isdigit() and t not in generic
-    ]
-    return body_toks[0] if body_toks else ""
-
-
 def _scan_key(state):
-    return [state.get("scan_cursor", 0), state.get("fingerprints", {})]
+    return [_AI_SCOPE, "source-candidates-v2", state.get("fingerprints", {})]
+
+
+def _match_terms(text):
+    ignored = vault_ops._GENERIC_ENTITY_KEYS | vault_ops._STOPWORDS | {
+        "automatic", "notes", "capture", "inbox", "wiki", "icin", "ile", "olan", "bir",
+        "kullanici", "kullanicinin", "tercihleri", "tercihi", "calisma", "kullanim",
+        "kullanimi", "karari", "kararlari", "projesi", "notu", "sorunu", "ayarlari",
+        "project", "preferences", "preference", "decision", "user", "settings", "issue",
+    }
+    return {t for t in vault_ops._entity_key(text).split()
+            if len(t) >= 3 and not t.isdigit() and t not in ignored}
+
+
+def _source_candidates(source, candidates, recommendation):
+    """Rank visible evidence, not just full-text search rank on a long document."""
+    title = _match_terms(source["title"])
+    terms = title | _match_terms(source["excerpt"])
+    required = (recommendation.get("parent_path"), recommendation.get("target_path"))
+    ranked = []
+    for c in candidates:
+        other = _match_terms(c["title"])
+        shared = terms & (other | _match_terms(c.get("excerpt") or ""))
+        score = len(shared) + 2 * len(shared & (title | other)) + 3 * len(title & other)
+        # Keep router decisions even for aliases/acronyms not present in the excerpts.
+        if c is candidates[0] or c["path"] in required or score >= 2 or any(
+            not reason.startswith("search_rank_") for reason in c.get("match_reasons", ())
+        ):
+            ranked.append((c["path"] in required, score, c))
+    ranked.sort(key=lambda item: item[:2], reverse=True)
+    return [c for _, _, c in ranked]
 
 
 def _packet_notes(inventory):
@@ -236,6 +253,8 @@ def prewarm_inventory(vault: Path, *, state_root=None) -> bool:
         if metadata["partial"]:
             return False
         inventory = scan_inventory(vault, state_root=state_root, _cold=True)
+        if inventory is None:  # Keep scheduled cache preparation inexpensive.
+            return False
     inventory.pop("vault")
     for card, _ in _packet_notes(inventory):
         card.pop("excerpt", None)
@@ -276,7 +295,7 @@ def scan_inventory(
     *,
     include_existing_linked: bool = False,
     force_rescan: bool = False,
-    max_packets: int = 12,
+    max_packets: int | None = None,
     _cold: bool = False,
     state_root: Path | None = None,
 ) -> dict:
@@ -284,7 +303,9 @@ def scan_inventory(
     vault = vault.expanduser().resolve(strict=True)
     gdir = _gardener_dir(vault, state_root)
     state = _load_json(gdir / "gardener-state.json", {"version": 1, "fingerprints": {}, "rejected": {}})
-    if not (_cold or force_rescan or include_existing_linked) and 0 < max_packets <= 12:
+    if max_packets is not None and max_packets < 1:
+        raise ValueError("max_packets must be >= 1")
+    if not (_cold or force_rescan or include_existing_linked):
         cached = _warm_inventory(vault, state_root, state, max_packets)
         if cached is not None:
             return cached
@@ -362,92 +383,88 @@ def scan_inventory(
                 "role": role,
                 "rev": vault_ops._text_rev(text),
                 "sha": sha,
-                "text": text,
+                "body": knowledge_schema.split_frontmatter(text)[1][:2000],
                 "excerpt": knowledge_router._extract_excerpt(text, max_chars=260),
-                "has_peer": has_peer,
+                "linked": sorted(peer_out.get(rel, set()) | peer_in.get(rel, set())),
                 "has_home": has_home,
             })
 
-        # M8: Persistent rotating scan cursor so large vaults (>MAX_SCAN_SOURCES) never starve later notes!
-        total_eligible_sources = len(source_records)
-        cursor_offset = int(state.get("scan_cursor") or 0) if not force_rescan else 0
-        if total_eligible_sources > MAX_SCAN_SOURCES:
-            cursor_offset = cursor_offset % total_eligible_sources
-            rotated = source_records[cursor_offset:] + source_records[:cursor_offset]
-            source_records = rotated[:MAX_SCAN_SOURCES]
-            next_cursor = (cursor_offset + MAX_SCAN_SOURCES) % total_eligible_sources
-        else:
-            next_cursor = 0
+        if _cold and len(source_records) > MAX_PREWARM_SOURCES:
+            return None
 
-        # Stage G1: Retrieval-based topic packet clustering (strictly lexical/local; no remote calls).
-        packets_by_key: dict[str, dict] = {}
+        # Group across the full inventory so peers on opposite sides of a
+        # former scan boundary can still match. The model sees one group at a time.
+        buckets = {}
         for rec in source_records:
-            _, body_only, _ = knowledge_schema.split_frontmatter(rec["text"])
+            if rec["path"].casefold().startswith("inbox/review/"):
+                continue
+            body_only = rec.pop("body")
             prep = knowledge_router.prepare_write(
                 vault, body_only[:2000], title=rec["title"], note_type=rec["role"],
                 exclude_path=rec["path"], limit=6, semantic=False, eidx=eidx, track_usage=False,
             )
-            cands = [c for c in prep["candidates"] if c["path"] != rec["path"]]
-            prots = list(prep.get("protected_targets") or [])
             rec_obj = dict(prep["recommendation"])
-            top_home = None
-            if rec_obj.get("parent_path"):
-                top_home = next((c for c in cands if c["path"] == rec_obj["parent_path"] and c["can_be_parent"]), None)
-            if top_home is None:
-                top_home = next((c for c in cands if c["can_be_parent"]), None)
-            if top_home is not None:
-                bucket_key = f"home::{top_home['path']}"
-                topic_label = top_home["title"]
-            else:
-                tkey = _distinctive_topic_key(rec["title"], body_only)
-                if not tkey:
-                    continue
-                bucket_key = f"orphan-topic::{tkey}"
-                topic_label = tkey
-
-            pkt = packets_by_key.get(bucket_key)
-            if pkt is None:
-                pkt = {
-                    "bucket_key": bucket_key,
-                    "topic_label": topic_label,
-                    "has_canonical_home": top_home is not None,
-                    "sources": [],
-                    "homes_by_path": {},
-                    "protected_by_path": {},
-                }
-                packets_by_key[bucket_key] = pkt
-            if len(pkt["sources"]) >= MAX_PACKET_SOURCES:
+            available = [
+                c for c in prep["candidates"]
+                if c["path"] != rec["path"] and not c.get("external_managed")
+                and not c["path"].casefold().startswith("inbox/review/")
+            ]
+            if not available:
                 continue
-            pkt["sources"].append({
-                "path": rec["path"],
-                "title": rec["title"],
-                "role": rec["role"],
-                "rev": rec["rev"],
-                "sha": rec["sha"],
-                "excerpt": rec["excerpt"],
-                "has_home": rec["has_home"],
-                "recommendation": rec_obj,
-                "top_candidate_paths": [c["path"] for c in cands[:3]],
-            })
-            # Guarantee top_home and recommended parent/target are prioritized into packet homes (M7)!
-            priority_cands = []
-            for p_wanted in (rec_obj.get("parent_path"), rec_obj.get("target_path"), top_home["path"] if top_home else None):
-                if p_wanted:
-                    found = next((c for c in cands if c["path"] == p_wanted), None)
-                    if found and found not in priority_cands:
-                        priority_cands.append(found)
-            for c in [*priority_cands, *cands]:
-                if len(pkt["homes_by_path"]) < MAX_PACKET_HOMES and c["path"] not in pkt["homes_by_path"]:
-                    pkt["homes_by_path"][c["path"]] = c
-            for p in prots:
-                pkt["protected_by_path"][p["path"]] = p
+            cands = _source_candidates(rec, available, rec_obj)
+            # Reserve the router's first result, strongest excerpt match and explicit recommendations.
+            # Don't let the first note consume every slot in a shared packet.
+            priority = {available[0]["path"], cands[0]["path"]}
+            if len(priority) == 1 and len(cands) > 1:
+                priority.add(cands[1]["path"])
+            priority.update(c["path"] for c in cands if c["path"] in (
+                rec_obj.get("parent_path"), rec_obj.get("target_path"),
+            ))
+            buckets.setdefault(cands[0]["path"], []).append(
+                (rec, rec_obj, cands, prep.get("protected_targets") or [], priority)
+            )
 
-        ranked_packets: list[dict] = []
-        for pkt in packets_by_key.values():
-            if not pkt["has_canonical_home"] and len(pkt["sources"]) < 2:
-                continue
-            homes = list(pkt["homes_by_path"].values())[:MAX_PACKET_HOMES]
-            prots = list(pkt["protected_by_path"].values())[:4]
+        def groups():
+            rows, paths = [], set()
+            for bucket in buckets.values():
+                for row in bucket:
+                    if len(rows) >= MAX_PACKET_SOURCES or len(paths | row[4]) > MAX_PACKET_HOMES:
+                        yield rows
+                        rows, paths = [], set()
+                    rows.append(row)
+                    paths.update(row[4])
+            if rows:
+                yield rows
+
+        ranked_packets = []
+        for group in groups():
+            sources, homes_by_path, protected_by_path = [], {}, {}
+            for rec, rec_obj, cands, prots, priority in group:
+                sources.append({
+                    "path": rec["path"],
+                    "title": rec["title"],
+                    "role": rec["role"],
+                    "rev": rec["rev"],
+                    "sha": rec["sha"],
+                    "excerpt": rec["excerpt"],
+                    "has_home": rec["has_home"],
+                    "linked": [c["path"] for c in cands if c["path"] in rec["linked"]],
+                    "recommendation": rec_obj,
+                    "top_candidate_paths": [c["path"] for c in cands[:3]],
+                })
+                for c in cands:
+                    if c["path"] in priority:
+                        homes_by_path.setdefault(c["path"], c)
+                for protected in prots:
+                    protected_by_path[protected["path"]] = protected
+            for rank in range(1, max(len(row[2]) for row in group)):
+                for _, _, cands, _, _ in group:
+                    if rank < len(cands):
+                        c = cands[rank]
+                        homes_by_path.setdefault(c["path"], c)
+            packet_key = "\0".join(s["path"] for s in sources)
+            homes = list(homes_by_path.values())[:MAX_PACKET_HOMES]
+            prots = list(protected_by_path.values())[:4]
             path_to_pkt_ref: dict[str, str] = {}
             for j, h in enumerate(homes, start=1):
                 h = dict(h)
@@ -455,8 +472,11 @@ def scan_inventory(
                 homes[j - 1] = h
                 path_to_pkt_ref[h["path"]] = h["ref"]
             # M7: Re-map EVERY source's recommendation parent_ref / target_ref to packet-local C* IDs!
-            for i, s in enumerate(pkt["sources"], start=1):
+            for i, s in enumerate(sources, start=1):
                 s["sid"] = f"S{i}"
+                s["candidate_refs"] = [
+                    path_to_pkt_ref[c["path"]] for c in group[i - 1][2] if c["path"] in path_to_pkt_ref
+                ]
                 rec_map = dict(s.get("recommendation") or {})
                 p_path = rec_map.get("parent_path")
                 t_path = rec_map.get("target_path")
@@ -464,11 +484,11 @@ def scan_inventory(
                 rec_map["target_ref"] = path_to_pkt_ref.get(t_path) if t_path else None
                 s["recommendation"] = rec_map
             ranked_packets.append({
-                "packet_id": "pkt-" + hashlib.sha256(pkt["bucket_key"].encode("utf-8")).hexdigest()[:10],
-                "topic_label": pkt["topic_label"],
-                "has_canonical_home": pkt["has_canonical_home"],
-                "source_count": len(pkt["sources"]),
-                "sources": pkt["sources"],
+                "packet_id": "pkt-" + hashlib.sha256(packet_key.encode("utf-8")).hexdigest()[:10],
+                "topic_label": sources[0]["title"],
+                "has_canonical_home": any(h["can_be_parent"] for h in homes),
+                "source_count": len(sources),
+                "sources": sources,
                 "canonical_homes": homes,
                 "protected_targets": prots,
             })
@@ -478,10 +498,11 @@ def scan_inventory(
         return {
             "vault": str(vault),
             "scanned_at": datetime.now(timezone.utc).isoformat(),
-            "next_scan_cursor": next_cursor,
+            "next_scan_cursor": 0,
             "counts": {
                 "notes_total": len(notes),
-                "eligible_sources": total_eligible_sources,
+                "eligible_sources": len(source_records),
+                "sources_with_candidates": sum(p["source_count"] for p in ranked_packets),
                 "orphans": len(orphans),
                 "unowned_decisions": len(unowned_decisions),
                 "inbox_backlog": len(inbox_backlog),
@@ -515,7 +536,7 @@ def read_gardener_preferences(
     if mode not in ("", "quick", "ambiguous", "semantic"):
         mode = ""
     saved_route = prefs.get("route") if isinstance(prefs.get("route"), list) else None
-    raw_consented = prefs.get("ai_consented") is True
+    raw_consented = prefs.get("ai_consented") is True and prefs.get("ai_scope") == _AI_SCOPE
     route_matches = True
     if selection is not None:
         route_matches = list(selection.route) == saved_route
@@ -556,6 +577,7 @@ def save_gardener_preferences(
                 prefs["mode"] = m
         if ai_consented is not None:
             prefs["ai_consented"] = bool(ai_consented)
+            prefs["ai_scope"] = _AI_SCOPE
         if provider is not None:
             prefs["provider"] = str(provider)
         if model is not None:
@@ -1079,10 +1101,10 @@ def _already_links_to(vault: Path, source_path: str, source_text: str, target_pa
 def _deterministic_packet_ops(vault: Path, packet: dict, eidx: dict) -> list[dict]:
     """High-precision deterministic proposals driven by the shared `knowledge_router.decide_placement` contract."""
     ops: list[dict] = []
-    if not packet.get("has_canonical_home"):
-        return ops
-    homes_by_path = {h["path"]: h for h in packet.get("canonical_homes") or ()}
     for src in packet.get("sources") or ():
+        homes_by_path = {h["path"]: h for h in packet["canonical_homes"] if h["ref"] in src["candidate_refs"]}
+        if not any(h["can_be_parent"] for h in homes_by_path.values()):
+            continue
         s_path = src["path"]
         s_role = src["role"]
         target_file = vault_ops._resolve_in_vault(vault, s_path)
@@ -1189,10 +1211,10 @@ def _deterministic_packet_ops(vault: Path, packet: dict, eidx: dict) -> list[dic
 def _llm_packet_ops(selection: ProviderSelection, packet: dict, plan_id: str) -> list[dict]:
     """Stage G2: 1 LLM call per bounded topic packet with sanitized excerpts & strict JSON."""
     payload = {
-        "topic": knowledge_router._sanitize_snippet(packet["topic_label"], 96),
         "sources": [
             {
                 "id": s["sid"],
+                "candidate_refs": s["candidate_refs"],
                 "title": knowledge_router._sanitize_snippet(s["title"], 96),
                 "role": s["role"],
                 "excerpt": s["excerpt"],
@@ -1202,16 +1224,15 @@ def _llm_packet_ops(selection: ProviderSelection, packet: dict, plan_id: str) ->
         "canonical_homes": [
             {
                 "id": h["ref"],
-                "title": h["title"],
+                "title": knowledge_router._sanitize_snippet(h["title"], 96),
                 "role": h["role"],
                 "can_be_parent": h["can_be_parent"],
-                "sections": h.get("relevant_sections", [])[:4],
                 "excerpt": h.get("excerpt", ""),
             }
             for h in packet["canonical_homes"]
         ],
         "protected_external": [
-            {"id": f"X{i}", "title": p["title"], "role": p["role"], "protected": True}
+            {"id": f"X{i}", "protected": True}
             for i, p in enumerate(packet.get("protected_targets") or (), start=1)
         ],
     }
@@ -1232,7 +1253,9 @@ def _llm_packet_ops(selection: ProviderSelection, packet: dict, plan_id: str) ->
     parsed = json.loads(stripped)
     if not isinstance(parsed, dict) or not isinstance(parsed.get("operations"), list):
         raise ValueError("Gardener response must contain an 'operations' list.")
-    return [op for op in parsed["operations"] if isinstance(op, dict)]
+    if any(not isinstance(op, dict) for op in parsed["operations"]):
+        raise ValueError("Invalid Gardener operation.")
+    return parsed["operations"]
 
 
 def _feedback_suppresses(
@@ -1288,7 +1311,8 @@ def _plan_promotion_or_consolidation(
         tgt = exact["path"]
         tgt_role = eidx.get("note_roles", {}).get(tgt) or (eidx["by_path"].get(tgt) or {}).get("role") or "note"
         owners_conflict = _owners_conflict_for_consolidation(s_path, tgt, eidx)
-        if (tgt not in eidx["external_managed_paths"]
+        if (not tgt.casefold().startswith("inbox/review/")
+                and tgt not in eidx["external_managed_paths"]
                 and eidx["graph"].statuses.get(tgt) == "active"
                 and not owners_conflict
                 and (s_role == tgt_role or s_role == "note")):
@@ -1318,16 +1342,29 @@ def _plan_promotion_or_consolidation(
     return None
 
 
+def _proposal_key(op):
+    return tuple(op.get(k) for k in (
+        "source_path", "action", "verb", "target_path", "source_sha", "target_rev",
+    ))
+
+
+def _pending_keys(plans):
+    return {_proposal_key(op) for plan in plans if plan.get("status") == "pending"
+            for op in plan.get("operations") or () if isinstance(op, dict) and op.get("status") == "pending"}
+
+
 def plan_garden(
     vault: Path,
     selection: ProviderSelection | None = None,
     *,
     mode: str | None = None,
-    max_packets: int = 10,
+    max_packets: int | None = None,
     max_model_packets: int | None = None,
     include_existing_linked: bool = False,
     include_promotions: bool = False,
     include_conflict_repairs: bool = True,
+    stop_ai=None,
+    progress=None,
     force_rescan: bool = False,
     dry_run: bool = False,
     state_root: Path | None = None,
@@ -1341,7 +1378,7 @@ def plan_garden(
     - `semantic`: full model-assisted review across all packets via `selection`.
     """
     vault = vault.expanduser().resolve(strict=True)
-    if max_packets < 1:
+    if max_packets is not None and max_packets < 1:
         raise ValueError("max_packets must be >= 1")
     if max_model_packets is not None and max_model_packets < 1:
         raise ValueError("max_model_packets must be >= 1")
@@ -1372,11 +1409,6 @@ def plan_garden(
         max_packets=max_packets,
         state_root=state_root,
     )
-    if not dry_run:
-        with _gardener_lock(gdir):
-            st_cur = _load_json(state_path, {"version": 1, "fingerprints": {}, "rejected": {}, "feedback": []})
-            st_cur["scan_cursor"] = int(inventory.get("next_scan_cursor") or 0)
-            _save_json(state_path, st_cur)
 
     today = datetime.now().strftime("%Y-%m-%d")
     plan_id = "garden-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6]
@@ -1387,7 +1419,16 @@ def plan_garden(
     seen_relates_pairs: set[tuple[str, str]] = set()
     seen_primary_parent_sources: set[str] = set()
     llm_packets_sent = 0
-    quota_hit = False
+    failures = skipped = deferred = 0
+    pause_reason = ""
+    # Only remember successful reviews. Never persist model input or responses.
+    noops, pending, reviewed = set(), set(), set()
+    if selection is not None and not force_rescan:
+        noops.update(state.get("ai_noops") or [])
+        for existing in list_garden_plans(vault, state_root=state_root):
+            if existing.get("status") == "pending":
+                pending.update(existing.get("ai_reviews") or [])
+    current_noops = set()
 
     with _bound_vault(vault):
         eidx = vault_ops.build_entity_index(vault)
@@ -1397,7 +1438,7 @@ def plan_garden(
         }
         planned_supersedes = {k: set(v) for k, v in eidx["supersession_graph"].items()}
 
-        def _validate_and_collect(raw_ops_batch: list[dict], packet: dict, allowed_src_by_id: dict, cand_map: dict) -> set[str]:
+        def _validate_and_collect(raw_ops_batch: list[dict], packet: dict, allowed_src_by_id: dict, cand_map: dict, *, model=False) -> set[str]:
             """Validate one batch of raw ops and return the set of covered SIDs."""
             covered: set[str] = set()
             for raw_op in raw_ops_batch:
@@ -1415,6 +1456,16 @@ def plan_garden(
                     rejected_by_validator.append({"source": src["path"], "reason": f"unknown_target:{tid}"})
                     continue
 
+                if tid not in src["candidate_refs"]:
+                    rejected_by_validator.append({"source": src["path"], "reason": "target_outside_source_candidates"})
+                    continue
+                target_quote = str(raw_op.get("target_evidence") or "").strip() if model else ""
+                if model and not any(knowledge_schema.verify_evidence_quote(text, target_quote) for text in (
+                    knowledge_router._sanitize_snippet(cand_map[tid]["title"], 96), cand_map[tid].get("excerpt") or "",
+                )):
+                    rejected_by_validator.append({"source": src["path"], "reason": "missing_target_evidence"})
+                    continue
+
                 if vault_ops._is_live_capture_path(src["path"]) and action != "set_parent":
                     rejected_by_validator.append({"source": src["path"], "reason": "live_capture_body_protected"})
                     continue
@@ -1427,11 +1478,16 @@ def plan_garden(
                     continue
 
                 verb = str(raw_op.get("verb") or ("part_of" if action == "set_parent" else "relates_to")).strip().lower()
+                if action == "add_relation" and verb == "relates_to" and cand_map[tid]["path"] in src.get("linked", ()):
+                    continue
                 if action == "supersede":
                     verb = "supersedes"
                 elif action == "set_parent":
                     verb = "part_of"
                 evidence = str(raw_op.get("evidence") or "").strip()
+                if model and not knowledge_schema.verify_evidence_quote(src["excerpt"], evidence):
+                    rejected_by_validator.append({"source": src["path"], "reason": "missing_source_evidence"})
+                    continue
 
                 if action == "set_parent":
                     router_prop = {"action": "link", "project": tid, "evidence": evidence}
@@ -1530,7 +1586,8 @@ def plan_garden(
                 validated_ops.append({
                     "op_id": op_id,
                     "packet_id": packet["packet_id"],
-                    "topic_label": packet["topic_label"],
+                    "topic_label": src["title"],
+                    "target_evidence": target_quote,
                     "status": "pending",
                     "action": action,
                     "source_path": src["path"],
@@ -1552,46 +1609,67 @@ def plan_garden(
                 })
             return covered
 
-        for packet in inventory["packets"]:
+        total = len(inventory["packets"])
+        for position, packet in enumerate(inventory["packets"], 1):
+            if progress:
+                progress(position, total, llm_packets_sent)
             src_by_id = {s["sid"]: s for s in packet["sources"]}
             cand_map = {h["ref"]: h for h in packet["canonical_homes"]}
             for idx_x, prot in enumerate(packet.get("protected_targets") or (), start=1):
                 cand_map[f"X{idx_x}"] = prot
 
-            if selection is not None and mode_norm == "semantic":
-                under_budget = max_model_packets is None or llm_packets_sent < max_model_packets
-                if not quota_hit and under_budget:
-                    llm_packets_sent += 1
-                    try:
-                        raw_ops = _llm_packet_ops(selection, packet, plan_id)
-                        _validate_and_collect(raw_ops, packet, src_by_id, cand_map)
-                    except QuotaExhaustedError as exc:
-                        errors.append({"packet": packet["packet_id"], "error": str(exc), "quota_exhausted": True})
-                        quota_hit = True
-                    except (ProviderError, ValueError) as exc:
-                        errors.append({"packet": packet["packet_id"], "error": str(exc)})
-            elif selection is not None and mode_norm == "ambiguous":
-                # M12: Validate deterministic ops FIRST so rejected deterministic ops don't hide sources from LLM!
-                det_ops = _deterministic_packet_ops(vault, packet, eidx)
-                covered_sids = _validate_and_collect(det_ops, packet, src_by_id, cand_map)
-                ambiguous_sources = [s for s in packet["sources"] if s["sid"] not in covered_sids]
-                # M11: On quota exhaustion or model packet cap, keep running deterministic ops for remaining packets!
-                under_budget = max_model_packets is None or llm_packets_sent < max_model_packets
-                if ambiguous_sources and not quota_hit and under_budget:
-                    sub_pkt = {**packet, "sources": ambiguous_sources}
-                    sub_src_by_id = {s["sid"]: s for s in ambiguous_sources}
-                    llm_packets_sent += 1
-                    try:
-                        llm_raw = _llm_packet_ops(selection, sub_pkt, plan_id)
-                        _validate_and_collect(llm_raw, packet, sub_src_by_id, cand_map)
-                    except QuotaExhaustedError as exc:
-                        errors.append({"packet": packet["packet_id"], "error": str(exc), "quota_exhausted": True})
-                        quota_hit = True
-                    except (ProviderError, ValueError) as exc:
-                        errors.append({"packet": packet["packet_id"], "error": str(exc)})
+            request = packet
+            if selection is None or mode_norm == "ambiguous":
+                # Validate local matches first. Only unresolved notes go to AI.
+                local = _deterministic_packet_ops(vault, packet, eidx)
+                covered = _validate_and_collect(local, packet, src_by_id, cand_map)
+                if selection is None:
+                    continue
+                unresolved = [s for s in packet["sources"] if s["sid"] not in covered]
+                if not unresolved:
+                    continue
+                refs = {ref for s in unresolved for ref in s["candidate_refs"]}
+                request = {**packet, "sources": unresolved, "source_count": len(unresolved),
+                           "canonical_homes": [c for c in packet["canonical_homes"] if c["ref"] in refs]}
+                src_by_id = {s["sid"]: s for s in unresolved}
+
+            key = hashlib.sha256(json.dumps(
+                [GARDENER_SYSTEM_PROMPT, selection.route, mode_norm, request],
+                sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+            ).encode()).hexdigest()
+            if key in noops or key in pending:
+                if key in noops:
+                    current_noops.add(key)
+                skipped += 1
+                continue
+            if not pause_reason:
+                if stop_ai is not None and stop_ai.is_set():
+                    pause_reason = "user"
+                elif max_model_packets is not None and llm_packets_sent >= max_model_packets:
+                    pause_reason = "budget"
+            if pause_reason:
+                deferred += 1
+                continue
+
+            llm_packets_sent += 1
+            try:
+                raw = _llm_packet_ops(selection, request, plan_id)
+                rejected_before = len(rejected_by_validator)
+                covered = _validate_and_collect(raw, packet, src_by_id, cand_map, model=True)
+            except QuotaExhaustedError as exc:
+                errors.append({"packet": packet["packet_id"], "error": str(exc), "quota_exhausted": True})
+                pause_reason = "quota"
+            except (ProviderError, ValueError) as exc:
+                errors.append({"packet": packet["packet_id"], "error": str(exc)})
+                failures += 1
+                if failures >= 3:
+                    pause_reason = "provider"
             else:
-                det_ops = _deterministic_packet_ops(vault, packet, eidx)
-                _validate_and_collect(det_ops, packet, src_by_id, cand_map)
+                failures = 0
+                if covered:
+                    reviewed.add(key)
+                elif len(rejected_by_validator) == rejected_before:
+                    current_noops.add(key)
 
         # Phase 5B: Decoupled promotion & consolidation scan across ALL active Inbox/automatic-notes/*
         # (including already-owned notes skipped by orphan-only packets!).
@@ -1727,6 +1805,12 @@ def plan_garden(
                     "diff_preview": diff_preview,
                 })
 
+        # Local moves and repairs are independent of AI packet caching. Do not
+        # requeue identical proposals while their source and target are unchanged.
+        if validated_ops and not force_rescan:
+            existing_keys = _pending_keys(list_garden_plans(vault, state_root=state_root))
+            validated_ops = [op for op in validated_ops if _proposal_key(op) not in existing_keys]
+
         # Order operations safely: repair pre-existing structural conflicts FIRST, then in-place parent/relation edits,
         # then consolidations, and file moves (`promote_note`) LAST so combined edits never collide with prior conflicts or moves.
         validated_ops.sort(key=lambda op: _OP_EXECUTION_PHASE.get(op.get("action") or "", 2))
@@ -1751,6 +1835,9 @@ def plan_garden(
             "is_local": selection.provider in _LOCAL_PROVIDERS,
             "mode": mode_norm,
             "packets_sent": llm_packets_sent,
+            "unchanged": skipped,
+            "deferred": deferred,
+            "pause_reason": pause_reason,
         }
         if selection is not None
         else {"provider": "local", "model": "deterministic", "is_local": True, "mode": "quick", "packets_sent": 0}
@@ -1771,11 +1858,25 @@ def plan_garden(
         "rejected_sample": rejected_by_validator[:15],
         "errors": errors,
     }
+    if reviewed:
+        plan["ai_reviews"] = sorted(reviewed)
+    if (selection is not None and not dry_run and max_packets is None
+            and (current_noops or state.get("ai_noops"))):
+        with _gardener_lock(gdir):
+            saved = _load_json(state_path, {"version": 1}, strict=True)
+            saved["ai_noops"] = sorted(current_noops)
+            _save_json(state_path, saved)
     if not dry_run and validated_ops:
         plans_path = gdir / "garden-plans.json"
         with _gardener_lock(gdir):
             store = _load_json(plans_path, {"version": 1, "plans": []}, strict=True, schema={"plans": list})
             plans = [p for p in (store.get("plans") or []) if isinstance(p, dict)]
+            if not force_rescan:
+                pending_keys = _pending_keys(plans)
+                if any(_proposal_key(op) in pending_keys for op in validated_ops):
+                    # Another scan won the race. Don't save a partial combined diff.
+                    plan.update(status="empty", operations=[])
+                    return plan
             plans.insert(0, plan)
             store["plans"] = plans[:25]
             _save_json(plans_path, store)
@@ -2842,7 +2943,7 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--dismiss", metavar="PLAN_ID:OP_ID", help="Dismiss one proposed operation permanently")
     group.add_argument("--undo", metavar="BATCH_ID", help="Rollback a grouped Gardener batch")
     parser.add_argument("--dry-run", action="store_true", help="Preview without persisting state or mutating the vault")
-    parser.add_argument("--max-packets", type=int, default=10, help="Max topic packets per run (default 10)")
+    parser.add_argument("--max-packets", type=int, default=None, help="Optional limit on topic groups (default: all)")
     parser.add_argument("--max-model-packets", type=int, default=None,
                         help="Optional cap on packets sent to AI in ambiguous/semantic mode")
     parser.add_argument("--mode", choices=("quick", "auto", "ambiguous", "semantic"), default="quick",
@@ -2859,7 +2960,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--execute-undo", action="store_true", help="Execute rollback (default --undo is dry-run plan)")
     args = parser.parse_args(argv)
 
-    if args.max_packets < 1:
+    if args.max_packets is not None and args.max_packets < 1:
         parser.error("--max-packets must be >= 1")
     if args.max_model_packets is not None and args.max_model_packets < 1:
         parser.error("--max-model-packets must be >= 1")

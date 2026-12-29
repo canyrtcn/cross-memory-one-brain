@@ -32,6 +32,7 @@ class UpdatesPanel(tk.Frame):
         self.release = self.prepared = None
         self.checked_ts = 0
         self.future = self.check_timer = None
+        self.connection_deadline = 0.0
         self.status = tk.StringVar()
         self.checked = tk.StringVar()
         self.version = tk.StringVar()
@@ -81,6 +82,7 @@ class UpdatesPanel(tk.Frame):
         self.paths = ttk.Button(self, style="Quiet.TButton", command=self.review_paths)
         self.paths.grid(row=4, column=0, sticky="w", pady=(px(6), 0))
         self.connection_timer = None
+        self.retrying = False
         self.follow = tk.BooleanVar(value=not self.sandbox and auto_connections.enabled(app.desktop))
         self.follow_check = app.caption(
             ttk.Checkbutton(self, variable=self.follow, command=self.toggle_connections, style="Updates.TCheckbutton"),
@@ -98,14 +100,14 @@ class UpdatesPanel(tk.Frame):
     def describe_connections(self):
         t, result = self.app.t, self.result
         if not self.follow.get():
-            message = t("Back up and update MCP paths and Hermes runtime files after clients close. Custom files need review.")
+            message = t("After clients close, back up and update MCP paths, Hermes files and standard Codex names. Review custom settings manually.")
         elif result is None:
             message = t("CM1B checks existing connections on launch and when apps refresh.")
         else:
             parts = []
             for names, template in (
                 (result.updated, "Updated · {names}"),
-                (result.waiting, "Waiting for exit · {names}"),
+                (result.waiting, "Automatic retry pending · {names}"),
                 (result.review, "Review manually · {names}"),
             ):
                 if names:
@@ -126,11 +128,13 @@ class UpdatesPanel(tk.Frame):
         self.result = None
         self.describe_connections()
         self.schedule_connections()
+        self.announce_connections()
 
-    def schedule_connections(self, delay=800):
+    def schedule_connections(self, delay=800, *, retry=False):
         if self.connection_timer is not None:
             self.root.after_cancel(self.connection_timer)
             self.connection_timer = None
+        self.retrying = retry
         if self.follow.get() and not self.sandbox:
             self.connection_timer = self.root.after(delay, self.update_connections)
 
@@ -139,26 +143,33 @@ class UpdatesPanel(tk.Frame):
         app = self.app
         if not self.follow.get() or self.sandbox:
             return
-        if app.busy:
-            self.schedule_connections(5000)
+        if app.busy or app.connection_prompt is not None:
+            self.schedule_connections(5000, retry=self.retrying)
+            return
+        if self.retrying and self.result and self.result.still_busy():
+            self.schedule_connections(30000, retry=True)
             return
         entries = list(app.rows.values())
 
         def work():
             from .connections import client_status
             result = auto_connections.reconcile(app.desktop, entries)
-            refreshed = [(client, client_status(app.desktop, client)) for client, _ in entries] if result.updated else None
+            # The user may have repaired a connection while we waited for a client to exit.
+            refreshed = [(client, client_status(app.desktop, client)) for client, _ in entries]
             return result, refreshed
 
         def done(data):
             self.result, rows = data
-            if rows:
+            if rows and rows != entries:
                 app.set_rows(rows)
             self.describe_connections()
             if self.result.waiting:
-                self.schedule_connections(60000)
+                delay = 30000 if all(self.result.blockers) else 120000
+                self.schedule_connections(delay, retry=True)
+            elif self.pending_paths() and not self.result.review:
+                self.connection_text.set(app.t("Check the last tool discovery in Integrations."))
 
-        app.run(work, done, "Checking MCP connections…", "Automatic connection update stopped. Review connections.")
+        app.run(work, done, "", "Automatic connection update stopped. Review connections.")
 
     def relabel(self):
         self.describe_connections()
@@ -167,7 +178,18 @@ class UpdatesPanel(tk.Frame):
 
     def pending_paths(self):
         return [item for item, (client, status) in self.app.rows.items()
-                if client.installed and status.upgrade_available and status.vault in self.app.vaults]
+                if client.installed and (
+                    status.state in ("Needs repair", "Check settings") or
+                    ((status.upgrade_available or status.name_update or status.last_other_version) and status.vault in self.app.vaults))]
+
+    def announce_connections(self):
+        # Give the automatic pass a chance to fix a stale route before notifying.
+        if self.app.busy or (self.connection_timer is not None and not self.retrying):
+            return
+        rows = self.app.rows
+        pending = {(rows[i][0].kind, rows[i][0].config) for i in self.pending_paths()
+                   if rows[i][1].state != "Disabled"}
+        self.app.background.connection_review(pending)
 
     def review_paths(self):
         # Navigate to the saved vault. Only the existing, verified per-client
@@ -186,10 +208,13 @@ class UpdatesPanel(tk.Frame):
         app.apps.selection_set(item)
         app.apps.focus(item)
         app.apps.see(item)
-        app.set_vault(app.rows[item][1].vault)
+        saved = app.rows[item][1].vault
+        if saved in app.vaults:
+            app.set_vault(saved)
         app.render_controls()
 
     def controls(self):
+        self.announce_connections()
         pending = self.pending_paths()
         if pending:
             self.paths.configure(text=self.app.t("Review connections ({count})", count=len(pending)))
@@ -236,7 +261,7 @@ class UpdatesPanel(tk.Frame):
                 message = t("Move CM1B.app into /Applications before preparing an update.")
             elif release.asset.name == WINDOWS_SETUP:
                 message = t(
-                    "{package} · {size:.1f} MiB. Run the verified installer to upgrade CM1B in place and keep your shortcuts.",
+                    "{package} · {size:.1f} MiB. Install the new version alongside your current one.",
                     package=package, size=size,
                 )
             else:
@@ -314,7 +339,7 @@ class UpdatesPanel(tk.Frame):
             confirm_body = (
                 t(
                     "Download and verify the CM1B {version} installer?\n\n"
-                    "The installer upgrades this installation in place while keeping your Obsidian vaults, settings, and shortcuts intact.",
+                    "Setup installs the new version in a separate folder. Open connections keep using the previous version.",
                     version=release.version,
                 )
                 if release.asset.name == WINDOWS_SETUP
@@ -325,6 +350,8 @@ class UpdatesPanel(tk.Frame):
                     version=release.version,
                 )
             )
+            if release.asset.name == WINDOWS_SETUP:
+                confirm_body += "\n\n" + t("Keep working. When ready, open the new CM1B from the Start menu and check Integrations.")
             if not messagebox.askokcancel(t("Prepare CM1B update"), confirm_body, parent=self.root):
                 return
 
@@ -346,9 +373,9 @@ class UpdatesPanel(tk.Frame):
                 if not opened:
                     message = "The package is ready. Open the updated app to review your connections."
                 elif release.asset.name == WINDOWS_SETUP:
-                    message = "The installer has started. Quit CM1B and close connected clients before continuing."
+                    message = "Setup started. Connected apps can stay open. When ready, exit this CM1B window and open the new version from Start."
                 else:
-                    message = ("Finish any work and quit this version, including the tray. "
+                    message = ("Connected apps can stay open. Exit this CM1B version when ready. "
                                "Keep the old folder until you check your connections and schedules.")
                 self.status.set(t(message))
 

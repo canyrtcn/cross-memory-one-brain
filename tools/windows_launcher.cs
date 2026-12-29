@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
@@ -36,6 +38,43 @@ internal static class WindowsLauncher
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { } // PER_MONITOR_AWARE_V2
 
         string package = AppDomain.CurrentDomain.BaseDirectory;
+        // The root EXE is a copy of the chosen version's launcher. Existing
+        // MCP servers retain their exact Python executable and import paths.
+        string versions = Path.Combine(package, "versions");
+        if (Directory.Exists(versions))
+        {
+            try
+            {
+                var self = System.Reflection.Assembly.GetExecutingAssembly();
+                string digest = HashFile(self.Location);
+                string leaf = self.GetName().Version.ToString(3) + "-" + digest.Substring(0, 16);
+                string home = Path.Combine(versions, leaf);
+                string exe = Path.Combine(home, "CM1B.exe");
+                if (Directory.Exists(home))
+                {
+                    foreach (string part in new string[] { versions, home, exe })
+                        if ((File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0)
+                            return Error("Invalid CM1B installation folder.");
+                    if (HashFile(exe) != digest || Directory.Exists(Path.Combine(home, "versions")))
+                        return Error("The CM1B launcher does not match the installed package.");
+                    // Only the fixed flags validated above can be forwarded.
+                    var start = new ProcessStartInfo(exe, String.Join(" ", args));
+                    start.WorkingDirectory = home;
+                    start.UseShellExecute = false;
+                    using (var child = Process.Start(start))
+                    {
+                        if (child == null) return 1;
+                        if (!tray && (args.Length == 0 || args[0] != "--sandbox-smoke")) return 0;
+                        child.WaitForExit();
+                        return child.ExitCode;
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                return Error("CM1B could not open the installed version. " + error.Message);
+            }
+        }
         string runtime = Path.Combine(package, "runtime");
         string python = Path.Combine(runtime, "python.exe");
         string app = Path.Combine(package, "app");
@@ -76,6 +115,13 @@ internal static class WindowsLauncher
         {
             return Error("Windows could not open the CM1B runtime.\n\n" + error.Message);
         }
+    }
+
+    private static string HashFile(string path)
+    {
+        using (var file = File.OpenRead(path))
+        using (var hash = SHA256.Create())
+            return BitConverter.ToString(hash.ComputeHash(file)).Replace("-", "").ToLowerInvariant();
     }
 
     private static string FindPythonDll(string runtime)

@@ -18,11 +18,14 @@ from payload.scripts.osb_platform import file_lock
 from payload.scripts.review_queue import (ReviewError, filesafe, private_directory,
                                          read_private, replace_private)
 
-DEFAULTS = dict(login=False, hidden=False, close=False, notifications=False, pending=False, maintenance=False)
+DEFAULTS = dict(login=False, hidden=False, close=False, notifications=False, pending=False, maintenance=False, connections=True)
+# Existing profiles keep their choices. The sandbox never registers a login command.
+FIRST_RUN = dict(DEFAULTS, login=True, hidden=True, close=True, notifications=True)
 LABELS = dict(login="Start CM1B when I sign in", hidden="Start in the tray at sign-in",
               close="Close to tray", notifications="Desktop notifications",
               pending="Notify me about pending notes",
-              maintenance="Notify me when maintenance finishes")
+              maintenance="Notify me when maintenance finishes",
+              connections="Notify me when connections need attention")
 REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 REG_NAME = "CM1B Desktop"
 IDENTIFIER = "com.cm1b.desktop.login"
@@ -32,8 +35,11 @@ def options(desktop):
     if desktop.sandbox:
         return DEFAULTS.copy()
     try:
-        data = json.loads(read_private(desktop.state_dir / "desktop/background.json") or b"{}")
-        prefs = {k: data.get(k) is True for k in DEFAULTS}
+        raw = read_private(desktop.state_dir / "desktop/background.json")
+        if raw is None:
+            return FIRST_RUN.copy()
+        data = json.loads(raw)
+        prefs = {k: data.get(k, default) is True for k, default in DEFAULTS.items()}
         if "notifications" not in data:
             prefs["notifications"] = prefs["pending"] or prefs["maintenance"]
         return prefs
@@ -171,6 +177,7 @@ class Background:
         self.timer = None
         self.signal = app.desktop.state_dir / "desktop/show"
         self.last_signal = self.signal.stat().st_mtime_ns if self.signal.is_file() else 0
+        self.connection_notices = set()
         self.maintenance_receipt = None
         self.check_at = 0.0
 
@@ -181,6 +188,7 @@ class Background:
             try:
                 save(self.app.desktop, self.prefs)
             except (OSError, ReviewError, ValueError):
+                self.prefs.update(login=False, hidden=False)
                 self.app.notice_text("Could not update startup settings.", error=True)
         self.defer_hide = login and self.prefs["hidden"]
         if self.needs_tray():
@@ -194,11 +202,22 @@ class Background:
         return self.prefs["close"] or self.prefs["hidden"] or (
             sys.platform == "win32" and self.prefs["notifications"])
 
+    def connection_review(self, keys):
+        """Announce a new unresolved connection once, including after a busy-client retry."""
+        self.connection_notices.intersection_update(keys)
+        if (self.app.desktop.sandbox or not self.prefs["notifications"] or not self.prefs["connections"]
+                or (sys.platform == "win32" and not self.ready) or not keys - self.connection_notices):
+            return
+        self.connection_notices.update(keys)
+        self.app.worker.submit(self.notify, "connections")
+
     def notify(self, event):
         """Run in a worker. A failed delivery must not consume a draft notification."""
         if self.app.desktop.sandbox or not self.prefs["notifications"]:
             return False
         if event.startswith("drafts:") and not self.prefs["pending"]:
+            return False
+        if event == "connections" and not self.prefs["connections"]:
             return False
         if event == "maintenance" and not self.prefs["maintenance"]:
             return False
@@ -360,6 +379,7 @@ class Background:
         if verb == "ready":
             self.ready = True
             self.send(str(self.pending))
+            self.app.updates.announce_connections()
             self.defer_hide = False
             return
         if verb == "gone":

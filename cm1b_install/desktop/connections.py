@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import codecs
+from datetime import datetime
+from functools import lru_cache
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -19,7 +21,8 @@ from ruamel.yaml.error import YAMLError
 import tomlkit
 import yaml
 
-from tools.release_manifest import check_manifest
+from payload.scripts import review_queue
+from tools.release_manifest import check_manifest, project_data
 
 from .. import setup_cli as setup
 from ..guarded_review import GuardedReview
@@ -52,6 +55,11 @@ class Status:
     read_only: bool = False
     server_name: str = ""
     profile_update: bool = False
+    # The server key is part of Codex tool IDs. A rename requires consent,
+    # independently of launcher upgrades and automatic path tracking.
+    name_update: bool = False
+    # A discovery receipt is historical evidence, never proof a process is running.
+    last_other_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -194,13 +202,19 @@ class Configuration:
         bom = codecs.BOM_UTF8 if (self.before or b"").startswith(codecs.BOM_UTF8) else b""
         return bom + text.encode("utf-8")
 
-    def codex_display_name(self) -> bytes:
+    def codex_display_name(self, entry: dict | None = None) -> bytes:
         """Opt-in only. Keep TOML comments, scoped tool settings and the user's other tables."""
         if self.kind != "codex" or "cm1b" not in self.servers or "CM1B" in self.servers:
             raise ValueError("Check the existing CM1B server name before connecting.")
         expected = dict(self.servers)
         expected["CM1B"] = expected.pop("cm1b")
-        updated = re.sub(r"(?m)^(\s*\[\s*mcp_servers\s*\.\s*)cm1b(?=\s*[.\]])", r"\1CM1B", self.text)
+        text = self.text
+        if entry is not None and entry != expected["CM1B"]:
+            text = self.edit("cm1b", entry).decode("utf-8-sig")
+            expected["CM1B"] = entry
+        # Match table headers only, including quoted keys and nested tool settings.
+        header = r"""(?m)^([ \t]*\[[ \t]*(?:"mcp_servers"|'mcp_servers'|mcp_servers)[ \t]*\.[ \t]*)(['"]?)cm1b\2(?=[ \t]*[.\]])"""
+        updated = re.sub(header, r"\1\2CM1B\2", text)
         if self.parse(updated) != {**self.value, "mcp_servers": expected}:
             raise ValueError("Review the Codex server name manually.")
         return (codecs.BOM_UTF8 if self.before.startswith(codecs.BOM_UTF8) else b"") + updated.encode("utf-8")
@@ -241,6 +255,61 @@ def connection_id(client: Client, vault: Path) -> str:
     return sha256(scope.encode("utf-8")).hexdigest()[:24]
 
 
+def _server_alive(data):
+    """A historical receipt cannot by itself justify a restart suggestion."""
+    pid = data.get("server_pid")
+    if type(pid) is not int or not 0 < pid < 2**32:
+        return False
+    try:
+        import psutil
+    except ImportError:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        return (proc.create_time() == data.get("server_start") and proc.is_running()
+                and proc.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD))
+    except (psutil.Error, OSError, RuntimeError, ValueError, OverflowError):
+        return False
+
+
+def last_discovery(desktop, client, vault, *, active_only=False):
+    """Never display paths, client-supplied text, or the contents of a previous message."""
+    path = desktop.state_dir / "connections" / (connection_id(client, vault) + ".json")
+    try:
+        if path.resolve().is_relative_to(vault.resolve()):
+            return None
+        data = json.loads(review_queue.read_private(path) or b"{}")
+        stamp = datetime.fromisoformat(data["at"]).astimezone()
+        version = data["version"]
+        if (
+            not isinstance(version, str)
+            or not all(i.isdecimal() for i in version.split("."))
+            or len(version) > 24
+            or (active_only and not _server_alive(data))
+        ):
+            return None
+        return stamp.strftime("%Y-%m-%d %H:%M"), version, data.get("capture"), data.get("read_only") is True
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, review_queue.ReviewError):
+        return None
+
+
+@lru_cache(maxsize=2)
+def _package_version(root):
+    return project_data(root)[1]
+
+
+def _other_version(desktop, client, connection):
+    if connection.entry.get("env", {}).get("CM1B_CONNECTION_ID") != connection_id(client, connection.vault):
+        return ""
+    seen = last_discovery(desktop, client, connection.vault, active_only=True)
+    if not seen or not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", seen[1]):
+        return ""
+    try:
+        return seen[1] if seen[1] != _package_version(setup.PKG) else ""
+    except (OSError, ValueError, IndexError, TypeError):
+        return ""
+
+
 def launcher_available(desktop: Desktop, connection: Connection) -> bool:
     command = connection.entry.get("command")
     if not connection.script.is_file() or not isinstance(command, str) or not command:
@@ -257,6 +326,8 @@ def locate_connection(client: Client, config: Configuration, parked: bytes | Non
     names = ("CM1B", "cm1b", "obsidian") if client.kind == "codex" else ("cm1b", "obsidian")
     matches = [match for key in names if key in config.servers
                if (match := existing_connection(client, key, config.servers[key])) is not None]
+    if client.kind == "codex" and sum(k.casefold() == "cm1b" for k in config.servers) > 1:
+        raise ValueError("Check the existing CM1B server name before connecting.")
     if len(matches) > 1:
         raise ValueError("Two CM1B entries are present. Choose the entry to keep in the app settings.")
     if matches:
@@ -344,6 +415,8 @@ def client_status(desktop: Desktop, client: Client) -> Status:
             return Status(state, connection.vault, backup_vault=backup, capture=mode,
                           read_only=connection.entry.get("env", {}).get("OBSIDIAN_READ_ONLY") == "1",
                           server_name=connection.name, profile_update=profile_update,
+                          last_other_version=_other_version(desktop, client, connection) if state == "Connected" else "",
+                          name_update=client.kind == "codex" and state == "Connected" and connection.name == "cm1b",
                           upgrade_available=update, guarded_upgrade=guarded)
         if not client.installed:
             return Status("App not detected")

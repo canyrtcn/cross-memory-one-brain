@@ -135,7 +135,10 @@ jobs:
           Invoke-TimedProcess -FilePath $instExe -ArgumentList @("--sandbox-smoke") -TimeoutSeconds 60 -Label "Installed Setup smoke"
 
           # Reinstall into a populated directory and check both previously cleared trees.
-          $sentinels = @((Join-Path $instDir "app/user-note.md"), (Join-Path $instDir "runtime/user-data.txt"))
+          $versions = @(Get-ChildItem -Directory -LiteralPath (Join-Path $instDir "versions"))
+          if ($versions.Count -ne 1) { throw "Expected one installed CM1B build" }
+          $versionDir = $versions[0].FullName
+          $sentinels = @((Join-Path $versionDir "app/user-note.md"), (Join-Path $versionDir "runtime/user-data.txt"))
           foreach ($file in $sentinels) { [IO.File]::WriteAllText($file, "preserve this content") }
           Invoke-TimedProcess -FilePath $setup -ArgumentList @("/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=`"$instDir`"") -TimeoutSeconds 120 -Label "In-place Inno reinstall"
           foreach ($file in $sentinels) {

@@ -98,7 +98,13 @@ Codex, Claude Code and Antigravity can use the local daily backup schedule and o
 
 ## Review a vault locally
 
-Open **Pending Notes → Wiki Gardener → Vault triage**, call **obsidian_vault_health** with **triage=true**, or run the CLI from the source directory.
+Open **Wiki Gardener → Vault triage**, call **obsidian_vault_health** with **triage=true**, or run the CLI from the source directory.
+
+Each source has its own candidate list. Review drafts in `Inbox/review/` stay out of AI matching. An AI suggestion must quote both notes. Compare the highlighted text and the proposed change before applying it. Matching quotes help you check the relationship, but you still decide whether it is useful. A normal repeat scan skips pending changes while both notes remain unchanged.
+
+**Scan vault** processes eligible matches in small groups. Quick scan stays local. Smart review sends only unresolved matches to your maintenance model. Full review considers all eligible groups. Check the model before choosing **Start scan**. The first expanded review asks for fresh consent. **Stop AI** lets the current request finish. Scan again to continue. Unchanged groups with pending suggestions or no suggested changes can be skipped. Review suggestions before applying them. CLI users can limit requests with `--max-model-packets` or repeat the review with `--force-rescan`.
+
+**Wiki Bahçıvanı → Kasayı tara** uygun notları küçük gruplar hâlinde işler. Hızlı tarama yereldir. Akıllı inceleme yalnızca belirsiz eşleşmeleri bakım modeline gönderir. Tam inceleme tüm uygun grupları değerlendirir. Genişletilmiş ilk taramada modeli kontrol edip **Taramayı başlat** seçeneğini kullanın. **AI’ı durdur** mevcut isteğin tamamlanmasını bekler. Devam etmek için yeniden tarayın. Değişmeyen ve sonucu hâlâ geçerli olan gruplar tekrar gönderilmez. Öneriler siz onaylayınca uygulanır.
 
 ~~~text
 uv run --locked python -B -m cm1b_install.project_context --vault "VAULT_PATH" triage --stale-days 180

@@ -77,11 +77,24 @@ READ_ONLY_TOOLS = frozenset({"obsidian_search", "obsidian_read_note", "obsidian_
 instructions = live_capture.READ_INSTRUCTIONS
 if live_capture.enabled():
     instructions += "\n\n" + live_capture.instructions()
-SERVER_VERSION = "1.32.1"
+SERVER_VERSION = "1.32.2"
 mcp = FastMCP("CM1B", instructions=None if READ_ONLY else instructions)
 # FastMCP 1.x would otherwise advertise the SDK version during initialize.
 mcp._mcp_server.version = SERVER_VERSION
 _discovery_recorded = False
+
+
+def _discovery_process():
+    """Distinguish a live discovery from history after exit or PID reuse."""
+    try:
+        import psutil
+    except ImportError:
+        return {}
+    try:
+        server = psutil.Process()
+        return {"server_pid": server.pid, "server_start": server.create_time()}
+    except (psutil.Error, OSError, RuntimeError, ValueError):
+        return {}
 
 
 async def _advertise_tools():
@@ -96,6 +109,7 @@ async def _advertise_tools():
             project_bindings._assert_safe_private_path(path, vault_ops.resolve_vault())
             queue.replace_private(path, queue.encode({
                 "at": queue.timestamp(), "version": SERVER_VERSION, "count": len(tools),
+                **_discovery_process(),
                 "read_only": READ_ONLY,
                 "capture": (os.environ.get("OBSIDIAN_LIVE_CAPTURE", "1")
                             if not READ_ONLY and live_capture.enabled() else "0"),

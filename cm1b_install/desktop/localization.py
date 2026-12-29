@@ -10,13 +10,110 @@ from payload.scripts.review_queue import ReviewError, private_directory, read_pr
 LANGUAGES = {"en": "English", "tr": "Türkçe"}
 
 TURKISH = {
+    "One session uses CM1B {version}. You can keep working. New connections use the saved settings.":
+        "Bir oturum CM1B {version} kullanıyor. İşinize devam edebilirsiniz. Yeni bağlantılar kayıtlı ayarları kullanır.",
+    "Restart gateway…": "Ağ geçidini yeniden başlat…",
+    "Restart…": "Yeniden başlat",
+    "Check version": "Sürümü incele",
+    "Check the last tool discovery in Integrations.": "Bağlantılar’da son araç taramasını kontrol edin.",
+    "Go back": "Vazgeç",
+    "How should this app save notes?": "Notlar nasıl kaydedilsin?",
+    "By default, the agent saves notes when you ask. With auto-save it can also save confirmed "
+    "details from chats. You can change this later in Chat capture.":
+        "Ajan, siz istediğinizde not kaydeder. Otomatik kaydı açarsanız sohbette doğruladığınız "
+        "bilgileri de kaydedebilir. Bu seçimi Sohbet kaydı menüsünden değiştirebilirsiniz.",
+    "Connect only": "Sadece bağlan",
+    "Connect with auto-save": "Bağlan ve otomatik kaydı aç",
+    "Update this connection?": "Bağlantı güncellensin mi?",
+    "Update the settings for the next connection. Current sessions keep running.":
+        "Yeni ayar bir sonraki bağlantıda geçerli olur. Açık oturumlar kesilmez.",
+    "This also renames cm1b to CM1B. Update any external rules that use the old name.":
+        "Bağlantı adı da cm1b yerine CM1B olacak. Eski adı kullanan özel kurallarınız varsa onları da güncelleyin.",
+    "When should Hermes switch?": "Hermes yeni ayara ne zaman geçsin?",
+    "Choose Update only to switch next time Hermes starts. Restarting briefly disconnects "
+    "Hermes. If work is in progress, Hermes stays running.":
+        "Sadece güncellerseniz yeni ayar bir sonraki açılışta geçerli olur. "
+        "Şimdi yeniden başlatırsanız bağlantı kısa süre kesilir. Bir iş sürüyorsa Hermes açık kalır.",
+    "Update only": "Sadece güncelle",
+    "Update and restart": "Güncelle ve yeniden başlat",
+    "Restart the Hermes service?": "Hermes hizmeti yeniden başlatılsın mı?",
+    "Hermes will briefly disconnect. If work is in progress, it stays running. "
+    "If other profiles share the service, we’ll ask first.":
+        "Bağlantı kısa süre kesilir. Devam eden bir iş varsa Hermes açık kalır. "
+        "Hizmeti başka profiller de kullanıyorsa ayrıca onayınız istenir.",
+    "Restart service": "Hizmeti yeniden başlat",
+    "Keep running": "Açık bırak",
+    "{count} profiles share this service": "Bu hizmeti {count} profil kullanıyor",
+    "A restart briefly disconnects all of them. If anyone is working, Hermes stays running.":
+        "Yeniden başlatırsanız tüm profillerin bağlantısı kısa süre kesilir. "
+        "Herhangi bir profilde iş sürüyorsa Hermes açık kalır.",
+    "Restart shared service": "Ortak hizmeti yeniden başlat",
+    "Connection saved. Hermes will use it next time it starts.":
+        "Bağlantı kaydedildi. Hermes sonraki açılışında yeni ayarı kullanacak.",
+    "Connection saved. Gateway left running.": "Bağlantı kaydedildi. Hermes çalışmaya devam ediyor.",
+    "Gateway left running.": "Hermes çalışmaya devam ediyor.",
+    "Rename to CM1B": "Adı CM1B yap",
+    "Refresh settings": "Ayarları yenile",
+    "Allow writing": "Yazma izni ver",
+    "Use read-only mode": "Salt okunur yap",
+    "Connect": "Bağlan",
+    "Repair": "Onar",
+    "Update": "Güncelle",
+    "Update needed": "Güncelleme gerekli",
+    "Update all": "Tümünü güncelle",
+    "Update these connections?": "Bu bağlantılar güncellensin mi?",
+    "Each app keeps its current vault. New connections use the updated settings. Nothing restarts.":
+        "Her uygulama kendi kasasını korur. Yeni ayarlar sonraki bağlantıda geçerli olur. Hiçbir uygulama yeniden başlatılmaz.",
+    "Updated {count}. Review individually: {names}":
+        "{count} bağlantı güncellendi. Ayrı inceleyin: {names}",
+    "Updated {count} connections.": "{count} bağlantı güncellendi.",
+    "CM1B will retry automatically. You can update now without interrupting work.":
+        "CM1B otomatik olarak tekrar deneyecek. İsterseniz işinizi bölmeden şimdi de güncelleyebilirsiniz.",
+    "Keep working. When ready, open the new CM1B from the Start menu and check Integrations.":
+        "Çalışmaya devam edebilirsiniz. Hazır olduğunuzda Başlat menüsünden yeni CM1B sürümünü açıp Bağlantılar bölümünü kontrol edin.",
+    "Update the connection now. Hermes can restart its background service with your permission when idle.":
+        "Bağlantıyı şimdi güncelleyebilirsiniz. İzin verirseniz Hermes’in arka plan hizmeti boşta olduğunda yeniden başlatılır.",
+    "The saved name is cm1b. Renaming it to CM1B keeps your vault and permissions.":
+        "Kayıtlı ad cm1b. Adı CM1B olarak güncellediğinizde kasanız ve izinleriniz korunur.",
+    "Restart Hermes gateway…":
+        "Hermes ağ geçidini yeniden başlat…",
+    "Hermes gateway restarted and verified.":
+        "Hermes ağ geçidi yeniden başlatıldı ve doğrulandı.",
+    "Restart requested. The new gateway is not yet verified.":
+        "Yeniden başlatma istendi. Yeni ağ geçidi henüz doğrulanmadı.",
+    "Hermes is busy. Retry from the Hermes connection menu when idle.":
+        "Hermes meşgul. İş bitince Hermes bağlantı menüsünden yeniden deneyin.",
+    "The gateway is stopped. The next launch will use the saved settings.":
+        "Ağ geçidi kapalı. Bir sonraki açılışta kayıtlı ayarlar kullanılacak.",
+    "Cannot safely restart this gateway. Leave it running until you can restart it.":
+        "Bu ağ geçidi güvenle yeniden başlatılamıyor. İşinizi bitirince yeniden başlatın.",
+    "Could not verify the restart. Check Hermes before retrying.":
+        "Yeniden başlatma doğrulanamadı. Tekrar denemeden önce Hermes’i kontrol edin.",
+    "Connection saved.":
+        "Bağlantı kaydedildi.",
+    "Checking the Hermes gateway…":
+        "Hermes ağ geçidi kontrol ediliyor…",
+    "Could not verify the restart.":
+        "Yeniden başlatma doğrulanamadı.",
+    "Wait for Hermes to exit before updating a disabled profile.":
+        "Devre dışı profili güncellemeden önce Hermes’in kapanmasını bekleyin.",
+    "Profile changed":
+        "Profil değişti. Uygulamaları yenileyin.",
+    "Review connection":
+        "Bağlantının özel ayarlarını kontrol edin.",
+    "Modified Hermes runtime":
+        "Hermes kopyası değiştirilmiş. Özel dosyalar korundu.",
+    "Connection verification failed":
+        "Bağlantı doğrulanamadı.",
+    "Package verification failed":
+        "Paket doğrulanamadı.",
     "Keep existing MCP connections up to date": "Mevcut MCP bağlantılarını otomatik güncelle",
-    "Back up and update MCP paths and Hermes runtime files after clients close. Custom files need review.":
-        "İstemciler kapandığında MCP yolları ve Hermes sunucu dosyaları yedeklenip güncellenir. Özel dosyaları siz incelersiniz.",
+    "After clients close, back up and update MCP paths, Hermes files and standard Codex names. Review custom settings manually.":
+        "İstemciler kapanınca MCP yolları, Hermes dosyaları ve standart Codex adları yedeklenip güncellenir. Özel ayarları siz incelersiniz.",
     "CM1B checks existing connections on launch and when apps refresh.":
         "CM1B, açılışta ve uygulamalar yenilendiğinde mevcut bağlantıları kontrol eder.",
     "Updated · {names}": "Güncellendi · {names}",
-    "Waiting for exit · {names}": "Kapanması bekleniyor · {names}",
+    "Automatic retry pending · {names}": "Otomatik olarak tekrar denenecek · {names}",
     "Review manually · {names}": "Elle inceleyin · {names}",
     "No automatic changes needed.": "Otomatik değişiklik gerekmiyor.",
     "Checking MCP connections…": "MCP bağlantıları kontrol ediliyor…",
@@ -61,6 +158,9 @@ TURKISH = {
     "Start in the tray at sign-in": "Oturum açılışında tepside başlat",
     "Close to tray": "Pencereyi kapatınca tepsiye küçült",
     "Notify me about pending notes": "Bekleyen notları bildir",
+    "Notify me when connections need attention": "İnceleme gereken bağlantıları bildir",
+    "Check the existing CM1B server name before connecting.": "Bağlanmadan önce mevcut CM1B sunucu adını kontrol edin.",
+    "Review the Codex server name manually.": "Codex sunucu adını ayar dosyasında kontrol edin.",
     "Notify me when maintenance finishes": "Bakım tamamlandığında bildir",
     "Tray options require a supported desktop. Scheduled jobs run independently.":
         "Tepsi seçenekleri masaüstü desteği gerektirir. Zamanlanmış görevler bağımsız çalışır.",
@@ -265,12 +365,12 @@ TURKISH = {
     "Manual archive maintenance finished.": "Manuel arşiv bakımı tamamlandı.",
     "Configure a maintenance model in Settings first.": "Önce Ayarlar bölümünden bir bakım modeli seçin.",
     "Windows x64 installer": "Windows x64 kurulum paketi",
-    "{package} · {size:.1f} MiB. Run the verified installer to upgrade CM1B in place and keep your shortcuts.":
-        "{package} · {size:.1f} MiB. Mevcut kurulumu ve kısayolları koruyarak yerinde yükseltmek için doğrulanmış kurulum dosyasını çalıştırın.",
+    "{package} · {size:.1f} MiB. Install the new version alongside your current one.":
+        "{package} · {size:.1f} MiB. Yeni sürümü mevcut sürümün yanına kurun.",
     "Download and verify the CM1B {version} installer?\n\n"
-    "The installer upgrades this installation in place while keeping your Obsidian vaults, settings, and shortcuts intact.":
+    "Setup installs the new version in a separate folder. Open connections keep using the previous version.":
         "CM1B {version} kurulum dosyası indirilip doğrulansın mı?\n\n"
-        "Kurulum sihirbazı mevcut kurulumu yerinde yükseltir; Obsidian kasalarınız, ayarlarınız ve kısayollarınız korunur.",
+        "Yeni sürüm ayrı bir klasöre kurulur. Açık bağlantılar önceki sürümle çalışmaya devam eder.",
     "The downloaded installer is not a valid Windows executable.": "İndirilen kurulum dosyası geçerli bir Windows çalıştırılabilir dosyası değil.",
     "The prepared installer is missing. Check the release again.": "Hazırlanan kurulum dosyası eksik. Sürümü yeniden denetleyin.",
     "Integrations": "Bağlantılar",
@@ -282,18 +382,22 @@ TURKISH = {
         "Çalışmanızı bitirip önceki CM1B sürümünden çıkın. Sistem tepsisinde açık kalırsa menüden Tamamen çık seçeneğini kullanın. "
         "Bu pencere otomatik olarak devam edecek. Bağlantılarınızı kontrol edene kadar eski klasörü saklayın.",
     "Review connections ({count})": "Bağlantıları incele ({count})",
-    "Review updates ({count})": "Güncellemeleri incele ({count})",
-    "Update copy": "Kopyayı güncelle",
+    "Review ({count})": "İncele ({count})",
+    "Up to date": "Güncel",
+    "Connection saved. New connections will use this version.":
+        "Kayıt güncel. Yeni bağlantılar bu sürümü kullanacak.",
     "Cancel": "İptal",
-    "Update path": "Yolu güncelle",
+    "Update name": "Adı güncelle",
+    "Codex still uses the old name cm1b. Close Codex before renaming. Your vault and access settings stay the same.":
+        "Codex hâlâ eski cm1b adını kullanıyor. Adı değiştirmeden önce Codex’i kapatın. Kasa ve erişim ayarları korunur.",
     "This profile has its own CM1B files. Stop Hermes and its gateway. Updating backs up changed files and keeps the vault.":
         "Profilde ayrı bir CM1B kopyası var. Hermes’i ve varsa ağ geçidini kapatın. Değişen dosyalar yedeklenir.",
     "The CM1B path changed. Stop Hermes and its gateway before updating.":
         "CM1B yolu değişti. Güncellemeden önce Hermes’i ve varsa ağ geçidini kapatın.",
-    "Finish any work and quit this version, including the tray. Keep the old folder until you check your connections and schedules.":
-        "İşinizi bitirip sistem tepsisi dahil bu sürümden çıkın. Bağlantıları ve zamanlamaları kontrol edene kadar eski klasörü saklayın.",
-    "The installer has started. Quit CM1B and close connected clients before continuing.":
-        "Kurulum başladı. Devam etmeden önce CM1B’den çıkın ve bağlı istemcileri kapatın.",
+    "Connected apps can stay open. Exit this CM1B version when ready. Keep the old folder until you check your connections and schedules.":
+        "Bağlı uygulamalar açık kalabilir. Hazır olduğunuzda bu CM1B sürümünden çıkın. Bağlantıları ve zamanlamaları kontrol edene kadar eski klasörü saklayın.",
+    "Setup started. Connected apps can stay open. When ready, exit this CM1B window and open the new version from Start.":
+        "Kurulum başladı. Bağlı uygulamalar açık kalabilir. Hazır olduğunuzda bu CM1B sürümünden çıkıp yenisini Başlat menüsünden açın.",
     "Installed version {version}": "Kurulu sürüm {version}",
     "Stable releases": "Kararlı sürümler",
     "CM1B {version} is available": "CM1B {version} sürümü hazır",
@@ -373,7 +477,8 @@ TURKISH = {
     "Local MCP check passed · {count} tools · {ms} ms": "Yerel MCP denetimi başarılı · {count} araç · {ms} ms",
     "Restricted by client settings": "İstemci ayarlarıyla kısıtlananlar",
     "Last tool discovery": "Son araç keşfi",
-    "Reload the client to pick up the new settings.": "Yeni ayarlar için istemciyi yeniden yükleyin.",
+    "The last check used different settings. New connections use the saved settings.":
+        "Son kontrolde farklı ayarlar kullanılmış. Yeni bağlantılar kayıtlı ayarları kullanır.",
     "No tool discovery recorded for this profile.": "Bu profil için araç keşfi kaydı bulunamadı.",
     "This checks a separate server. Confirm the tools in your active session.":
         "Denetim ayrı bir sunucuda yapılır. Araçları etkin oturumunuzda da kontrol edin.",
@@ -381,8 +486,8 @@ TURKISH = {
     "Refresh connection settings": "Bağlantı ayarlarını yenile",
     "Refresh managed instructions and local discovery tracking? Access and capture settings stay unchanged.":
         "Yönetilen talimatlar ve yerel araç keşfi takibi yenilensin mi? Erişim ve kayıt ayarları aynı kalır.",
-    "Rename the server to CM1B? Update any external rules that refer to cm1b, then restart Codex.":
-        "Sunucu adı CM1B olsun mu? cm1b adına bağlı diğer kuralları güncelleyip Codex’i yeniden başlatın.",
+    "Rename the server to CM1B? Update any external rules that refer to cm1b.":
+        "Sunucu adı CM1B olsun mu? cm1b adını kullanan özel kurallarınız varsa onları da güncelleyin.",
     "Allow manual writes? Chat capture will stay off.": "Elle yazmaya izin verilsin mi? Sohbet kaydı kapalı kalacak.",
     "Limit this connection to read-only tools and turn off chat capture?":
         "Yalnızca okuma araçları kullanılsın ve sohbet kaydı kapatılsın mı?",
@@ -460,10 +565,6 @@ TURKISH = {
     "Unverified": "Kontrol ediliyor",
     "Guarded archive": "Hermes arşivi",
     "Create note": "Yeni not",
-    "Allow this agent to save confirmed takeaways during chats? "
-    "Choose No for ordinary MCP tools only. Cancel leaves settings unchanged.":
-        "Bu ajan sohbet sırasında doğrulanmış bilgileri kaydedebilsin mi? "
-        "Yalnızca normal MCP araçları için Hayır'ı seç. İptal edersen ayarlar değişmez.",
     "Desktop profile": "Masaüstü profili",
     "Finding notes in this vault…": "Kasadaki notlar aranıyor…",
     "No eligible notes found. Enter a path or choose Create note.":
@@ -546,8 +647,7 @@ TURKISH = {
     "Wait for the current action to finish.": "Mevcut işlemin bitmesini bekleyin.",
     "Changing the {client} connection…": "{client} bağlantısı düzenleniyor…",
     "Could not update the {client} connection.": "{client} bağlantısı güncellenemedi.",
-    "{client} · {state}. Reopen the app or reload its MCP servers.":
-        "{client} · {state}. Uygulamayı yeniden açın veya MCP sunucularını yeniden yükleyin.",
+    "{client} · Connection updated.": "{client} · Bağlantı güncellendi.",
     "Daily vault backup": "Günlük kasa yedeği",
     "CM1B saves and verifies a ZIP of this vault daily. Your notes stay in place.":
         "CM1B her gün bu kasanın ZIP kopyasını oluşturur ve doğrular. Notlarınız kasada kalır.",
@@ -733,7 +833,9 @@ TURKISH = {
         "Bekleyen Wiki Bahçıvanı önerisi yok. Kopuk notları incelemek için Kasayı tara'yı seçin.",
     "Scanning vault with Wiki Gardener…": "Kasa Wiki Bahçıvanı ile taranıyor…",
     "Could not scan vault with Wiki Gardener.": "Kasa Wiki Bahçıvanı ile taranamadı.",
-    "Wiki Gardener found {count} verified proposals.": "Wiki Bahçıvanı {count} doğrulanmış öneri buldu.",
+    "New suggestions from Wiki Gardener · {count}": "Wiki Bahçıvanı · {count} yeni öneri",
+    "Matching text in the other note": "Diğer notta eşleşen metin",
+    "This note already has an owner. Move it to {folder}.": "Bu notun bağlı olduğu üst not belli. {folder} klasörüne taşıyabilirsiniz.",
     "Proposal dismissed permanently for this note version.": "Öneri bu not sürümü için kalıcı olarak reddedildi.",
     "Applying Wiki Gardener change…": "Wiki Bahçıvanı değişikliği uygulanıyor…",
     "Could not apply Wiki Gardener change.": "Wiki Bahçıvanı değişikliği uygulanamadı.",
@@ -814,11 +916,24 @@ TURKISH = {
     "Smart review (AI — Recommended)": "Akıllı inceleme (YZ — Önerilen)",
     "Full semantic review (AI — Advanced)": "Tam anlamsal inceleme (YZ — Gelişmiş)",
     "Review ambiguous notes (AI)": "Belirsiz notları incele (YZ)",
-    "Confirm AI vault scan": "YZ kasa taramasını onayla",
-    "Wiki Gardener will send bounded note excerpts (up to 10 topic packets) to {provider} / {model} ({locality}) for review. "
-    "No vault notes are modified until you inspect and approve the plan.\n\nContinue?":
-        "Wiki Gardener inceleme için sınırlı not alıntılarını (en fazla 10 konu paketi) {provider} / {model} ({locality}) sağlayıcısına gönderecek. "
-        "Siz planı inceleyip onaylayana kadar kasadaki hiçbir not değiştirilmez.\n\nDevam edilsin mi?",
+    "AI vault scan": "Yapay zekâ ile kasa taraması",
+    "Start scan": "Taramayı başlat",
+    "Stop AI": "AI’ı durdur",
+    "Short excerpts and note titles will be sent to {model} ({location}).":
+        "Not başlıkları ve kısa alıntılar {model} ({location}) modeline gönderilecek.",
+    "Only unclear matches are sent.": "Yalnızca belirsiz eşleşmeler gönderilir.",
+    "All eligible groups are reviewed.": "Uygun tüm not grupları incelenir.",
+    "Large vaults may use more requests. You can stop AI review at any time. "
+    "No notes change without your approval. CM1B remembers this choice for this vault and model.":
+        "Büyük kasalarda istek sayısı artabilir. İncelemeyi durdurabilirsiniz. "
+        "Onayınız olmadan hiçbir not değişmez. CM1B bu seçimi bu kasa ve model için hatırlar.",
+    "Reviewing group {i} of {total} · {calls} AI requests": "İncelenen grup {i}/{total} · {calls} AI isteği",
+    "{count} AI requests": "{count} AI isteği",
+    "{count} groups unchanged": "{count} grup değişmedi",
+    "{count} groups left for next scan": "{count} grup sonraki taramaya kaldı",
+    "AI quota reached": "AI kotası doldu",
+    "Finishing the current request. No more requests will be sent.":
+        "Mevcut istek tamamlanıyor. Yeni istek gönderilmeyecek.",
     "Checking Wiki Gardener plans…": "Wiki Gardener planları kontrol ediliyor…",
     "Could not load Wiki Gardener plans.": "Wiki Gardener planları yüklenemedi.",
     "Wrong project": "Yanlış proje",

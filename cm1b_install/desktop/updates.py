@@ -98,6 +98,11 @@ class Prepared:
 
 def is_windows_setup_install(running: Path) -> bool:
     """Detect whether CM1B is running from an Inno Setup installation folder."""
+    # A versioned installation has one uninstaller above versions/<build>/.
+    package = running.parent
+    if (package.parent.name == "versions" and (package / "CM1B.exe").is_file()
+            and (package.parent.parent / "unins000.exe").is_file()):
+        return True
     for base in running.parents[:3]:
         if (base / "CM1B.exe").is_file() and (base / "unins000.exe").is_file():
             return True

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.32.2 (2026-12-30)
+
+- Review eligible Wiki Gardener matches in small groups without a ten-group cutoff. Confirm the model inside the app and stop further requests without losing completed suggestions.
+- Keep each note's best candidates visible to Wiki Gardener. AI suggestions now show supporting text from both notes. Repeated scans skip unchanged pending suggestions.
+- Choose how to connect, save notes and restart Hermes inside the Integrations screen. English and Turkish buttons name each action. Press Esc to leave the current step.
+- Keep recognized connections up to date by default. Retry after apps close without a time limit, or use Update all while working.
+- Start new installations in the tray at sign-in and notify about outstanding connection changes. Preserve saved preferences.
+- Update launch paths during recognized single-run CLI jobs without interrupting them. Show a version reminder only when the server from the last tool discovery is still running.
+- Offer an optional idle Hermes gateway restart. Shared profiles require a separate confirmation. Windows Setup installs new builds in separate folders so active clients can keep using their existing files.
+- Migrate standard lowercase Codex registrations to CM1B when automatic connection updates are enabled and Codex has closed. Keep custom rules and permissions for manual review.
+- Show pending connection changes in Integrations and Updates. Alert users to unresolved connection issues while the app is open, with a separate notification setting.
+
 ## 1.32.1 (2026-12-29)
 
 - Opt in to automatic MCP connection upgrades across desktop clients. Wait for detected clients and gateways to exit, preserve custom Hermes jobs and roll back failed changes.

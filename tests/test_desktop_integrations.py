@@ -95,12 +95,50 @@ class DesktopIntegrations(unittest.TestCase):
         review_queue.replace_private(receipt, review_queue.encode(previous))
         self.assertIsNone(last_discovery(self.desktop, client, self.other_vault))
         original = receipt.read_bytes()
+        self.assertFalse(client_status(self.desktop, client).last_other_version)
         report = diagnose(self.desktop, client, self.vault)
-        self.assertIn("Reload the client", report)
+        self.assertNotIn("Reload the client", report)
+        self.assertIn("New connections use the saved settings", report)
         self.assertIn("1.30.1", report)
         self.assertEqual(receipt.read_bytes(), original)
+        import psutil
+        live = psutil.Process()
+        previous.update(server_pid=live.pid, server_start=live.create_time())
+        review_queue.replace_private(receipt, review_queue.encode(previous))
+        self.assertEqual(client_status(self.desktop, client).last_other_version, "1.30.1")
+        previous["server_start"] -= 1  # Reused PID.
+        review_queue.replace_private(receipt, review_queue.encode(previous))
+        self.assertFalse(client_status(self.desktop, client).last_other_version)
+        previous["server_start"] = live.create_time()
+        from tools.release_manifest import project_data
+        previous["version"] = project_data(Path(__file__).resolve().parents[1])[1]
+        review_queue.replace_private(receipt, review_queue.encode(previous))
+        self.assertFalse(client_status(self.desktop, client).last_other_version)
         review_queue.replace_private(receipt, b"[]")
         self.assertIsNone(last_discovery(self.desktop, client, self.vault))
+
+    def test_codex_name_update_scope_conflicts_and_quoted_tables(self):
+        client = self.clients["codex"]
+        original = client.config.read_bytes()
+        self.assertTrue(client_status(self.desktop, client).name_update)
+        disabled = original + b"\nenabled = false\n"
+        client.config.write_bytes(disabled)
+        self.assertFalse(client_status(self.desktop, client).name_update)
+        self.assertEqual(client.config.read_bytes(), disabled)
+        conflict = original + b'\n[mcp_servers.CM1B]\ncommand = "unrelated"\n'
+        client.config.write_bytes(conflict)
+        self.assertEqual(client_status(self.desktop, client).state, "Check settings")
+        with self.assertRaises(ValueError):
+            change_integration(self.desktop, client, "codex_name", self.desktop.sandbox / "Personal Vault")
+        self.assertEqual(client.config.read_bytes(), conflict)
+        quoted = original.replace(b".cm1b]", b'."cm1b"]') + (
+            b"\n[mcp_servers.'cm1b'.env] # cm1b stays\nEXAMPLE = 'cm1b'\n")
+        client.config.write_bytes(quoted)
+        status = change_integration(self.desktop, client, "codex_name", self.desktop.sandbox / "Personal Vault")
+        self.assertFalse(status.name_update)
+        self.assertEqual(client.config.read_bytes(), quoted.replace(b'."cm1b"', b'."CM1B"')
+                         .replace(b".'cm1b'", b".'CM1B'"))
+        self.assertTrue(any(file.read_bytes() == quoted for file in client.config.parent.glob("config.toml.*.bak")))
 
     def test_branded_codex_entry_preserves_restrictions_and_limits_read_only_tools(self):
         client = self.clients["codex"]

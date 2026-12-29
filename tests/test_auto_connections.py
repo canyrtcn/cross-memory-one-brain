@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cm1b_install.desktop import auto_connections as auto, connections as c
 from cm1b_install.desktop.app import sandbox_desktop
@@ -50,6 +50,132 @@ class AutomaticConnections(unittest.TestCase):
     def check(self, *clients):
         return auto.reconcile(self.desktop, [(cl, c.client_status(self.desktop, cl)) for cl in clients])
 
+    def test_user_can_relink_each_running_client_without_taking_over_a_session(self):
+        snapshot = {f: f.read_bytes() for f in self.vault.rglob("*") if f.is_file()}
+        with patch.object(auto, "running", return_value=(set(auto._NAMES), set())), \
+                patch.object(auto, "_probe") as probe, \
+                patch("cm1b_install.desktop.gateway_restart.restart_gateway") as restart:
+            for kind in auto._NAMES:
+                with self.subTest(kind=kind):
+                    client = self.direct(kind, OBSIDIAN_READ_ONLY="1")
+                    before = client.config.read_bytes()
+                    old = auto._current(client)[1]
+                    status = c.client_status(self.desktop, client)
+                    new = auto.refresh_one(self.desktop, client, status)
+                    self.assertEqual(new.state, "Connected")
+                    self.assertFalse(new.upgrade_available or new.name_update)
+                    self.assertTrue(new.read_only)
+                    self.assertEqual(new.vault, self.vault)
+                    self.assertEqual(auto._current(client)[1].entry["env"], old.entry["env"])
+                    self.assertIn(before, [f.read_bytes() for f in client.config.parent.glob(client.config.name + ".*.bak")])
+                    with self.assertRaises(ValueError):
+                        auto.refresh_one(self.desktop, client, status)
+            restart.assert_not_called()
+            self.assertEqual(probe.call_count, len(auto._NAMES))
+        self.assertEqual(snapshot, {f: f.read_bytes() for f in self.vault.rglob("*") if f.is_file()})
+
+    def test_running_hermes_links_future_launches_without_replacing_live_modules(self):
+        client = self.managed()
+        files = dict((target, target.read_bytes()) for _, target in c.managed_runtime(client))
+        with patch.object(auto, "_probe"):
+            result = auto.refresh_one(self.desktop, client, c.client_status(self.desktop, client))
+        self.assertEqual(result.state, "Connected")
+        self.assertFalse(result.upgrade_available)
+        self.assertEqual(auto._current(client)[1].script, c.SERVER)
+        self.assertEqual(files, {f: f.read_bytes() for f in files})
+        self.assertIn("# Preserve", client.config.read_text(encoding="utf-8"))
+
+    def test_manual_relink_fails_closed_on_changed_files_or_configuration(self):
+        client = self.managed()
+        before = client.config.read_bytes()
+        helper = c.managed_runtime(client)[-1][1]
+        helper.write_text("# user customization", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            auto.refresh_one(self.desktop, client, c.client_status(self.desktop, client))
+        self.assertEqual(client.config.read_bytes(), before)
+        client = self.direct("openclaw")
+        before = client.config.read_bytes()
+        status = c.client_status(self.desktop, client)
+        with patch.object(auto, "_probe", side_effect=lambda: client.config.write_bytes(before + b" ")):
+            with self.assertRaises(ValueError):
+                auto.refresh_one(self.desktop, client, status)
+        self.assertEqual(client.config.read_bytes(), before + b" ")
+        with patch.object(auto, "_probe", side_effect=RuntimeError("Unavailable")):
+            with self.assertRaises(RuntimeError):
+                auto.refresh_one(self.desktop, client, status)
+        self.assertEqual(client.config.read_bytes(), before + b" ")
+
+    def test_update_paths_never_force_apps_closed(self):
+        import ast
+        import re
+        folder = Path(auto.__file__).parent
+        installer = (folder.parents[1] / "tools/windows_installer.iss").read_text(encoding="utf-8-sig")
+        for flag in ("CloseApplications", "RestartApplications"):
+            self.assertEqual(re.findall(r"(?im)^" + flag + r"\s*=\s*(\w+)", installer), ["no"])
+        self.assertIn("function PrepareToInstall", installer)
+        self.assertIn('DestDir: "{#VersionDir}"; Flags: ignoreversion recursesubdirs', installer)
+        self.assertIn('Check: CanRefreshLauncher', installer)
+        check = installer.split("function PrepareToInstall", 1)[1]
+        self.assertNotIn("{app}", check)
+        self.assertIn(r"{#VersionDir}\runtime\python.exe", check)
+        for name in ("auto_connections", "connections", "gateway_restart", "updates", "updates_panel", "window"):
+            source = (folder / (name + ".py")).read_text(encoding="utf-8")
+            self.assertNotRegex(source.lower(), r"\b(taskkill|killall|pkill|stop-process|closemainwindow|terminateprocess)\b")
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.Call):
+                    method = getattr(node.func, "attr", getattr(node.func, "id", ""))
+                    self.assertNotIn(method, {"kill", "killpg", "terminate", "send_signal", "system"}, name)
+                    if name != "window":
+                        self.assertNotEqual(method, "restart_gateway", name)
+
+    def test_default_on_in_desktop_preserves_explicit_off_and_sandbox(self):
+        client = self.direct("opencode")
+        self.assertFalse(auto.enabled(self.desktop))
+        self.desktop = replace(self.desktop, sandbox=None)
+        self.assertTrue(auto.enabled(self.desktop))
+        with patch.object(auto, "running", return_value=(set(), set())), patch.object(auto, "_probe"):
+            self.assertEqual(self.check(client).updated, [client.name])
+        auto.configure(self.desktop, False)
+        self.assertFalse(auto.enabled(self.desktop))
+        self.assertFalse(self.check(client).updated)
+        auto._key(self.desktop).write_text("{}", encoding="utf8")
+        self.assertFalse(auto.enabled(self.desktop))
+
+    def test_batch_leaves_disabled_stale_and_name_changes_for_review(self):
+        one = self.direct("opencode")
+        two = self.direct("openclaw")
+        three = self.direct("claude-code")
+        four = self.direct("codex")
+        entries = [(cl, c.client_status(self.desktop, cl)) for cl in (one, two, three, four)]
+        entries[-1] = (four, replace(entries[-1][1], state="Disabled"))
+        three.config.write_text("{}", encoding="utf8")
+        before = four.config.read_bytes()
+        with patch.object(auto, "_probe") as probe, patch.object(auto, "running", side_effect=AssertionError):
+            updated, skipped, rows = auto.refresh_batch(self.desktop, entries, entries)
+        probe.assert_called_once()
+        self.assertEqual(updated, [one.name, two.name])
+        self.assertEqual(skipped, [three.name, four.name])
+        self.assertFalse(any(status.upgrade_available for _, status in rows[:2]))
+        self.assertEqual(three.config.read_bytes(), b"{}")
+        self.assertEqual(four.config.read_bytes(), before)
+
+    def test_same_version_accepts_only_the_active_sibling_launcher(self):
+        versions = self.root / "versions"
+        old = versions / "1.32.2-0000000000000000"
+        old.mkdir(parents=True)
+        data = b"new launcher"
+        app = versions / ("1.32.2-" + auto.sha256(data).hexdigest()[:16]) / "app"
+        app.mkdir(parents=True)
+        (app.parent / "CM1B.exe").write_bytes(data)
+        policy = {"target": auto._target(old / "app/server.py")}
+        with patch.object(c.setup, "PKG", app), patch.object(c, "SERVER", app / "server.py"):
+            self.assertFalse(auto._active_rebuild(policy, "1.32.2"))
+            (self.root / "CM1B.exe").write_bytes(data)
+            self.assertTrue(auto._active_rebuild(policy, "1.32.2"))
+            self.assertFalse(auto._active_rebuild({"target": "other"}, "1.32.2"))
+            (app.parent / "CM1B.exe").write_bytes(b"other launcher")
+            self.assertFalse(auto._active_rebuild(policy, "1.32.2"))
+
     def test_opt_in_all_formats_busy_then_closed_and_idempotent(self):
         clients = [self.direct(kind, OBSIDIAN_READ_ONLY="1") for kind in auto._NAMES]
         before = [cl.config.read_bytes() for cl in clients]
@@ -77,6 +203,161 @@ class AutomaticConnections(unittest.TestCase):
         self.assertNotIn(str(self.vault), policy)
         auto.configure(self.desktop, False)
         self.assertFalse(auto.enabled(self.desktop))
+
+    def process(self, pid, name, *args):
+        import psutil
+        proc = Mock(pid=pid, info={"name": name})
+        proc.username.return_value = psutil.Process().username()
+        proc.cmdline.return_value = [name, *args]
+        return proc
+
+    def test_desktop_exit_unblocks_path_only_while_cli_keeps_working(self):
+        import psutil
+        client = self.direct("codex", OBSIDIAN_READ_ONLY="1")
+        original = client.config.read_bytes()
+        desktop = self.process(-1, "Codex.exe", "--type=renderer")
+        cli = self.process(-2, "codex.exe", "exec", "resume")
+        service = self.process(-3, "codex-windows-sandbox-service.exe")
+        service.username.side_effect = psutil.AccessDenied()
+        helper = self.process(-4, "codex-code-mode-host.exe")
+        active = [service, helper, desktop, cli]
+        auto.configure(self.desktop, True)
+        with patch.object(psutil, "process_iter", return_value=active), patch.object(auto, "_probe") as probe:
+            result = self.check(client)
+            self.assertEqual(result.waiting, [client.name])
+            self.assertEqual(result.blockers, [(desktop,)])
+            self.assertEqual(client.config.read_bytes(), original)
+            desktop.is_running.return_value = False
+            active.remove(desktop)
+            self.assertFalse(result.still_busy())
+            self.assertEqual(self.check(client).updated, [client.name])
+            service.username.assert_not_called()
+            helper.cmdline.assert_not_called()
+            active.remove(cli)
+            self.assertNotIn("codex", auto.running()[0])
+            self.assertEqual(self.check(client), auto.Result())
+            probe.assert_called_once()
+            self.assertEqual(auto._current(client)[1].entry["env"], {"KEEP": "original", "OBSIDIAN_READ_ONLY": "1"})
+            self.assertEqual([p.read_bytes() for p in client.config.parent.glob(client.config.name + ".*.bak")], [original])
+            cli.terminate.assert_not_called()
+            cli.kill.assert_not_called()
+
+    def test_cli_does_not_permit_renames_or_bypass_an_unknown_process(self):
+        import psutil
+        cli = self.process(-1, "codex.exe", "exec", "resume")
+        unknown = self.process(-2, "Codex.exe")
+        unknown.cmdline.side_effect = psutil.AccessDenied()
+        legacy = self.clients["codex"]
+        original = legacy.config.read_bytes()
+        auto.configure(self.desktop, True)
+        with patch.object(psutil, "process_iter", return_value=[cli]):
+            self.assertEqual(self.check(legacy).waiting, [legacy.name])
+            self.assertEqual(legacy.config.read_bytes(), original)
+        client = self.direct("codex")
+        with patch.object(psutil, "process_iter", return_value=[cli, unknown]):
+            with self.assertRaises(auto.Busy):
+                auto._quiet(client, auto._current(client)[1], path_only=True)
+
+    def test_job_detection_requires_an_explicit_command_not_prompt_text(self):
+        import psutil
+        for kind, launch in (
+            ("claude-code", ["claude.exe", "-p"]),
+            ("claude-code", ["node", "/bin/@anthropic-ai/claude-code/cli.js", "--print"]),
+            ("codex", ["node", "/bin/@openai/codex/bin/codex.js", "exec"]),
+            ("codex", ["codex-aarch64-apple-darwin", "exec"]),
+            ("codex", ["codex-x86_64-unknown-linux-musl", "exec"]),
+            ("antigravity", ["agy", "-p"]),
+            ("opencode", ["opencode", "run"]),
+        ):
+            with self.subTest(launch=launch), patch.object(psutil, "process_iter", return_value=[self.process(-1, *launch)]):
+                hosts, _ = auto.running()
+                self.assertEqual(hosts, {kind})
+                self.assertEqual(hosts.jobs, {(kind, -1)})
+        for name in ("Codex.exe", "Claude.exe", "Antigravity.exe", "opencode-desktop", "hermes", "openclaw-gateway",
+                     "DeepSeek Harness", "ChatGPT.exe"):
+            with self.subTest(name=name), patch.object(psutil, "process_iter",
+                                                       return_value=[self.process(-1, name, "app-server", "exec", "-p")]):
+                hosts, _ = auto.running()
+                self.assertTrue(hosts)
+                self.assertFalse(hosts.jobs)
+
+    def test_codex_path_follows_after_exit_and_legacy_name_waits_for_consent(self):
+        from cm1b_install.desktop.window import next_step
+        client = self.direct("codex", OBSIDIAN_READ_ONLY="1")
+        original = client.config.read_bytes().replace(b"mcp_servers.CM1B", b"mcp_servers.cm1b")
+        client.config.write_bytes(original)
+        status = c.client_status(self.desktop, client)
+        self.assertTrue(status.name_update and status.upgrade_available)
+        self.assertEqual(next_step(client, status, self.vault, [self.vault])[1].operation, "upgrade")
+        auto.configure(self.desktop, True)
+        with patch.object(auto, "running", return_value=({"codex"}, set())):
+            self.assertEqual(self.check(client).waiting, [client.name])
+            self.assertEqual(client.config.read_bytes(), original)
+        with patch.object(auto, "running", return_value=(set(), set())), patch.object(auto, "_probe"):
+            self.assertEqual(self.check(client).updated, [client.name])
+            status = c.client_status(self.desktop, client)
+            self.assertFalse(status.upgrade_available)
+            self.assertTrue(status.name_update)
+            self.assertEqual(next_step(client, status, self.vault, [self.vault])[1].operation, "codex_name")
+            self.assertEqual(self.check(client).review, [client.name])
+            status = c.change_integration(self.desktop, client, "codex_name", self.vault)
+            self.assertTrue(status.read_only)
+            self.assertEqual(status.server_name, "CM1B")
+            self.assertFalse(status.name_update)
+            self.assertEqual(self.check(client), auto.Result())
+            self.assertEqual(auto._load(self.desktop)["routes"][c.connection_id(client, self.vault)],
+                             auto._signature(auto._current(client)[1]))
+
+    def test_standard_codex_name_migrates_once_after_exit_without_a_path_change(self):
+        client = self.clients["codex"]
+        initial = client.config.read_bytes() + b'\n[mcp_servers.cm1b.env]\nOBSIDIAN_LIVE_CAPTURE = "review"\n'
+        client.config.write_bytes(initial)
+        self.assertEqual(self.check(client), auto.Result())
+        self.assertEqual(client.config.read_bytes(), initial)
+        auto.configure(self.desktop, True)
+        with patch.object(auto, "running", return_value=({"codex"}, set())):
+            self.assertEqual(self.check(client).waiting, [client.name])
+            self.assertEqual(client.config.read_bytes(), initial)
+        with patch.object(auto, "running", return_value=(set(), set())), patch.object(auto, "_probe") as probe:
+            self.assertEqual(self.check(client), auto.Result(updated=[client.name]))
+            self.assertEqual(client.config.read_bytes(), initial.replace(b"mcp_servers.cm1b", b"mcp_servers.CM1B"))
+            self.assertEqual(self.check(client), auto.Result())
+            probe.assert_called_once()
+        self.assertTrue(any(path.read_bytes() == initial for path in client.config.parent.glob("*.bak")))
+
+    def test_codex_name_and_path_commit_together_or_roll_back_on_reopen(self):
+        client = self.direct("codex")
+        config, route = auto._current(client)
+        initial = config.edit(route.name, dict(route.entry, env={"OBSIDIAN_READ_ONLY": "1"}))
+        initial = initial.replace(b"mcp_servers.CM1B", b"mcp_servers.cm1b")
+        client.config.write_bytes(initial)
+        auto.configure(self.desktop, True)
+        free = (set(), set())
+        with patch.object(auto, "_probe"), patch.object(auto, "running", side_effect=[free, free, ({"codex"}, set())]):
+            self.assertEqual(self.check(client).waiting, [client.name])
+            self.assertEqual(client.config.read_bytes(), initial)
+        with patch.object(auto, "_probe"), patch.object(auto, "running", return_value=free):
+            self.assertEqual(self.check(client).updated, [client.name])
+        status = c.client_status(self.desktop, client)
+        self.assertEqual(status.server_name, "CM1B")
+        self.assertTrue(status.read_only)
+        self.assertFalse(status.upgrade_available or status.name_update)
+
+    def test_codex_external_references_and_per_tool_rules_need_review(self):
+        client = self.clients["codex"]
+        original = client.config.read_bytes()
+        auto.configure(self.desktop, True)
+        rules = client.config.parent / "AGENTS.md"
+        with patch.object(auto, "_probe") as probe:
+            rules.write_text("Use mcp__cm1b__obsidian_search", encoding="utf-8")
+            self.assertEqual(self.check(client).review, [client.name])
+            self.assertEqual(client.config.read_bytes(), original)
+            rules.unlink()
+            restricted = original + b'\n[mcp_servers.cm1b.tools.obsidian_capture]\napproval_mode = "ask"\n'
+            client.config.write_bytes(restricted)
+            self.assertEqual(self.check(client).review, [client.name])
+            self.assertEqual(client.config.read_bytes(), restricted)
+            probe.assert_not_called()
 
     def test_real_managed_runtime_probe_after_gateway_exit(self):
         client = self.managed()

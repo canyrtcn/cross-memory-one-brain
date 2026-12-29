@@ -2,6 +2,8 @@
 
 ## Upgrade the package
 
+These steps cover the command-line installer. For the app, see [Connection steps](#connection-steps) or [Masaüstü bağlantıları](#masaüstü-bağlantıları).
+
 1. Back up the vault and Hermes profile. Close client sessions and the profile's gateway. Check the incoming source manifest.
 2. Keep the previous package separately. Place the new package in a stable location and run `uv sync --locked` from its root. The current release manifest is `distribution/manifest.json`. Packages built before the layout change have `manifest.json` at the root. If the project moved, use `setup.py --print-mcp-config` to get updated paths for non-Hermes clients.
 3. Preview and apply with the same vault and profile. Include the original installation flags, such as `--with-cron`, `--skip-soul`, or `--hermes-direct-tools`, on both invocations.
@@ -21,21 +23,70 @@ Compatible cron jobs retain their names, IDs, schedules, delivery settings and e
 
 1. Open **Updates** and choose **Check now**. Enable **Automatically check for updates** to check GitHub for a stable release at startup and up to once a day while the app is open. The check sends a request to the public release API. Downloads and launches each require a click.
 2. Choose **Download update** to check the downloaded bytes against the SHA-256 published by GitHub and prepare the release in its own local folder. CM1B selects a matching package for Windows x64, Linux x64 or macOS (Apple Silicon and Intel). If no compatible desktop package is available, it looks for the source ZIP. Only the source route requires uv and a Tk-enabled Python. For Intel Mac source builds, check the [prerequisites](platform-support.md#intel-macos-source-installation). Choose **Open updated app** when preparation succeeds. Keep the previous release for rollback.
-3. Back up the vault and client settings. Close the client and, for Hermes, its gateway. If automatic connection updates are off or a connection still needs review, choose **Integrations**, select the client and its current vault, then choose **Update connection**. The desktop app preserves the existing vault, other client settings, and a connection's disabled state. For a managed Hermes connection, it reuses the installer to back up and verify updated files. A Hermes profile with a guarded archive uses its own verified upgrade first. Reopen each client and confirm that its enabled CM1B tools load.
+3. Windows Setup installs each new build in its own folder and points Start menu shortcuts to it. You can keep Codex, Hermes and other clients open. When convenient, quit the previous CM1B desktop app and open the new one from Start. On a first upgrade from a legacy installation, a pinned shortcut to a busy executable can still open the old version. For a portable ZIP, extract the new package to a separate folder. Keep old folders until every connected client and scheduled job has switched.
+4. Open the new CM1B. Follow [Connection steps](#connection-steps) or [Masaüstü bağlantıları](#masaüstü-bağlantıları).
+
+### Connection steps
+
+Choices appear in the main window. Check the app and vault before you save. **Esc** dismisses the current step. If you already saved a Hermes connection, dismissing the restart prompt keeps that change.
+
+1. In **Integrations**, choose the vault and click **Connect**. **Connect only** lets the agent save notes on request. **Connect with auto-save** also lets it save confirmed details from chats. Change this later in **Chat capture**. **Go back** leaves settings unchanged.
+2. Choose **Update** for one existing connection. Check the saved vault and select **Update connection**. The vault stays the same even if you selected another at the top. For Hermes, see [Hermes restart](#hermes-restart).
+3. **Update all** appears for at least two eligible connections. Review the list, then choose **Update all** to continue or **Go back** to leave them unchanged. The batch skips new connections, disabled entries, name changes and protected profiles. It never restarts apps or gateways.
+4. **Up to date** means the saved settings are ready. If the app is closed, just open it when you need it. An existing session can keep using its original server. To switch that session sooner, reload its MCP tools if supported.
 
 ### Automatic connection updates
 
-In **Updates**, enable **Keep existing MCP connections up to date** once. This is optional and separate from checking for releases. CM1B checks recognized, enabled local connections at startup and on **Refresh apps**. The setting covers Hermes, Codex, both Claude clients, Antigravity, OpenCode, DeepSeek Harness and OpenClaw. It never enables chat capture or a disabled server.
+- **Updates → Keep existing MCP connections up to date** defaults to on. This is separate from downloading CM1B releases. At launch and on **Refresh apps**, CM1B checks recognized, enabled connections for Codex, Claude Desktop, Claude Code, Hermes, Antigravity, OpenCode, DeepSeek Harness and OpenClaw.
+- **App closed** — CM1B verifies the package, tests the server in a temporary vault, backs up settings and checks the saved change. Failed checks trigger a rollback. Custom or protected settings may need individual review. Automatic updates never enable chat capture or a disabled connection.
+- **App or gateway open** — CM1B leaves it running and retries when it closes. You can also choose **Update** now for future connections. Keep the old package until active sessions and scheduled jobs have switched.
+- **Command-line jobs** can run separately from a closed desktop window. If only recognized single-run jobs are present (for example, `codex exec`), CM1B can update the launch paths for future connections. It leaves running jobs alone. Name changes and managed runtime replacements still wait.
+- **CM1B in the tray** — Checks continue without a time limit. **Quit CM1B** stops checks and desktop alerts until next launch. Scheduled jobs run independently.
+- **Reminder** — After an upgrade, open the new CM1B. If an enabled connection still needs attention, check **Integrations** and choose **Review** when shown. On new installations, **Settings → Notifications → Desktop notifications** and **Notify me when connections need attention** default to on. Alerts omit paths and note text. [Tray and notification settings](launchers.md#sign-in-and-system-tray)
 
-- **Client or gateway open** — CM1B waits when it detects an active host. It checks again after one minute while running, or on the next start. Close background gateways too. A running process keeps the code it already loaded.
-- **Closed** — CM1B checks the release manifest, tests the packaged server with a disposable vault, backs up changed files, updates the launcher and checks the saved route. For managed Hermes profiles it also updates recognized server files and their helpers in the skill. Private jobs, schedules, instructions, credentials and vault selection stay in place. Failed checks trigger rollback.
-- **Review needed** — Keep the previous package until every client works. Use **Integrations → Review updates** for custom runtimes, changed paths outside an approved move, guarded profiles or unrecognized files. Check customizations before using the full Hermes installer. To use an older or different copy intentionally, turn off automatic connection updates and review its paths before re-enabling it.
+### Hermes restart
+
+The gateway is the background service that keeps Hermes connected. Restarting briefly disconnects every profile it serves.
+
+1. Choose **Hermes → Update**. **Update only** saves the connection for the next start. **Update and restart** saves it and requests a restart if idle. **Go back** changes nothing.
+2. If several profiles share the service, CM1B shows the number affected before restarting. **Keep running** skips the restart and keeps your saved connection. Choose **Restart shared service** only if everyone is ready. CM1B rechecks the service, profiles and active work.
+3. A busy gateway stays running. A stopped gateway uses the new settings on its next start. To retry later, choose **Hermes → Chat capture → Restart Hermes gateway… → Restart service**. Shared gateways still require the second approval. If the restart is pending or unverified, check Hermes before retrying.
+
+### Masaüstü bağlantıları
+
+Seçenekler ana pencerede açılır. Kaydetmeden önce uygulamayı ve kasayı kontrol edin. **Esc** ile yalnızca o adımdan vazgeçersiniz. Hermes bağlantısını kaydettiyseniz yeniden başlatma adımından çıkmak kaydı geri almaz.
+
+1. **Bağlantılar** ekranında kasayı seçip **Bağlan** düğmesine basın. **Sadece bağlan** ile ajan siz istediğinizde not kaydeder. **Bağlan ve otomatik kaydı aç** ile sohbette doğruladığınız bilgileri de kaydedebilir. Bu seçimi **Sohbet kaydı** menüsünden değiştirebilirsiniz. **Vazgeç** ayarları korur.
+2. Tek uygulama için **Güncelle** düğmesine basın. Kayıtlı kasayı kontrol edip **Bağlantıyı güncelle** seçeneğini kullanın. Üstte seçili kasa farklı olsa bile uygulamanın kayıtlı kasası korunur. [Hermes onayları](#hermes-onayları)
+3. En az iki uygun bağlantı varsa **Tümünü güncelle** uygulamaları listeler. Devam etmek için **Tümünü güncelle**, değişiklik yapmadan dönmek için **Vazgeç** seçeneğini kullanın. Yeni bağlantılar, devre dışı kayıtlar, ad değişiklikleri ve korumalı profiller kapsam dışıdır. Uygulamalar açık kalır.
+4. **Güncel** etiketi, kayıtlı ayarın hazır olduğunu gösterir. Uygulama kapalıysa başka işlem gerekmez. Açık bir oturum önceki sunucuyu kullanmaya devam edebilir. Hemen geçmek isterseniz ve uygulama destekliyorsa o oturumun MCP araçlarını yenileyin.
+
+#### Otomatik güncelleme ve bildirimler
+
+- **Güncellemeler → Mevcut MCP bağlantılarını otomatik güncelle** varsayılan olarak açıktır. Yeni CM1B sürümünü indirmek ayrı bir işlemdir. CM1B açılışta ve **Uygulamaları yenile** seçildiğinde tanıdığı etkin bağlantıları kontrol eder.
+- **Uygulama kapalıysa** CM1B paketi doğrular, sunucuyu geçici bir kasada sınar, ayarları yedekler ve güncellemeyi kontrol eder. Doğrulama başarısız olursa değişikliği geri alır. Özel ayarlar inceleme gerektirebilir. Otomatik güncelleme sohbet kaydını veya devre dışı bağlantıları açmaz.
+- **Uygulama veya Hermes hizmeti açıksa** CM1B çalışmanızı kesmez. Kapandığında tekrar dener. Sonraki bağlantıyı şimdiden ayarlamak için **Güncelle** düğmesini kullanabilirsiniz. Oturumlar ve zamanlanmış işler yeni sürüme geçene kadar eski paketi saklayın.
+- **Komut satırı işleri** masaüstü uygulaması kapalıyken de çalışabilir. Yalnızca `codex exec` gibi tanınan tek seferlik işler varsa CM1B sonraki bağlantılar için yolları güncelleyebilir. Çalışan işler kesilmez. Ad değişiklikleri ve kullanılan dosyaların yenilenmesi bekler.
+- **CM1B tepsideyse** denetimler süre sınırı olmadan sürer. **Tamamen çık** denetimleri ve masaüstü bildirimlerini sonraki açılışa kadar durdurur. Zamanlanmış işler bağımsız çalışır.
+- **Güncellemeden sonra** yeni CM1B sürümünü açın. Hâlâ işlem gereken bir bağlantı varsa hatırlatma alabilirsiniz. **Bağlantılar** ekranında görünüyorsa **İncele** düğmesine basın. Yeni kurulumlarda **Ayarlar → Bildirimler → Masaüstü bildirimleri** ve **İnceleme gereken bağlantıları bildir** açıktır. Bildirimlerde not metni veya dosya yolu yer almaz. [Tepsi ve bildirim ayarları](launchers.md#tepsi-ve-bildirimler)
+
+#### Hermes onayları
+
+Ağ geçidi, Hermes’in bağlantısını sürdüren arka plan hizmetidir. Yeniden başlatıldığında bağlı tüm profillerin bağlantısı kısa süre kesilir.
+
+1. **Hermes → Güncelle** ekranında **Sadece güncelle** bağlantıyı kaydeder. Yeni ayar bir sonraki açılışta geçerli olur. **Güncelle ve yeniden başlat** bağlantıyı kaydeder ve hizmet boşta ise yeniden başlatır. **Vazgeç** hiçbir şeyi değiştirmez.
+2. Hizmeti birden fazla profil kullanıyorsa yeniden başlatmadan önce profil sayısını görürsünüz. **Açık bırak** seçilirse hizmet kesintisiz çalışır ve kaydettiğiniz bağlantı korunur. Herkes hazırsa **Ortak hizmeti yeniden başlat** seçeneğini kullanın. CM1B hizmeti, profilleri ve çalışan işleri tekrar kontrol eder.
+3. Meşgul hizmet açık kalır. Kapalı hizmet sonraki açılışta yeni ayarı kullanır. Daha sonra **Hermes → Sohbet kaydı → Hermes ağ geçidini yeniden başlat… → Hizmeti yeniden başlat** yolunu kullanabilirsiniz. Paylaşılan hizmet için ikinci onay yine gerekir. Sonuç beklemedeyse veya doğrulanamadıysa tekrar denemeden önce Hermes’i kontrol edin.
+
+### Connection checks and exceptions
+
+**Codex server name.** An existing `cm1b` key can appear as **Cm1b** in Codex. With automatic updates on, CM1B backs up and migrates standard Codex registrations after Codex exits. Tool restrictions, custom options or references to the old name in global instructions require [manual review](live-capture.md). Check project rules and external scripts separately. Disabled connections stay disabled.
 
 Detection uses local process names and launcher arguments. Custom wrappers can hide the client. Close such clients before upgrading. You can turn the option off at any time to stop future checks. The connection updater never terminates a client.
 
-**Does the connection follow my update?** A new Hermes connection made in Integrations runs the server directly from the package. If the executable and server paths stay the same, the next MCP process loads the updated files. Restart Hermes and its gateway to replace running processes. If you installed to a different folder, review the saved paths before removing the previous version.
+**Does the connection follow my update?** A new Hermes connection made in Integrations runs the server directly from the package. If the executable and server paths stay the same, the next MCP process loads the updated files. To switch a running gateway, follow the [restart steps](#hermes-restart). If you installed to a different folder, review the saved paths before removing the previous version.
 
-**Why does Hermes sometimes need a second step?** A managed Hermes profile runs its own copy of the CM1B server. Replacing the desktop package can leave that copy unchanged even at the same installation path. CM1B checks the launcher and managed files on startup and when you refresh apps. The number next to **Integrations** counts connections that need review. Choose **Review updates** to select the saved connection and vault. This only opens the review. If automatic updates are off or the profile needs review, follow step 3 and restart Hermes and its gateway. No full reinstall is needed. A client already running an older server may also need a restart when no files need updating.
+**Managed Hermes files.** A managed profile has its own server files. An explicit connection update points future launches at the verified desktop package and leaves those files intact. Keep that package installed. After the host and gateway close, automatic updates can refresh recognized copies and their helpers in the skill. Private jobs, schedules, instructions and credentials stay in place. Gateway restarts require a compatible local Hermes control channel and a supported launcher (standard Windows installation, systemd or launchd). Guarded archives require their verified upgrade. **Check version** appears only if the last discovery used another CM1B version and the same server process is still running at the time of the check. **Refresh apps** checks again. Older records remain available in the connection report.
 
 Use **Daily backup…** to confirm the existing time in the updated app if you use its built-in backup schedule. This registers the new launcher at the same time. Use the command-line upgrade steps when you need to review Hermes cron or direct-tool settings. Keep the previous package and the timestamped backups until your clients and backup schedule work with the new version.
 
@@ -43,7 +94,7 @@ Use **Daily backup…** to confirm the existing time in the updated app if you u
 
 Finish your work in the old window and quit CM1B. If closing the window hides it, use **Quit CM1B** from the tray. The new window waits for the old app to release your profile. Cancelling that wait leaves the old app running.
 
-In **Updates**, choose **Review connections** if it appears. Review the saved vault, close the corresponding client and use **Update connection** in **Integrations**. Repeat for the other clients. Disabled connections stay disabled. Keep the old directory until your shortcuts, clients and scheduled jobs all use the new path. Reopen the previous app and use the same connection steps to roll back.
+In **Updates**, choose **Review connections** if it appears. Review the saved vault and choose **Update** in **Integrations**. Reload the client’s tools when ready. Disabled connections stay disabled. Keep the old directory until your shortcuts, clients and scheduled jobs all use the new path. Reopen the previous app and use the same connection steps to roll back.
 
 ## Legacy archives and state
 

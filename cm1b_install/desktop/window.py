@@ -73,13 +73,10 @@ def next_step(client: Client, status: Status, target: Path | None, vaults: list[
     if status.upgrade_available and saved is not None and target in (None, saved):
         if status.guarded_upgrade:
             return t("This Hermes connection uses a guarded archive. Complete its verified upgrade first."), None
-        if client.kind == "hermes":
-            guide = ("This profile has its own CM1B files. Stop Hermes and its gateway. Updating backs up changed files and keeps the vault."
-                     if status.profile_update else "The CM1B path changed. Stop Hermes and its gateway before updating.")
-            return (t(guide),
-                    Action("Update connection", "upgrade", saved))
-        return (t("Use this CM1B package with the existing vault. Close the client before continuing."),
-                Action("Update connection", "upgrade", saved))
+        guide = ("Update the connection now. Hermes can restart its background service with your permission when idle."
+                 if client.kind == "hermes" else
+                 "Update the settings for the next connection. Current sessions keep running.")
+        return t(guide), Action("Update connection", "upgrade", saved)
     if state == "Needs repair":
         if target is None and saved is None:
             return t("Choose an existing vault folder to repair this connection."), choose
@@ -94,6 +91,13 @@ def next_step(client: Client, status: Status, target: Path | None, vaults: list[
         if saved is None:
             return t("The saved vault folder is unavailable. Choose a target vault to reconnect."), choose
         return t("Enable this connection to use its saved vault again."), Action("Enable", "enable", saved)
+    if status.name_update and saved is not None:
+        return (t("The saved name is cm1b. Renaming it to CM1B keeps your vault and permissions."),
+                Action("Use CM1B in Codex", "codex_name", saved))
+    if status.last_other_version:
+        guide = t("One session uses CM1B {version}. You can keep working. New connections use the saved settings.",
+                  version=status.last_other_version)
+        return guide, Action("Restart gateway…", "restart_gateway", saved) if client.kind == "hermes" else None
     return t("Test the local server, then confirm its tools in your client."), None
 
 
@@ -151,6 +155,98 @@ class NavigationButton(ttk.Button):
         super().configure(text=self.localized_caption())
 
 
+class InlinePrompt(tk.Frame):
+    """In-page choices. No nested event loop or system dialog."""
+
+    def __init__(self, app, title, description, actions, *, client=None, vault=None,
+                 names=(), dismiss="Go back", on_cancel=None, gardener=False):
+        super().__init__(app.gardener if gardener else app.integrations, background=PAPER)
+        self.app = app
+        self.on_cancel = on_cancel
+        self.buttons = {}
+        px = app.px
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        card = tk.Frame(self, background=OBSIDIAN, padx=px(24), pady=px(20))
+        card.grid(row=0, column=0)
+        round_panel(card, px(17), PAPER)
+        card.columnconfigure(0, weight=1)
+        context = tk.Frame(card, background=OBSIDIAN)
+        context.grid(row=0, column=0, sticky="ew")
+        if client:
+            icon = app.images.get((client.kind, False))
+            if icon:
+                tk.Label(context, image=icon, background=OBSIDIAN, borderwidth=0).pack(
+                    side="left", padx=(0, px(8)))
+        scope = app.label(context, size=10, bold=True, background=OBSIDIAN, color=COPPER)
+        name = client.name if client else app.t("Wiki Gardener" if gardener else "Integrations")
+        if client and sum(c.name == client.name for c, _ in app.rows.values()) > 1:
+            name += "  ·  " + app.t(client.scope)
+        scope.configure(text=name)
+        scope.pack(side="left")
+
+        def line(row, text, *, heading=False):
+            label = app.label(card, size=19 if heading else 11, display=heading,
+                              background=OBSIDIAN, color=BRIGHT, bold=False)
+            label.configure(text=text, wraplength=px(520))
+            label.grid(row=row, column=0, sticky="ew", pady=(px(10), 0))
+            return label
+
+        self.heading = line(1, title, heading=True)
+        self.description = line(2, description)
+        if vault:
+            target = tk.Frame(card, background=OBSIDIAN)
+            target.grid(row=3, column=0, sticky="ew", pady=(px(12), 0))
+            target.columnconfigure(1, weight=1)
+            caption = app.label(target, size=9, bold=True, color=BRIGHT, background=OBSIDIAN)
+            caption.configure(text=app.t("Vault"))
+            caption.grid(row=0, column=0, padx=(0, px(8)))
+            self.path, field = app.path_field(target, dark=True, fixed=str(vault))
+            field.grid(row=0, column=1, sticky="ew")
+        if names:
+            self.names = line(3, "  ·  ".join(names))
+            self.names.configure(foreground=COPPER, font=(app.family, 10, "bold"))
+
+        tk.Frame(card, background=DARK_LINE, height=1).grid(
+            row=4, column=0, sticky="ew", pady=(px(18), px(14)))
+        bar = tk.Frame(card, background=OBSIDIAN)
+        bar.grid(row=5, column=0, sticky="ew")
+        bar.columnconfigure(1, weight=1)
+        cancel = ttk.Button(bar, text=app.t(dismiss), style="Reader.TButton",
+                            command=app.dismiss_connection)
+        cancel.grid(row=0, column=0, sticky="w", padx=(0, px(12)))
+        self.buttons[dismiss] = cancel
+        for index, (key, command) in enumerate(actions):
+            button = ttk.Button(bar, text=app.t(key), style="Reader.TButton" if index else "Primary.TButton",
+                                command=lambda fn=command: self.accept(fn))
+            button.grid(row=0, column=3-index, sticky="e", padx=(px(8), 0))
+            self.buttons[key] = button
+
+        def resize(event):
+            # Account for platform fonts and narrower workspaces at high DPI.
+            width = min(px(520), max(px(260), event.width - px(56)))
+            for label in (self.heading, self.description, getattr(self, "names", None)):
+                if label is not None:
+                    app.wrap(label, width)
+            card.columnconfigure(0, minsize=width)
+            stacked = sum(b.winfo_reqwidth() for b in self.buttons.values()) + px(30) > width
+            if len(actions) == 2 or gardener:
+                cancel.grid_configure(row=1 if stacked else 0, columnspan=4 if stacked else 1,
+                                      pady=(px(6) if stacked else 0, 0))
+
+        self.bind("<Configure>", resize)
+        if gardener:
+            self.place(x=0, y=0, relwidth=1, relheight=1)
+        else:
+            self.grid(row=0, column=0, sticky="nsew")
+        cancel.focus_set()
+
+    def accept(self, command):
+        if self.app.connection_prompt is self and not self.app.busy:
+            self.app.dismiss_connection(accepted=True)
+            command()
+
+
 class IntegrationWindow:
     def __init__(self, root: tk.Tk, desktop: Desktop):
         self.root, self.desktop = root, desktop
@@ -161,9 +257,12 @@ class IntegrationWindow:
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.busy = False
         self.close_after_index = False
+        self.connection_prompt = None
         self.vault: Path | None = None
         self.vaults: list[Path] = []
         self.rows: dict[str, tuple[Client, Status]] = {}
+        self.route_labels = {}
+        self.saved_routes = set()
         available = {name.casefold(): name for name in font.families(root)}
         faces = ("Inter", "Segoe UI Variable Text", "Helvetica Neue", "Segoe UI", "Cantarell", "Noto Sans", "Liberation Sans")
         self.family = next((available[name.casefold()] for name in faces if name.casefold() in available),
@@ -194,6 +293,7 @@ class IntegrationWindow:
         self.logo = logo.subsample(max(1, round(logo.width() / self.px(41))))
         root.iconphoto(False, logo.subsample(8), logo.subsample(16), logo.subsample(32), logo.subsample(64))
         self.images = self.make_images()
+        self._gateway_refresh = None
         self._paint_job = None
         self._reveal_job = None
         self._reveal_guard = None
@@ -240,6 +340,9 @@ class IntegrationWindow:
         return "break"
 
     def exit_fullscreen(self, _event=None) -> str | None:
+        if self.connection_prompt is not None:
+            self.dismiss_connection()
+            return "break"
         if self.root.attributes("-fullscreen"):
             return self.toggle_fullscreen()
         return None
@@ -296,6 +399,8 @@ class IntegrationWindow:
     def window_destroyed(self, event) -> None:
         if event.widget is self.root:
             self._cancel_reveal()
+            if self._gateway_refresh is not None:
+                self.root.after_cancel(self._gateway_refresh)
             if self._swap_job is not None:
                 self.root.after_cancel(self._swap_job)
             self.background.stop()
@@ -387,6 +492,7 @@ class IntegrationWindow:
                         bordercolor=RULE, lightcolor=RULE, darkcolor=RULE)
         style.map("Backup.TEntry", bordercolor=[("focus", CLAY)])
         small = (self.px(9), self.px(5))
+        route_padding = (self.px(4), self.px(5))
         regular = (self.px(13), self.px(8))
         disabled = ("disabled", DARK_WELL, DARK_WELL, 0)
         quiet_surfaces = ((None, RAIL, RAIL, 0), ("disabled", PAPER, RULE, 1),
@@ -402,6 +508,8 @@ class IntegrationWindow:
             ("CardQuiet", 10, regular, INK, quiet_surfaces, (("disabled", MUTED),), CARD),
             ("Primary", 10, (self.px(16), self.px(9)), GRAPHITE, primary_surfaces, (("disabled", ASH),), OBSIDIAN),
             ("PaperPrimary", 10, (self.px(16), self.px(8)), GRAPHITE, paper_primary_surfaces, (("disabled", MUTED),), PAPER),
+            ("Route", 9, route_padding, GRAPHITE, paper_primary_surfaces, (("disabled", MUTED),), PAPER),
+            ("RouteSelected", 9, route_padding, GRAPHITE, paper_primary_surfaces, (("disabled", MUTED),), SELECTED),
             ("Update", 10, (self.px(16), self.px(9)), GRAPHITE, primary_surfaces, (("disabled", ASH),), CARD),
             ("Reader", 10, regular, BRIGHT, ((None, DARK_WELL, DARK_WELL, 0), disabled,
                                            ("focus", DARK_WELL, COPPER, 2), ("active", DARK_LINE, DARK_LINE, 0)),
@@ -417,7 +525,8 @@ class IntegrationWindow:
             self.style_images.extend(button_style(style, self.root, name, max(4, self.px(10)), padding,
                                                    (self.family, size, "bold"), color, surfaces, changes, outer=outer))
         for name, ground in (("Primary", OBSIDIAN), ("PaperPrimary", PAPER), ("Update", CARD), ("Reader", OBSIDIAN),
-                             ("Quiet", PAPER), ("CardQuiet", CARD), ("Navigation", RAIL), ("Profile", PAPER)):
+                             ("Quiet", PAPER), ("CardQuiet", CARD), ("Navigation", RAIL), ("Profile", PAPER),
+                             ("Route", PAPER), ("RouteSelected", SELECTED)):
             style.map(f"{name}.TButton", background=[("disabled", ground), ("!disabled", ground)])
         style.configure("Navigation.TButton", anchor="w")
         for name, palette in (("Vault", (PAPER, CARD, INK, CLAY, RAIL)),
@@ -497,7 +606,11 @@ class IntegrationWindow:
         views.grid(row=1, column=0, sticky="nsew")
         views.columnconfigure(0, weight=1)
         views.rowconfigure(0, weight=1)
-        self.integrations = integrations = tk.Frame(views, background=PAPER)
+        self.integrations = tk.Frame(views, background=PAPER)
+        self.integrations.columnconfigure(0, weight=1)
+        self.integrations.rowconfigure(0, weight=1)
+        self.connection_content = integrations = tk.Frame(self.integrations, background=PAPER)
+        integrations.grid(row=0, column=0, sticky="nsew")
         integrations.columnconfigure(0, weight=1)
         integrations.rowconfigure(1, weight=1)
 
@@ -507,10 +620,14 @@ class IntegrationWindow:
                                              style="PaperPrimary.TButton")
         self.review_connections.grid(row=0, column=1, sticky="e", padx=(0, self.px(8)))
         self.review_connections.grid_remove()
-        self.refresh_button.grid(row=0, column=2, sticky="e")
+        self.update_all = self.caption(ttk.Button(heading, command=self.update_all_connections,
+                                                  style="PaperPrimary.TButton"), "Update all")
+        self.update_all.grid(row=0, column=2, sticky="e", padx=(0, self.px(8)))
+        self.update_all.grid_remove()
+        self.refresh_button.grid(row=0, column=3, sticky="e")
         guide = self.label(heading, "Choose your vault above, then select an app to connect or manage.",
                            size=11, color=MUTED, background=PAPER)
-        guide.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(self.px(5), 0))
+        guide.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(self.px(5), 0))
         guide.bind("<Configure>", lambda event: self.wrap(guide, event.width))
 
         workspace = tk.Frame(integrations, background=PAPER)
@@ -643,13 +760,14 @@ class IntegrationWindow:
                         padx=(self.px(3) if compact else 0, 0), pady=(0, 0 if compact else self.px(5)))
 
     def page_takefocus(self, page: str, original: str, widget: str) -> str:
-        if str(self.active_view) != page:
+        if str(self.active_view) != page or self.connection_prompt is not None:
             return "0"
         if original in ("", "0", "1"):
             return original
         return str(self.root.tk.call(*self.root.tk.splitlist(original), widget))
 
     def open_view(self, selected: tk.Frame) -> None:
+        self.dismiss_connection()
         previous = self.active_view
         if previous is selected:
             return
@@ -780,14 +898,181 @@ class IntegrationWindow:
         self.apps = ttk.Treeview(list_panel, columns=("status",), show="tree",
                                  selectmode="browse", height=4, style="Apps.Treeview")
         self.apps.grid(row=0, column=0, sticky="nsew")
-        self.apps.column("#0", anchor="w", width=self.px(210), minwidth=self.px(130))
-        self.apps.column("status", anchor="w", stretch=False, width=self.px(105), minwidth=self.px(105))
-        self.apps.bind("<<TreeviewSelect>>", lambda _: self.render_inspector())
+        # Reserve space for both languages, including a wider platform font.
+        face = font.Font(root=self.root, family=self.family, size=9, weight="bold")
+        longest = max(face.measure(translate(language, label)) for language in ("en", "tr")
+                      for label in ("Connect", "Update", "Repair", "Restart…"))
+        self.route_width = max(self.px(112), longest + self.px(34))
+        self.apps.column("#0", anchor="w", width=self.px(210), minwidth=self.px(90))
+        self.apps.column("status", anchor="center", stretch=False, width=self.route_width, minwidth=self.route_width)
+        self.apps.bind("<<TreeviewSelect>>", self.select_connection)
         self.apps.bind("<Button-1>", self.keep_columns, add="+")
         scroll = ttk.Scrollbar(list_panel, orient="vertical", command=self.apps.yview,
                                style="Apps.Vertical.TScrollbar")
         scroll.grid(row=0, column=1, sticky="ns")
-        self.apps.configure(yscrollcommand=lambda start, end: self.show_scrollbar(scroll, start, end))
+        self.route_buttons = {}
+
+        def position(start, end):
+            self.show_scrollbar(scroll, start, end)
+            self.position_routes()
+
+        self.apps.configure(yscrollcommand=position)
+        self.apps.bind("<Configure>", self.size_routes, add="+")
+        self.apps.bind("<Map>", self.position_routes, add="+")
+
+    def route_action(self, item):
+        client, status = self.rows[item]
+        if not client.installed or status.guarded_upgrade or status.state == "Disabled":
+            return None
+        # Never repoint a saved connection to the currently selected vault.
+        target = status.vault if status.vault else self.vault
+        if not target or target not in self.vaults:
+            return None
+        _, action = next_step(client, status, target, self.vaults)
+        return action if action and action.operation in ("install", "upgrade", "codex_name", "connect", "restart_gateway") else None
+
+    def size_routes(self, event):
+        self.fit_app_names(event.width)
+        self.position_routes()
+
+    def fit_app_names(self, width):
+        available = width - self.route_width - self.px(52)
+        if available > 0:
+            for item, name in self.route_labels.items():
+                caption = self.fit_caption(name, available)
+                if self.apps.item(item, "text") != caption:
+                    self.apps.item(item, text=caption)
+
+    def select_connection(self, _event=None):
+        self.position_routes()
+        self.render_inspector()
+
+    def position_routes(self, _event=None):
+        selected = self.apps.selection()
+        inset = self.px(10)
+        for item, button in self.route_buttons.items():
+            box = self.apps.bbox(item, "status")
+            if not box or box[1] + box[3] > self.apps.winfo_height():
+                button.place_forget()
+                continue
+            _, y, width, height = box
+            # Tk reports the old column origin during a resize. The final
+            # column is fixed-width and always flush with the right edge.
+            x = self.apps.winfo_width() - width
+            style = "RouteSelected.TButton" if item in selected else "Route.TButton"
+            if str(button.cget("style")) != style:
+                button.configure(style=style)
+            button.place(x=x, y=y + height // 2, width=width - inset * 2, anchor="w")
+
+    def render_routes(self):
+        for item, button in list(self.route_buttons.items()):
+            if item not in self.rows or not self.route_action(item):
+                button.destroy()
+                del self.route_buttons[item]
+        for item, (_, status) in self.rows.items():
+            action = self.route_action(item)
+            # Never paint a status underneath an inset button.
+            value = "" if action else self.status_text(status)
+            if value == self.t("Configured"):
+                value = self.t("Up to date")
+            if self.apps.set(item, "status") != value:
+                self.apps.set(item, "status", value)
+            if not action:
+                continue
+            if item not in self.route_buttons:
+                button = ttk.Button(self.apps, style="Route.TButton", command=lambda i=item: self.use_route(i))
+                button.bind("<MouseWheel>", lambda e: self.apps.event_generate("<MouseWheel>", delta=e.delta))
+                if self.root.tk.call("tk", "windowingsystem") == "x11":
+                    for key in ("<Button-4>", "<Button-5>"):
+                        button.bind(key, lambda _, event=key: self.apps.event_generate(event))
+                self.route_buttons[item] = button
+            label = {"install": "Connect", "connect": "Repair", "restart_gateway": "Restart…"}.get(action.operation, "Update")
+            self.route_buttons[item].configure(text=self.t(label), state="disabled" if self.busy else "normal")
+        self.position_routes()
+
+    def ask_connection(self, title, description, actions, *, gardener=False, **options):
+        page = self.gardener if gardener else self.integrations
+        if self.busy or self.connection_prompt is not None or self.active_view is not page:
+            return
+        self.notice_text("")
+        self.connection_prompt = InlinePrompt(self, self.t(title), self.t(description), actions,
+                                              gardener=gardener, **options)
+        if not gardener:
+            self.connection_content.grid_remove()
+
+    def dismiss_connection(self, *, accepted=False):
+        prompt = self.connection_prompt
+        if prompt is None:
+            return
+        self.connection_prompt = None
+        prompt.destroy()
+        if prompt.master is self.gardener:
+            self.gardener.scan_btn.focus_set()
+        else:
+            self.connection_content.grid()
+            self.apps.focus_set()
+        if not accepted and prompt.on_cancel:
+            prompt.on_cancel()
+
+    def batch_connections(self):
+        # Never install, enable, migrate a name, change vaults or restart from a batch.
+        batch = []
+        for item, (client, status) in self.rows.items():
+            if not status.upgrade_available or status.name_update or status.state not in ("Connected", "Needs repair"):
+                continue
+            action = self.route_action(item)
+            if action and action.operation == "upgrade":
+                batch.append((client, status))
+        return batch
+
+    def update_all_connections(self):
+        if self.busy:
+            return
+        batch = self.batch_connections()
+        if not batch:
+            return
+        counts = Counter(client.name for client, _ in batch)
+        self.ask_connection(
+            "Update these connections?",
+            "Each app keeps its current vault. New connections use the updated settings. Nothing restarts.",
+            [("Update all", lambda: self.run_batch(batch))],
+            names=[client.name if counts[client.name] == 1 else f"{client.name} ({self.t(client.scope)})"
+                   for client, _ in batch])
+
+    def run_batch(self, batch):
+        from .auto_connections import refresh_batch
+
+        def done(result):
+            updated, skipped, rows = result
+            self.saved_routes.update(client.config for client, _ in batch if client.name in updated)
+            self.set_rows(rows)
+            self.updates.schedule_connections()
+            if skipped:
+                self.notice_text(self.t("Updated {count}. Review individually: {names}",
+                                        count=len(updated), names=", ".join(skipped)), error=True)
+            else:
+                self.notice_text(self.t("Updated {count} connections.",
+                                        count=len(updated)))
+
+        entries = list(self.rows.values())
+        self.run(lambda: refresh_batch(self.desktop, entries, batch), done, "Checking MCP connections…",
+                 "Automatic connection update stopped. Review connections.")
+
+    def use_route(self, item):
+        if self.busy or item not in self.rows:
+            return
+        action = self.route_action(item)
+        if action is None:
+            return
+        self.apps.selection_set(item)
+        self.apps.focus(item)
+        self.render_inspector()
+        if action.operation == "restart_gateway":
+            self.restart_hermes()
+        elif action.operation == "codex_name":
+            self.change_access("codex_name")
+        else:
+            self.apply(item, action)
 
     def build_inspector(self, workspace: tk.Frame) -> None:
         pad = self.px(23)
@@ -859,6 +1144,7 @@ class IntegrationWindow:
         self.capture_menu.add_command(label=self.t("Refresh connection settings"),
                                       command=lambda: self.change_access("refresh_profile"))
         self.has_codex_name_action = False
+        self.has_gateway_action = False
         self.capture_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(self.px(5), 0))
         # Reserve both rows even when the client has no capture options yet.
         self.actions.rowconfigure(2, minsize=self.capture_button.winfo_reqheight() + self.px(5))
@@ -883,8 +1169,8 @@ class IntegrationWindow:
         if not self.busy and 0 <= index < len(self.capture_choices):
             self.capture_menu.invoke(self.capture_choices[index])
 
-    def path_field(self, parent, *, dark=False) -> tuple[tk.StringVar, tk.Entry]:
-        value = tk.StringVar()
+    def path_field(self, parent, *, dark=False, fixed=None) -> tuple[tk.StringVar, tk.Entry]:
+        value = tk.StringVar(value=fixed)
         displayed = tk.StringVar()
         ground, tone, focus = (OBSIDIAN, ASH, COPPER) if dark else (PAPER, MUTED, CLAY)
         entry = tk.Entry(parent, textvariable=displayed, width=1, state="readonly", borderwidth=0,
@@ -903,7 +1189,8 @@ class IntegrationWindow:
                 entry.selection_clear()
                 entry.xview_moveto(0)
 
-        value.trace_add("write", show_path)
+        if fixed is None:
+            value.trace_add("write", show_path)
         entry.bind("<Configure>", show_path)
         entry.bind("<FocusIn>", show_path)
         entry.bind("<FocusOut>", show_path)
@@ -981,21 +1268,25 @@ class IntegrationWindow:
         return None
 
     def set_rows(self, entries: list[tuple[Client, Status]]) -> None:
+        self.dismiss_connection()
         selected = self.selected()
         self.apps.delete(*self.apps.get_children())
         self.rows.clear()
+        self.route_labels.clear()
         previous = first_installed = None
         name_counts = Counter(client.name for client, _ in entries)
         for index, (client, status) in enumerate(entries):
             item = str(index)
             self.rows[item] = client, status
             name = client.name if name_counts[client.name] == 1 else f"{client.name} · {client.scope.removesuffix(' settings')}"
+            self.route_labels[item] = name
             self.apps.insert("", "end", item, text=name, image=self.images.get((client.kind, False), self.images["link", False]),
                              values=(self.status_text(status),))
             if client.installed and first_installed is None:
                 first_installed = item
             if selected and client.config == selected[1].config and client.kind == selected[1].kind:
                 previous = item
+        self.fit_app_names(self.apps.winfo_width())
         active = previous or first_installed or next(iter(self.rows), None)
         if active is not None:
             self.apps.selection_set(active)
@@ -1018,6 +1309,7 @@ class IntegrationWindow:
         else:
             self.vault_picker.current(self.vaults.index(self.vault))
             self.vault_path.set(str(self.vault))
+        self.render_routes()
         self.render_inspector()
         # The outgoing review is still displayed behind the staged page.
         # Changing its buttons during the swap would flash the busy state.
@@ -1036,9 +1328,12 @@ class IntegrationWindow:
         if button.caption != label:
             button.configure(text=label)
         if pending:
-            self.review_connections.configure(text=self.t("Review updates ({count})", count=pending),
+            self.review_connections.configure(text=self.t("Review ({count})", count=pending),
                                               state="disabled" if self.busy else "normal")
-        set_visible(self.review_connections, bool(pending))
+        batch = len(self.batch_connections())
+        self.update_all.configure(state="disabled" if self.busy else "normal")
+        set_visible(self.update_all, batch > 1)
+        set_visible(self.review_connections, bool(pending) and (batch <= 1 or pending > batch))
 
     def render_inspector(self) -> None:
         selected = self.selected()
@@ -1057,8 +1352,14 @@ class IntegrationWindow:
         self.app_state.set(self.status_text(status))
         self.app_scope.set(self.t(client.scope))
         connected = status.state == "Connected"
-        self.state_label.configure(foreground=BRIGHT if connected else COPPER)
+        self.state_label.configure(foreground=BRIGHT if connected and not (status.name_update or status.last_other_version or status.upgrade_available) else COPPER)
         guide, action = next_step(client, status, self.vault, self.vaults, language=self.language)
+        if (action and action.operation == "upgrade" and status.state != "Disabled"
+                and self.updates.follow.get() and not status.name_update
+                and self.updates.result and client.name in self.updates.result.waiting):
+            guide = self.t("CM1B will retry automatically. You can update now without interrupting work.")
+        if not action and client.config in self.saved_routes and connected and not status.last_other_version:
+            guide = self.t("Connection saved. New connections will use this version.")
         self.hint.set(guide)
         show_linked = status.vault is not None
         if show_linked:
@@ -1071,7 +1372,14 @@ class IntegrationWindow:
         state = "disabled" if self.busy else "normal"
         show_primary = action is not None
         if show_primary:
-            command = self.choose_vault if action.operation == "choose" else lambda: self.apply(item, action)
+            if action.operation == "choose":
+                command = self.choose_vault
+            elif action.operation == "restart_gateway":
+                command = self.restart_hermes
+            elif action.operation == "codex_name":
+                command = lambda: self.change_access("codex_name")
+            else:
+                command = lambda: self.apply(item, action)
             self.primary.configure(text=self.t(action.label), state=state, command=command)
         set_visible(self.primary, show_primary)
         show_test = connected and not show_primary
@@ -1093,17 +1401,25 @@ class IntegrationWindow:
                                              label=self.t("Read and write" if status.read_only else "Read-only"))
             self.capture_menu.entryconfigure(check_index + 2, label=self.t("Refresh connection settings"),
                                              state="disabled" if status.upgrade_available else "normal")
-            rename = client.kind == "codex" and status.server_name == "cm1b"
+            rename = status.name_update and not status.upgrade_available
+            gateway = client.kind == "hermes" and not status.upgrade_available
+            if self.has_gateway_action and not gateway:
+                self.capture_menu.delete(check_index + 3)
             if rename and not self.has_codex_name_action:
                 self.capture_menu.add_command(command=lambda: self.change_access("codex_name"))
             if rename:
                 self.capture_menu.entryconfigure(check_index + 3, label=self.t("Use CM1B in Codex"))
             elif self.has_codex_name_action:
                 self.capture_menu.delete(check_index + 3)
+            if gateway and not self.has_gateway_action:
+                self.capture_menu.add_command(command=self.restart_hermes)
+            if gateway:
+                self.capture_menu.entryconfigure(check_index + 3, label=self.t("Restart Hermes gateway…"))
+            self.has_gateway_action = gateway
             self.has_codex_name_action = rename
             # Use the same themed dropdown as other pages. Keep the existing
             # command state and disabled checks in a single dispatcher.
-            self.capture_choices = [i for i in range(check_index + 3 + int(rename))
+            self.capture_choices = [i for i in range(check_index + 3 + int(rename or gateway))
                                     if self.capture_menu.type(i) == "command"
                                     and self.capture_menu.entrycget(i, "state") != "disabled"]
             labels = [self.capture_menu.entrycget(i, "label") for i in self.capture_choices]
@@ -1121,7 +1437,11 @@ class IntegrationWindow:
 
     def status_text(self, status):
         if status.upgrade_available and status.state != "Disabled":
-            return self.t("Update copy" if status.profile_update else "Update path")
+            return self.t("Update needed")
+        if status.name_update:
+            return self.t("Update name")
+        if status.last_other_version:
+            return self.t("Check version")
         return self.t("Configured" if status.state == "Connected" else status.state)
 
     def test_connection(self):
@@ -1149,13 +1469,15 @@ class IntegrationWindow:
             return
         item, client, status = selected
         prompt = {
-            "codex_name": "Rename the server to CM1B? Update any external rules that refer to cm1b, then restart Codex.",
+            "codex_name": "Rename the server to CM1B? Update any external rules that refer to cm1b.",
             "refresh_profile": "Refresh managed instructions and local discovery tracking? Access and capture settings stay unchanged.",
             "read_write": "Allow manual writes? Chat capture will stay off.",
             "read_only": "Limit this connection to read-only tools and turn off chat capture?",
         }[operation]
-        if messagebox.askyesno(client.name, self.t(prompt), parent=self.root):
-            self.apply(item, Action("", operation, status.vault))
+        label = {"codex_name": "Rename to CM1B", "refresh_profile": "Refresh settings",
+                 "read_write": "Allow writing", "read_only": "Use read-only mode"}[operation]
+        self.ask_connection(label, prompt, [(label, lambda: self.apply(item, Action("", operation, status.vault)))],
+                            client=client, vault=status.vault)
 
     def notice_text(self, message: str, *, error=False) -> None:
         self.feedback.set(self.t(message))
@@ -1169,11 +1491,13 @@ class IntegrationWindow:
             pass
         self.notice_text("Could not open GitHub in your browser.", error=True)
 
-    def run(self, work, complete, progress: str, failure: str) -> None:
+    def run(self, work, complete, progress: str, failure: str, *, on_progress=None) -> None:
         if self.busy:
             return
+        self.dismiss_connection()
         self.busy = True
-        self.notice_text(progress)
+        if progress:
+            self.notice_text(progress)
         self.progress.grid()
         self.progress.start(25)
         self.render_controls()
@@ -1181,6 +1505,8 @@ class IntegrationWindow:
 
         def finish() -> None:
             if not future.done():
+                if on_progress:
+                    on_progress()
                 self.root.after(60, finish)
                 return
             self.busy = False
@@ -1204,6 +1530,8 @@ class IntegrationWindow:
         self.root.after_idle(self.settings.show_backup)
 
     def refresh(self) -> None:
+        if self.connection_prompt is not None:
+            return
         previous = self.vault
 
         def show(snapshot) -> None:
@@ -1241,6 +1569,7 @@ class IntegrationWindow:
             self.browse()
 
     def set_vault(self, vault: Path) -> None:
+        self.dismiss_connection()
         self.vault = vault
         self.gardener.set_vault(vault)
         if self.active_view is self.review:
@@ -1294,33 +1623,158 @@ class IntegrationWindow:
         self.run(lambda: Queue(vault).last_capture(), show, self.t("Last vault capture"),
                  self.t("Review queue unavailable"))
 
+    def gateway_result(self, result, *, saved=False, client=None, status=None):
+        from .gateway_restart import SharedGateway, restart_gateway
+        if isinstance(result, SharedGateway):
+            def leave_running():
+                self.notice_text("Connection saved. Gateway left running." if saved else "Gateway left running.")
+
+            if self.active_view is not self.integrations or self.connection_prompt is not None:
+                leave_running()
+                return
+
+            def restart_shared():
+                if self.desktop.sandbox or client_status(self.desktop, client) != status:
+                    return "unsupported"
+                return restart_gateway(client.config.parent, consent=True, shared_scope=result.scope)
+
+            def confirm_shared():
+                self.run(restart_shared, lambda outcome: self.gateway_result(outcome, saved=saved),
+                         "Checking the Hermes gateway…", "Could not verify the restart.")
+
+            text = self.t("A restart briefly disconnects all of them. If anyone is working, Hermes stays running.")
+            if saved:
+                text = self.t("Connection saved.") + " " + text
+            self.ask_connection(self.t("{count} profiles share this service", count=result.count), text,
+                                [("Restart shared service", confirm_shared)], client=client,
+                                dismiss="Keep running", on_cancel=leave_running)
+            return
+        messages = {
+            "restarted": "Hermes gateway restarted and verified.",
+            "pending": "Restart requested. The new gateway is not yet verified.",
+            "busy": "Hermes is busy. Retry from the Hermes connection menu when idle.",
+            "stopped": "The gateway is stopped. The next launch will use the saved settings.",
+            "unsupported": "Cannot safely restart this gateway. Leave it running until you can restart it.",
+            "failed": "Could not verify the restart. Check Hermes before retrying.",
+        }
+        text = self.t(messages.get(result, messages["failed"]))
+        if saved:
+            text = self.t("Connection saved.") + " " + text
+        self.notice_text(text, error=result in ("failed", "unsupported"))
+        if result == "restarted":
+            if self._gateway_refresh is not None:
+                self.root.after_cancel(self._gateway_refresh)
+            self._gateway_refresh = self.root.after(800, self.refresh)
+
+    def restart_hermes(self):
+        selected = self.selected()
+        if not selected or self.busy:
+            return
+        _, client, status = selected
+        if client.kind != "hermes" or status.state != "Connected" or status.upgrade_available:
+            return
+
+        def restart():
+            from .gateway_restart import restart_gateway
+            if self.desktop.sandbox or client_status(self.desktop, client) != status:
+                return "unsupported"
+            return restart_gateway(client.config.parent, consent=True)
+
+        def confirm_restart():
+            self.run(restart, lambda outcome: self.gateway_result(outcome, client=client, status=status),
+                     "Checking the Hermes gateway…", "Could not verify the restart.")
+
+        self.ask_connection("Restart the Hermes service?",
+                            "Hermes will briefly disconnect. If work is in progress, it stays running. "
+                            "If other profiles share the service, we’ll ask first.",
+                            [("Restart service", confirm_restart)], client=client, dismiss="Keep running")
+
     def apply(self, item: str, action: Action, *, capture_mode=None) -> None:
+        if self.busy:
+            return
         client, previous = self.rows[item]
+
+        def save(*, capture=capture_mode, restart=False):
+            if not self.busy and self.rows.get(item) == (client, previous):
+                self.save_connection(item, action, client, previous, capture, restart)
+
+        if action.operation in ("install", "connect"):
+            self.ask_connection(
+                "How should this app save notes?",
+                "By default, the agent saves notes when you ask. With auto-save it can also save confirmed "
+                "details from chats. You can change this later in Chat capture.",
+                [("Connect only", lambda: save(capture=False)), ("Connect with auto-save", lambda: save(capture=True))],
+                client=client, vault=action.vault)
+        elif action.operation == "upgrade" and previous.state != "Disabled":
+            if client.kind == "hermes":
+                self.ask_connection(
+                    "When should Hermes switch?",
+                    "Choose Update only to switch next time Hermes starts. Restarting briefly disconnects "
+                    "Hermes. If work is in progress, Hermes stays running.",
+                    [("Update only", save), ("Update and restart", lambda: save(restart=True))],
+                    client=client, vault=previous.vault)
+            else:
+                text = self.t("Update the settings for the next connection. Current sessions keep running.")
+                if client.kind == "codex" and previous.server_name == "cm1b":
+                    text += " " + self.t("This also renames cm1b to CM1B. Update any external rules that use the old name.")
+                self.ask_connection("Update this connection?", text, [("Update connection", save)],
+                                    client=client, vault=previous.vault)
+        else:
+            save()
+
+    def save_connection(self, item, action, client, previous, capture_mode, restart):
+        refresh = action.operation in ("upgrade", "codex_name") and previous.state != "Disabled"
 
         def show(status: Status) -> None:
             self.rows[item] = client, status
+            if refresh:
+                self.saved_routes.add(client.config)
+            else:
+                self.saved_routes.discard(client.config)
             self.updates.schedule_connections()
             self.apps.set(item, "status", self.status_text(status))
             stays_disabled = action.operation == "upgrade" and previous.state == "Disabled"
             expected = "Disabled" if action.operation == "disable" or stays_disabled else "Connected"
             if status.state != expected:
                 raise RuntimeError(status.detail or f"{client.name} reports {status.state}. Refresh apps to review.")
-            self.notice_text(self.t("{client} · {state}. Reopen the app or reload its MCP servers.",
-                                    client=client.name, state=self.status_text(status)))
+            if client.kind == "hermes" and refresh and not restart:
+                self.notice_text("Connection saved. Hermes will use it next time it starts.")
+            elif refresh:
+                self.notice_text(self.t("{client} · Connection updated.", client=client.name))
+            else:
+                self.notice_text(f"{client.name} · {self.status_text(status)}")
 
         options = {}
-        if action.operation == "capture":
+        if action.operation in ("install", "connect", "capture"):
             options["live_capture"] = capture_mode
-        if action.operation in ("install", "connect"):
-            capture = messagebox.askyesnocancel(
-                client.name,
-                self.t("Allow this agent to save confirmed takeaways during chats? "
-                       "Choose No for ordinary MCP tools only. Cancel leaves settings unchanged."),
-                parent=self.root)
-            if capture is None:
-                return
-            options["live_capture"] = capture
-        self.run(lambda: change_integration(self.desktop, client, action.operation, action.vault, **options), show,
+
+        def work():
+            from . import auto_connections
+            if refresh:
+                status = auto_connections.refresh_one(self.desktop, client, previous)
+            else:
+                if action.operation == "upgrade" and client.kind == "hermes":
+                    # Even a disabled managed profile can still have an old process.
+                    _, route = auto_connections._current(client)
+                    if not route or route.enabled:
+                        raise ValueError("Profile changed")
+                    try:
+                        auto_connections._quiet(client, route)
+                    except auto_connections.Busy as exc:
+                        raise ValueError("Wait for Hermes to exit before updating a disabled profile.") from exc
+                status = change_integration(self.desktop, client, action.operation, action.vault, **options)
+            if not restart or status.state != "Connected" or status.upgrade_available:
+                return status, None
+            from .gateway_restart import restart_gateway
+            return status, ("unsupported" if self.desktop.sandbox else restart_gateway(client.config.parent, consent=True))
+
+        def done(result):
+            status, gateway = result
+            show(status)
+            if gateway:
+                self.gateway_result(gateway, saved=True, client=client, status=status)
+
+        self.run(work, done,
                  self.t("Changing the {client} connection…", client=client.name),
                  self.t("Could not update the {client} connection.", client=client.name))
 

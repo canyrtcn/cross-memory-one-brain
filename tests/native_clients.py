@@ -267,9 +267,8 @@ def register_from_desktop(clients: dict, desktop: Desktop) -> None:
             item = next(item for item, (candidate, _) in app.rows.items() if candidate == client)
             app.apps.selection_set(item)
             root.update()
-            from unittest.mock import patch
-            with patch("cm1b_install.desktop.window.messagebox.askyesnocancel", return_value=True):
-                app.primary.invoke()
+            app.primary.invoke()
+            app.connection_prompt.buttons["Connect with auto-save"].invoke()
             settle()
             assert app.app_state.get() == "Configured", app.feedback.get()
             app.disable.invoke()

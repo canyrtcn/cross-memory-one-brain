@@ -4,7 +4,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, ttk
+from threading import Event
+from tkinter import ttk
 
 from .appearance import refresh_surface, round_panel, set_visible, set_widget_state
 from .window import (
@@ -64,6 +65,7 @@ class GardenerPanel(tk.Frame):
         self.state_root = app.desktop.state_dir if self.sandbox else None
 
         self._worker = ThreadPoolExecutor(max_workers=1)
+        self._ai_stop = None
         self._load_seq = 0
         self._loading = False
         self._loaded_vault: Path | None = None
@@ -960,14 +962,13 @@ class GardenerPanel(tk.Frame):
         prev_selected = self.selected_key
         self.op_index.clear()
         keys: list[str] = []
-        seen_pairs: set[tuple[str, str, str, str, str]] = set()
+        seen_pairs: set[tuple[str, str, str, str]] = set()
         for plan in self.plans:
             pid = plan.get("plan_id", "")
             for op in plan.get("operations") or ():
                 if op.get("status") != "pending":
                     continue
                 dedup = (
-                    pid,
                     str(op.get("source_path") or ""),
                     str(op.get("action") or ""),
                     str(op.get("verb") or ""),
@@ -1076,6 +1077,9 @@ class GardenerPanel(tk.Frame):
 
         ev = str(op.get("evidence") or "").strip()
         rat = str(op.get("rationale") or "").strip()
+        if action == "promote_note" and op.get("target_path"):
+            rat = t("This note already has an owner. Move it to {folder}.",
+                    folder=str(op["target_path"]).rsplit("/", 1)[0])
         if ev or rat:
             self.evidence_var.set(f"{t('Evidence')}: \"{ev}\"" if ev else "")
             self.rationale_var.set(f"{t('Rationale')}: {rat}" if rat else "")
@@ -1086,6 +1090,9 @@ class GardenerPanel(tk.Frame):
             set_visible(self.evidence_box, False)
 
         styled: list[tuple[str, str | None]] = []
+        if op.get("target_evidence"):
+            styled.append((t("Matching text in the other note") + "\n", "section"))
+            styled.append((op["target_evidence"] + "\n\n", None))
         diff = str(op.get("diff_preview") or "")
         if diff:
             styled.append((t("Proposed change preview") + "\n", "section"))
@@ -1219,7 +1226,7 @@ class GardenerPanel(tk.Frame):
 
     # ── Write Actions (Preserving 100% Consent, Safety, Preflight & Undo) ──────
 
-    def scan_vault(self) -> None:
+    def scan_vault(self, consent=None) -> None:
         from .. import wiki_gardener
         if self.vault is None or self.app.busy:
             return
@@ -1231,6 +1238,8 @@ class GardenerPanel(tk.Frame):
         save_consent = False
         fallback_notice = ""
 
+        if consent and (self.app.active_view is not self or consent[:2] != (vault, mode)):
+            return
         # Consent-aware Smart default: if AI mode requested & model configured, check route-bound consent BEFORE calling model!
         if mode in ("ambiguous", "semantic"):
             from cm1b_install import maintenance
@@ -1246,17 +1255,35 @@ class GardenerPanel(tk.Frame):
                     return
             else:
                 prefs = wiki_gardener.read_gardener_preferences(vault, selection=sel, state_root=state_root)
-                if not prefs.get("ai_consented"):
-                    is_local = sel.provider in wiki_gardener._LOCAL_PROVIDERS
-                    locality = self.app.t("local") if is_local else self.app.t("remote")
-                    msg = self.app.t(
-                        "Wiki Gardener will send bounded note excerpts (up to 10 topic packets) to {provider} / {model} ({locality}) for review. "
-                        "No vault notes are modified until you inspect and approve the plan.\n\nContinue?",
-                        provider=sel.provider, model=sel.model, locality=locality,
-                    )
-                    if not messagebox.askyesno(self.app.t("Confirm AI vault scan"), msg, parent=self.root):
-                        return
+                scope = (vault, mode, sel.route)
+                if consent == scope:
                     save_consent = True
+                elif not prefs.get("ai_consented") or prefs["explicit_mode"] != mode or consent:
+                    t = self.app.t
+                    where = t("local" if sel.provider in wiki_gardener._LOCAL_PROVIDERS else "remote")
+                    details = t("Only unclear matches are sent." if mode == "ambiguous"
+                                else "All eligible groups are reviewed.")
+                    self.app.ask_connection(
+                        "AI vault scan",
+                        t("Short excerpts and note titles will be sent to {model} ({location}).",
+                          model=f"{sel.provider} / {sel.model}", location=where)
+                        + " " + details + "\n\n" + t("Large vaults may use more requests. You can stop AI review at any time. "
+                        "No notes change without your approval. CM1B remembers this choice for this vault and model."),
+                        [("Start scan", lambda: self.scan_vault(scope))], gardener=True, vault=vault)
+                    return
+
+        stop = self._ai_stop = Event() if sel is not None else None
+        progress = [None]
+
+        def report(position, total, calls):
+            progress[0] = (position, total, calls)
+
+        def show_progress():
+            if progress[0] is not None:
+                i, total, calls = progress[0]
+                progress[0] = None
+                self.app.notice_text(self.app.t("Reviewing group {i} of {total} ? {calls} AI requests",
+                                               i=i, total=total, calls=calls))
 
         def work():
             if not sandbox:
@@ -1269,7 +1296,7 @@ class GardenerPanel(tk.Frame):
                     wiki_gardener.save_gardener_preferences(vault, mode="quick", state_root=state_root)
             return wiki_gardener.plan_garden(
                 vault, selection=sel, mode=mode, include_promotions=True, include_conflict_repairs=True,
-                dry_run=sandbox, state_root=state_root,
+                dry_run=sandbox, state_root=state_root, stop_ai=stop, progress=report,
             )
 
         def done(plan):
@@ -1280,12 +1307,17 @@ class GardenerPanel(tk.Frame):
             errs = plan.get("errors") or []
             extra = fallback_notice
             if disc.get("packets_sent"):
-                loc = self.app.t("local") if disc.get("is_local") else self.app.t("remote")
-                extra += f" ({disc.get('provider')}/{disc.get('model')}, {loc}, {disc.get('packets_sent')} pkts)"
+                extra += " · " + self.app.t("{count} AI requests", count=disc["packets_sent"])
+            if disc.get("unchanged"):
+                extra += " · " + self.app.t("{count} groups unchanged", count=disc["unchanged"])
+            if disc.get("deferred"):
+                extra += " · " + self.app.t("{count} groups left for next scan", count=disc["deferred"])
+            if disc.get("pause_reason") == "quota":
+                extra += " · " + self.app.t("AI quota reached")
             if errs:
                 extra += f" · {len(errs)} " + self.app.t("provider warnings")
             self.app.notice_text(
-                self.app.t("Wiki Gardener found {count} verified proposals.", count=len(plan.get("operations") or ())) + extra,
+                self.app.t("New suggestions from Wiki Gardener · {count}", count=len(plan.get("operations") or ())) + extra,
                 error=bool(errs and not plan.get("operations")),
             )
 
@@ -1293,7 +1325,7 @@ class GardenerPanel(tk.Frame):
             work,
             done,
             "Scanning vault with Wiki Gardener…",
-            "Could not scan vault with Wiki Gardener.",
+            "Could not scan vault with Wiki Gardener.", on_progress=show_progress,
         )
 
     def dismiss_selected(self) -> None:
@@ -1474,6 +1506,12 @@ class GardenerPanel(tk.Frame):
 
     # ── Controls, Relabel & Shutdown ───────────────────────────────────────────
 
+    def _stop_review(self):
+        if self._ai_stop is not None:
+            self._ai_stop.set()
+            self.render_controls()
+            self.app.notice_text("Finishing the current request. No more requests will be sent.")
+
     def render_controls(self) -> None:
         busy = self.app.busy or self._loading
         has_vault = self.vault is not None
@@ -1481,7 +1519,14 @@ class GardenerPanel(tk.Frame):
         can_write = has_vault and not busy and not self.sandbox and not self.recovery_batches
 
         set_widget_state(self.mode_picker, "readonly" if (has_vault and not busy) else "disabled")
-        set_widget_state(self.scan_btn, "normal" if (has_vault and not busy) else "disabled")
+        if not self.app.busy:
+            self._ai_stop = None
+        if self._ai_stop is not None:
+            self.scan_btn.configure(text=self.app.t("Stop AI"), command=self._stop_review)
+            set_widget_state(self.scan_btn, "disabled" if self._ai_stop.is_set() else "normal")
+        else:
+            self.scan_btn.configure(text=self.app.t("Scan vault"), command=self.scan_vault)
+            set_widget_state(self.scan_btn, "normal" if (has_vault and not busy) else "disabled")
         set_widget_state(self.triage_btn, "normal" if (has_vault and not busy and bool(self.digest)) else "disabled")
         set_widget_state(self.undo_btn, "normal" if (can_write and bool(self.batches)) else "disabled")
         set_widget_state(self.recover_btn, "normal" if (has_vault and not busy and not self.sandbox and bool(self.recovery_batches)) else "disabled")
@@ -1537,6 +1582,8 @@ class GardenerPanel(tk.Frame):
         self.render_controls()
 
     def close(self) -> None:
+        if self._ai_stop is not None:
+            self._ai_stop.set()
         self._load_seq += 1
         if self._poll_timer is not None:
             try:

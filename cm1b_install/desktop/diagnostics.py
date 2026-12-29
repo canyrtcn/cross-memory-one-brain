@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-import json
 import os
 from pathlib import Path
 import tempfile
@@ -13,38 +11,17 @@ import anyio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from payload.scripts import review_queue
 from tools.release_manifest import check_manifest
 from .. import setup_cli as setup
 from ..verify_installation import EXPECTED_RO_TOOLS, EXPECTED_TOOLS
 from .connections import (
     Configuration,
-    connection_id,
+    last_discovery,
     integration_python,
     locate_connection,
     needs_upgrade,
     validate_vault,
 )
-
-
-def last_discovery(desktop, client, vault):
-    """Never display paths, client-supplied text, or the contents of a previous message."""
-    path = desktop.state_dir / "connections" / (connection_id(client, vault) + ".json")
-    try:
-        if path.resolve().is_relative_to(vault.resolve()):
-            return None
-        data = json.loads(review_queue.read_private(path) or b"{}")
-        stamp = datetime.fromisoformat(data["at"]).astimezone()
-        version = data["version"]
-        if (
-            not isinstance(version, str)
-            or not all(i.isdecimal() for i in version.split("."))
-            or len(version) > 24
-        ):
-            return None
-        return stamp.strftime("%Y-%m-%d %H:%M"), version, data.get("capture"), data.get("read_only") is True
-    except (OSError, ValueError, KeyError, TypeError, OverflowError, review_queue.ReviewError):
-        return None
 
 
 def filtered_tools(kind, entry, tools):
@@ -150,7 +127,7 @@ def diagnose(desktop, client, vault: Path, language="en") -> str:
         lines.append(t("Last tool discovery") + f" · {stamp} · CM1B {version}")
         mode = env.get("OBSIDIAN_LIVE_CAPTURE", "1") if capture else "0"
         if (version, prior_capture, prior_ro) != (expected_version, mode, ro):
-            lines.append(t("Reload the client to pick up the new settings."))
+            lines.append(t("The last check used different settings. New connections use the saved settings."))
     else:
         lines.append(t("No tool discovery recorded for this profile."))
     lines.append(t("This checks a separate server. Confirm the tools in your active session."))

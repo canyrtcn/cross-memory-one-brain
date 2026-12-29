@@ -337,6 +337,16 @@ class ReleaseUpdates(unittest.TestCase):
         self.assertTrue((mac_out / "Contents/MacOS/CM1B").is_file())
         self.assertTrue(updates.verify_tree(mac_out, mac_rel))
 
+    def test_windows_versioned_build_still_recognizes_setup_without_a_root_launcher(self):
+        root = self.root / "CM1B"
+        folder = root / "versions" / "1.32.2-0123456789abcdef"
+        (folder / "app").mkdir(parents=True)
+        (folder / "CM1B.exe").touch()
+        self.assertFalse(updates.is_windows_setup_install(folder / "app"))
+        (root / "unins000.exe").touch()
+        self.assertTrue(updates.is_windows_setup_install(folder / "app"))
+        self.assertEqual(updates.install_kind(folder / "app", "win32"), "inno")
+
     def test_windows_setup_install_prefers_verified_installer_and_blocks_tampering(self):
         # Portable install (no unins000.exe) picks portable ZIP even if Setup EXE exists.
         portable_root = self.root / "portable"

@@ -15,6 +15,9 @@ LOGO = Path(__file__).with_name("assets") / "cm1b-app-icon.png.b64"
 def notice_text(event, tr):
     if event == "test":
         return "Bildirimler açık." if tr else "Notifications are on."
+    if event == "connections":
+        return ("Bazı bağlantılarınızı kontrol edin. CM1B’de Bağlantılar’ı açın. Çalışmanızı bölmeden güncelleyebilirsiniz." if tr else
+                "Some connections need attention. Open Integrations in CM1B to update them without closing your apps.")
     if event == "maintenance":
         return "Bakım sona erdi. Sonucu Bakım Geçmişi’nde inceleyin." if tr else (
             "Maintenance finished. See Maintenance History for the result.")
@@ -112,7 +115,7 @@ def main():
                 value = line.strip()
                 if value == "quit":
                     break
-                if value in ("test", "maintenance") or value.startswith("drafts:"):
+                if value in ("test", "maintenance", "connections") or value.startswith("drafts:"):
                     try:
                         sent = notify(value, tr, icon)
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

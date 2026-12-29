@@ -123,8 +123,9 @@ def build_installer(folder: Path, output: Path, version: str) -> dict | None:
     if iscc is None:
         raise ValueError("Inno Setup 6 (ISCC.exe) is required for --installer.")
     iss = ROOT / "tools/windows_installer.iss"
+    build_id = sha256((folder / "CM1B.exe").read_bytes()).hexdigest()[:16]
     subprocess.run(
-        [str(iscc), "/Q", f"/DMyAppVersion={version}", f"/DMySourceDir={folder}",
+        [str(iscc), "/Q", f"/DMyAppVersion={version}", f"/DMyBuildId={build_id}", f"/DMySourceDir={folder}",
          f"/DMyOutputDir={output}", str(iss)],
         check=True,
     )

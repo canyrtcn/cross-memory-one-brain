@@ -329,6 +329,24 @@ class BackgroundTests(unittest.TestCase):
                 with bg.instance(self.desktop, True) as other:
                     self.assertFalse(other)
 
+    def test_first_launch_tray_login_and_alerts_preserve_opt_out(self):
+        desktop = self.desktop
+        prefs = bg.options(desktop)
+        self.assertTrue(all(prefs[key] for key in ("login", "hidden", "close", "notifications", "connections")))
+        self.assertEqual(bg.options(replace(desktop, sandbox=desktop.home)), bg.DEFAULTS)
+        tray = bg.Background(Mock(desktop=desktop, vault=None))
+        with patch.object(tray, "connect") as connect, patch.object(tray, "tick"):
+            self.assertTrue(tray.start(False))
+            connect.assert_called_once()
+            self.assertFalse(tray.defer_hide)
+            self.assertTrue(tray.start(True))
+            self.assertTrue(tray.defer_hide)
+        login = desktop.roaming / "autostart/cm1b.desktop"
+        self.assertTrue(login.exists())
+        bg.save(desktop, bg.DEFAULTS)
+        self.assertEqual(bg.options(desktop), bg.DEFAULTS)
+        self.assertFalse(login.exists())
+
     def test_login_relocation_keeps_other_settings(self):
         with patch.object(bg, "launch_args", return_value=["/old/CM1B", "--login"]):
             bg.save(self.desktop, dict(bg.DEFAULTS, login=True, close=True, hidden=True))
@@ -340,6 +358,32 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(saved["other"], 123)
         self.assertTrue(saved["hidden"] and saved["close"])
         self.assertIn("/new/CM1B", (self.desktop.roaming / "autostart/cm1b.desktop").read_text())
+
+    def test_connection_alerts_are_private_mutable_and_not_repeated(self):
+        from cm1b_install.desktop.tray_host import notice_text
+        app = Mock(desktop=self.desktop, language="tr")
+        tray = bg.Background(app)
+        tray.ready = True
+        tray.prefs["notifications"] = False
+        evidence = {("codex", Path("example-private"))}
+        tray.connection_review(evidence)
+        app.worker.submit.assert_not_called()
+        tray.prefs["notifications"] = True
+        tray.connection_review(evidence)
+        tray.connection_review(evidence)
+        app.worker.submit.assert_called_once_with(tray.notify, "connections")
+        self.assertIn("Bağlantılar", notice_text("connections", True))
+        self.assertIn("Integrations", notice_text("connections", False))
+        with self.assertRaises(ValueError):
+            notice_text("connections:private", True)
+        tray.connection_review(set())
+        tray.prefs["connections"] = False
+        tray.connection_review(evidence)
+        self.assertFalse(tray.notify("connections"))
+        self.assertEqual(app.worker.submit.call_count, 1)
+        tray.prefs["connections"] = True
+        tray.connection_review(evidence)
+        self.assertEqual(app.worker.submit.call_count, 2)
 
     def test_notification_switch_migrates_choices_and_honors_mute(self):
         from cm1b_install.desktop.tray_host import notice_text

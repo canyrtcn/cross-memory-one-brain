@@ -8,6 +8,10 @@
 #ifndef MySourceDir
   #error "Pass /DMySourceDir=<path to extracted CM1B-X.Y.Z-Windows-x64 folder>"
 #endif
+#ifndef MyBuildId
+  #error "Pass /DMyBuildId=<first 16 lowercase hex digits of the launcher SHA-256>"
+#endif
+#define VersionDir "{app}\versions\" + MyAppVersion + "-" + MyBuildId
 #ifndef MyOutputDir
   #define MyOutputDir "Output"
 #endif
@@ -33,14 +37,19 @@ OutputBaseFilename=CM1B-Setup-x64
 Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
-UninstallDisplayIcon={app}\CM1B.exe
+UninstallDisplayIcon={#VersionDir}\CM1B.exe
 UninstallDisplayName=CM1B — Cross Memory One Brain
-CloseApplications=yes
+; Never let Restart Manager close a client or a worker, including silent installs.
+CloseApplications=no
 RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
+
+[CustomMessages]
+english.BusyPackage=This exact build is already in use. You can keep working. Reinstall it later if needed.
+turkish.BusyPackage=Bu sürüm zaten kullanımda. İşinize devam edebilirsiniz. Gerekirse aynı sürümü daha sonra yeniden kurun.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -48,11 +57,42 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; Only replace files supplied by this package. Never recursively delete an
 ; existing installation tree that might also contain user-managed files.
 [Files]
-Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#MySourceDir}\*"; DestDir: "{#VersionDir}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Keep a direct launch path for old pins when free. Shortcuts always open the new build.
+Source: "{#MySourceDir}\CM1B.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: CanRefreshLauncher
 
 [Icons]
-Name: "{autoprograms}\CM1B"; Filename: "{app}\CM1B.exe"; WorkingDir: "{app}"; AppUserModelID: "com.cm1b.desktop"; Comment: "Cross Memory One Brain"
-Name: "{autodesktop}\CM1B"; Filename: "{app}\CM1B.exe"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "com.cm1b.desktop"; Comment: "Cross Memory One Brain"
+Name: "{autoprograms}\CM1B"; Filename: "{#VersionDir}\CM1B.exe"; WorkingDir: "{#VersionDir}"; AppUserModelID: "com.cm1b.desktop"; Comment: "Cross Memory One Brain"
+Name: "{autodesktop}\CM1B"; Filename: "{#VersionDir}\CM1B.exe"; WorkingDir: "{#VersionDir}"; Tasks: desktopicon; AppUserModelID: "com.cm1b.desktop"; Comment: "Cross Memory One Brain"
 
 [Run]
-Filename: "{app}\CM1B.exe"; Description: "{cm:LaunchProgram,CM1B}"; Flags: nowait postinstall skipifsilent
+Filename: "{#VersionDir}\CM1B.exe"; Description: "{cm:LaunchProgram,CM1B}"; Flags: nowait postinstall skipifsilent unchecked
+
+[Code]
+function InUse(const FileName: String): Boolean;
+var
+  Stream: TFileStream;
+begin
+  Result := False;
+  if not FileExists(FileName) then Exit;
+  try
+    Stream := TFileStream.Create(FileName, fmOpenReadWrite or fmShareDenyNone);
+    Stream.Free;
+  except
+    Result := True;
+  end;
+end;
+
+function CanRefreshLauncher: Boolean;
+begin
+  Result := not InUse(ExpandConstant('{app}\CM1B.exe'));
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if InUse(ExpandConstant('{#VersionDir}\CM1B.exe')) or
+     InUse(ExpandConstant('{#VersionDir}\runtime\python.exe')) or
+     InUse(ExpandConstant('{#VersionDir}\runtime\pythonw.exe')) then
+    Result := CustomMessage('BusyPackage');
+end;

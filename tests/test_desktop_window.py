@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from cm1b_install.desktop.app import sandbox_desktop
+from cm1b_install.desktop.clients import find_clients
 from cm1b_install.desktop.connections import Configuration
 from tests.filesystem import TemporaryDirectory
 
@@ -23,9 +24,6 @@ class DesktopWindowTests(unittest.TestCase):
         except tk.TclError as error:
             self.skipTest(f"No Tk display: {error}")
         self.window.withdraw()
-        consent = patch("cm1b_install.desktop.window.messagebox.askyesnocancel", return_value=False)
-        self.consent = consent.start()
-        self.addCleanup(consent.stop)
         self.addCleanup(lambda: self.window.destroy())
         self.callback_errors = []
         self.window.report_callback_exception = lambda _, error, __: self.callback_errors.append(error)
@@ -35,6 +33,10 @@ class DesktopWindowTests(unittest.TestCase):
         from cm1b_install.desktop.window import IntegrationWindow
 
         self.desktop = sandbox_desktop(self.directory / "sandbox")
+        # The integration fixture deliberately starts with a legacy Codex key.
+        # Most window tests exercise a current, already configured installation.
+        codex = next(c for c in find_clients(self.desktop) if c.kind == "codex")
+        codex.config.write_bytes(Configuration(codex).codex_display_name())
         self.app = IntegrationWindow(self.window, self.desktop)
         self.addCleanup(self.app.worker.shutdown)
         self.personal = self.desktop.sandbox / "Personal Vault"
@@ -65,13 +67,24 @@ class DesktopWindowTests(unittest.TestCase):
         self.window.update()
         self.assertEqual(self.app.vault, path)
 
-    def invoke(self, button, label):
+    def choose_connection(self, key):
+        prompt = self.app.connection_prompt
+        self.assertIsNotNone(prompt)
+        button = prompt.buttons[key]
+        self.assertEqual(button.cget("text"), self.app.t(key))
+        button.invoke()
+        self.wait()
+        self.assertIsNot(prompt, self.app.connection_prompt)
+
+    def invoke(self, button, label, *, choice=None):
         self.assertEqual(button.winfo_manager(), "grid")
         if self.app.compact and button in self.app.navigation.values():
             label = {"Wiki Gardener": "Wiki", "Pending Notes": "Drafts", "Integrations": "Connect"}.get(label, label)
         self.assertEqual(button.cget("text"), label)
         button.invoke()
         self.wait()
+        if choice:
+            self.choose_connection(choice)
 
     def test_navigation_captions_follow_width_and_preserve_counts(self):
         from types import SimpleNamespace
@@ -95,6 +108,39 @@ class DesktopWindowTests(unittest.TestCase):
         self.app.open_view(panel)
         self.wait()
         return panel
+
+    def test_gardener_scan_consent_inline_and_cancel(self):
+        from cm1b_install.maintenance_providers import ProviderSelection
+        app = self.app
+        panel = app.gardener
+        app.open_view(panel)
+        self.window.geometry("760x620")
+        self.window.deiconify()
+        self.wait()
+        with patch.object(panel, "sandbox", False), \
+                patch("cm1b_install.maintenance.read_archive_model", return_value=ProviderSelection("ollama", "fixture")), \
+                patch("cm1b_install.wiki_gardener.save_gardener_preferences") as save, \
+                patch("cm1b_install.wiki_gardener.plan_garden", return_value={}) as plan:
+            for lang in ("en", "tr"):
+                app.change_language(lang)
+                self.wait()
+                panel.mode_picker.current(0)
+                panel.scan_btn.invoke()
+                self.wait()
+                prompt = app.connection_prompt
+                self.assertTrue(prompt.winfo_ismapped())
+                self.assertIs(prompt.winfo_toplevel(), self.window)
+                self.assertIn("fixture", prompt.description.cget("text"))
+                self.assertNotIn("10", prompt.description.cget("text"))
+                self.assertLessEqual(prompt.buttons["Start scan"].winfo_rooty() +
+                                     prompt.buttons["Start scan"].winfo_height(), panel.winfo_rooty() + panel.winfo_height())
+                self.choose_connection("Go back")
+                save.assert_not_called()
+                plan.assert_not_called()
+            panel.scan_btn.invoke()
+            self.choose_connection("Start scan")
+            self.assertTrue(save.call_args.kwargs["ai_consented"])
+            self.assertEqual(plan.call_args.kwargs["mode"], "ambiguous")
 
     def test_gardener_sidebar_view_is_async_local_and_embedded(self):
         import threading
@@ -279,7 +325,9 @@ class DesktopWindowTests(unittest.TestCase):
         self.wait()
         controls = app.settings.background_controls
         self.assertTrue(controls["pending"].instate(["disabled"]))
+        self.assertTrue(controls["connections"].instate(["selected", "disabled"]))
         controls["notifications"].invoke()
+        self.assertTrue(controls["connections"].instate(["!disabled"]))
         controls["pending"].invoke()
         controls["notifications"].invoke()
         self.assertTrue(controls["pending"].instate(["selected", "disabled"]))
@@ -336,16 +384,15 @@ class DesktopWindowTests(unittest.TestCase):
     def test_capture_consent_and_later_mode_changes(self):
         client = self.select_app("claude-code")
         before = client.config.read_bytes() if client.config.exists() else None
-        self.consent.return_value = None
         self.app.primary.invoke()
+        self.choose_connection("Go back")
         self.assertEqual(client.config.read_bytes() if client.config.exists() else None, before)
-        self.consent.return_value = True
         # A Tk build may return an empty string for an empty menu index, which
         # Python 3.10 cannot convert to an integer. Avoid querying that index.
         import tkinter as tk
         menu = self.app.capture_menu
         with patch.object(menu, "index", side_effect=tk.TclError('expected integer but got ""')):
-            self.invoke(self.app.primary, "Install connection")
+            self.invoke(self.app.primary, "Install connection", choice="Connect with auto-save")
             self.assertEqual(self.app.selected()[2].capture, "1")
             commands = [menu.entrycget(i, "command") for i in (0, 1, 2, 3, 5, 7, 8)]
             self.app.render_inspector()
@@ -367,11 +414,11 @@ class DesktopWindowTests(unittest.TestCase):
         client.config.write_text('{"theme": "system"}', encoding="utf-8")
         self.assertEqual(self.app.app_state.get(), "Ready to install")
         self.assertIn("Personal Vault", self.app.hint.get())
-        self.invoke(self.app.primary, "Install connection")
+        self.invoke(self.app.primary, "Install connection", choice="Connect only")
         self.assertEqual(self.app.app_state.get(), "Configured")
         self.assertEqual(self.app.linked_vault_path.get(), str(self.personal))
         self.select_vault(self.project)
-        self.invoke(self.app.primary, "Switch vault")
+        self.invoke(self.app.primary, "Switch vault", choice="Connect only")
         self.assertEqual(self.app.linked_vault_path.get(), str(self.project))
         self.invoke(self.app.disable, "Disable")
         self.assertEqual(self.app.app_state.get(), "Disabled")
@@ -391,7 +438,7 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual(self.app.vault, self.project)
         self.assertEqual(self.app.app_state.get(), "Disabled")
         self.assertEqual(self.app.primary.cget("text"), "Connect to target")
-        self.invoke(self.app.primary, "Connect to target")
+        self.invoke(self.app.primary, "Connect to target", choice="Connect only")
         self.assertEqual(self.app.app_state.get(), "Configured")
         self.assertEqual(self.app.linked_vault_path.get(), str(self.project))
 
@@ -417,11 +464,11 @@ class DesktopWindowTests(unittest.TestCase):
         client.config.write_bytes(original)
         failure = subprocess.CompletedProcess([], 1, "", "Verification failed.")
         with patch("setup.command_output", return_value=failure):
-            self.invoke(self.app.primary, "Install connection")
+            self.invoke(self.app.primary, "Install connection", choice="Connect only")
         self.assertIn("were not changed", self.app.feedback.get())
         self.assertEqual(client.config.read_bytes(), original)
         self.assertEqual(list(self.personal.iterdir()), [self.personal / ".obsidian"])
-        self.invoke(self.app.primary, "Install connection")
+        self.invoke(self.app.primary, "Install connection", choice="Connect only")
         self.assertEqual(self.app.app_state.get(), "Configured")
 
         client.config.write_text("{broken", encoding="utf-8")
@@ -1532,6 +1579,311 @@ class DesktopWindowTests(unittest.TestCase):
                              panel.winfo_height())
         self.assertFalse((self.desktop.state_dir / "desktop/connection-updates.json").exists())
 
+    def test_route_buttons_cover_only_actionable_rows_and_keep_the_saved_vault(self):
+        app = self.app
+        app.open_view(app.integrations)
+        self.wait()
+        item = next(i for i, (c, _) in app.rows.items() if c.kind == "codex")
+        client, current = app.rows[item]
+        self.assertNotIn(item, app.route_buttons)
+        legacy = client.config.read_bytes().replace(b"[mcp_servers.CM1B]", b"[mcp_servers.cm1b]")
+        client.config.write_bytes(legacy)
+        app.set_vault(self.project)
+        app.refresh()
+        self.wait()
+        self.assertEqual(app.route_buttons[item].cget("text"), "Update")
+        self.assertTrue(all(app.rows[i][0].installed and app.rows[i][1].state != "Disabled"
+                            for i in app.route_buttons))
+        app.route_buttons[item].invoke()
+        self.choose_connection("Go back")
+        self.assertEqual(client.config.read_bytes(), legacy)
+        app.route_buttons[item].invoke()
+        self.choose_connection("Rename to CM1B")
+        self.assertEqual(app.rows[item][1].vault, current.vault)
+        self.assertEqual(app.vault, self.project)
+        self.assertNotIn(item, app.route_buttons)
+        self.assertIn(b"[mcp_servers.CM1B]", client.config.read_bytes())
+
+    def test_gateway_restart_requires_consent_and_is_scoped_to_selected_profile(self):
+        app = self.app
+        app.open_view(app.integrations)
+        self.wait()
+        client = self.select_app("hermes")
+        item, _, status = app.selected()
+        active = replace(status, state="Connected", upgrade_available=False)
+        app.rows[item] = client, active
+        app.render_controls()
+        self.assertTrue(app.has_gateway_action)
+        with patch("cm1b_install.desktop.gateway_restart.restart_gateway", return_value="restarted") as restart, \
+                patch("cm1b_install.desktop.window.client_status", return_value=active), \
+                patch.object(app, "desktop", replace(self.desktop, sandbox=None)):
+            app.restart_hermes()
+            self.choose_connection("Keep running")
+            restart.assert_not_called()
+            app.restart_hermes()
+            self.choose_connection("Restart service")
+            restart.assert_called_once_with(client.config.parent, consent=True)
+        self.select_app("codex")
+        self.assertFalse(app.has_gateway_action)
+
+    def test_shared_restart_cancel_keeps_gateway_alive(self):
+        from cm1b_install.desktop.gateway_restart import SharedGateway
+        app = self.app
+        with patch("cm1b_install.desktop.gateway_restart.restart_gateway") as restart:
+            app.gateway_result(SharedGateway(6, "fingerprint"), saved=True)
+            self.assertIn("6 profiles", app.connection_prompt.heading.cget("text"))
+            self.assertIn("Connection saved", app.connection_prompt.description.cget("text"))
+            self.choose_connection("Keep running")
+            self.assertIn("left running", app.feedback.get())
+            restart.assert_not_called()
+
+    def test_only_live_version_mismatch_suggests_a_gateway_restart_for_current_settings(self):
+        app = self.app
+        client = self.select_app("hermes")
+        item, _, status = app.selected()
+        active = replace(status, state="Connected", upgrade_available=False, last_other_version="1.32.1")
+        app.rows[item] = client, active
+        app.render_controls()
+        self.assertEqual(app.route_action(item).operation, "restart_gateway")
+        self.assertIn(item, app.updates.pending_paths())
+        for language in ("tr", "en"):
+            app.change_language(language)
+            self.wait()
+            self.assertLessEqual(app.route_buttons[item].winfo_reqwidth(), app.route_width - 2 * app.px(10))
+        app.rows[item] = client, replace(active, last_other_version="")
+        app.render_controls()
+        self.assertNotIn(item, app.route_buttons)
+        self.assertNotIn(item, app.updates.pending_paths())
+
+    def test_busy_connection_retries_without_full_checks_or_deadline(self):
+        from cm1b_install.desktop.auto_connections import Result
+        from unittest.mock import Mock
+        app = self.app
+        updates = app.updates
+        updates.follow.set(True)
+        updates.sandbox = False
+        blocker = Mock()
+        updates.result = Result(waiting=["Codex"], blockers=[(blocker,)])
+        updates.schedule_connections(1, retry=True)
+        with patch.object(app, "run") as run:
+            for _ in range(3):
+                self.window.after_cancel(updates.connection_timer)
+                updates.update_connections()
+                self.assertIsNotNone(updates.connection_timer)
+            run.assert_not_called()
+            blocker.is_running.return_value = False
+            self.window.after_cancel(updates.connection_timer)
+            updates.update_connections()
+            run.assert_called_once()
+            updates.schedule_connections(1, retry=True)
+            updates.follow.set(False)
+            updates.schedule_connections()
+            self.assertIsNone(updates.connection_timer)
+
+    def test_batch_and_row_buttons_fit_selected_rows_in_both_languages(self):
+        app = self.app
+        app.open_view(app.integrations)
+        self.window.geometry("1024x700")
+        self.window.deiconify()
+        self.wait()
+        ids = []
+        for item, (client, status) in app.rows.items():
+            if client.kind in ("hermes", "codex"):
+                ids.append(item)
+                app.rows[item] = client, replace(status, state="Connected", vault=self.personal,
+                                                 upgrade_available=True, name_update=False)
+        app.render_controls()
+        self.assertEqual(len(app.batch_connections()), 2)
+        for lang, label in (("tr", "Güncelle"), ("en", "Update")):
+            app.change_language(lang)
+            app.apps.selection_set(ids[0])
+            app.apps.see(ids[0])
+            self.wait()
+            button = app.route_buttons[ids[0]]
+            self.assertEqual(button.cget("text"), label)
+            self.assertEqual(str(button.cget("style")), "RouteSelected.TButton")
+            self.assertEqual(str(app.route_buttons[ids[1]].cget("style")), "Route.TButton")
+            self.assertEqual(app.apps.set(ids[0], "status"), "")
+            x, _, width, _ = app.apps.bbox(ids[0], "status")
+            self.assertLessEqual(button.winfo_reqwidth(), button.winfo_width())
+            self.assertGreaterEqual(x + width - button.winfo_x() - button.winfo_width(), app.px(8))
+            self.assertTrue(app.update_all.winfo_ismapped())
+            for width in (690, 1180):
+                self.window.geometry(f"{app.px(width)}x{app.px(700)}")
+                self.wait()
+                self.assertGreaterEqual(button.winfo_x(), 0)
+                self.assertLessEqual(button.winfo_x() + button.winfo_width(), app.apps.winfo_width() - app.px(8))
+        with patch("cm1b_install.desktop.auto_connections.refresh_batch") as update:
+            app.update_all.invoke()
+            self.assertIn("Codex", app.connection_prompt.names.cget("text"))
+            self.choose_connection("Go back")
+            update.assert_not_called()
+            update.return_value = (["Codex", "Hermes"], [], list(app.rows.values()))
+            app.update_all.invoke()
+            self.choose_connection("Update all")
+            update.assert_called_once()
+
+    def test_hermes_cancel_before_link_never_restarts_or_modifies_a_profile(self):
+        app = self.app
+        client = self.select_app("hermes")
+        item, _, status = app.selected()
+        before = client.config.read_bytes()
+        app.rows[item] = client, replace(status, state="Connected", upgrade_available=True, profile_update=True)
+        app.render_controls()
+        with patch("cm1b_install.desktop.gateway_restart.restart_gateway") as restart, \
+                patch("cm1b_install.desktop.auto_connections.refresh_one") as change:
+            app.route_buttons[item].invoke()
+            self.wait()
+            self.choose_connection("Go back")
+            change.assert_not_called()
+            restart.assert_not_called()
+        self.assertEqual(before, client.config.read_bytes())
+
+    def test_hermes_save_and_shared_restart_are_independent_choices(self):
+        from cm1b_install.desktop.gateway_restart import SharedGateway
+        app = self.app
+        client = self.select_app("hermes")
+        item, _, status = app.selected()
+        current = replace(status, state="Connected", upgrade_available=False)
+        outdated = replace(current, upgrade_available=True)
+
+        def begin():
+            app.rows[item] = client, outdated
+            app.render_controls()
+            app.route_buttons[item].invoke()
+            self.assertEqual(app.connection_prompt.path.get(), str(current.vault))
+
+        with patch("cm1b_install.desktop.auto_connections.refresh_one", return_value=current) as save, \
+                patch("cm1b_install.desktop.gateway_restart.restart_gateway",
+                      side_effect=[SharedGateway(3, "scope"), "restarted"]) as restart, \
+                patch("cm1b_install.desktop.window.client_status", return_value=current), \
+                patch.object(app, "desktop", replace(self.desktop, sandbox=None)):
+            begin()
+            self.choose_connection("Update only")
+            save.assert_called_once()
+            restart.assert_not_called()
+            begin()
+            self.choose_connection("Update and restart")
+            self.assertEqual(save.call_count, 2)
+            self.assertIn("3 profiles", app.connection_prompt.heading.cget("text"))
+            restart.assert_called_once_with(client.config.parent, consent=True)
+            self.choose_connection("Restart shared service")
+            restart.assert_called_with(client.config.parent, consent=True, shared_scope="scope")
+            self.assertEqual(restart.call_count, 2)
+
+    def test_manual_update_holds_automatic_check_and_keeps_the_saved_vault(self):
+        app = self.app
+        client = self.select_app("codex")
+        item, _, current = app.selected()
+        old = replace(current, upgrade_available=True)
+        app.rows[item] = client, old
+        app.set_vault(self.project)
+        app.render_controls()
+        with patch("cm1b_install.desktop.auto_connections.refresh_one", return_value=current) as save:
+            app.route_buttons[item].invoke()
+            self.assertEqual(app.connection_prompt.path.get(), str(current.vault))
+            with patch.object(app.updates, "sandbox", False), patch.object(app.updates, "schedule_connections") as retry, \
+                    patch.object(app, "run") as run:
+                app.updates.follow.set(True)
+                app.updates.update_connections()
+                retry.assert_called_once()
+                run.assert_not_called()
+                app.updates.follow.set(False)
+            app.set_vault(self.personal)
+            self.assertIsNone(app.connection_prompt)
+            save.assert_not_called()
+            app.route_buttons[item].invoke()
+            self.choose_connection("Update connection")
+            save.assert_called_once_with(self.desktop, client, old)
+            self.assertEqual(app.feedback.get(), "Codex · Connection updated.")
+
+    def test_connection_update_message_never_assumes_the_window_is_open(self):
+        app = self.app
+        for language in ("tr", "en"):
+            app.change_language(language)
+            self.wait()
+            for kind in ("codex", "claude-code", "claude-desktop", "opencode", "antigravity", "deepseek", "openclaw"):
+                with self.subTest(kind=kind, language=language):
+                    self.select_app("codex")
+                    item, base, status = app.selected()
+                    client = replace(base, kind=kind, name=kind)
+                    current = replace(status, state="Connected", upgrade_available=False, name_update=False)
+                    app.rows[item] = client, replace(current, upgrade_available=True)
+                    app.render_controls()
+                    with patch("cm1b_install.desktop.auto_connections.refresh_one", return_value=current):
+                        app.use_route(item)
+                        text = app.connection_prompt.description.cget("text")
+                        self.choose_connection("Update connection")
+                    message = "Bağlantı güncellendi." if language == "tr" else "Connection updated."
+                    self.assertEqual(app.feedback.get(), f"{kind} · {message}")
+                    self.assertNotRegex((text + app.hint.get()).lower(), "reopen|reload|yeniden aç|yenileyin")
+                    app.rows[item] = base, status
+                    app.render_controls()
+
+    def test_inline_choice_is_safe_to_leave_and_fits_both_languages(self):
+        app = self.app
+        self.window.geometry(f"{app.px(690)}x{app.px(600)}")
+        self.window.deiconify()
+        client = self.select_app("claude-code")
+        before = client.config.read_bytes() if client.config.exists() else None
+        with patch("cm1b_install.desktop.window.change_integration") as change:
+            for lang in ("tr", "en"):
+                app.change_language(lang)
+                self.wait()
+                app.primary.invoke()
+                self.wait()
+                prompt = app.connection_prompt
+                self.assertTrue(prompt.winfo_ismapped())
+                self.assertFalse(app.connection_content.winfo_ismapped())
+                self.assertEqual(prompt.winfo_toplevel(), self.window)
+                for key, button in prompt.buttons.items():
+                    self.assertEqual(button.cget("text"), app.t(key))
+                    self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+                    self.assertLessEqual(button.winfo_rootx() + button.winfo_width(),
+                                         prompt.winfo_rootx() + prompt.winfo_width())
+                    self.assertLessEqual(button.winfo_rooty() + button.winfo_height(),
+                                         prompt.winfo_rooty() + prompt.winfo_height())
+                app.exit_fullscreen()
+                self.assertIsNone(app.connection_prompt)
+                app.primary.invoke()
+                app.open_view(app.updates)
+                self.assertIsNone(app.connection_prompt)
+                app.open_view(app.integrations)
+                self.wait()
+            change.assert_not_called()
+        self.assertEqual(client.config.read_bytes() if client.config.exists() else None, before)
+
+    def test_codex_name_review_is_visible_and_requires_confirmation(self):
+        app = self.app
+        client = self.select_app("codex")
+        original = client.config.read_bytes()
+        legacy = original.replace(b"[mcp_servers.CM1B]", b"[mcp_servers.cm1b]")
+        client.config.write_bytes(legacy)
+        app.set_vault(self.project)
+        app.refresh()
+        self.wait()
+        self.assertEqual(app.navigation[app.integrations].caption, "Integrations (1)")
+        self.assertTrue(app.updates.paths.grid_info())
+        app.updates.paths.invoke()
+        self.wait()
+        self.assertEqual(app.selected()[1], client)
+        self.assertEqual(app.vault, self.personal)
+        self.assertEqual(app.app_state.get(), "Update name")
+        self.assertIn("cm1b", app.hint.get())
+        self.invoke(app.primary, "Use CM1B in Codex", choice="Go back")
+        self.assertEqual(client.config.read_bytes(), legacy)
+        self.assertEqual(len(app.updates.pending_paths()), 1)
+        self.invoke(app.primary, "Use CM1B in Codex", choice="Rename to CM1B")
+        self.assertEqual(client.config.read_bytes(), original)
+        self.assertEqual(app.app_state.get(), "Configured")
+        self.assertFalse(app.updates.pending_paths())
+        self.assertFalse(app.review_connections.winfo_manager())
+        self.assertFalse(app.has_codex_name_action)
+        self.assertTrue(app.check_button.winfo_manager())
+        app.refresh()
+        self.wait()
+        self.assertFalse(app.updates.pending_paths())
+
     def test_update_paths_only_navigates_to_the_saved_connection(self):
         app = self.app
         item = next(i for i, (c, _) in app.rows.items() if c.kind == "hermes")
@@ -1559,11 +1911,11 @@ class DesktopWindowTests(unittest.TestCase):
         app.set_vault(self.project)
         app.render_controls()
         self.assertEqual(app.navigation[app.integrations].caption, "Integrations (1)")
-        self.assertEqual(app.status_text(app.rows[item][1]), "Update copy")
+        self.assertEqual(app.status_text(app.rows[item][1]), "Update needed")
         app.review_connections.invoke()
         self.wait()
         self.assertEqual(app.vault, status.vault)
-        self.assertIn("its own CM1B files", app.hint.get())
+        self.assertIn("your permission", app.hint.get())
         self.assertEqual(client.config.read_bytes(), original)
         app.rows[item] = client, status
         app.render_controls()
@@ -1755,7 +2107,7 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertIs(app._shown_page, app.settings)
         self.assertFalse(app._swapping)
         self.assertEqual([p for p in app.pages.values() if p.winfo_ismapped()], [app.settings])
-        for key in ("notifications", "pending", "maintenance"):
+        for key in ("notifications", "pending", "maintenance", "connections"):
             control = app.settings.background_controls[key]
             self.assertTrue(control.winfo_viewable())
             self.assertGreater(control.winfo_width(), 20)

@@ -15,8 +15,18 @@ The source ZIP is available for other architectures and custom installations. Us
 
 ## Sign-in and system tray
 
-Open **Settings → Application → Startup and tray**. The preferences are local to the user and off by default. Start at sign-in uses the Windows user Run key, a macOS LaunchAgent, or a Linux XDG autostart entry. Start in the tray applies only at sign-in. Launching CM1B manually brings its existing window forward. Open a moved installation once to refresh the managed startup path.
+Open **Settings → Application → Startup and tray**. On first launch, CM1B opens its window and sets up tray startup at sign-in, close to tray and connection notifications. You can turn each off here. Existing saved choices are preserved. Start at sign-in uses the Windows user Run key, a macOS LaunchAgent, or a Linux XDG autostart entry. Start in the tray applies only at sign-in. Launching CM1B manually brings its existing window forward. Open a moved installation once to refresh the managed startup path.
 
-**Close to tray** hides the window when a working icon is available. Use **Quit CM1B** to exit. If the icon host fails the window reappears. Features depend on the desktop environment. X11 without a menu backend supports restoring by clicking the icon. With no supported tray, open the app normally. Disable close to tray and close the window to exit on a desktop without tray menus.
+**Close to tray** hides the window when a working icon is available. Use **Quit CM1B** to exit. If an update still opens the old window, finish your work, quit CM1B from the tray and launch the new version. Connected apps can stay open. If the icon host fails the window reappears. Features depend on the desktop environment. X11 without a menu backend supports restoring by clicking the icon. With no supported tray, open the app normally. Disable close to tray and close the window to exit on a desktop without tray menus.
 
-In **Settings → Notifications**, enable **Desktop notifications** and choose pending notes, maintenance completion, or both. Use **Send test notification** to check delivery. Turning off the main switch preserves the two choices. The app reports counts or completion while running and keeps note text and paths private. System settings, focus modes and desktop support determine whether a banner or icon appears. Scheduled backups and maintenance remain independent of the desktop. The tray helper uses [pystray](https://pystray.readthedocs.io/en/latest/usage.html) and Pillow. It receives menu events, language and counts and has no connection to the vault or model.
+In **Settings → Notifications**, choose connection reminders, pending notes and maintenance completion separately. Use **Send test notification** to check delivery. Turning off the main switch preserves the individual choices. The app reports counts or completion while running and keeps note text and paths private. System settings, focus modes and desktop support determine whether a banner or icon appears. Scheduled backups and maintenance remain independent of the desktop. The tray helper uses [pystray](https://pystray.readthedocs.io/en/latest/usage.html) and Pillow. It receives menu events, language and counts and has no connection to the vault or model.
+
+[Connection buttons and Hermes restart approvals](upgrading.md#connection-steps)
+
+## Tepsi ve bildirimler
+
+1. İlk açılışta CM1B penceresi görünür. Yeni kurulumlarda oturum açıldığında tepside başlatma ve pencereyi kapatınca tepsiye küçültme açıktır. **Ayarlar → Uygulama → Başlangıç ve sistem tepsisi** altında değiştirebilirsiniz. Mevcut tercihler korunur.
+2. Tepsi simgesi çalışıyorsa pencereyi kapatınca bağlantı denetimleri sürer. **Tamamen çık** ile denetimler ve bildirimler sonraki açılışa kadar durur. Güncellemeden sonra hâlâ eski pencere açılıyorsa işiniz bitince tepsiden **Tamamen çık** seçeneğini kullanıp yeni CM1B sürümünü açın. Bağlı uygulamalar açık kalabilir. Zamanlanmış işler devam eder.
+3. **Ayarlar → Bildirimler** bölümünde masaüstü bildirimleri ve bağlantı uyarıları varsayılan olarak açıktır. Bekleyen notlar ve bakım bildirimlerini ayrı ayrı seçin. **Deneme bildirimi gönder** ile kontrol edin. İşletim sisteminin bildirim izinleri ve odak modu görünürlüğü etkileyebilir.
+
+[Bağlantı düğmeleri ve Hermes onayları](upgrading.md#masaüstü-bağlantıları)

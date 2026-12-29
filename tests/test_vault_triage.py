@@ -248,6 +248,105 @@ class VaultTriageTests(unittest.TestCase):
             self.assertEqual(result["status"], "completed")
             warm.assert_called_once_with(self.vault, state_root=self.state)
 
+    def test_smart_review_keeps_each_sources_own_matches_and_requires_two_quotes(self):
+        for i in range(9):
+            self.note(f"Inbox/Case {i}.md", f"Case {i} testing an offline recorder.\n")
+        self.note("Inbox/review/Draft.md", "Not approved for publication.\n")
+
+        def prepare(*args, exclude_path, **kwargs):
+            label = Path(exclude_path).stem
+            self.assertNotEqual(label, "Draft")
+            return {"recommendation": {}, "candidates": [
+                {"path": f"Topics/{label}.md", "title": label, "role": "note",
+                 "can_be_parent": False, "excerpt": "Offline recorder test results."},
+                {"path": "Inbox/review/Draft.md", "title": "Draft", "can_be_parent": False},
+            ]}
+
+        seen = []
+
+        def answer(selection, messages, session):
+            data = json.loads(messages[1]["content"])
+            targets = {h["id"]: h["title"] for h in data["canonical_homes"]}
+            self.assertLessEqual(len(targets), 6)
+            self.assertNotIn("Draft", targets.values())
+            for src in data["sources"]:
+                seen.append(src["title"])
+                self.assertEqual([targets[t] for t in src["candidate_refs"]], [src["title"]])
+            src = data["sources"][0]
+            own = src["candidate_refs"][0]
+            other = next(t for t in targets if t != own)
+            op = dict(source=src["id"], action="add_relation", target=own,
+                      evidence="testing an offline recorder", target_evidence="Offline recorder test results")
+            return json.dumps({"operations": [
+                dict(op, target=other), dict(op, target_evidence="invented quote"),
+                dict(op, evidence="invented quote"),
+            ]})
+
+        before = self.snapshot()
+        with patch.object(router, "prepare_write", side_effect=prepare), \
+                patch.object(garden, "text_reply", side_effect=answer):
+            plan = garden.plan_garden(self.vault, ProviderSelection("ollama", "fixture"),
+                                      mode="ambiguous", state_root=self.state)
+        self.assertEqual(sorted(seen), [f"Case {i}" for i in range(9)])
+        self.assertFalse(plan["operations"])
+        self.assertEqual({item["reason"] for item in plan["rejected_sample"]},
+                         {"target_outside_source_candidates", "missing_target_evidence", "missing_source_evidence"})
+        self.assertEqual(before, self.snapshot())
+
+    def test_pending_move_skipped_only_while_content_matches(self):
+        source = "Inbox/automatic-notes/Atlas release criteria.md"
+        note = self.note(source, '---\ntitle: Atlas release criteria\ntype: decision\nstatus: active\nproject: "[[Atlas]]"\n---\n\nRequire a clean build.\n')
+
+        def moves():
+            plan = garden.plan_garden(self.vault, mode="quick", include_promotions=True, state_root=self.state)
+            return [op["source_path"] for op in plan["operations"] if op["action"] == "promote_note"]
+
+        self.assertEqual(moves(), [source])
+        self.assertEqual(moves(), [])
+        note.write_bytes(note.read_bytes() + b"Check the archive too.\n")
+        ops.invalidate_entity_index()
+        self.assertEqual(moves(), [source])
+
+    def test_all_topic_groups_incremental_resume_and_quota(self):
+        from threading import Event
+        for i in range(129):
+            self.note(f"Inbox/Atlas {i:03}.md", f"# Atlas {i}\nAtlas project note number {i}.\n")
+        before = self.snapshot()
+        sel = ProviderSelection("ollama", "fixture")
+        stop = Event()
+        sent = []
+
+        def inspect(selection, packet, plan):
+            sent.append([s["path"] for s in packet["sources"]])
+            if len(sent) == 11:
+                stop.set()
+            return []
+
+        def run(**options):
+            return garden.plan_garden(self.vault, selection=sel, state_root=self.state, **options)
+
+        with patch.object(router, "prepare_write", return_value={
+            "candidates": [{"path": self.project, "title": "Atlas", "can_be_parent": True}],
+            "protected_targets": [], "recommendation": {},
+        }), patch.object(garden, "_llm_packet_ops", side_effect=inspect) as model:
+            first = run(stop_ai=stop)
+            self.assertEqual(first["model_disclosure"]["pause_reason"], "user")
+            self.assertEqual(first["model_disclosure"]["deferred"], 6)
+            second = run()
+            self.assertEqual(second["model_disclosure"]["unchanged"], 11)
+            self.assertEqual(len(sent), 17)
+            self.assertTrue(all(1 <= len(group) <= 8 for group in sent))
+            self.assertEqual(len({p for group in sent for p in group}), 129)
+            self.assertEqual(run()["model_disclosure"]["packets_sent"], 0)
+            self.assertEqual(run(force_rescan=True, max_packets=3, max_model_packets=1,
+                                 dry_run=True)["model_disclosure"]["packets_sent"], 1)
+            model.side_effect = garden.QuotaExhaustedError("quota")
+            quota = run(force_rescan=True, dry_run=True)
+            self.assertEqual(quota["model_disclosure"]["packets_sent"], 1)
+            self.assertEqual(quota["model_disclosure"]["deferred"], 16)
+            self.assertTrue(quota["errors"][0]["quota_exhausted"])
+        self.assertEqual(before, self.snapshot())
+
     def test_consent_route_and_preview(self):
         sel = ProviderSelection("ollama", "fixture")
         save = garden.save_gardener_preferences

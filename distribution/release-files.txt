@@ -40,6 +40,7 @@ cm1b_install/desktop/connections.py
 cm1b_install/desktop/diagnostics.py
 cm1b_install/desktop/embedding_panel.py
 cm1b_install/desktop/gardener_panel.py
+cm1b_install/desktop/gateway_restart.py
 cm1b_install/desktop/history_panel.py
 cm1b_install/desktop/live_instructions.py
 cm1b_install/desktop/localization.py
@@ -151,6 +152,7 @@ tests/test_cron_compatibility.py
 tests/test_desktop_integrations.py
 tests/test_desktop_window.py
 tests/test_drive_maintenance.py
+tests/test_gateway_restart.py
 tests/test_knowledge_curation.py
 tests/test_live_capture.py
 tests/test_local_embeddings.py

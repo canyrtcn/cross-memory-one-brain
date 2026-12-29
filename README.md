@@ -18,7 +18,7 @@ CM1B gives your AI assistants a shared memory in **one local Obsidian vault**. S
 
 ## What you can do
 
-- **Pick up where you left off.** Connect Hermes, Codex, Claude Code, Claude Desktop, Google Antigravity, OpenCode, DeepSeek Harness or OpenClaw. Check each connection in the desktop app and opt in to [connection updates](docs/upgrading.md#automatic-connection-updates).
+- **Pick up where you left off.** Connect Hermes, Codex, Claude Code, Claude Desktop, Google Antigravity, OpenCode, DeepSeek Harness or OpenClaw. Check each connection in the desktop app. [Automatic connection updates](docs/upgrading.md#automatic-connection-updates) are on by default.
 - **Find the original note.** Search across languages, aliases and links. Follow the result back to its source. You can add local or hosted embeddings for searches by meaning.
 - **Choose what gets saved.** Set a client to read-only, save on request or [capture decisions as you work](docs/live-capture.md). With review-first capture, changes wait in **Pending Notes**.
 - **Review a change before it lands.** Preview the exact text, ask your maintenance model for a second opinion, or approve, reject and revisit drafts yourself.
@@ -152,7 +152,7 @@ uv run --locked python -B -m cm1b_install.desktop
 ```
 
 1. Select a **Target vault** or use **Choose folder** to browse for an Obsidian vault.
-2. Open **Integrations** and select an app to see its connection and next step. Use **Install connection** to set it up, **Switch vault** to change an active connection, or **Disable** and **Enable** to pause and restore it.
+2. Open **Integrations** and select an app to see its connection and next step. Use **Connect** in its row to set it up, **Switch vault** to change an active connection, or **Disable** and **Enable** to pause and restore it.
 3. Reopen the app or reload its MCP servers. Select **Test connection** and confirm the tools in the client. **Configured** means the entry exists. The test opens a separate process and reports the last recorded tool discovery when available. [Connection checks and benchmarks](docs/integration-benchmarks.md)
 4. Use **Chat capture** to switch to **Review first** for drafts or **Read-only** to remove all write tools. [Capture modes](docs/live-capture.md)
 
@@ -162,13 +162,27 @@ Open **Pending Notes** in the same window to review a maintenance draft, choose 
 
 [AI review](docs/pending-notes.md#optional-ai-review) lets you ask the selected maintenance model about one, several or all local pending drafts. Start with suggestions, or explicitly allow verified writes after backup. [Startup and tray settings](docs/launchers.md#sign-in-and-system-tray) control sign-in, closing the window and notifications.
 
-Open **Settings** for language, independent **Local vault backup** and **Google Drive backup** schedules, **Maintenance model** (with configurable lookback window and multi-source conversation selection across Hermes, OpenClaw, Codex, Claude Code, Antigravity, and OpenCode), and **Additional embedding model** (local or API). Use **Updates** to check for a stable release and upgrade cleanly in place. [Maintenance model guide](docs/maintenance.md#choose-the-archive-model) · [Upgrade and rollback guide](docs/upgrading.md)
+Open **Settings** for language, independent **Local vault backup** and **Google Drive backup** schedules, **Maintenance model** (with configurable lookback window and multi-source conversation selection across Hermes, OpenClaw, Codex, Claude Code, Antigravity, and OpenCode), and **Additional embedding model** (local or API). Use **Updates** to check for a stable release. Windows Setup installs the new version alongside the previous one so connected apps can keep working. [Maintenance model guide](docs/maintenance.md#choose-the-archive-model-conversation-sources-and-schedule) · [Upgrade and rollback guide](docs/upgrading.md)
 
 To try the app with disposable vaults, draft notes, and settings, run `CM1B.exe --sandbox` from the Windows x64 package, `CM1B.cmd --sandbox` from the source ZIP, or this command from a source checkout.
 
 ```text
 uv run --locked python -B -m cm1b_install.desktop --sandbox
 ```
+
+### Integrations and prompts (Bağlantılar ve onaylar)
+
+**Integrations** shows each choice in the main window. Press **Esc** to dismiss the current step.
+
+**Bağlantılar** ekranında seçiminizi aynı pencerede yapın. **Esc** ile o adımdan vazgeçebilirsiniz.
+
+| [English guide](docs/upgrading.md#connection-steps) | [Türkçe rehber](docs/upgrading.md#masaüstü-bağlantıları) |
+| --- | --- |
+| **Connect only** lets you save on request. **Connect with auto-save** also lets the agent save confirmed details. **Go back** leaves settings unchanged. | **Sadece bağlan** ile siz istediğinizde not kaydedilir. **Bağlan ve otomatik kaydı aç** ile ajan doğruladığınız bilgileri de kaydedebilir. **Vazgeç** ayarları korur. |
+| **Update** refreshes one saved connection. **Update all** lists eligible apps for confirmation. Each keeps its saved vault. | **Güncelle** tek bağlantıyı yeniler. **Tümünü güncelle** uygun uygulamaları onayınıza sunar. Her uygulamanın kayıtlı kasası korunur. |
+| **Up to date** means the saved connection is ready. If the app is closed, just open it when needed. Existing sessions can finish normally. | **Güncel** bağlantı ayarının hazır olduğunu gösterir. Uygulama kapalıysa başka işlem gerekmez. Açık oturumlarda işinize devam edebilirsiniz. |
+| Automatic updates for existing connections and desktop reminders default to on. CM1B can wait in the tray until apps close. **Quit CM1B** pauses checks until next launch. | Otomatik bağlantı güncellemeleri ve hatırlatmalar varsayılan olarak açıktır. CM1B tepside de çalışır ve uygulamalar kapanınca tekrar dener. **Tamamen çık** denetimleri sonraki açılışa kadar durdurur. |
+| **Hermes** · **Update only** applies on next start. **Update and restart** requests a restart if idle. For a shared service, [**Keep running**](docs/upgrading.md#hermes-restart) preserves the saved change. | **Hermes** · **Sadece güncelle** sonraki açılışta geçerli olur. **Güncelle ve yeniden başlat** hizmeti boşta ise yeniden başlatır. Paylaşılan hizmette [**Açık bırak**](docs/upgrading.md#hermes-onayları) kaydedilen ayarı korur. |
 
 ### Command-line setup
 
@@ -304,7 +318,7 @@ Selective loading with Tool Search active requires a Hermes build that supports 
 
 ### Other stdio MCP clients
 
-For Claude Desktop, use the desktop connection manager described in [Desktop setup](#desktop-setup). For OpenCode and DeepSeek Harness, follow the [client-specific setup and rollback guide](docs/platform-support.md#opencode-and-deepseek-harness).
+For Claude Desktop, use the desktop connection manager described in [Desktop setup](#desktop-setup). For OpenCode and DeepSeek Harness, follow the [client-specific setup and rollback guide](docs/platform-support.md#opencode-deepseek-harness-and-openclaw).
 
 Add a local stdio server in your client's MCP settings. Use the generated `command` as the executable and pass `args` as separate arguments. If the client uses `mcpServers` JSON, merge the generated entry alongside your existing servers. Reload MCP or open a new session to check that the Obsidian tools are available.
 
@@ -320,9 +334,9 @@ For CLI-driven index builds or supplemental loopback indexes, use `uv run --lock
 
 For a specific claim, request a focused excerpt with `"passage": {"person": "Riley", "event": "pilot review", "time": "2026-06-12"}`. Include at least one literal anchor from the question or a source. The tool looks for them in one sentence on a source line and returns the intact paragraph when it fits. A returned `passage` gives verbatim text and a character range `[start, end)` in the revision `rev`, using the same offsets as `obsidian_read_note`. Read the surrounding note if the quote is missing or leaves attribution, event status, or timing unclear.
 
-Open **Integrations** to connect **Codex**, **Claude Code**, **Claude Desktop**, **Hermes**, **Antigravity**, **OpenCode** (v2), **DeepSeek Harness** (desktop profile), or **OpenClaw**, choose whether to allow confirmed takeaways, then restart that client. [Platform setup and rollback](docs/platform-support.md#opencode-deepseek-harness-and-openclaw)
+Open **Integrations** to connect **Codex**, **Claude Code**, **Claude Desktop**, **Hermes**, **Antigravity**, **OpenCode** (v2), **DeepSeek Harness** (desktop profile), or **OpenClaw**, choose whether to allow confirmed takeaways, then reload the tools or reopen that client when ready. [Platform setup and rollback](docs/platform-support.md#opencode-deepseek-harness-and-openclaw)
 
-For later releases, you can enable **Updates → Keep existing MCP connections up to date**. CM1B waits for detected clients and gateways to close, backs up changes and checks the updated connection. [Automatic upgrades and exceptions](docs/upgrading.md#automatic-connection-updates)
+[Connection buttons and prompts · Bağlantılar ve onaylar](#integrations-and-prompts-bağlantılar-ve-onaylar) · [Automatic upgrades and exceptions](docs/upgrading.md#automatic-connection-updates)
 
 In **Integrations**, select a connected client and open **Chat capture**. Choose **Automatic** to let the agent save confirmed takeaways, **Decisions and projects only** for a narrower scope, **Review first** to queue takeaways, or **Manual** to pause it. CM1B also manages a matching marker-bounded English live-capture rule block in each supported client's local instruction file (`AGENTS.md`, `CLAUDE.md`, `SOUL.md`, or `GEMINI.md`) and removes only that block when capture is paused or disabled. Restart the client. Ambiguous matches appear in **Pending Notes**. [Live capture and corrections](docs/live-capture.md).
 
