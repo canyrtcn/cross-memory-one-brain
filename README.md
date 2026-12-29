@@ -115,10 +115,7 @@ The [method and results](docs/integration-benchmarks.md) cover Windows tests of 
 See how a draft becomes part of the Atlas sync policy. Review the highlighted change, select **Approve**, then choose **Save** to update the Markdown file.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/desktop/from-draft-to-note.png">
-    <img src="docs/assets/desktop/from-draft-to-note.gif" width="896" alt="In Pending Notes, a reviewer previews the offline editing rule in green, approves it and saves it to Atlas/Sync policy.md. CM1B verifies the update.">
-  </picture>
+  <img src="docs/assets/desktop/from-draft-to-note.gif" width="896" alt="In Pending Notes, a reviewer previews the offline editing rule in green, approves it and saves it to Atlas/Sync policy.md. CM1B verifies the update.">
 </p>
 
 [Full-size GIF (14 seconds)](docs/assets/desktop/from-draft-to-note.gif) · Recorded in CM1B with a fictional project and a sample vault.
