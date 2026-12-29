@@ -20,10 +20,30 @@ Compatible cron jobs retain their names, IDs, schedules, delivery settings and e
 ## Update with the desktop app
 
 1. Open **Updates** and choose **Check now**. Enable **Automatically check for updates** to check GitHub for a stable release at startup and up to once a day while the app is open. The check sends a request to the public release API. Downloads and launches each require a click.
-2. Choose **Download update** to check the downloaded bytes against the SHA-256 published by GitHub and prepare the release in its own local folder. The app selects the Windows x64 package or a source package for your platform. The source path uses uv and the installed Tk-enabled Python. Intel Mac users need the [source build prerequisites](platform-support.md#intel-macos-source-installation). Choose **Open updated app** when preparation succeeds. Keep the previous release for rollback.
-3. Back up the vault and client settings. Close the client and, for Hermes, its gateway. In the updated app, choose **Integrations**, select the client and its current vault, then choose **Update connection**. The desktop app preserves the existing vault, other client settings, and a connection's disabled state. For a managed Hermes connection, it reuses the installer to back up and verify updated files. A Hermes profile with a guarded archive uses its own verified upgrade first. Reopen each client and confirm that its enabled CM1B tools load.
+2. Choose **Download update** to check the downloaded bytes against the SHA-256 published by GitHub and prepare the release in its own local folder. CM1B selects a matching package for Windows x64, Linux x64 or macOS (Apple Silicon and Intel). If no compatible desktop package is available, it looks for the source ZIP. Only the source route requires uv and a Tk-enabled Python. For Intel Mac source builds, check the [prerequisites](platform-support.md#intel-macos-source-installation). Choose **Open updated app** when preparation succeeds. Keep the previous release for rollback.
+3. Back up the vault and client settings. Close the client and, for Hermes, its gateway. If automatic connection updates are off or a connection still needs review, choose **Integrations**, select the client and its current vault, then choose **Update connection**. The desktop app preserves the existing vault, other client settings, and a connection's disabled state. For a managed Hermes connection, it reuses the installer to back up and verify updated files. A Hermes profile with a guarded archive uses its own verified upgrade first. Reopen each client and confirm that its enabled CM1B tools load.
+
+### Automatic connection updates
+
+In **Updates**, enable **Keep existing MCP connections up to date** once. This is optional and separate from checking for releases. CM1B checks recognized, enabled local connections at startup and on **Refresh apps**. The setting covers Hermes, Codex, both Claude clients, Antigravity, OpenCode, DeepSeek Harness and OpenClaw. It never enables chat capture or a disabled server.
+
+- **Client or gateway open** — CM1B waits when it detects an active host. It checks again after one minute while running, or on the next start. Close background gateways too. A running process keeps the code it already loaded.
+- **Closed** — CM1B checks the release manifest, tests the packaged server with a disposable vault, backs up changed files, updates the launcher and checks the saved route. For managed Hermes profiles it also updates recognized server files and their helpers in the skill. Private jobs, schedules, instructions, credentials and vault selection stay in place. Failed checks trigger rollback.
+- **Review needed** — Keep the previous package until every client works. Use **Integrations → Review updates** for custom runtimes, changed paths outside an approved move, guarded profiles or unrecognized files. Check customizations before using the full Hermes installer. To use an older or different copy intentionally, turn off automatic connection updates and review its paths before re-enabling it.
+
+Detection uses local process names and launcher arguments. Custom wrappers can hide the client. Close such clients before upgrading. You can turn the option off at any time to stop future checks. The connection updater never terminates a client.
+
+**Does the connection follow my update?** A new Hermes connection made in Integrations runs the server directly from the package. If the executable and server paths stay the same, the next MCP process loads the updated files. Restart Hermes and its gateway to replace running processes. If you installed to a different folder, review the saved paths before removing the previous version.
+
+**Why does Hermes sometimes need a second step?** A managed Hermes profile runs its own copy of the CM1B server. Replacing the desktop package can leave that copy unchanged even at the same installation path. CM1B checks the launcher and managed files on startup and when you refresh apps. The number next to **Integrations** counts connections that need review. Choose **Review updates** to select the saved connection and vault. This only opens the review. If automatic updates are off or the profile needs review, follow step 3 and restart Hermes and its gateway. No full reinstall is needed. A client already running an older server may also need a restart when no files need updating.
 
 Use **Daily backup…** to confirm the existing time in the updated app if you use its built-in backup schedule. This registers the new launcher at the same time. Use the command-line upgrade steps when you need to review Hermes cron or direct-tool settings. Keep the previous package and the timestamped backups until your clients and backup schedule work with the new version.
+
+### Opening a portable update from 1.32.0
+
+Finish your work in the old window and quit CM1B. If closing the window hides it, use **Quit CM1B** from the tray. The new window waits for the old app to release your profile. Cancelling that wait leaves the old app running.
+
+In **Updates**, choose **Review connections** if it appears. Review the saved vault, close the corresponding client and use **Update connection** in **Integrations**. Repeat for the other clients. Disabled connections stay disabled. Keep the old directory until your shortcuts, clients and scheduled jobs all use the new path. Reopen the previous app and use the same connection steps to roll back.
 
 ## Legacy archives and state
 

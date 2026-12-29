@@ -3,6 +3,7 @@
 from base64 import b64encode
 from math import hypot
 import struct
+import sys
 import tkinter as tk
 import zlib
 
@@ -32,6 +33,76 @@ def refresh_surface(widget) -> None:
             widget.update_idletasks()
     except tk.TclError:
         pass
+
+
+def center_window(root):
+    """Center the decorated Windows frame within the pointer monitor's work area."""
+    import ctypes
+    from ctypes import wintypes as wt
+
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("size", wt.DWORD), ("bounds", wt.RECT), ("work", wt.RECT), ("flags", wt.DWORD)]
+
+    user = ctypes.windll.user32
+    user.GetAncestor.argtypes = (wt.HWND, wt.UINT)
+    user.GetAncestor.restype = wt.HWND
+    user.MonitorFromPoint.argtypes = (wt.POINT, wt.DWORD)
+    user.MonitorFromPoint.restype = wt.HANDLE
+    outer = user.GetAncestor(root.winfo_id(), 2)
+    cursor, frame, info = wt.POINT(), wt.RECT(), MonitorInfo()
+    info.size = ctypes.sizeof(info)
+    if not outer or not user.GetCursorPos(ctypes.byref(cursor)):
+        return
+    monitor = user.MonitorFromPoint(cursor, 2)
+    if not (monitor and user.GetMonitorInfoW(wt.HANDLE(monitor), ctypes.byref(info))
+            and user.GetWindowRect(wt.HWND(outer), ctypes.byref(frame))):
+        return
+    area = info.work
+    x = area.left + max(0, (area.right - area.left - (frame.right - frame.left)) // 2)
+    y = area.top + max(0, (area.bottom - area.top - (frame.bottom - frame.top)) // 2)
+    user.SetWindowPos(wt.HWND(outer), None, x, y, 0, 0, 0x0015)  # NOSIZE | NOZORDER | NOACTIVATE
+
+
+def composite_surface(widget, *, opacity=255):
+    """Let Windows move or reveal a native widget tree as one surface."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user = ctypes.windll.user32
+    get_style = user.GetWindowLongW
+    get_style.argtypes = (wintypes.HWND, ctypes.c_int)
+    set_style = user.SetWindowLongW
+    set_style.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.LONG)
+    set_alpha = user.SetLayeredWindowAttributes
+    set_alpha.argtypes = (wintypes.HWND, wintypes.DWORD, wintypes.BYTE, wintypes.DWORD)
+    hwnd = widget.winfo_id()
+    ex_style, layered, alpha = -20, 0x80000, 2
+    style = get_style(hwnd, ex_style)
+    if not style & layered:
+        set_style(hwnd, ex_style, style | layered)
+    if set_alpha(hwnd, 0, opacity, alpha):
+        return True
+    # Fall back to normal input and painting if layering is unavailable.
+    set_style(hwnd, ex_style, style & ~layered)
+    return False
+
+
+def repaint(widget, *, invalidate=True):
+    """Repaint invalidated child windows after Tk has finished mapping or moving them."""
+    if sys.platform != "win32" or not widget.winfo_ismapped():
+        return
+    import ctypes
+    from ctypes import wintypes
+    redraw = ctypes.windll.user32.RedrawWindow
+    redraw.argtypes = (wintypes.HWND, ctypes.c_void_p, wintypes.HRGN, wintypes.UINT)
+    # INVALIDATE | NOERASE | ALLCHILDREN | UPDATENOW. Do not erase the
+    # background separately while child controls still contain the old page.
+    flags = 0x0080 | 0x0100
+    if invalidate:
+        flags |= 0x0001 | 0x0020
+    redraw(widget.winfo_id(), None, None, flags)
 
 
 def rgb(color):
@@ -139,11 +210,11 @@ def combobox_style(style, root, name, radius, font, padding, palette):
     outer, fill, ink, focus, disabled = palette
     images = [rounded_surface(root, radius, color, border, stroke, outer=outer) for color, border, stroke in
               ((fill, fill, 0), (fill, focus, 2), (disabled, disabled, 0))]
-    arrow = glyph(root, "chevron", radius * 2, ink, background=fill)
-    arrow_disabled = glyph(root, "chevron", radius * 2, "#999999", background=disabled)
+    arrow = glyph(root, "chevron", radius * 2, ink)
+    arrow_disabled = glyph(root, "chevron", radius * 2, "#999999")
     field, chevron = f"{name}.field", f"{name}.downarrow"
     style.element_create(field, "image", images[0], ("disabled", images[2]), ("focus", images[1]),
-                         border=radius, padding=0, sticky="nsew")
+                         border=radius, padding=(0, 0, max(4, radius // 2), 0), sticky="nsew")
     arrow_pad = max(4, padding[0] // 2)
     style.element_create(chevron, "image", arrow, ("disabled", arrow_disabled),
                          padding=(arrow_pad, padding[1], arrow_pad, padding[1]))

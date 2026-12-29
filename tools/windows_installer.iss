@@ -3,7 +3,7 @@
 ; and keeps user Obsidian vaults and %LOCALAPPDATA%\CM1B state intact across upgrades/uninstalls.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.31.0"
+  #error "Pass /DMyAppVersion=<release version>"
 #endif
 #ifndef MySourceDir
   #error "Pass /DMySourceDir=<path to extracted CM1B-X.Y.Z-Windows-x64 folder>"
@@ -45,16 +45,14 @@ Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
-[InstallDelete]
-Type: filesandordirs; Name: "{app}\app"
-Type: filesandordirs; Name: "{app}\runtime"
-
+; Only replace files supplied by this package. Never recursively delete an
+; existing installation tree that might also contain user-managed files.
 [Files]
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\CM1B"; Filename: "{app}\CM1B.exe"; WorkingDir: "{app}"; Comment: "Cross Memory One Brain"
-Name: "{autodesktop}\CM1B"; Filename: "{app}\CM1B.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Comment: "Cross Memory One Brain"
+Name: "{autoprograms}\CM1B"; Filename: "{app}\CM1B.exe"; WorkingDir: "{app}"; AppUserModelID: "com.cm1b.desktop"; Comment: "Cross Memory One Brain"
+Name: "{autodesktop}\CM1B"; Filename: "{app}\CM1B.exe"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "com.cm1b.desktop"; Comment: "Cross Memory One Brain"
 
 [Run]
 Filename: "{app}\CM1B.exe"; Description: "{cm:LaunchProgram,CM1B}"; Flags: nowait postinstall skipifsilent

@@ -19,6 +19,21 @@ import time
 from zipfile import ZipFile
 
 from .release_manifest import ROOT, export, project_data
+from .verify_update import verify_portable
+
+
+def copy_runtime(source: Path, target: Path, *, linux: bool) -> None:
+    ignore = shutil.ignore_patterns("__pycache__", "site-packages", "*.pyc", "*.pyo", "test", "pip")
+
+    def exclude(directory, names):
+        skipped = ignore(directory, names)
+        # Linux terminfo aliases such as 2621A and 2621a collide in older
+        # updaters. Use the system terminal database and keep path checks strict.
+        if linux and Path(directory) == source / "share":
+            skipped.add("terminfo")
+        return skipped
+
+    shutil.copytree(source, target, symlinks=True, ignore=exclude)
 
 
 def digest(path: Path) -> str:
@@ -231,8 +246,7 @@ def build(output: Path, python_home: Path, uv: str, *, with_installer: bool = Fa
         app = resources / "app"
         export(ROOT, app)
         runtime = resources / "runtime"
-        shutil.copytree(python_home, runtime, symlinks=True, ignore=shutil.ignore_patterns(
-            "__pycache__", "site-packages", "*.pyc", "*.pyo", "test", "pip"))
+        copy_runtime(python_home, runtime, linux=not mac)
         python = runtime / "bin/python3"
         if not python.is_file():
             raise ValueError("Use an Astral-managed CPython runtime with Tk.")
@@ -329,11 +343,9 @@ def build(output: Path, python_home: Path, uv: str, *, with_installer: bool = Fa
         # Smoke test the extracted bytes, including executable modes and macOS code seal.
         extracted = stage / "relocated package"
         extracted.mkdir()
+        verify_portable(archive, extracted / bundle.name, version)
         if mac:
-            subprocess.run(["ditto", "-x", "-k", str(archive), str(extracted)], check=True)
             subprocess.run(["codesign", "--verify", "--deep", "--strict", str(extracted / bundle.name)], check=True)
-        else:
-            subprocess.run(["tar", "-xzf", str(archive), "-C", str(extracted)], check=True)
         subprocess.run([str(extracted / bundle.name / launcher.relative_to(bundle)), "--sandbox-smoke"],
                        cwd=extracted, env=env, timeout=45, check=True)
         installer_info: dict = {}

@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 from threading import Thread
+from time import monotonic
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -17,7 +18,7 @@ from .. import drive_maintenance, project_context
 from ..maintenance import backup_folder, manage, parse_day, parse_frequency, parse_time, parse_weekday
 from ..maintenance_model import ArchiveModel, model_settings
 from ..maintenance_scheduler import FREQUENCIES, WEEKDAYS
-from .appearance import refresh_surface, set_visible, set_widget_state
+from .appearance import composite_surface, set_visible, set_widget_state
 from .embedding_panel import EmbeddingPanel
 from .localization import LANGUAGES
 from .maintenance_model_panel import FREQUENCY_LABELS, MaintenanceModelPanel, format_cadence
@@ -785,8 +786,7 @@ class SettingsPanel(tk.Frame):
         self._wheel_accum = 0.0
         self._scrollregion_job = None
         self._prewarm_worker = ThreadPoolExecutor(max_workers=1)
-        self._prewarm_cache: dict[Path, tuple] = {}
-        self._prewarm_inflight: Path | None = None
+        self._prewarm = None
         self._pointer_focus = False
         self._windowing = str(app.root.tk.call("tk", "windowingsystem"))
         self.columnconfigure(0, weight=1)
@@ -809,6 +809,8 @@ class SettingsPanel(tk.Frame):
         self.canvas.configure(yscrollcommand=lambda _start, _end: None)
         self._content_frame = content = tk.Frame(self.canvas, background=PAPER)
         content.place(x=0, y=0, relwidth=1)
+        if self._windowing == "win32":
+            content.bind("<Map>", lambda _: composite_surface(content), add="+")
         content.columnconfigure(0, weight=1)
         content.bind("<Configure>", self.update_scroll_region)
         self.canvas.bind("<Configure>", self.resize_content)
@@ -831,15 +833,22 @@ class SettingsPanel(tk.Frame):
             row=2, column=0, columnspan=2, sticky="w", pady=(px(15), px(4)))
         self.background_vars = {}
         self.background_controls = {}
+        app.label(application, "Notifications", size=11, bold=True).grid(
+            row=6, column=0, sticky="w", pady=(px(13), px(4)))
+        self.test_notification = app.caption(ttk.Button(
+            application, command=self.send_test, style="CardQuiet.TButton"), "Send test notification")
+        self.test_notification.grid(row=6, column=1, rowspan=2, sticky="e")
         for row, (key, caption) in enumerate(LABELS.items(), 3):
+            if row >= 6:
+                row += 1
             var = self.background_vars[key] = tk.BooleanVar(self, value=app.background.prefs[key])
             control = self.background_controls[key] = app.caption(ttk.Checkbutton(
                 application, variable=var, command=self.apply_background, style="Card.TCheckbutton"), caption)
-            control.grid(row=row, column=0, columnspan=2, sticky="w", padx=(px(20) if key == "hidden" else 0, 0),
+            control.grid(row=row, column=0, columnspan=2, sticky="w", padx=(px(20) if key in ("hidden", "pending", "maintenance") else 0, 0),
                          pady=px(2))
-        note = app.label(application, "Tray options require a supported desktop. Scheduled jobs run independently.",
-                         size=9, color=MUTED)
-        note.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(px(5), 0))
+        note = app.label(application, "While CM1B is open, alerts show counts or status only. "
+                         "Your system controls how they appear. Scheduled jobs run independently.", size=9, color=MUTED)
+        note.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(px(5), 0))
         self.wrap_label(note)
 
         self.system_title = app.label(content, "System", size=12, bold=True, background=PAPER)
@@ -944,6 +953,7 @@ class SettingsPanel(tk.Frame):
             except tk.TclError:
                 pass
             self._scroll_job = None
+        self._discard_prewarm()
         self._prewarm_worker.shutdown(wait=False, cancel_futures=True)
         self.archive_model.close()
 
@@ -1126,6 +1136,7 @@ class SettingsPanel(tk.Frame):
             self._set_scroll(bottom - visible + 8)
 
     def request_reload(self):
+        self._discard_prewarm()
         self.needs_read = True
         self.sync()
 
@@ -1228,39 +1239,30 @@ class SettingsPanel(tk.Frame):
         self.render()
         self.update_scroll_region()
 
+    def _discard_prewarm(self):
+        if self._prewarm is not None:
+            self._prewarm[2].cancel()
+            self._prewarm = None
+
     def prewarm(self):
-        """Quietly prefetch Settings status on real desktops so opening Settings feels instant."""
+        """Read once, including when the initial page is Pending Notes."""
         vault = self.app.vault
-        if (vault is None or self.app.desktop.sandbox is not None
-                or self.app.active_view is self or vault in self._prewarm_cache
-                or self._prewarm_inflight == vault):
+        if (vault is None or self.app.desktop.sandbox is not None or self.app.active_view is self
+                or (self.vault == vault and not self.needs_read)):
             return
-        self._prewarm_inflight = vault
+        self._discard_prewarm()
+        future = self._prewarm_worker.submit(self._read_snapshot, vault)
+        self._prewarm = vault, monotonic(), future
 
-        def work():
-            try:
-                return self._read_snapshot(vault)
-            except Exception:
-                return None
-
-        future = self._prewarm_worker.submit(work)
-
-        def poll():
-            if not self.winfo_exists():
-                return
-            if not future.done():
-                self.after(120, poll)
-                return
-            if self._prewarm_inflight == vault:
-                self._prewarm_inflight = None
-            try:
-                result = future.result()
-            except Exception:
-                result = None
-            if result is not None:
-                self._prewarm_cache[vault] = result
-
-        self.after(120, poll)
+    def _take_prewarm(self, vault):
+        if self._prewarm is None:
+            return None
+        source, started, future = self._prewarm
+        self._prewarm = None
+        if source != vault or monotonic() - started > 30:
+            future.cancel()
+            return None
+        return future
 
     def sync(self):
         if self.app.active_view is not self:
@@ -1279,27 +1281,29 @@ class SettingsPanel(tk.Frame):
             self.project_bindings.reset_for_vault(self.vault)
             self.embedding.reset_for_vault(self.vault)
         if self.needs_read and self.vault is not None and not self.app.busy:
-            cached = self._prewarm_cache.pop(self.vault, None)
-            if cached is not None:
-                self.needs_read = False
-                self._apply_snapshot(self.vault, cached)
-                return
             self.needs_read = False
-            self.load_all()
+            future = self._take_prewarm(self.vault)
+            if future is not None and future.done():
+                if future.exception() is None:
+                    self._apply_snapshot(self.vault, future.result())
+                    return
+                future = None
+            self.load_all(future)
         else:
             self.archive_model.sync(self.vault)
             self.drive_backup.sync(self.vault)
             self.embedding.sync(self.vault)
         self.render()
 
-    def load_all(self):
+    def load_all(self, future=None):
         """Read all Settings cards concurrently in one single background pass."""
         vault = self.vault
         if vault is None:
             return
-        self._prewarm_cache.pop(vault, None)
+        # Wait on the app worker, never in a Tk callback. The prefetch runs
+        # on its own executor, so opening mid-read cannot start a second scan.
         self.app.run(
-            lambda: self._read_snapshot(vault),
+            future.result if future is not None else lambda: self._read_snapshot(vault),
             lambda result: self._apply_snapshot(vault, result),
             "Reading backup settings…",
             "Could not read the backup settings.",
@@ -1322,6 +1326,15 @@ class SettingsPanel(tk.Frame):
             "day": saved["day"] if saved else 1,
             "last_result": None,
         }
+
+    def send_test(self):
+        if self.app.busy or not self.app.background.prefs["notifications"]:
+            return
+        def complete(sent):
+            self.app.notice_text("Test sent. Check your system notifications." if sent else
+                                 "Notification unavailable. Check system permissions and try again.", error=not sent)
+        self.app.run(lambda: self.app.background.notify("test"), complete,
+                     "Sending test notification…", "Notification unavailable. Check system permissions and try again.")
 
     def apply_background(self):
         prefs = {k: v.get() for k, v in self.background_vars.items()}
@@ -1465,9 +1478,14 @@ class SettingsPanel(tk.Frame):
             self.language.set(lang_label)
         set_widget_state(self.language_picker, "readonly" if idle else "disabled")
         for key, widget in self.background_controls.items():
-            self.background_vars[key].set(self.app.background.prefs[key])
+            if self.background_vars[key].get() != self.app.background.prefs[key]:
+                self.background_vars[key].set(self.app.background.prefs[key])
             enabled = idle and (key != "hidden" or self.app.background.prefs["login"])
+            if key in ("pending", "maintenance"):
+                enabled = enabled and self.app.background.prefs["notifications"]
             set_widget_state(widget, "normal" if enabled else "disabled")
+        can_test = idle and self.app.background.prefs["notifications"] and not self.app.desktop.sandbox
+        set_widget_state(self.test_notification, "normal" if can_test else "disabled")
         self.vault_name.set((self.vault.name or str(self.vault)) if self.vault else t("No vault selected"))
         self.location.set(str(self.folder) if self.folder else "")
         hint = ("This folder is created on the first backup." if self.folder else

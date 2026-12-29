@@ -414,6 +414,16 @@ def runtime_environment(folder: Path) -> dict[str, str]:
     return env
 
 
+def launched_by_updater(state: Path, env: dict[str, str], source: Path = ROOT) -> bool:
+    """Recognize even 1.32.0's side-by-side launch, without changing normal double clicks."""
+    project = env.get("UV_PROJECT_ENVIRONMENT")
+    if not project:
+        return False
+    folder = Path(project).parent
+    return (Path(project).name == ".venv" and folder.parent == state / "updates/releases"
+            and source in (folder, folder / "app", folder / "Contents/Resources/app"))
+
+
 def run_setup(command: list[str], folder: Path, env: dict[str, str], message: str, *, timeout: int = 180) -> None:
     try:
         subprocess.run(command, cwd=folder, env=env, check=True, stdin=subprocess.DEVNULL,

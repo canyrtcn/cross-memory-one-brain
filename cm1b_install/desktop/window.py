@@ -11,10 +11,9 @@ import webbrowser
 
 from payload.scripts.review_queue import Queue, ReviewError
 
-from .appearance import button_style, combobox_style, glyph, refresh_surface, round_panel, set_visible, set_widget_state
+from .appearance import button_style, combobox_style, composite_surface, glyph, repaint, round_panel, set_visible, set_widget_state
 from .clients import Client, Desktop, find_clients
 from .connections import Status, change_integration, client_status, validate_vault
-from .diagnostics import diagnose
 from .localization import read_language, read_startup_view, save_language, save_startup_view, translate
 
 # The paper and clay of the README system map, and the obsidian and copper of its hero.
@@ -74,6 +73,11 @@ def next_step(client: Client, status: Status, target: Path | None, vaults: list[
     if status.upgrade_available and saved is not None and target in (None, saved):
         if status.guarded_upgrade:
             return t("This Hermes connection uses a guarded archive. Complete its verified upgrade first."), None
+        if client.kind == "hermes":
+            guide = ("This profile has its own CM1B files. Stop Hermes and its gateway. Updating backs up changed files and keeps the vault."
+                     if status.profile_update else "The CM1B path changed. Stop Hermes and its gateway before updating.")
+            return (t(guide),
+                    Action("Update connection", "upgrade", saved))
         return (t("Use this CM1B package with the existing vault. Close the client before continuing."),
                 Action("Update connection", "upgrade", saved))
     if state == "Needs repair":
@@ -174,7 +178,11 @@ class IntegrationWindow:
         width = min(self.px(1180), round(root.winfo_screenwidth() * 0.94))
         height = min(self.px(768), round(root.winfo_screenheight() * 0.90))
         self.initial_size = width, height
-        root.geometry(f"{width}x{height}")
+        # Center only the initial window. Restores retain the user's position.
+        left = (root.winfo_screenwidth() - width) // 2
+        top = (root.winfo_screenheight() - height) // 2
+        root.geometry(f"{width}x{height}+{max(0, left)}+{max(0, top)}")
+        self._center_on_map = root.tk.call("tk", "windowingsystem") == "win32"
         root.minsize(min(width, self.px(690)), min(height, self.px(600)))
         root.configure(background=PAPER)
         from .background import Background
@@ -186,7 +194,19 @@ class IntegrationWindow:
         self.logo = logo.subsample(max(1, round(logo.width() / self.px(41))))
         root.iconphoto(False, logo.subsample(8), logo.subsample(16), logo.subsample(32), logo.subsample(64))
         self.images = self.make_images()
+        self._paint_job = None
+        self._reveal_job = None
+        self._reveal_guard = None
+        self._shown_page = self._swap_job = None
+        self._swapping = False
         self.build()
+        if root.tk.call("tk", "windowingsystem") == "win32":
+            # DWM may expose unpainted native children before Tk drains Expose.
+            # Hide only while mapped surfaces are being prepared, never on resize.
+            if not root.winfo_ismapped():
+                self._conceal()
+            root.bind("<Unmap>", self._conceal, add="+")
+            root.bind("<Map>", self._restored, add="+")
         self.window_menu()
         self.refresh()
         self.review_timer = root.after(750, self.poll_reviews)
@@ -228,8 +248,56 @@ class IntegrationWindow:
         self.review.refresh(background=True)
         self.review_timer = self.root.after(20000, self.poll_reviews)
 
+    def _cancel_reveal(self):
+        for job in (self._paint_job, self._reveal_job, self._reveal_guard):
+            if job is not None:
+                self.root.after_cancel(job)
+        self._paint_job = self._reveal_job = self._reveal_guard = None
+
+    def _conceal(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
+        self._cancel_reveal()
+        self.root.attributes("-alpha", 0)
+
+    def _restored(self, event):
+        if event.widget is not self.root or self._paint_job is not None:
+            return
+        self._cancel_reveal()
+        if self._center_on_map:
+            self._center_on_map = False
+            from .appearance import center_window
+            center_window(self.root)
+        # Fail open if continuous input prevents the idle queue from draining.
+        self._reveal_guard = self.root.after(2500, self._reveal)
+        self._paint_job = self.root.after_idle(self._paint_frame)
+
+    def _paint_frame(self, final=False):
+        self._paint_job = None
+        self.root.update_idletasks()
+        if not self.root.winfo_exists() or not self.root.winfo_ismapped():
+            return
+        repaint(self.root, invalidate=False)
+        # Give native paint events and Tk's deferred drawing an event turn each.
+        self._reveal_job = self.root.after(0, self._after_frame, final)
+
+    def _after_frame(self, final):
+        self._reveal_job = None
+        if final:
+            self._paint_job = self.root.after_idle(self._reveal)
+        else:
+            self._paint_job = self.root.after_idle(self._paint_frame, True)
+
+    def _reveal(self):
+        self._cancel_reveal()
+        if self.root.winfo_ismapped():
+            self.root.attributes("-alpha", 1)
+
     def window_destroyed(self, event) -> None:
         if event.widget is self.root:
+            self._cancel_reveal()
+            if self._swap_job is not None:
+                self.root.after_cancel(self._swap_job)
             self.background.stop()
             self.root.after_cancel(self.review_timer)
             self.review.close()
@@ -435,16 +503,21 @@ class IntegrationWindow:
 
         self.integrations_heading = heading = self.page_heading(integrations, "Integrations")
         self.refresh_button = self.caption(ttk.Button(heading, command=self.refresh, style="Quiet.TButton"), "Refresh apps")
-        self.refresh_button.grid(row=0, column=1, rowspan=2, sticky="e")
+        self.review_connections = ttk.Button(heading, command=lambda: self.updates.review_paths(),
+                                             style="PaperPrimary.TButton")
+        self.review_connections.grid(row=0, column=1, sticky="e", padx=(0, self.px(8)))
+        self.review_connections.grid_remove()
+        self.refresh_button.grid(row=0, column=2, sticky="e")
         guide = self.label(heading, "Choose your vault above, then select an app to connect or manage.",
                            size=11, color=MUTED, background=PAPER)
-        guide.grid(row=1, column=0, sticky="ew", pady=(self.px(5), 0))
+        guide.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(self.px(5), 0))
         guide.bind("<Configure>", lambda event: self.wrap(guide, event.width))
 
         workspace = tk.Frame(integrations, background=PAPER)
         workspace.grid(row=1, column=0, sticky="nsew")
-        workspace.columnconfigure(0, weight=1, minsize=self.px(248))
-        workspace.columnconfigure(1, weight=2, minsize=self.px(312))
+        # Hold both edges in place as profile paths, hints and actions change.
+        workspace.columnconfigure(0, weight=43, uniform="client", minsize=self.px(248))
+        workspace.columnconfigure(1, weight=57, uniform="client", minsize=self.px(312))
         workspace.rowconfigure(0, weight=1)
         workspace.grid_propagate(False)
         self.build_apps(workspace)
@@ -506,8 +579,8 @@ class IntegrationWindow:
         tk.Label(self.brand, image=self.logo, background=RAIL, borderwidth=0).grid(row=0, column=0, rowspan=2)
         self.label(self.brand, "CM1B", size=14, bold=True, color=INK, background=RAIL).grid(
             row=0, column=1, sticky="sw", padx=(self.px(10), 0))
-        self.brand_subtitle = self.label(self.brand, "Cross Memory One Brain", size=8, color=MUTED, background=RAIL)
-        self.brand_subtitle.configure(wraplength=self.px(113))
+        self.brand_subtitle = self.label(self.brand, "Cross Memory\nOne Brain", size=8, color=MUTED, background=RAIL)
+        self.brand_subtitle.configure(justify="left")
         self.brand_subtitle.grid(row=1, column=1, sticky="nw", padx=(self.px(10), 0))
         self.pages = {"integrations": self.integrations, "pending-notes": self.review,
                       "gardener": self.gardener, "history": self.history,
@@ -582,12 +655,24 @@ class IntegrationWindow:
             return
         focus = self.root.focus_get() if previous is not None else None
         self.active_view = selected
-        if previous is not None:
+        if self._swap_job is not None:
+            self.root.after_cancel(self._swap_job)
+            self._swap_job = None
+        if previous is not None and previous is not self._shown_page:
             previous.place_forget()
+        # Keep the last complete frame underneath until Tk has laid out and
+        # painted the incoming controls. Block clicks on unseen controls.
+        stage = (self._shown_page is not None and self._shown_page is not selected
+                 and self.views.winfo_viewable() and composite_surface(selected, opacity=1))
+        if stage or self._swapping:
+            self._set_swapping(stage)
+        if not stage:
+            if self._shown_page is not None and self._shown_page is not selected:
+                self._shown_page.place_forget()
+            self._shown_page = selected
+            composite_surface(selected)
         selected.place(x=0, y=0, relwidth=1, relheight=1)
         selected.lift()
-        if self.views.winfo_ismapped():
-            self.views.update_idletasks()
         if previous is self.review:
             self.review.cancel_read()
         if focus is not None and (focus is previous or str(focus).startswith(str(previous) + ".")):
@@ -613,7 +698,39 @@ class IntegrationWindow:
             self.history.sync(force=True)
         elif selected is self.settings:
             self.settings.sync()
-        self.root.after_idle(lambda view=selected: refresh_surface(view))
+        if stage:
+            self._swap_job = self.root.after_idle(self._layout_ready)
+
+    def _set_swapping(self, swapping):
+        # Disable just the Windows page host. The sidebar remains usable, so
+        # another choice can cancel the incoming page before it is revealed.
+        from ctypes import windll, wintypes
+        windll.user32.EnableWindow(wintypes.HWND(self.views.winfo_id()), not swapping)
+        self._swapping = swapping
+
+    def _layout_ready(self, final=False):
+        # Windows queues Expose events after native painting. A second pass
+        # handles wrapping and any resizes triggered by the first Tk draw.
+        self._swap_job = None
+        incoming = self.active_view
+        incoming.update_idletasks()
+        if self.active_view is not incoming or not incoming.winfo_exists():
+            return
+        repaint(incoming, invalidate=False)
+        self._swap_job = self.root.after(0, self._paint_ready, final)
+
+    def _paint_ready(self, final):
+        if final:
+            self._swap_job = self.root.after_idle(self._show_page)
+        else:
+            self._swap_job = self.root.after_idle(self._layout_ready, True)
+
+    def _show_page(self):
+        self._swap_job = None
+        composite_surface(self.active_view)
+        self._shown_page.place_forget()
+        self._shown_page = self.active_view
+        self._set_swapping(False)
 
     def show_pending_count(self, count: int) -> None:
         self.navigation[self.review].configure(text=f"Pending Notes ({count})" if count else "Pending Notes")
@@ -676,7 +793,9 @@ class IntegrationWindow:
         pad = self.px(23)
         panel = tk.Frame(workspace, background=OBSIDIAN, padx=pad, pady=self.px(18))
         panel.grid(row=0, column=1, sticky="nsew")
+        panel.grid_propagate(False)
         round_panel(panel, self.px(17), PAPER)
+        panel.bind("<Configure>", self._fit_inspector)
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(5, weight=1)
         self.app_name = tk.StringVar()
@@ -684,14 +803,14 @@ class IntegrationWindow:
         self.app_scope = tk.StringVar()
         self.label(panel, variable=self.app_name, size=23, display=True, color=BRIGHT, background=OBSIDIAN).grid(
             row=0, column=0, sticky="ew")
-        state = tk.Frame(panel, background=OBSIDIAN)
+        self._inspector_state = state = tk.Frame(panel, background=OBSIDIAN)
         state.grid(row=1, column=0, sticky="ew", pady=(self.px(7), 0))
         self.state_label = self.label(state, variable=self.app_state, size=9, bold=True, color=COPPER,
                                       background=OBSIDIAN)
         self.state_label.pack(side="left", padx=(0, self.px(9)))
         self.label(state, variable=self.app_scope, size=9, color=ASH, background=OBSIDIAN).pack(side="right")
 
-        guide = tk.Frame(panel, background=OBSIDIAN)
+        self._inspector_hint = guide = tk.Frame(panel, background=OBSIDIAN)
         guide.grid(row=2, column=0, sticky="ew", pady=(self.px(15), self.px(14)))
         guide.columnconfigure(0, weight=1)
         self.hint = tk.StringVar()
@@ -741,6 +860,21 @@ class IntegrationWindow:
                                       command=lambda: self.change_access("refresh_profile"))
         self.has_codex_name_action = False
         self.capture_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(self.px(5), 0))
+        # Reserve both rows even when the client has no capture options yet.
+        self.actions.rowconfigure(2, minsize=self.capture_button.winfo_reqheight() + self.px(5))
+        panel.rowconfigure(3, minsize=linked_path.winfo_reqheight() + self.px(25))
+
+    def _fit_inspector(self, event):
+        # Keep the action buttons and mode selector inside short windows.
+        small = event.height < self.px(385)
+        if small == getattr(self, "_short_inspector", None):
+            return
+        self._short_inspector = small
+        event.widget.configure(pady=self.px(8 if small else 18))
+        self._inspector_hint.grid_configure(pady=self.px(5) if small else (self.px(15), self.px(14)))
+        self._inspector_state.grid_configure(pady=(self.px(2 if small else 7), 0))
+        if self.actions.winfo_manager():
+            self.actions.grid_configure(pady=(self.px(2 if small else 8), 0))
 
     def capture_selected(self, _event=None):
         index = self.capture_button.current()
@@ -885,11 +1019,26 @@ class IntegrationWindow:
             self.vault_picker.current(self.vaults.index(self.vault))
             self.vault_path.set(str(self.vault))
         self.render_inspector()
-        self.review.refresh_controls()
+        # The outgoing review is still displayed behind the staged page.
+        # Changing its buttons during the swap would flash the busy state.
+        if not (self._swapping and self._shown_page is self.review):
+            self.review.refresh_controls()
         self.gardener.render_controls()
         self.history.render_controls()
         self.updates.controls()
+        self.show_connection_updates()
         self.settings.sync()
+
+    def show_connection_updates(self):
+        pending = len(self.updates.pending_paths())
+        label = f"Integrations ({pending})" if pending else "Integrations"
+        button = self.navigation[self.integrations]
+        if button.caption != label:
+            button.configure(text=label)
+        if pending:
+            self.review_connections.configure(text=self.t("Review updates ({count})", count=pending),
+                                              state="disabled" if self.busy else "normal")
+        set_visible(self.review_connections, bool(pending))
 
     def render_inspector(self) -> None:
         selected = self.selected()
@@ -971,6 +1120,8 @@ class IntegrationWindow:
         set_visible(self.actions, show_primary or show_capture or show_disable)
 
     def status_text(self, status):
+        if status.upgrade_available and status.state != "Disabled":
+            return self.t("Update copy" if status.profile_update else "Update path")
         return self.t("Configured" if status.state == "Connected" else status.state)
 
     def test_connection(self):
@@ -980,7 +1131,10 @@ class IntegrationWindow:
         _, client, status = selected
         if status.state != "Connected" or status.vault is None:
             return
-        self.run(lambda: diagnose(self.desktop, client, status.vault, self.language),
+        def probe():
+            from .diagnostics import diagnose
+            return diagnose(self.desktop, client, status.vault, self.language)
+        self.run(probe,
                  lambda report: messagebox.showinfo(self.t("Connection report"), report, parent=self.root),
                  self.t("Checking MCP tools…"), self.t("Connection check failed."))
 
@@ -1055,13 +1209,14 @@ class IntegrationWindow:
         def show(snapshot) -> None:
             entries, self.vaults, self.vault = snapshot
             self.set_rows(entries)
+            self.updates.schedule_connections()
             self.notice_text("Choose a target vault to install or switch a connection." if self.vault is None else "")
             self.gardener.set_vault(self.vault)
             if self.active_view is self.review:
                 self.review.refresh()
             elif self.active_view is self.history:
                 self.history.sync(force=True)
-            elif self.vault is not None and self.desktop.sandbox is None and self.active_view is not self.settings:
+            if self.vault is not None and self.desktop.sandbox is None and self.active_view is not self.settings:
                 self.root.after(250, self.settings.prewarm)
 
         self.run(lambda: scan(self.desktop, previous), show, "Scanning for apps and Obsidian vaults…",
@@ -1069,8 +1224,13 @@ class IntegrationWindow:
 
     def select_vault(self, _event) -> None:
         index = self.vault_picker.current()
-        if not self.busy and index >= 0:
-            self.set_vault(self.vaults[index])
+        if not self.busy and 0 <= index < len(self.vaults):
+            try:
+                target = validate_vault(self.desktop, self.vaults[index])
+            except (OSError, RuntimeError, ValueError):
+                self.notice_text("The vault folder is unavailable. Refresh apps or choose another folder.", error=True)
+            else:
+                self.set_vault(target)
             self.render_controls()
 
     def choose_vault(self) -> None:
@@ -1139,6 +1299,7 @@ class IntegrationWindow:
 
         def show(status: Status) -> None:
             self.rows[item] = client, status
+            self.updates.schedule_connections()
             self.apps.set(item, "status", self.status_text(status))
             stays_disabled = action.operation == "upgrade" and previous.state == "Disabled"
             expected = "Disabled" if action.operation == "disable" or stays_disabled else "Connected"

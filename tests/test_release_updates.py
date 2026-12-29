@@ -46,6 +46,37 @@ class ReleaseUpdates(unittest.TestCase):
         self.running = self.root / "old"
         source(self.running, "1.8.0")
 
+    def test_linux_build_filters_only_bundled_terminal_aliases(self):
+        from tools.build_unix import copy_runtime
+        import tarfile
+        base = self.root / "python"
+        for path in ("share/terminfo/2/2621a", "share/other", "lib/terminfo/data"):
+            (base / path).parent.mkdir(parents=True, exist_ok=True)
+            (base / path).touch()
+        clean = self.root / "runtime"
+        copy_runtime(base, clean, linux=True)
+        self.assertFalse((clean / "share/terminfo").exists())
+        self.assertTrue((clean / "lib/terminfo/data").is_file())
+        self.assertTrue((clean / "share/other").is_file())
+        # Build the collision in tar even on a case-insensitive host.
+        prefix = f"CM1B-{VERSION}-Linux-x64/runtime/share/terminfo/2/"
+        archive = self.root / updates.LINUX
+        with tarfile.open(archive, "w:gz") as bundle:
+            for name in ("2621A", "2621a"):
+                bundle.addfile(tarfile.TarInfo(prefix + name))
+        release = updates.Release(VERSION, updates.Asset(updates.LINUX, archive.stat().st_size, "0"*64))
+        with self.assertRaisesRegex(updates.UpdateError, "conflicting"):
+            updates.unpack(archive, self.root / "unpacked", release)
+
+    def test_handoff_matches_legacy_updater_only_in_the_same_profile(self):
+        folder = self.root / "updates/releases/v1.32.1-test"
+        env = updates.runtime_environment(folder)
+        for source in (folder, folder / "app", folder / "Contents/Resources/app"):
+            self.assertTrue(updates.launched_by_updater(self.root, env, source))
+            self.assertFalse(updates.launched_by_updater(self.root, {}, source))
+            self.assertFalse(updates.launched_by_updater(self.root / "another", env, source))
+        self.assertFalse(updates.launched_by_updater(self.root, env, self.running))
+
     def test_selects_stable_verified_assets_by_platform(self):
         contents = release_info()
         contents["assets"] += release_info(updates.WINDOWS)["assets"]

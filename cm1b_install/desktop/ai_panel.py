@@ -1,12 +1,14 @@
 """Inline review workspace. Provider and vault work stay off Tk's event thread."""
 from __future__ import annotations
 
+from datetime import datetime
 from threading import Event
 import tkinter as tk
 from tkinter import ttk
 
 from .. import ai_review as ai
-from .window import CARD, PAPER, INK, MUTED, CLAY_DEEP, RULE, SELECTED
+from .appearance import round_panel
+from .window import CARD, PAPER, INK, MUTED, CLAY_DEEP, RULE, SELECTED, OBSIDIAN, COPPER, BRIGHT, ASH
 
 
 class ReviewAssistant(tk.Frame):
@@ -57,8 +59,12 @@ class ReviewAssistant(tk.Frame):
         style.configure("Decisions.Treeview.Heading", background="#F1E8DE", foreground=CLAY_DEEP,
                         font=(app.family, 9, "bold"), relief="flat", padding=(px(9),px(7)))
         self.icons = [self.checkbox(False), self.checkbox(True)]
-        table = tk.Frame(self, bg=RULE, padx=1, pady=1)
-        table.grid(row=3, column=0, sticky="nsew")
+        self.body = tk.Frame(self, bg=PAPER)
+        self.body.grid(row=3, column=0, sticky="nsew")
+        self.body.columnconfigure(0, weight=1)
+        self.body.rowconfigure(0, weight=1)
+        table = tk.Frame(self.body, bg=RULE, padx=1, pady=1)
+        table.grid(row=0, column=0, sticky="nsew")
         table.columnconfigure(0, weight=1)
         table.rowconfigure(0, weight=1)
         self.list = view = ttk.Treeview(table, style="Decisions.Treeview", selectmode="browse",
@@ -100,6 +106,7 @@ class ReviewAssistant(tk.Frame):
         self.primary = self.button(footer, "", self.start, "PaperPrimary.TButton")
         self.primary.grid(row=0, column=2)
         if rejected:
+            self.build_reader()
             self.show_rejected()
         else:
             self.show_selection()
@@ -268,6 +275,9 @@ class ReviewAssistant(tk.Frame):
         key = self.list.focus()
         if self.screen == "result":
             self.open_button.configure(state="normal" if key in self.panel.rows and not self.confirming else "disabled")
+        if self.screen in ("archive", "rejected"):
+            self.preview_rejection(self.rows.get(key))
+            return
         if key in self.rows:
             row = self.rows[key]
             text = " ".join(row["body"].split())
@@ -492,28 +502,102 @@ class ReviewAssistant(tk.Frame):
                                                    f"{saved} kayıt · {rejected} ret · {held} bekleyen"))
         self.run_edit(work, done, self.t("Checking decisions…", "Kararlar denetleniyor…"))
 
+    def build_reader(self):
+        px = self.app.px
+        self.detail.grid_remove()
+        self.list.column("reason", width=px(132), minwidth=px(110), stretch=False)
+        self.body.columnconfigure(0, weight=54, uniform="drafts")
+        self.body.columnconfigure(1, weight=46, uniform="drafts")
+        self.reader = tk.Frame(self.body, bg=OBSIDIAN, padx=px(18), pady=px(17))
+        self.reader.grid(row=0, column=1, sticky="nsew", padx=(px(12), 0))
+        self.reader.columnconfigure(0, weight=1)
+        self.reader.rowconfigure(1, weight=1)
+        round_panel(self.reader, px(14), PAPER)
+        self.badge = tk.Label(self.reader, bg=OBSIDIAN, fg=COPPER, font=(self.app.family, 9, "bold"),
+                              anchor="w", width=1)
+        self.badge.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, px(10)))
+        self.reader_text = text = tk.Text(self.reader, bg=OBSIDIAN, fg=BRIGHT, font=(self.app.family, 10),
+                                         wrap="word", height=2, width=1, spacing2=px(3), borderwidth=0,
+                                         highlightthickness=0, cursor="arrow", state="disabled")
+        text.grid(row=1, column=0, sticky="nsew")
+        text.tag_configure("title", font=(self.app.display_family, 18), spacing3=px(9))
+        text.tag_configure("empty", foreground=ASH)
+        bar = ttk.Scrollbar(self.reader, orient="vertical", command=text.yview, style="Ink.Vertical.TScrollbar")
+        bar.grid(row=1, column=1, sticky="ns")
+        text.configure(yscrollcommand=lambda a, b: self.app.show_scrollbar(bar, a, b))
+        self.body.bind("<Configure>", self.layout_reader)
+        self.stacked = False
+
+    def layout_reader(self, event):
+        narrow = event.width < self.app.px(730)
+        if self.stacked == narrow:
+            return
+        self.stacked = narrow
+        self.body.columnconfigure(1, weight=0 if narrow else 46, uniform="" if narrow else "drafts")
+        self.body.rowconfigure(1, weight=int(narrow))
+        gap = self.app.px(9)
+        self.reader.grid_configure(row=int(narrow), column=int(not narrow),
+                                   padx=(0 if narrow else gap, 0), pady=(gap if narrow else 0, 0))
+
+    def preview_rejection(self, row):
+        archived = self.screen == "archive"
+        self.badge.configure(text=self.t("ARCHIVE", "ARŞİV") if archived else self.t("REJECTED", "REDDEDİLDİ"))
+        text = self.reader_text
+        text.configure(state="normal")
+        text.delete("1.0", "end")
+        if row:
+            text.insert("end", row["title"] + "\n", "title")
+            text.insert("end", row["body"])
+        else:
+            text.insert("end", (self.t("Archive is empty", "Arşiv boş") if archived else
+                                self.t("No rejected drafts", "Reddedilen taslak yok")) + "\n", "title")
+            text.insert("end", self.t("Archived drafts appear here. You can return them to Pending Notes.",
+                                      "Arşivlediğiniz taslakları buradan Bekleyen Notlar’a geri taşıyabilirsiniz.")
+                        if archived else self.t("Drafts you reject will appear here for review.",
+                                                "Reddettiğiniz taslakları buradan inceleyebilirsiniz."), "empty")
+        text.configure(state="disabled")
+        text.yview_moveto(0)
+
     def show_rejected(self, archived=False):
+        if self.running:
+            return
         self.clear("archive" if archived else "rejected")
         self.bar.grid()
-        self.back.configure(command=self.dismiss)
-        data = self.service.queue.read()["drafts"]
+        self.rows = {}
+        self.eligible = set()
+        try:
+            data = self.service.queue.read()["drafts"]
+        except (OSError, ValueError, ai.ReviewError):
+            self.preview_rejection(None)
+            self.info.configure(text=self.t("Could not read drafts. Go back and try again.",
+                                            "Taslaklar okunamadı. Geri dönüp tekrar deneyin."))
+            self.history.configure(state="disabled")
+            self.update_count()
+            return
         rejected = {k:v for k,v in data.items() if v["status"] == "rejected"}
         self.rows = {k:v for k,v in rejected.items() if bool(v.get("archived_at")) == archived}
         self.eligible = set(self.rows)
         others = len(rejected) - len(self.rows)
-        self.title.configure(text=self.t("Archive", "Arşiv") if archived else self.t("Rejected drafts", "Reddedilen taslaklar"))
+        caption = self.t("Archive", "Arşiv") if archived else self.t("Rejected drafts", "Reddedilen taslaklar")
+        self.title.configure(text=f"{caption} ({len(self.rows)})")
         switch = self.t("Rejected", "Reddedilenler") if archived else self.t("Archive", "Arşiv")
         self.history.configure(text=f"{switch} ({others})", command=lambda: self.show_rejected(not archived))
-        self.info.configure(text=self.t("Archive hides rejected drafts from the list. Reopening returns them to pending. No vault edits.",
-                                        "Arşiv, reddedilen taslakları ana listeden kaldırır. Reddi geri alırsanız taslak tekrar bekler. Kasa değişmez."))
+        self.info.configure(text=self.t("Unarchive to keep a rejection, or undo it to return the draft to Pending Notes.",
+                                        "Arşivden çıkarırsanız taslak reddedilmiş kalır. Reddi geri alırsanız Bekleyen Notlar’a döner.")
+                            if archived else self.t("Archive drafts for later or return them to Pending Notes. No vault edits.",
+                                                     "Taslakları arşivleyin veya Bekleyen Notlar’a geri alın. Kasa değişmez."))
         self.list.heading("reason", text=self.t("Archived", "Arşivlendi") if archived else self.t("Rejected", "Reddedildi"))
         field = "archived_at" if archived else "rejected_at"
         ordered = sorted(self.rows, key=lambda k:self.rows[k].get(field,""), reverse=True)
         for i,key in enumerate(ordered):
             row = self.rows[key]
-            stamp = row.get(field,"")[:16].replace("T"," ")
+            try:
+                local = datetime.fromisoformat(row.get(field, "").replace("Z", "+00:00")).astimezone()
+                stamp = local.strftime("%d.%m.%Y  %H:%M" if self.tr else "%Y-%m-%d  %H:%M")
+            except (AttributeError, OSError, OverflowError, ValueError):
+                stamp = "—"
             self.list.insert("", "end", iid=key, text="  "+row["title"], image=self.icons[False],
-                             values=(stamp+" UTC" if stamp else "—",), tags=("stripe",) if i%2 else ())
+                             values=(stamp,), tags=("stripe",) if i%2 else ())
         if ordered:
             first = self.panel.selected_id if self.panel.selected_id in self.rows else ordered[0]
             self.list.focus(first)
@@ -522,9 +606,7 @@ class ReviewAssistant(tk.Frame):
             if not archived and first == self.panel.selected_id:
                 self.chosen.add(first)
                 self.list.item(first, image=self.icons[True])
-        else:
-            self.message.configure(text=self.t("Archive is empty.", "Arşiv boş.") if archived else
-                                   self.t("No rejected drafts.", "Reddedilen taslak yok."))
+        self.preview_rejection(self.rows.get(self.list.focus()))
         self.list.focus_set()
         self.alt.configure(text=self.t("Undo rejection", "Reddi geri al"),command=lambda: self.move("reopen"))
         self.alt.grid()

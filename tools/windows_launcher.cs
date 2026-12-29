@@ -27,7 +27,9 @@ internal static class WindowsLauncher
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Length > 1 || (args.Length == 1 && args[0] != "--sandbox" && args[0] != "--sandbox-smoke" && args[0] != "--login"))
+        // Keep the tray's Windows notification identity on CM1B.exe too.
+        bool tray = args.Length == 1 && (args[0] == "--tray-tr" || args[0] == "--tray-en");
+        if (args.Length > 1 || (!tray && args.Length == 1 && args[0] != "--sandbox" && args[0] != "--sandbox-smoke" && args[0] != "--login"))
             return Error("Open CM1B.exe without arguments or use --sandbox for a disposable preview.");
 
         try { SetCurrentProcessExplicitAppUserModelID("com.cm1b.desktop"); } catch { }
@@ -37,7 +39,8 @@ internal static class WindowsLauncher
         string runtime = Path.Combine(package, "runtime");
         string python = Path.Combine(runtime, "python.exe");
         string app = Path.Combine(package, "app");
-        string script = Path.Combine(app, "try_setup.py");
+        string script = tray ? Path.Combine(app, "cm1b_install", "desktop", "tray_host.py")
+                             : Path.Combine(app, "try_setup.py");
         if (!File.Exists(python) || !File.Exists(script))
             return Error("Extract the entire CM1B folder before opening CM1B.exe.");
 
@@ -58,10 +61,13 @@ internal static class WindowsLauncher
                 return Error("The bundled Python runtime is missing Py_Main.");
 
             var pyMain = (PyMainDelegate)Marshal.GetDelegateForFunctionPointer(entry, typeof(PyMainDelegate));
-            string[] pyArgs = args.Length == 1
+            string[] pyArgs = tray
+                ? new string[] { python, "-IB", "-X", "utf8", script, args[0].Substring(7) }
+                : args.Length == 1
                 ? new string[] { python, "-EsB", "-X", "utf8", script, args[0] }
                 : new string[] { python, "-EsB", "-X", "utf8", script };
             int code = pyMain(pyArgs.Length, pyArgs);
+            if (tray) return code;
             if (code != 0)
                 return Error("CM1B could not start (exit code " + code + "). Extract a fresh copy of the package.");
             return 0;

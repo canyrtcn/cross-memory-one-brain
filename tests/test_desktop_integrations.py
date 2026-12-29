@@ -372,6 +372,53 @@ class DesktopIntegrations(unittest.TestCase):
         self.assertEqual((status.state, status.vault), ("Connected", broken.vault))
         self.assertEqual(Configuration(client).servers["cm1b"]["command"], sys.executable)
 
+    def test_vault_selection_and_install_reject_unsafe_targets_before_writing(self):
+        from cm1b_install.desktop.connections import validate_vault
+        client = self.clients["codex"]
+        before = client.config.read_bytes()
+        self.desktop.state_dir.mkdir(parents=True, exist_ok=True)
+        for wrong in (self.vault / ".obsidian", self.desktop.state_dir, self.desktop.sandbox):
+            with self.subTest(target=wrong), self.assertRaises(ValueError):
+                validate_vault(self.desktop, wrong)
+        collision = self.vault / "Inbox"
+        collision.write_bytes(b"private")
+        with self.assertRaisesRegex(ValueError, "already a file"):
+            change_integration(self.desktop, client, "connect", self.vault)
+        self.assertEqual(client.config.read_bytes(), before)
+        self.assertEqual(collision.read_bytes(), b"private")
+        self.assertFalse((self.vault / "wiki").exists())
+
+    def test_package_move_preserves_client_policies_and_vault(self):
+        from cm1b_install.desktop import connections
+        previous = self.desktop.sandbox / "previous/payload/mcp"
+        previous.mkdir(parents=True)
+        for name in ("server.py", "vault_ops.py", "write_history.py"):
+            (previous / name).touch()
+        self.clients["claude-desktop"] = Client(
+            "claude-desktop", "Claude", "Desktop app", self.desktop.roaming / "Claude/config.json", True)
+        note = self.vault / "Existing.md"
+        note.write_bytes(b"# Keep me\r\n")
+        for kind, client in self.clients.items():
+            with self.subTest(kind=kind), patch(
+                    "setup.command_output", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                with patch.object(connections, "SERVER", previous / "server.py"):
+                    change_integration(self.desktop, client, "connect", self.vault, live_capture="review")
+                    if kind == "codex":
+                        change_integration(self.desktop, client, "read_only", self.vault)
+                config = Configuration(client)
+                name, old = connections.locate_connection(client, config, None)
+                before = client.config.read_bytes()
+                self.assertTrue(client_status(self.desktop, client).upgrade_available)
+                status = change_integration(self.desktop, client, "upgrade", self.vault)
+                self.assertFalse(status.upgrade_available)
+                self.assertEqual((status.vault, status.state), (self.vault, "Connected"))
+                current_name, new = connections.locate_connection(client, Configuration(client), None)
+                self.assertEqual(name, current_name)
+                self.assertEqual(new.entry["env"], old.entry["env"])
+                self.assertEqual(new.script, connections.SERVER)
+                self.assertIn(before, [f.read_bytes() for f in client.config.parent.glob(client.config.name + ".*.bak")])
+                self.assertEqual(note.read_bytes(), b"# Keep me\r\n")
+
     def test_upgrading_a_parked_claude_connection_keeps_it_disabled(self):
         client = self.clients["claude-code"]
         previous = self.desktop.sandbox / "previous/payload/mcp"
@@ -401,6 +448,41 @@ class DesktopIntegrations(unittest.TestCase):
         self.assertEqual(saved["env"], entry["env"])
         self.assertEqual(saved["args"][-2:], entry["args"][-2:])
         self.assertNotEqual(saved["args"][1], entry["args"][1])
+
+    def test_new_desktop_hermes_connection_follows_package_in_place(self):
+        from cm1b_install.desktop.connections import SERVER, locate_connection
+
+        client = self.clients["hermes"]
+        client.config.write_text("model: example\n", encoding="utf-8")
+        status = change_integration(self.desktop, client, "install", self.vault)
+        self.assertEqual(status.state, "Connected")
+        _, entry = locate_connection(client, Configuration(client), None)
+        self.assertEqual(entry.script, SERVER)
+        self.assertFalse(payload_mapping(client.config.parent)[0][1].exists())
+        original = client.config.read_bytes()
+        status = client_status(self.desktop, client)
+        self.assertFalse(status.upgrade_available or status.profile_update)
+        self.assertEqual(client.config.read_bytes(), original)
+
+    def test_hermes_in_place_update_finds_a_missing_helper_and_preserves_profile(self):
+        client = self.clients["hermes"]
+        home = client.config.parent
+        client.config.write_text("# Keep settings\nmodel: example\n", encoding="utf-8")
+        changes, backup = plan_files(home, self.vault, sys.executable, upgrade=False, skip_soul=True)
+        apply_install(home, [backup], changes, None, set(), [], None)
+        before = client.config.read_bytes()
+        self.assertFalse(client_status(self.desktop, client).upgrade_available)
+        source, helper = next(pair for pair in payload_mapping(home) if pair[0].name == "project_bindings.py")
+        helper.unlink()
+        status = client_status(self.desktop, client)
+        self.assertTrue(status.profile_update and status.upgrade_available)
+        self.assertFalse(helper.exists())
+        self.assertEqual(client.config.read_bytes(), before)
+        updated = change_integration(self.desktop, client, "upgrade", self.vault)
+        self.assertFalse(updated.upgrade_available or updated.profile_update)
+        self.assertEqual(updated.vault, self.vault)
+        self.assertEqual(helper.read_bytes(), source.read_bytes())
+        self.assertEqual(client.config.read_bytes(), before)
 
     def test_failed_managed_hermes_upgrade_restores_the_old_profile(self):
         client = self.clients["hermes"]

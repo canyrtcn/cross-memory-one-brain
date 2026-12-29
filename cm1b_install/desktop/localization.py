@@ -10,6 +10,17 @@ from payload.scripts.review_queue import ReviewError, private_directory, read_pr
 LANGUAGES = {"en": "English", "tr": "Türkçe"}
 
 TURKISH = {
+    "Keep existing MCP connections up to date": "Mevcut MCP bağlantılarını otomatik güncelle",
+    "Back up and update MCP paths and Hermes runtime files after clients close. Custom files need review.":
+        "İstemciler kapandığında MCP yolları ve Hermes sunucu dosyaları yedeklenip güncellenir. Özel dosyaları siz incelersiniz.",
+    "CM1B checks existing connections on launch and when apps refresh.":
+        "CM1B, açılışta ve uygulamalar yenilendiğinde mevcut bağlantıları kontrol eder.",
+    "Updated · {names}": "Güncellendi · {names}",
+    "Waiting for exit · {names}": "Kapanması bekleniyor · {names}",
+    "Review manually · {names}": "Elle inceleyin · {names}",
+    "No automatic changes needed.": "Otomatik değişiklik gerekmiyor.",
+    "Checking MCP connections…": "MCP bağlantıları kontrol ediliyor…",
+    "Automatic connection update stopped. Review connections.": "Otomatik güncelleme durdu. Bağlantıları inceleyin.",
     "AI review": "AI ile incele",
     "Updated {updated} notes · Reused {reused}": "{updated} not güncellendi · {reused} not yeniden kullanıldı",
     "Update changed notes only": "Yalnızca değişen notları güncelle",
@@ -22,6 +33,29 @@ TURKISH = {
     "Suggestions {pending} · Undoable batches {batches}": "Öneriler {pending} · Geri alınabilir işlemler {batches}",
     "Open Pending Notes to review {n} drafts.": "{n} taslağı incelemek için Bekleyen Notlar’ı açın.",
     "Manage rejection": "Ret kararını yönet",
+    "Review failed.": "İnceleme başarısız oldu.",
+    "Could not complete the review action.": "İnceleme işlemi tamamlanamadı.",
+    "CM1B is installed via .deb package. Download CM1B-Linux-{arch}.deb from Releases "
+    "and run: sudo apt install ./CM1B-Linux-{arch}.deb":
+        "CM1B bir .deb paketiyle kuruldu. Sürümler sayfasından CM1B-Linux-{arch}.deb dosyasını indirin "
+        "ve şu komutu çalıştırın: sudo apt install ./CM1B-Linux-{arch}.deb",
+    "Drag CM1B.app from the mounted disk image into /Applications before updating.":
+        "Güncellemeden önce CM1B.app’i disk görüntüsünden /Applications klasörüne sürükleyin.",
+    "Move CM1B.app into /Applications before preparing an update.":
+        "Güncellemeyi hazırlamadan önce CM1B.app’i /Applications klasörüne taşıyın.",
+    "Notifications": "Bildirimler",
+    "Desktop notifications": "Masaüstü bildirimleri",
+    "Send test notification": "Deneme bildirimi gönder",
+    "While CM1B is open, alerts show counts or status only. Your system controls how they appear. Scheduled jobs run independently.":
+        "CM1B açıkken bildirimlerde yalnızca sayı veya durum gösterilir. Görünümü işletim sistemi belirler. Zamanlanmış işler bağımsız çalışır.",
+    "Sending test notification…": "Deneme bildirimi gönderiliyor…",
+    "Test sent. Check your system notifications.": "Deneme gönderildi. Sistem bildirimlerini kontrol edin.",
+    "Notification unavailable. Check system permissions and try again.": "Bildirim gönderilemedi. Sistem izinlerini kontrol edip tekrar deneyin.",
+    "Choose the vault folder that contains .obsidian.": ".obsidian klasörünün içinde bulunduğu kasa klasörünü seçin.",
+    "Choose vault directories without links.": "Kasa alt klasörlerinde sembolik bağlantı kullanmayın.",
+    "A required vault folder is already a file.": "Gerekli kasa klasörlerinden birinin adı bir dosyada kullanılıyor.",
+    "Keep the vault separate from CM1B settings.": "Kasa ile CM1B ayarları için ayrı klasörler seçin.",
+    "The vault folder is unavailable. Refresh apps or choose another folder.": "Kasa klasörüne erişilemiyor. Uygulamaları yenileyin veya başka klasör seçin.",
     "Startup and tray": "Başlangıç ve sistem tepsisi",
     "Start CM1B when I sign in": "Oturum açtığımda CM1B’yi başlat",
     "Start in the tray at sign-in": "Oturum açılışında tepside başlat",
@@ -242,6 +276,24 @@ TURKISH = {
     "Integrations": "Bağlantılar",
     "Updates": "Güncellemeler",
     "Check now": "Şimdi denetle",
+    "CM1B {version} is ready": "CM1B {version} hazır",
+    "Finish your work and quit the previous CM1B. If it stays in the tray, choose Quit CM1B there. "
+    "This window will continue automatically. Keep the previous folder until you check your connections.":
+        "Çalışmanızı bitirip önceki CM1B sürümünden çıkın. Sistem tepsisinde açık kalırsa menüden Tamamen çık seçeneğini kullanın. "
+        "Bu pencere otomatik olarak devam edecek. Bağlantılarınızı kontrol edene kadar eski klasörü saklayın.",
+    "Review connections ({count})": "Bağlantıları incele ({count})",
+    "Review updates ({count})": "Güncellemeleri incele ({count})",
+    "Update copy": "Kopyayı güncelle",
+    "Cancel": "İptal",
+    "Update path": "Yolu güncelle",
+    "This profile has its own CM1B files. Stop Hermes and its gateway. Updating backs up changed files and keeps the vault.":
+        "Profilde ayrı bir CM1B kopyası var. Hermes’i ve varsa ağ geçidini kapatın. Değişen dosyalar yedeklenir.",
+    "The CM1B path changed. Stop Hermes and its gateway before updating.":
+        "CM1B yolu değişti. Güncellemeden önce Hermes’i ve varsa ağ geçidini kapatın.",
+    "Finish any work and quit this version, including the tray. Keep the old folder until you check your connections and schedules.":
+        "İşinizi bitirip sistem tepsisi dahil bu sürümden çıkın. Bağlantıları ve zamanlamaları kontrol edene kadar eski klasörü saklayın.",
+    "The installer has started. Quit CM1B and close connected clients before continuing.":
+        "Kurulum başladı. Devam etmeden önce CM1B’den çıkın ve bağlı istemcileri kapatın.",
     "Installed version {version}": "Kurulu sürüm {version}",
     "Stable releases": "Kararlı sürümler",
     "CM1B {version} is available": "CM1B {version} sürümü hazır",
@@ -251,8 +303,8 @@ TURKISH = {
     "Automatically check for updates": "Güncellemeleri otomatik denetle",
     "Update checks are paused in the sandbox.": "Deneme modunda güncelleme denetimi kapalıdır.",
     "Source package": "Kaynak paketi",
-    "{package} · {size:.1f} MiB. Open the new app and update your connections from Integrations.":
-        "{package} · {size:.1f} MiB. Yeni uygulamayı açıp Bağlantılar sekmesinden bağlantılarınızı güncelleyin.",
+    "{package} · {size:.1f} MiB. Open the new app and review remaining connections in Integrations.":
+        "{package} · {size:.1f} MiB. Yeni uygulamada kalan bağlantıları Bağlantılar bölümünden inceleyin.",
     "The release page is available. A verified package for this computer is pending.":
         "Sürüm sayfası açık. Bu bilgisayar için doğrulanmış paket bekleniyor.",
     "You have the latest stable release.": "En güncel kararlı sürümü kullanıyorsunuz.",
@@ -266,12 +318,10 @@ TURKISH = {
     "Prepare CM1B update": "CM1B güncellemesini hazırla",
     "Download and verify CM1B {version}?\n\n"
     "The new version opens from a separate folder. Your current app remains available for rollback. "
-    "Update each connection from Integrations in the new app.":
+    "Check Integrations for any connections still awaiting review.":
         "CM1B {version} indirilip doğrulansın mı?\n\n"
         "Yeni sürüm ayrı bir klasörde açılır. Mevcut uygulamanız geri dönüş için korunur. "
-        "Yeni uygulamada Bağlantılar sekmesinden bağlantılarınızı güncelleyin.",
-    "The new app was launched. Review your connections from Integrations.":
-        "Yeni uygulama açıldı. Bağlantılar sekmesinden bağlantılarınızı kontrol edin.",
+        "Elle inceleme bekleyen bağlantıları Bağlantılar bölümünden kontrol edin.",
     "The package is ready. Open the updated app to review your connections.":
         "Paket hazır. Bağlantılarınızı kontrol etmek için güncel uygulamayı açın.",
     "Opening the verified update…": "Doğrulanmış güncelleme açılıyor…",

@@ -23,7 +23,7 @@ import yaml
 
 from cm1b_install.maintenance import manage as manage_daily_backup, parse_time
 from payload.scripts import vault_backup
-from payload.scripts.osb_platform import file_lock, hermes_cli, hermes_home, remove_empty_directory
+from payload.scripts.osb_platform import cm1b_state_root, file_lock, hermes_cli, hermes_home, remove_empty_directory
 from tools.release_manifest import check_manifest
 
 PKG = Path(__file__).resolve().parents[1]
@@ -728,6 +728,27 @@ def apply_install(home: Path | None, folders: list[Path], changes: list[FileChan
         print(f"Backup: {path}")
 
 
+def check_vault_location(vault: Path, state: Path) -> None:
+    """Use the same resolved target boundaries in the CLI and desktop."""
+    if vault.name.casefold() == ".obsidian":
+        raise ValueError("Choose the vault folder that contains .obsidian.")
+    if vault.exists() and not vault.is_dir():
+        raise ValueError("Choose an existing folder for your Obsidian vault.")
+    state = state.resolve()
+    if vault.is_relative_to(state) or state.is_relative_to(vault):
+        raise ValueError("Keep the vault separate from CM1B settings.")
+    if vault.is_relative_to(PKG) or PKG.is_relative_to(vault):
+        raise ValueError("Choose a vault outside the CM1B source folder.")
+
+
+def check_vault_folders(folders: list[Path]) -> None:
+    for folder in folders:
+        if folder.is_symlink() or folder.resolve() != folder:
+            raise ValueError("Choose vault directories without links.")
+        if folder.exists() and not folder.is_dir():
+            raise ValueError("A required vault folder is already a file.")
+
+
 def print_mcp_config(vault: Path) -> None:
     entry = {"command": sys.executable, "args": ["-B", str(PAYLOAD / "mcp/server.py"), "--vault", str(vault)]}
     print(json.dumps({"mcpServers": {"obsidian": entry}}, indent=2, ensure_ascii=False))
@@ -788,6 +809,7 @@ def main() -> int:
     try:
         check_manifest(PKG)
         vault = args.vault.expanduser().resolve()
+        check_vault_location(vault, cm1b_state_root())
         if args.print_mcp_config:
             print_mcp_config(vault)
             return 0
@@ -800,7 +822,7 @@ def main() -> int:
         elif not args.vault_only:
             profile = args.hermes_home or hermes_home()
         home = profile.expanduser().resolve() if profile is not None else None
-        if args.quick_start and any(
+        if any(
             left.is_relative_to(right) or right.is_relative_to(left)
             for left, right in ((PKG, vault), (PKG, home), (vault, home)) if right is not None
         ):
@@ -812,10 +834,7 @@ def main() -> int:
                 for scope in sorted(scopes):
                     token = hashlib.sha256(scope.encode("utf-8")).hexdigest()
                     locks.enter_context(file_lock(Path(tempfile.gettempdir()) / f"obsidian-setup-{token}.lock"))
-            if args.quick_start:
-                for folder in folders:
-                    if folder.is_symlink() or folder.resolve() != folder:
-                        raise ValueError(f"Choose vault directories without links: {folder}")
+            check_vault_folders(folders)
             changes, cli, prior_ids, commands = [], None, set(), []
             verifier = ([sys.executable, "-B", str(PKG / "verify.py"), "--vault", str(vault)]
                         if args.quick_start or home is not None else None)

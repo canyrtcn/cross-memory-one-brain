@@ -6,7 +6,6 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from .. import wiki_gardener
 from .appearance import refresh_surface, round_panel, set_visible, set_widget_state
 from .window import (
     ASH, BRIGHT, CARD, CLAY, CLAY_DEEP, COPPER, DARK_LINE, DARK_WELL,
@@ -139,6 +138,9 @@ class GardenerPanel(tk.Frame):
         self.mode_picker.bind("<<ComboboxSelected>>", lambda _: self._update_status_texts(len(self._ordered_keys)))
 
         self.subtitle_label = app.label(heading, variable=self.subtitle_var, size=11, color=MUTED, background=PAPER)
+        # The loaded summary has a second line for the scan mode. Reserve
+        # it while loading so the list and inspector do not jump mid-paint.
+        heading.rowconfigure(1, minsize=2 * self.subtitle_label.winfo_reqheight() + px(4))
         self.subtitle_label.grid(row=1, column=0, sticky="ew", pady=(px(4), 0))
         self.subtitle_label.bind("<Configure>", lambda e: app.wrap(self.subtitle_label, e.width))
 
@@ -160,7 +162,7 @@ class GardenerPanel(tk.Frame):
             ("isolated", "Isolated notes"),
         )):
             cell = tk.Frame(metrics_row, background=CARD)
-            cell.grid(row=0, column=col, sticky="w", padx=(0 if col == 0 else px(14), 0))
+            cell.grid(row=0, column=col, sticky="w", padx=(0 if col == 0 else px(10), 0))
             dot = tk.Label(cell, text="●", foreground=MUTED, background=CARD, font=(app.family, 8), padx=0, pady=0)
             dot.grid(row=0, column=0, padx=(0, px(5)))
             lbl = tk.Label(cell, text=f"0 {app.t(mlabel)}", foreground=INK, background=CARD, font=(app.family, 9), padx=0, pady=0)
@@ -179,11 +181,10 @@ class GardenerPanel(tk.Frame):
             "Undo last batch",
         )
         self.undo_btn.grid(row=0, column=1, padx=(px(6), 0))
-        def fit_strip(event):
-            compact = event.width < metrics_row.winfo_reqwidth() + strip_actions.winfo_reqwidth() + px(39)
-            strip_actions.grid_configure(row=int(compact), column=int(not compact),
-                                         pady=(px(5) if compact else 0, 0))
-        strip.bind("<Configure>", fit_strip)
+        self.strip, self.strip_actions = strip, strip_actions
+        self._strip_columns = 4
+        strip.bind("<Configure>", self._fit_strip)
+        strip_actions.bind("<Configure>", self._fit_strip)
 
         # ── Row 2: Contextual Recovery Alert Banner (only shown when needed) ───
         self.recovery_banner = tk.Frame(self, background=RECOVERY_BORDER, padx=1, pady=1)
@@ -741,6 +742,7 @@ class GardenerPanel(tk.Frame):
 
     @staticmethod
     def _load_snapshot(vault: Path, state_root: Path | None, *, sandbox: bool = False):
+        from .. import wiki_gardener
         from payload.mcp.vault_triage import vault_triage
         plans = wiki_gardener.list_garden_plans(vault, state_root=state_root)
         all_batches = wiki_gardener.list_garden_batches(vault, state_root=state_root)
@@ -907,6 +909,22 @@ class GardenerPanel(tk.Frame):
         else:
             self.recovery_msg_var.set("")
 
+    def _fit_strip(self, event=None):
+        cells = [dot.master for dot, _ in self._metric_pills.values()]
+        widths = [cell.winfo_reqwidth() for cell in cells]
+        gap = self.app.px(10)
+        available = self.strip.winfo_width() - self.strip_actions.winfo_reqwidth() - self.app.px(36)
+        # Keep the actions vertically centred beside two short metric columns.
+        columns = 4 if sum(widths) + 3 * gap <= available else 2
+        if columns == 2 and max(widths[::2]) + max(widths[1::2]) + gap > available:
+            columns = 1
+        if self._strip_columns == columns:
+            return
+        self._strip_columns = columns
+        for i, cell in enumerate(cells):
+            cell.grid_configure(row=i // columns, column=i % columns,
+                                padx=(gap if i % columns else 0, 0))
+
     def _update_metrics_strip(self) -> None:
         t = self.app.t
         data = self.digest or {}
@@ -925,6 +943,7 @@ class GardenerPanel(tk.Frame):
             dot, lbl = self._metric_pills[mkey]
             dot.configure(foreground=color if data else MUTED)
             lbl.configure(text=f"{t(label)}  {count}", foreground=INK if data else MUTED)
+        self._fit_strip()
 
     def _render_snapshot(self, snapshot, *, update_mode: bool = True) -> None:
         if not self.winfo_exists():
@@ -1201,6 +1220,7 @@ class GardenerPanel(tk.Frame):
     # ── Write Actions (Preserving 100% Consent, Safety, Preflight & Undo) ──────
 
     def scan_vault(self) -> None:
+        from .. import wiki_gardener
         if self.vault is None or self.app.busy:
             return
         vault = self.vault
@@ -1277,6 +1297,7 @@ class GardenerPanel(tk.Frame):
         )
 
     def dismiss_selected(self) -> None:
+        from .. import wiki_gardener
         pid, op = self._selected_entry()
         if op is None or self.vault is None or self.app.busy or self.sandbox:
             return
@@ -1299,6 +1320,7 @@ class GardenerPanel(tk.Frame):
         )
 
     def apply_selected(self) -> None:
+        from .. import wiki_gardener
         pid, op = self._selected_entry()
         if op is None or self.vault is None or self.app.busy or self.sandbox:
             return
@@ -1312,6 +1334,7 @@ class GardenerPanel(tk.Frame):
 
     def apply_all(self) -> None:
         """Apply ONLY the visible pending ops of the currently selected plan (M32)."""
+        from .. import wiki_gardener
         if self.vault is None or self.app.busy or self.sandbox or not self.plans:
             return
         sel_pid, _ = self._selected_entry()
@@ -1356,6 +1379,7 @@ class GardenerPanel(tk.Frame):
             self.app.notice_text(str(res.get("error") or (errs[0] if errs else "No changes applied.")), error=True)
 
     def inspect_conflict(self) -> None:
+        from .. import wiki_gardener
         if not self.recovery_batches or self.vault is None or self.app.busy:
             return
         batch = self.recovery_batches[0]
@@ -1400,6 +1424,7 @@ class GardenerPanel(tk.Frame):
         self.render_controls()
 
     def resume_recovery(self) -> None:
+        from .. import wiki_gardener
         if not self.recovery_batches or self.vault is None or self.app.busy or self.sandbox:
             return
         batch_id = self.recovery_batches[0]["batch_id"]
@@ -1423,6 +1448,7 @@ class GardenerPanel(tk.Frame):
         )
 
     def undo_last_batch(self) -> None:
+        from .. import wiki_gardener
         if not self.batches or self.recovery_batches or self.vault is None or self.app.busy or self.sandbox:
             return
         batch_id = self.batches[0]["batch_id"]

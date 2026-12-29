@@ -1,6 +1,8 @@
 """Pending Notes screen in the CM1B desktop workspace."""
 from __future__ import annotations
 
+import sys
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -928,10 +930,13 @@ class ReviewPanel(tk.Frame):
                 self.read_archive(warning=warning, automatic=True)
             if service is not None and self.app.desktop.sandbox is None:
                 pending = tuple(row.id for row in rows if row.verified and row.status == "pending")
-                if self.app.background.prefs["pending"] and pending and pending != self.alerts:
+                bg = self.app.background
+                enabled = bg.prefs["notifications"] and bg.prefs["pending"]
+                ready = sys.platform != "win32" or bg.ready
+                if enabled and ready and pending and pending != self.alerts:
                     safe_rows = [row for row in rows if row.verified]
-                    self.poll_worker.submit(service.notify, safe_rows)
-                self.alerts = pending if self.app.background.prefs["pending"] else ()
+                    self.poll_worker.submit(service.notify, safe_rows, lambda n: bg.notify(f"drafts:{n}"))
+                self.alerts = pending if enabled and ready else ()
 
         def checked(result, service, signature, same_authority):
             rows, warning, verified = result

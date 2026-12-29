@@ -72,6 +72,33 @@ def windows_powershell() -> Path | None:
 
 @lru_cache(maxsize=64)
 def restrict_windows_directory(path: Path) -> None:
+    # The bundled Windows runtime already includes pywin32. Apply the same
+    # protected DACL in-process, including on the first instance-lock directory.
+    try:
+        import ntsecuritycon
+        import win32api
+        import win32security as security
+    except ImportError:
+        pass  # Standalone source installs can still use the PowerShell path.
+    else:
+        try:
+            token = security.OpenProcessToken(win32api.GetCurrentProcess(), ntsecuritycon.TOKEN_QUERY)
+            try:
+                user = security.GetTokenInformation(token, security.TokenUser)[0]
+            finally:
+                token.Close()
+            system = security.ConvertStringSidToSid("S-1-5-18")
+            acl = security.ACL()
+            inherit = security.OBJECT_INHERIT_ACE | security.CONTAINER_INHERIT_ACE
+            for sid in ([user] if user == system else [user, system]):
+                acl.AddAccessAllowedAceEx(security.ACL_REVISION, inherit, ntsecuritycon.FILE_ALL_ACCESS, sid)
+            security.SetNamedSecurityInfo(
+                str(path), security.SE_FILE_OBJECT,
+                security.DACL_SECURITY_INFORMATION | security.PROTECTED_DACL_SECURITY_INFORMATION,
+                None, None, acl, None)
+            return
+        except win32api.error as error:
+            raise ReviewError("The review directory permissions could not be verified.") from error
     shell = windows_powershell()
     if shell is None:
         raise ReviewError("The review directory permissions could not be verified.")

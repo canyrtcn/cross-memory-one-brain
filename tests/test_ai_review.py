@@ -6,7 +6,7 @@ import plistlib
 import sys
 from threading import Event
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import patch, Mock, MagicMock
 
 from cm1b_install import ai_review as ai
 from cm1b_install.desktop import background as bg
@@ -267,6 +267,34 @@ class BackgroundTests(unittest.TestCase):
             bg.save(desktop, bg.DEFAULTS)
             registry.DeleteValue.assert_called_once_with(registry, bg.REG_NAME)
 
+    def test_packaged_windows_tray_uses_branded_executable_and_fixed_arguments(self):
+        package = self.desktop.home / "CM1B"
+        host = package / "app/cm1b_install/desktop/tray_host.py"
+        host.parent.mkdir(parents=True)
+        host.touch()
+        binary = package / "CM1B.exe"
+        with patch.object(bg, "__file__", str(host)), patch.object(bg.sys, "platform", "win32"):
+            self.assertEqual(bg.tray_args("tr")[3], str(host))
+            binary.touch()
+            self.assertEqual(bg.tray_args("tr"), [str(binary), "--tray-tr"])
+            self.assertEqual(bg.tray_args("en"), [str(binary), "--tray-en"])
+            self.assertEqual(bg.tray_args("--login"), [str(binary), "--tray-en"])
+        with patch.object(bg, "__file__", str(host)), patch.object(bg.sys, "platform", "linux"):
+            self.assertEqual(bg.tray_args("en")[3:], [str(host), "en"])
+
+    def test_windows_notification_identity_has_a_display_name(self):
+        from cm1b_install.desktop import tray_host
+        registry = Mock()
+        key = registry.CreateKey.return_value = MagicMock()
+        with patch.dict(sys.modules, winreg=registry), patch.object(sys, "platform", "win32"):
+            tray_host.register_sender()
+            registry.CreateKey.assert_called_once_with(
+                registry.HKEY_CURRENT_USER, r"Software\Classes\AppUserModelId\com.cm1b.desktop")
+            registry.SetValueEx.assert_called_once_with(
+                key.__enter__.return_value, "DisplayName", 0, registry.REG_SZ, "CM1B")
+            registry.CreateKey.side_effect = PermissionError
+            tray_host.register_sender()
+
     def test_tray_fails_visible_and_true_exit_still_works(self):
         app = Mock(desktop=self.desktop, vault=None)
         tray = bg.Background(app)
@@ -284,6 +312,53 @@ class BackgroundTests(unittest.TestCase):
         app.root.deiconify.assert_called_once()
         tray.handle("quit")
         self.assertEqual(app.close.call_count, 2)
+
+    def test_upgrade_waits_for_exit_and_cancel_does_not_release_old_lock(self):
+        from contextlib import ExitStack
+        with ExitStack() as old:
+            self.assertTrue(old.enter_context(bg.instance(self.desktop, False)))
+            cancel = Mock(return_value=False)
+            with bg.instance(self.desktop, False, wait_for_exit=cancel) as obtained:
+                self.assertFalse(obtained)
+            cancel.assert_called_once()
+            def finish():
+                old.close()
+                return True
+            with bg.instance(self.desktop, False, wait_for_exit=finish) as obtained:
+                self.assertTrue(obtained)
+                with bg.instance(self.desktop, True) as other:
+                    self.assertFalse(other)
+
+    def test_login_relocation_keeps_other_settings(self):
+        with patch.object(bg, "launch_args", return_value=["/old/CM1B", "--login"]):
+            bg.save(self.desktop, dict(bg.DEFAULTS, login=True, close=True, hidden=True))
+        path = self.desktop.state_dir / "desktop/background.json"
+        path.write_text(json.dumps({**json.loads(path.read_bytes()), "other": 123}), encoding="utf8")
+        with patch.object(bg, "launch_args", return_value=["/new/CM1B", "--login"]):
+            bg.save(self.desktop, bg.options(self.desktop))
+        saved = json.loads(path.read_bytes())
+        self.assertEqual(saved["other"], 123)
+        self.assertTrue(saved["hidden"] and saved["close"])
+        self.assertIn("/new/CM1B", (self.desktop.roaming / "autostart/cm1b.desktop").read_text())
+
+    def test_notification_switch_migrates_choices_and_honors_mute(self):
+        from cm1b_install.desktop.tray_host import notice_text
+        path = self.desktop.state_dir / "desktop/background.json"
+        path.parent.mkdir(parents=True, mode=0o700)
+        path.write_text(json.dumps({"pending": True}), encoding="utf8")
+        tray = bg.Background(Mock(desktop=self.desktop, language="tr"))
+        self.assertTrue(tray.prefs["notifications"])
+        self.assertFalse(tray.notify("maintenance"))
+        bg.save(self.desktop, dict(tray.prefs, notifications=False))
+        tray.prefs = bg.options(self.desktop)
+        self.assertTrue(tray.prefs["pending"])
+        self.assertFalse(tray.notify("drafts:1"))
+        self.assertFalse(tray.notify("test"))
+        self.assertEqual(notice_text("drafts:1", False), "1 draft is ready for review.")
+        self.assertEqual(notice_text("drafts:2", True), "2 taslak inceleme bekliyor.")
+        for invalid in ("drafts:0", "drafts:-2", "drafts:private", "test\nquit"):
+            with self.assertRaises(ValueError):
+                notice_text(invalid, True)
 
     def test_single_instance_signals_for_manual_launch(self):
         with bg.instance(self.desktop, False) as primary:

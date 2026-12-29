@@ -52,6 +52,11 @@ PUBLIC_NOTICE_DIGESTS = {
     "licenses/windows/bzip2.txt": "1f38bbc7caacafd65169276d759c0d88c991b753b643ce35d0e45ea1971dd441",
     "licenses/windows/zlib.txt": "818922b2620f12801a12bf78e399644a30990e66824abd8ca8ec24d451d6f92c",
 }
+# Only the reviewed sample-vault recording may ship. A re-exported manifest alone
+# must never authorize a different recording, comments or trailing data.
+REVIEWED_GIFS = {
+    "docs/assets/desktop/from-draft-to-note.gif": "88c39cb66eb37351d2d76a436668c6a977e465d5770dbd541bfc3185b02db800",
+}
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_FORMATS = {0: (1, {1, 2, 4, 8, 16}), 2: (3, {8, 16}), 3: (1, {1, 2, 4, 8}),
                4: (2, {8, 16}), 6: (4, {8, 16})}
@@ -181,7 +186,12 @@ def scan(root: Path, terms: dict[str, list[str]]) -> dict:
             actual.add(rel)
             raw = part.read_bytes()
             size += len(raw)
-            if part.suffix.lower() == ".png":
+            if part.suffix.lower() == ".gif":
+                if hashlib.sha256(raw).hexdigest() != REVIEWED_GIFS.get(rel):
+                    forbidden["unreviewed_gif"] += 1
+                    continue
+                content = ""
+            elif part.suffix.lower() == ".png":
                 if not png_without_metadata(raw):
                     forbidden["png_metadata_or_invalid"] += 1
                     continue

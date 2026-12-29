@@ -35,6 +35,28 @@ class ReleaseMetadataLayout(unittest.TestCase):
         hostname = ".".join(("fixture-host", "internal"))
         self.assertIsNotNone(machine_name.search(f"SSH host {hostname}."))
 
+    def test_only_the_reviewed_desktop_gif_can_ship(self):
+        path = "docs/assets/desktop/from-draft-to-note.gif"
+        original = (setup.PKG / path).read_bytes()
+        for name, data, expected in (
+            (path, original, {}),
+            (path, original + b"extra", {"unreviewed_gif": 1}),
+            (path, original[:-1] + b"\x21\xfe\x03abc\x00\x3b", {"unreviewed_gif": 1}),
+            ("other.gif", original, {"unreviewed_gif": 1}),
+        ):
+            with self.subTest(name=name, size=len(data)), TemporaryDirectory(prefix="cm1b-gif-") as tmp:
+                root = Path(tmp).resolve()
+                (root / "distribution").mkdir()
+                for file in ("pyproject.toml", "uv.lock"):
+                    shutil.copyfile(setup.PKG / file, root / file)
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(data)
+                names = sorted(["distribution/release-files.txt", name, "pyproject.toml", "uv.lock"])
+                (root / "distribution/release-files.txt").write_text("\n".join(names) + "\n", encoding="utf-8")
+                manifest = json.dumps(expected_manifest(root))
+                (root / "distribution/manifest.json").write_text(manifest, encoding="utf-8")
+                self.assertEqual(scan(root, {})["forbidden"], expected)
+
     def test_release_png_requires_clean_image_chunks_without_metadata(self):
         def chunk(kind, data):
             return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))

@@ -5,7 +5,7 @@ Follow this guide when the user asks you to install CM1B. Use the terminal on th
 ## Prepare the install
 
 1. Use the client the user names or the current client if it supports local stdio MCP. If you cannot identify a compatible client, ask which one to connect.
-2. Use the vault path the user provides. For a new vault, choose an unused directory such as `../CM1B Example Vault`. Keep the vault, source checkout, and any Hermes profile in separate directories. Keep the checkout in a stable location because the client settings contain absolute paths.
+2. Use the vault path the user provides. For a new vault, choose an unused directory such as `../CM1B Example Vault`. For an existing vault, select the root folder containing `.obsidian`. Keep the vault, source checkout, CM1B state and any Hermes profile in separate directories. Keep the checkout in a stable location because the client settings contain absolute paths.
 3. Run the setup commands from the root of the checkout or extracted release, where `setup.py` and `uv.lock` are located. Use uv and 64-bit Python 3.10 or later. On Intel macOS, build the locked dependencies in the project environment before running setup. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Intel macOS source installation](docs/platform-support.md#intel-macos-source-installation)
 
 ## Update an existing installation
@@ -25,7 +25,7 @@ uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --dry-run
 uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --apply
 ```
 
-After `Installation verified.`, register the generated server as `cm1b`. Use the exact executable and argument list from the output. To get JSON without the install summary, run `uv run --locked python -B setup.py --vault "VAULT_PATH" --print-mcp-config`.
+After `Installation verified.`, use `CM1B` for a new Codex entry and `cm1b` for other new stdio registrations. Use the exact executable and argument list from the output. To get JSON without the install summary, run `uv run --locked python -B setup.py --vault "VAULT_PATH" --print-mcp-config`.
 
 - [Codex CLI](README.md#codex-cli)
 - [Claude Code](README.md#claude-code)
@@ -44,6 +44,14 @@ Replace `VAULT_PATH` and `PROFILE_PATH`, then check both resolved paths in the p
 uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --skip-soul --dry-run
 uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --skip-soul --apply
 ```
+
+For a separate check of this installation, keep the same prompt setting.
+
+~~~text
+uv run --locked python -B verify.py --vault "VAULT_PATH" --hermes "PROFILE_PATH" --skip-soul
+~~~
+
+Omit `--skip-soul` from the check when setup installed the managed prompt.
 
 The installer registers the MCP server as `obsidian` and verifies the selected profile. To install the managed `SOUL.md` block, omit `--skip-soul` from both commands. For optional maintenance jobs, see the [Hermes setup instructions](README.md#hermes). Follow the [upgrade guide](docs/upgrading.md) when updating an existing managed installation.
 

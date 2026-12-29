@@ -259,6 +259,39 @@ class DesktopWindowTests(unittest.TestCase):
         self.assertEqual(panel.model.get(), "gemini-embedding-001")
 
 
+    def test_stale_vault_picker_cannot_retarget_or_recreate_a_removed_vault(self):
+        saved = self.app.vault
+        self.assertNotEqual(self.project, saved)
+        (self.project / ".obsidian").rmdir()
+        self.project.rmdir()
+        picker = self.app.vault_picker
+        picker.current(self.app.vaults.index(self.project))
+        picker.event_generate("<<ComboboxSelected>>")
+        self.wait()
+        self.assertIn("unavailable", self.app.feedback.get())
+        self.assertEqual(self.app.vault, saved)
+        self.assertFalse(self.project.exists())
+
+    def test_notification_switch_and_compact_strip(self):
+        app = self.app
+        self.assertEqual(app.brand_subtitle.cget("text"), "Cross Memory\nOne Brain")
+        app.open_view(app.settings)
+        self.wait()
+        controls = app.settings.background_controls
+        self.assertTrue(controls["pending"].instate(["disabled"]))
+        controls["notifications"].invoke()
+        controls["pending"].invoke()
+        controls["notifications"].invoke()
+        self.assertTrue(controls["pending"].instate(["selected", "disabled"]))
+        app.change_language("tr")
+        app.open_view(app.gardener)
+        self.window.deiconify()
+        self.window.geometry("780x650")
+        self.wait()
+        strip = app.gardener.strip_actions
+        self.assertEqual(int(strip.grid_info()["row"]), 0)
+        self.assertLessEqual(strip.winfo_x() + strip.winfo_width(), strip.master.winfo_width())
+
     def test_styled_vault_picker_opens_the_native_choices(self):
         root, picker = self.window, self.app.vault_picker
         root.deiconify()
@@ -502,6 +535,8 @@ class DesktopWindowTests(unittest.TestCase):
         panel.manage_button.invoke()
         view = panel.ai
         self.assertEqual(view.chosen, {keys[0]})
+        self.assertIn(view.rows[keys[0]]["body"], view.reader_text.get("1.0", "end-1c"))
+        self.assertEqual(str(view.reader_text.cget("state")), "disabled")
         view.primary.invoke()
         self.wait()
         self.assertNotIn(keys[0], panel.rows)
@@ -1481,6 +1516,60 @@ class DesktopWindowTests(unittest.TestCase):
             self.assertNotIn("Local text", panel.body.get("1.0", "end"))
         self.assertEqual(self.callback_errors, [])
 
+    def test_automatic_connections_are_off_in_sandbox_and_fit_narrow_windows(self):
+        app, root = self.app, self.window
+        root.geometry("690x600+10+10")
+        root.deiconify()
+        app.open_view(app.updates)
+        self.wait()
+        panel = app.updates
+        self.assertIn("disabled", panel.follow_check.state())
+        self.assertTrue(panel.follow_check.winfo_ismapped())
+        panel.follow_check.invoke()
+        self.assertFalse(panel.follow.get())
+        self.assertIsNone(panel.connection_timer)
+        self.assertLessEqual(panel.follow_check.winfo_y() + panel.follow_check.winfo_height(),
+                             panel.winfo_height())
+        self.assertFalse((self.desktop.state_dir / "desktop/connection-updates.json").exists())
+
+    def test_update_paths_only_navigates_to_the_saved_connection(self):
+        app = self.app
+        item = next(i for i, (c, _) in app.rows.items() if c.kind == "hermes")
+        client, status = app.rows[item]
+        original = client.config.read_bytes()
+        app.rows[item] = client, replace(status, upgrade_available=True)
+        app.set_vault(self.project)
+        app.open_view(app.updates)
+        app.render_controls()
+        self.assertTrue(app.updates.paths.grid_info())
+        app.updates.paths.invoke()
+        self.wait()
+        self.assertIs(app.active_view, app.integrations)
+        self.assertEqual(app.vault, status.vault)
+        self.assertEqual(app.selected()[1], client)
+        self.assertEqual(app.selected()[2].state, "Disabled")
+        self.assertEqual(client.config.read_bytes(), original)
+
+    def test_review_connection_badge_points_to_managed_copy_without_writing(self):
+        app = self.app
+        item = next(i for i, (c, _) in app.rows.items() if c.kind == "hermes")
+        client, status = app.rows[item]
+        original = client.config.read_bytes()
+        app.rows[item] = client, replace(status, state="Connected", upgrade_available=True, profile_update=True)
+        app.set_vault(self.project)
+        app.render_controls()
+        self.assertEqual(app.navigation[app.integrations].caption, "Integrations (1)")
+        self.assertEqual(app.status_text(app.rows[item][1]), "Update copy")
+        app.review_connections.invoke()
+        self.wait()
+        self.assertEqual(app.vault, status.vault)
+        self.assertIn("its own CM1B files", app.hint.get())
+        self.assertEqual(client.config.read_bytes(), original)
+        app.rows[item] = client, status
+        app.render_controls()
+        self.assertFalse(app.review_connections.winfo_manager())
+        self.assertEqual(app.navigation[app.integrations].caption, "Integrations")
+
     def test_updates_page_owns_its_viewport_and_sandbox_never_checks_for_releases(self):
         app = self.app
         with patch.object(app.updates.updater, "check") as fetch:
@@ -1575,6 +1664,114 @@ class DesktopWindowTests(unittest.TestCase):
             self.assertTrue(view.save_button.instate(["disabled"]))
             self.assertTrue(view.off_button.instate(["disabled"]))
             self.assertTrue(view.reset_button.instate(["!disabled"]))
+
+    def test_settings_wheel_burst_and_restore_keep_the_same_live_controls(self):
+        self.window.deiconify()
+        panel = self.app.settings
+        self.app.open_view(panel)
+        self.wait()
+        self.assertGreater(panel._max_scroll(), 0)
+        start = panel.language_picker.winfo_rooty()
+        def settle():
+            deadline = time.monotonic() + 5
+            self.window.update()
+            while panel._scroll_job is not None or not panel.language_picker.winfo_viewable():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+                self.window.update()
+
+        notch = 3 if panel._windowing == "aqua" else 120
+        for delta in [-notch] * 8 + [notch] * 3:
+            panel.canvas.event_generate("<MouseWheel>", delta=delta)
+        settle()
+        self.assertIsNone(panel._pending_scroll_y)
+        self.assertGreater(panel._scroll_y, 0)
+        self.assertEqual(panel.language_picker.winfo_rooty(), start - panel._scroll_y)
+        panel._scrollbar_yview("moveto", "0")
+        self.window.withdraw()
+        self.window.deiconify()
+        settle()
+        self.assertEqual(panel._scroll_y, 0)
+        self.assertEqual(panel.language_picker.winfo_rooty(), start)
+        self.assertTrue(panel.language_picker.winfo_viewable())
+        self.assertEqual(self.callback_errors, [])
+
+    def test_windows_first_paint_and_repeated_restore_release_opacity(self):
+        root = self.window
+        if root.tk.call("tk", "windowingsystem") != "win32":
+            self.skipTest("Windows window opacity")
+        for cycle in range(3):
+            self.assertEqual(float(root.attributes("-alpha")), 0)
+            root.deiconify()
+            if cycle == 1:
+                root.update_idletasks()
+                root.withdraw()
+                root.deiconify()
+            self.wait()
+            self.assertEqual(float(root.attributes("-alpha")), 1)
+            self.assertIsNone(self.app._reveal_guard)
+            self.assertIsNone(self.app._paint_job)
+            self.assertIsNone(self.app._reveal_job)
+            root.withdraw()
+            root.update()
+
+    def test_settings_reuses_inflight_snapshot_and_rejects_stale_or_wrong_vault(self):
+        panel, vault = self.app.settings, self.app.vault
+        self.assertIsNotNone(vault)
+        data = panel._read_snapshot(vault)
+        started, release = Event(), Event()
+
+        def read():
+            started.set()
+            release.wait(10)
+            return data
+
+        future = panel._prewarm_worker.submit(read)
+        try:
+            self.assertTrue(started.wait(3))
+            panel._prewarm = vault, time.monotonic(), future
+            with patch.object(panel, "_read_snapshot", return_value=data) as duplicate:
+                self.app.open_view(panel)
+                release.set()
+                self.wait()
+                duplicate.assert_not_called()
+        finally:
+            release.set()
+        self.assertIsNone(panel._prewarm)
+        self.assertIs(panel.status, data[2][2])
+        panel._prewarm = vault, time.monotonic() - 31, future
+        self.assertIsNone(panel._take_prewarm(vault))
+        panel._prewarm = vault, time.monotonic(), future
+        self.assertIsNone(panel._take_prewarm(self.directory / "another vault"))
+
+    def test_fast_switch_cancels_stale_pages_and_reveals_notification_controls(self):
+        app = self.app
+        self.window.deiconify()
+        self.wait()
+        app.open_view(app.gardener)
+        app.open_view(app.review)
+        app.open_view(app.settings)
+        self.wait()
+        self.assertIs(app._shown_page, app.settings)
+        self.assertFalse(app._swapping)
+        self.assertEqual([p for p in app.pages.values() if p.winfo_ismapped()], [app.settings])
+        for key in ("notifications", "pending", "maintenance"):
+            control = app.settings.background_controls[key]
+            self.assertTrue(control.winfo_viewable())
+            self.assertGreater(control.winfo_width(), 20)
+        app.open_view(app.integrations)
+        app.open_view(app.settings)
+        self.wait()
+        self.assertIs(app._shown_page, app.settings)
+        self.assertIsNone(app._swap_job)
+        self.assertFalse(app._swapping)
+        app.open_view(app.integrations)
+        self.wait()
+        panel = app.actions.master
+        bounds = (panel.winfo_x(), panel.winfo_width())
+        for kind in ("codex", "hermes", "claude-code"):
+            self.select_app(kind)
+            self.assertEqual((panel.winfo_x(), panel.winfo_width()), bounds)
 
     def test_settings_scrollbar_does_not_resize_wrapped_content(self):
         from tkinter import ttk

@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.32.1 (2026-12-29)
+
+- Opt in to automatic MCP connection upgrades across desktop clients. Wait for detected clients and gateways to exit, preserve custom Hermes jobs and roll back failed changes.
+- Center the desktop window on first launch and keep its position on restore.
+- Open the desktop faster by loading diagnostics on demand and preparing Windows runtime modules during packaging.
+- Keep Settings together as a single surface when scrolling on Windows. Wait for the first paint on launch and restore. Reuse pending Settings reads when opening the page.
+- Register the Windows notification sender as CM1B. Reveal each page after its controls are drawn and keep the connection panel stable when switching clients.
+- Count connections that need review in the sidebar. Identify managed Hermes copies that need refreshing even if the desktop app stays in the same folder.
+- Preview rejected and archived drafts inline. Keep vault health actions together and fix the focus border on dropdowns.
+- Choose pending and maintenance alerts separately, mute them together or send a test notification from Settings.
+- Check vault location and directory conflicts before setup or connection changes. Clarify source installation and Codex registration.
+- Fix Linux portable updates from earlier CM1B versions. Check each portable archive with the desktop updater before shipping it.
+- Wait for the previous desktop app to exit before opening an update. Keep the previous package available for rollback.
+- Flag connections that still point to an older package. Review each saved vault and update the path without enabling disabled connections.
+- Keep unrelated files during Windows installer upgrades and preserve additional startup preferences.
+- Add a desktop walkthrough and four screenshots using a fictional vault to the README.
+
 ## 1.32.0 (2026-12-28)
 
 - Review selected pending notes with the configured maintenance model inside Pending Notes. Keep uncertain decisions for manual review.

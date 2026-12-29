@@ -18,9 +18,10 @@ from payload.scripts.osb_platform import file_lock
 from payload.scripts.review_queue import (ReviewError, filesafe, private_directory,
                                          read_private, replace_private)
 
-DEFAULTS = dict(login=False, hidden=False, close=False, pending=False, maintenance=False)
+DEFAULTS = dict(login=False, hidden=False, close=False, notifications=False, pending=False, maintenance=False)
 LABELS = dict(login="Start CM1B when I sign in", hidden="Start in the tray at sign-in",
-              close="Close to tray", pending="Notify me about pending notes",
+              close="Close to tray", notifications="Desktop notifications",
+              pending="Notify me about pending notes",
               maintenance="Notify me when maintenance finishes")
 REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 REG_NAME = "CM1B Desktop"
@@ -32,9 +33,22 @@ def options(desktop):
         return DEFAULTS.copy()
     try:
         data = json.loads(read_private(desktop.state_dir / "desktop/background.json") or b"{}")
-        return {k: data.get(k) is True for k in DEFAULTS}
+        prefs = {k: data.get(k) is True for k in DEFAULTS}
+        if "notifications" not in data:
+            prefs["notifications"] = prefs["pending"] or prefs["maintenance"]
+        return prefs
     except (OSError, ValueError, AttributeError, ReviewError):
         return DEFAULTS.copy()
+
+
+def tray_args(language):
+    host = Path(__file__).with_name("tray_host.py")
+    source = host.resolve().parents[2]
+    if sys.platform == "win32" and source.name == "app":
+        binary = source.parent / "CM1B.exe"
+        if binary.is_file():
+            return [str(binary), "--tray-tr" if language == "tr" else "--tray-en"]
+    return [sys.executable, "-IB", "-Xutf8", str(host), language]
 
 
 def launch_args(desktop):
@@ -111,7 +125,7 @@ def save(desktop, prefs):
     if changed:
         set_login(desktop, prefs["login"], old or args)
     try:
-        replace_private(path, json.dumps(dict(**prefs, command=args if prefs["login"] else [])).encode())
+        replace_private(path, json.dumps({**raw, **prefs, "command": args if prefs["login"] else []}).encode())
     except Exception:
         if changed:
             set_login(desktop, bool(raw.get("login")), args)
@@ -119,16 +133,21 @@ def save(desktop, prefs):
 
 
 @contextmanager
-def instance(desktop, login):
+def instance(desktop, login, *, wait_for_exit=None):
     directory = private_directory(desktop.state_dir / "desktop")
-    lock = file_lock(filesafe(directory / "instance.lock"), timeout=0)
-    try:
-        lock.__enter__()
-    except TimeoutError:
-        if not login:
-            replace_private(directory / "show", uuid4().hex.encode("ascii"))
-        yield False
-        return
+    signal = not login
+    while True:
+        lock = file_lock(filesafe(directory / "instance.lock"), timeout=0)
+        try:
+            lock.__enter__()
+            break
+        except TimeoutError:
+            if signal:
+                replace_private(directory / "show", uuid4().hex.encode("ascii"))
+                signal = False
+            if wait_for_exit is None or not wait_for_exit():
+                yield False
+                return
     try:
         yield True
     finally:
@@ -144,6 +163,10 @@ class Background:
         self.ready = False
         self.events = SimpleQueue()
         self.pending = 0
+        self.write_lock = threading.Lock()
+        self.notice_lock = threading.Lock()
+        self.ack = threading.Event()
+        self.delivered = False
         self.defer_hide = False
         self.timer = None
         self.signal = app.desktop.state_dir / "desktop/show"
@@ -160,12 +183,48 @@ class Background:
             except (OSError, ReviewError, ValueError):
                 self.app.notice_text("Could not update startup settings.", error=True)
         self.defer_hide = login and self.prefs["hidden"]
-        if self.prefs["close"] or self.prefs["hidden"] or self.prefs["maintenance"]:
+        if self.needs_tray():
             self.connect()
         self.tick()
         if not self.defer_hide:
             self.show()
         return True
+
+    def needs_tray(self):
+        return self.prefs["close"] or self.prefs["hidden"] or (
+            sys.platform == "win32" and self.prefs["notifications"])
+
+    def notify(self, event):
+        """Run in a worker. A failed delivery must not consume a draft notification."""
+        if self.app.desktop.sandbox or not self.prefs["notifications"]:
+            return False
+        if event.startswith("drafts:") and not self.prefs["pending"]:
+            return False
+        if event == "maintenance" and not self.prefs["maintenance"]:
+            return False
+        if sys.platform != "win32":
+            from .tray_host import notify
+            try:
+                return notify(event, self.app.language == "tr")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return False
+        process = self.process
+        if not self.ready or not process:
+            return False
+        try:
+            with self.notice_lock:
+                if process is not self.process:
+                    return False
+                self.ack.clear()
+                self.send_line(process, event)
+                return self.ack.wait(4) and self.delivered and process is self.process
+        except (OSError, ValueError):
+            return False
+
+    def send_line(self, process, text):
+        with self.write_lock:
+            process.stdin.write(text + "\n")
+            process.stdin.flush()
 
     def connect(self):
         if self.process or self.app.desktop.sandbox:
@@ -173,8 +232,7 @@ class Background:
         self.ready = False
         self.deadline = time.monotonic() + 12
         try:
-            process = subprocess.Popen([sys.executable, "-IB", "-Xutf8", str(Path(__file__).with_name("tray_host.py")),
-                                        self.app.language], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            process = subprocess.Popen(tray_args(self.app.language), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, text=True, encoding="utf8",
                                        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
         except OSError:
@@ -184,15 +242,19 @@ class Background:
         def receive():
             with process.stdout:
                 for line in process.stdout:
-                    self.events.put((process, line.strip()))
+                    verb = line.strip()
+                    if verb in ("notice-sent", "notice-failed") and process is self.process:
+                        self.delivered = verb == "notice-sent"
+                        self.ack.set()
+                    else:
+                        self.events.put((process, verb))
             self.events.put((process, "gone"))
         threading.Thread(target=receive, daemon=True).start()
 
     def send(self, text):
         if self.ready and self.process:
             try:
-                self.process.stdin.write(text + "\n")
-                self.process.stdin.flush()
+                self.send_line(self.process, text)
             except (ValueError, OSError):
                 self.failed()
 
@@ -208,6 +270,7 @@ class Background:
 
     def disconnect(self):
         process, self.process = self.process, None
+        self.ack.set()
         self.ready = False
         if process:
             try:
@@ -237,7 +300,7 @@ class Background:
         self.prefs = prefs
         if self.app.desktop.sandbox:
             return
-        if prefs["close"] or prefs["hidden"] or prefs["maintenance"]:
+        if self.needs_tray():
             self.connect()
         else:
             self.disconnect()
@@ -257,7 +320,7 @@ class Background:
             self.send(str(count))
 
     def check_receipt(self):
-        if not self.prefs["maintenance"] or self.app.vault is None:
+        if not self.prefs["notifications"] or not self.prefs["maintenance"] or self.app.vault is None:
             self.maintenance_receipt = None
             return
         from ..archive_schedule import _scope
@@ -269,7 +332,7 @@ class Background:
         old = self.maintenance_receipt
         self.maintenance_receipt = (path, stamp)
         if stamp and old and old[0] == path and old[1] != stamp:
-            self.send("maintenance")
+            self.app.worker.submit(self.notify, "maintenance")
 
     def tick(self):
         self.timer = self.root.after(600, self.tick)

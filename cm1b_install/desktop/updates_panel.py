@@ -8,6 +8,7 @@ from tkinter import messagebox, ttk
 import webbrowser
 
 from payload.scripts.review_queue import ReviewError
+from . import auto_connections
 from .updates import LINUX, MACOS_ARM64, MACOS_X64, ONE_DAY, RELEASES, WINDOWS, WINDOWS_SETUP, UpdateError, Updater
 from .window import CARD, INK, MUTED, PAPER, RULE
 
@@ -77,15 +78,127 @@ class UpdatesPanel(tk.Frame):
         app.label(self, variable=self.checked, color=MUTED, size=9, background=PAPER).grid(
             row=3, column=0, sticky="w"
         )
+        self.paths = ttk.Button(self, style="Quiet.TButton", command=self.review_paths)
+        self.paths.grid(row=4, column=0, sticky="w", pady=(px(6), 0))
+        self.connection_timer = None
+        self.follow = tk.BooleanVar(value=not self.sandbox and auto_connections.enabled(app.desktop))
+        self.follow_check = app.caption(
+            ttk.Checkbutton(self, variable=self.follow, command=self.toggle_connections, style="Updates.TCheckbutton"),
+            "Keep existing MCP connections up to date",
+        )
+        self.follow_check.grid(row=5, column=0, sticky="w", pady=(px(12), px(3)))
+        self.connection_text = tk.StringVar()
+        hint = app.label(self, variable=self.connection_text, color=MUTED, size=9, background=PAPER)
+        hint.grid(row=6, column=0, sticky="ew")
+        hint.bind("<Configure>", lambda event: app.wrap(hint, event.width))
+        self.result = None
         self.relabel()
         self.timer = None if self.sandbox else self.root.after(1200, self.periodic)
 
+    def describe_connections(self):
+        t, result = self.app.t, self.result
+        if not self.follow.get():
+            message = t("Back up and update MCP paths and Hermes runtime files after clients close. Custom files need review.")
+        elif result is None:
+            message = t("CM1B checks existing connections on launch and when apps refresh.")
+        else:
+            parts = []
+            for names, template in (
+                (result.updated, "Updated · {names}"),
+                (result.waiting, "Waiting for exit · {names}"),
+                (result.review, "Review manually · {names}"),
+            ):
+                if names:
+                    parts.append(t(template, names=", ".join(names)))
+            message = "  •  ".join(parts) or t("No automatic changes needed.")
+        self.connection_text.set(message)
+
+    def toggle_connections(self):
+        if self.sandbox:
+            self.follow.set(False)
+            return
+        try:
+            auto_connections.configure(self.app.desktop, self.follow.get())
+        except (OSError, ValueError, RuntimeError, ReviewError):
+            self.follow.set(auto_connections.enabled(self.app.desktop))
+            self.connection_text.set(self.app.t("Could not save the update preference. Try again."))
+            return
+        self.result = None
+        self.describe_connections()
+        self.schedule_connections()
+
+    def schedule_connections(self, delay=800):
+        if self.connection_timer is not None:
+            self.root.after_cancel(self.connection_timer)
+            self.connection_timer = None
+        if self.follow.get() and not self.sandbox:
+            self.connection_timer = self.root.after(delay, self.update_connections)
+
+    def update_connections(self):
+        self.connection_timer = None
+        app = self.app
+        if not self.follow.get() or self.sandbox:
+            return
+        if app.busy:
+            self.schedule_connections(5000)
+            return
+        entries = list(app.rows.values())
+
+        def work():
+            from .connections import client_status
+            result = auto_connections.reconcile(app.desktop, entries)
+            refreshed = [(client, client_status(app.desktop, client)) for client, _ in entries] if result.updated else None
+            return result, refreshed
+
+        def done(data):
+            self.result, rows = data
+            if rows:
+                app.set_rows(rows)
+            self.describe_connections()
+            if self.result.waiting:
+                self.schedule_connections(60000)
+
+        app.run(work, done, "Checking MCP connections…", "Automatic connection update stopped. Review connections.")
+
     def relabel(self):
+        self.describe_connections()
         self.installed_var.set(self.app.t("Installed version {version}", version=self.updater.current))
         self.show(self.release, self.checked_ts)
 
+    def pending_paths(self):
+        return [item for item, (client, status) in self.app.rows.items()
+                if client.installed and status.upgrade_available and status.vault in self.app.vaults]
+
+    def review_paths(self):
+        # Navigate to the saved vault. Only the existing, verified per-client
+        # action may edit a profile, including a disabled or guarded connection.
+        items = self.pending_paths()
+        if not items or self.app.busy:
+            return
+        app = self.app
+        # Keep every pending client reachable even when the first one is guarded.
+        selected = app.selected() if app.active_view is app.integrations else None
+        if selected and selected[0] in items:
+            item = items[(items.index(selected[0]) + 1) % len(items)]
+        else:
+            item = next((i for i in items if app.rows[i][1].vault == app.vault), items[0])
+        app.open_view(app.integrations)
+        app.apps.selection_set(item)
+        app.apps.focus(item)
+        app.apps.see(item)
+        app.set_vault(app.rows[item][1].vault)
+        app.render_controls()
+
     def controls(self):
+        pending = self.pending_paths()
+        if pending:
+            self.paths.configure(text=self.app.t("Review connections ({count})", count=len(pending)))
+            self.paths.state(["disabled"] if self.app.busy else ["!disabled"])
+            self.paths.grid()
+        else:
+            self.paths.grid_remove()
         self.check_button.state(["disabled"] if self.sandbox or self.future else ["!disabled"])
+        self.follow_check.state(["disabled"] if self.sandbox or self.app.busy else ["!disabled"])
         self.auto_check.state(["disabled"] if self.sandbox or self.future else ["!disabled"])
         managed_block = self.updater.install_kind in ("deb", "mounted_dmg", "translocated")
         available = (
@@ -128,7 +241,7 @@ class UpdatesPanel(tk.Frame):
                 )
             else:
                 message = t(
-                    "{package} · {size:.1f} MiB. Open the new app and update your connections from Integrations.",
+                    "{package} · {size:.1f} MiB. Open the new app and review remaining connections in Integrations.",
                     package=package, size=size,
                 )
         elif release:
@@ -208,7 +321,7 @@ class UpdatesPanel(tk.Frame):
                 else t(
                     "Download and verify CM1B {version}?\n\n"
                     "The new version opens from a separate folder. Your current app remains available for rollback. "
-                    "Update each connection from Integrations in the new app.",
+                    "Check Integrations for any connections still awaiting review.",
                     version=release.version,
                 )
             )
@@ -230,14 +343,20 @@ class UpdatesPanel(tk.Frame):
                 self.status.set(t(error))
             elif release == self.release:
                 self.prepared = prepared
-                self.status.set(t("The new app was launched. Review your connections from Integrations." if opened else
-                                  "The package is ready. Open the updated app to review your connections."))
+                if not opened:
+                    message = "The package is ready. Open the updated app to review your connections."
+                elif release.asset.name == WINDOWS_SETUP:
+                    message = "The installer has started. Quit CM1B and close connected clients before continuing."
+                else:
+                    message = ("Finish any work and quit this version, including the tray. "
+                               "Keep the old folder until you check your connections and schedules.")
+                self.status.set(t(message))
 
         self.app.run(work, done, "Opening the verified update…" if opened else "Downloading and verifying the update…",
                      "The update could not complete.")
 
     def close(self):
-        for timer in (self.timer, self.check_timer):
+        for timer in (self.timer, self.check_timer, self.connection_timer):
             if timer is not None:
                 try:
                     self.root.after_cancel(timer)

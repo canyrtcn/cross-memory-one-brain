@@ -41,6 +41,52 @@ def sandbox_desktop(root: Path) -> Desktop:
     return desktop
 
 
+class UpdateHandoff:
+    """Reuse the incoming app's root while the previous version owns the profile."""
+
+    def __init__(self, root, desktop):
+        self.root, self.desktop = root, desktop
+        self.frame = None
+
+    def wait(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from .localization import read_language, translate
+        from .updates import ROOT, project_data
+        from .window import INK, PAPER
+
+        if self.frame is None:
+            language = read_language(self.desktop.state_dir)
+            def t(message, **values):
+                return translate(language, message, **values)
+
+            self.resume = tk.BooleanVar(self.root)
+            self.frame = tk.Frame(self.root, bg=PAPER, padx=26, pady=22)
+            self.frame.pack(fill="both", expand=True)
+            title = t("CM1B {version} is ready", version=project_data(ROOT)[1])
+            self.root.title(title)
+            tk.Label(self.frame, bg=PAPER, fg=INK, text=title, font="TkHeadingFont").pack(anchor="w")
+            hint = t("Finish your work and quit the previous CM1B. If it stays in the tray, choose Quit CM1B there. "
+                     "This window will continue automatically. Keep the previous folder until you check your connections.")
+            tk.Label(self.frame, bg=PAPER, fg=INK, text=hint, justify="left", wraplength=390).pack(anchor="w", pady=14)
+            cancel = lambda: self.resume.set(False)
+            ttk.Button(self.frame, text=t("Cancel"), command=cancel).pack(anchor="e")
+            self.root.protocol("WM_DELETE_WINDOW", cancel)
+            self.root.deiconify()
+            self.root.lift()
+        timer = self.root.after(700, self.resume.set, True)
+        try:
+            self.root.wait_variable(self.resume)
+            return self.resume.get()
+        finally:
+            self.root.after_cancel(timer)
+
+    def finish(self):
+        if self.frame is not None:
+            self.root.withdraw()
+            self.frame.destroy()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m cm1b_install.desktop", description=__doc__)
     parser.add_argument("--sandbox", action="store_true", help="Use disposable app settings and vault folders")
@@ -90,10 +136,14 @@ def main() -> int:
         if args.login and not options(desktop)["login"]:
             root.destroy()
             return 0
-        with instance(desktop, args.login) as first:
+        from .updates import launched_by_updater
+        handoff = UpdateHandoff(root, desktop)
+        updating = not args.login and launched_by_updater(desktop.state_dir, desktop.env)
+        with instance(desktop, args.login, wait_for_exit=handoff.wait if updating else None) as first:
             if not first:
                 root.destroy()
                 return 0
+            handoff.finish()
             window = IntegrationWindow(root, desktop)
             root.update_idletasks()
             window.background.start(args.login)

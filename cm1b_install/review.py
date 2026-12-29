@@ -14,14 +14,11 @@ import unicodedata
 import sys
 
 import anyio
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
 
 from payload.scripts.review_queue import (HEX, Queue, ReviewError, clean_content, digest, notify_desktop,
                                           target_path, timestamp)
 from . import setup_cli as setup
 from .guarded_review import ArchiveReadUnsupported, GuardedReview, run_provider
-from .verify_installation import call_tool
 
 
 @dataclass(frozen=True)
@@ -361,6 +358,8 @@ class Review:
         env.update(OBSIDIAN_SEARCH_SEMANTIC="0", OBSIDIAN_POST_WRITE_CMD="", OBSIDIAN_POST_WRITE_ARGV="",
                    OBSIDIAN_ENV_FILE=str(self.queue.root / ".unused.env"), OBSIDIAN_READ_ONLY="1" if readonly else "0",
                    OBSIDIAN_STRICT_DUPLICATE_GUARD="1", PYTHONIOENCODING="utf-8")
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
         params = StdioServerParameters(command=sys.executable, args=[
             "-B", "-Xutf8", str(setup.PAYLOAD / "mcp/server.py"), "--vault", str(self.queue.vault)], env=env)
         with anyio.fail_after(45):
@@ -373,6 +372,7 @@ class Review:
 
     @staticmethod
     async def _read(client, path: str) -> tuple[str | None, str]:
+        from .verify_installation import call_tool
         rev, expected, offset, chunks = None, None, 0, []
         while True:
             result = await call_tool(client, "obsidian_read_note", {"path": path, "offset": offset})
@@ -600,6 +600,7 @@ class Review:
                             raise ReviewError("A referenced project or target note changed after staging. Refresh and review again.")
                     self._verify_source(item["source"])
                     tool = "obsidian_update_note" if kind == "existing" else "obsidian_save_note"
+                    from .verify_installation import call_tool
                     outcome = await call_tool(client, tool, write)
                     if outcome.get("blocked"):
                         raise ReviewError("A similar note already exists. Preview an existing target before saving.")

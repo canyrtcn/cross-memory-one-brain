@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import codecs
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import io
@@ -51,6 +51,7 @@ class Status:
     capture: str = "profile"
     read_only: bool = False
     server_name: str = ""
+    profile_update: bool = False
 
 
 @dataclass(frozen=True)
@@ -300,14 +301,25 @@ def managed_hermes(client: Client, connection: Connection) -> bool:
             and connection.script == setup.payload_mapping(client.config.parent)[0][1])
 
 
-def needs_upgrade(client: Client, connection: Connection) -> bool:
+def managed_runtime(client: Client):
+    """The MCP runtime lives in the skill. Profile jobs have a separate upgrade lifecycle."""
+    home = client.config.parent
+    return [(src, dest) for src, dest in setup.payload_mapping(home) if dest.is_relative_to(home / "skills")]
+
+
+def upgrade_checks(client: Client, connection: Connection) -> tuple[bool, bool]:
+    """Check the launcher and managed files independently, even after in-place updates."""
     command = setup.resolve_python(connection.entry.get("command"))
-    if command is None or Path(command).absolute() != integration_python().absolute():
-        return True
-    if managed_hermes(client, connection):
-        return any(setup.read_existing(target) != source.read_bytes()
-                   for source, target in setup.payload_mapping(client.config.parent))
-    return connection.script != SERVER
+    moved = command is None or Path(command).absolute() != integration_python().absolute()
+    if not managed_hermes(client, connection):
+        return moved or connection.script != SERVER, False
+    changed = any(setup.read_existing(target) != source.read_bytes()
+                  for source, target in managed_runtime(client))
+    return moved or changed, changed
+
+
+def needs_upgrade(client: Client, connection: Connection) -> bool:
+    return upgrade_checks(client, connection)[0]
 
 
 def guarded_profile(client: Client) -> bool:
@@ -322,16 +334,16 @@ def client_status(desktop: Desktop, client: Client) -> Status:
         _, connection = locate_connection(client, config, parked)
         if connection:
             has_vault = connection.vault.is_dir()
-            update = has_vault and needs_upgrade(client, connection)
+            update, profile_update = upgrade_checks(client, connection) if has_vault else (False, False)
             guarded = update and guarded_profile(client)
             if not connection.enabled:
                 return Status("Disabled", connection.vault, backup_vault=backup,
-                              upgrade_available=update, guarded_upgrade=guarded)
+                              upgrade_available=update, guarded_upgrade=guarded, profile_update=profile_update)
             mode = connection.entry.get("env", {}).get("OBSIDIAN_LIVE_CAPTURE", "profile")
             state = "Connected" if has_vault and launcher_available(desktop, connection) else "Needs repair"
             return Status(state, connection.vault, backup_vault=backup, capture=mode,
                           read_only=connection.entry.get("env", {}).get("OBSIDIAN_READ_ONLY") == "1",
-                          server_name=connection.name,
+                          server_name=connection.name, profile_update=profile_update,
                           upgrade_available=update, guarded_upgrade=guarded)
         if not client.installed:
             return Status("App not detected")
@@ -351,8 +363,7 @@ def validate_vault(desktop: Desktop, vault: Path) -> Path:
         raise ValueError("Choose an existing folder for your Obsidian vault.")
     if desktop.sandbox is not None and not resolved.is_relative_to(desktop.sandbox):
         raise ValueError("Choose a vault folder inside the CM1B sandbox.")
-    if resolved.is_relative_to(setup.PKG) or setup.PKG.is_relative_to(resolved):
-        raise ValueError("Choose a vault outside the CM1B source folder.")
+    setup.check_vault_location(resolved, desktop.state_dir)
     return resolved
 
 
@@ -427,6 +438,21 @@ def _hermes_with_capture_tool(data: bytes | None, server_name: str) -> bytes | N
     return data if updated == text else bom + updated.encode("utf-8")
 
 
+@contextmanager
+def integration_locks(desktop, client, vault, rule=None):
+    scope = client.config.parent if client.kind == "hermes" else client.config
+    lock_targets = [scope, vault]
+    if rule is not None and not (client.kind == "hermes" and rule.parent == scope):
+        lock_targets.append(rule)
+    lock_paths = {os.path.normcase(str(path.resolve())) for path in lock_targets if path is not None}
+    lock_root = desktop.sandbox / "locks" if desktop.sandbox is not None else Path(tempfile.gettempdir())
+    with ExitStack() as locks:
+        for path in sorted(lock_paths):
+            token = sha256(path.encode("utf-8")).hexdigest()
+            locks.enter_context(setup.file_lock(lock_root / f"obsidian-setup-{token}.lock"))
+        yield
+
+
 def change_integration(desktop: Desktop, client: Client, action: str, vault: Path | None = None,
                        *, live_capture: bool | str | None = None) -> Status:
     if action not in ("install", "connect", "enable", "disable", "upgrade", "capture",
@@ -449,16 +475,8 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
         if client.config.is_relative_to(vault) or (rule is not None and rule.is_relative_to(vault)):
             raise ValueError("Choose a vault folder outside the app settings.")
         folders = [vault / name for name in setup.VAULT_DIRS]
-    scope = client.config.parent if client.kind == "hermes" else client.config
-    lock_targets = [scope, vault]
-    if rule is not None and not (client.kind == "hermes" and rule.parent == scope):
-        lock_targets.append(rule)
-    lock_paths = {os.path.normcase(str(path.resolve())) for path in lock_targets if path is not None}
-    lock_root = desktop.sandbox / "locks" if desktop.sandbox is not None else Path(tempfile.gettempdir())
-    with ExitStack() as locks:
-        for path in sorted(lock_paths):
-            token = sha256(path.encode("utf-8")).hexdigest()
-            locks.enter_context(setup.file_lock(lock_root / f"obsidian-setup-{token}.lock"))
+    with integration_locks(desktop, client, vault, rule):
+        setup.check_vault_folders(folders)
         config = Configuration(client)
         if client.kind == "hermes" and config.before is None:
             raise ValueError("Initialize your Hermes profile first.")

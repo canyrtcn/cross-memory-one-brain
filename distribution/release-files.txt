@@ -33,6 +33,7 @@ cm1b_install/desktop/assets/providers/deepseek.png.b64
 cm1b_install/desktop/assets/providers/hermes.png.b64
 cm1b_install/desktop/assets/providers/openclaw.png.b64
 cm1b_install/desktop/assets/providers/opencode.png.b64
+cm1b_install/desktop/auto_connections.py
 cm1b_install/desktop/background.py
 cm1b_install/desktop/clients.py
 cm1b_install/desktop/connections.py
@@ -43,6 +44,7 @@ cm1b_install/desktop/history_panel.py
 cm1b_install/desktop/live_instructions.py
 cm1b_install/desktop/localization.py
 cm1b_install/desktop/maintenance_model_panel.py
+cm1b_install/desktop/managed_releases.json
 cm1b_install/desktop/native_profiles.py
 cm1b_install/desktop/profile_json.py
 cm1b_install/desktop/review_cards.py
@@ -80,6 +82,12 @@ docs/assets/benchmarks/v1.31.5/integration-latency-v1.31.5.png
 docs/assets/benchmarks/v1.31.5/integration-tasks-v1.31.5.png
 docs/assets/cm1b-brand-hero.svg
 docs/assets/cm1b-system-map.svg
+docs/assets/desktop/from-draft-to-note.gif
+docs/assets/desktop/from-draft-to-note.png
+docs/assets/desktop/garden.png
+docs/assets/desktop/pending.png
+docs/assets/desktop/rejected.png
+docs/assets/desktop/settings.png
 docs/assets/obsidian-graph-example.svg
 docs/assets/platform-support.png
 docs/benchmarks.md
@@ -138,6 +146,7 @@ tests/filesystem.py
 tests/native_clients.py
 tests/test_ai_review.py
 tests/test_archive_maintenance.py
+tests/test_auto_connections.py
 tests/test_cron_compatibility.py
 tests/test_desktop_integrations.py
 tests/test_desktop_window.py
@@ -168,6 +177,7 @@ tools/build_windows.py
 tools/privacy_check.py
 tools/release_manifest.py
 tools/unix_launcher.c
+tools/verify_update.py
 tools/windows_installer.iss
 tools/windows_launcher.cs
 try_setup.py

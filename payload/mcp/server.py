@@ -77,7 +77,7 @@ READ_ONLY_TOOLS = frozenset({"obsidian_search", "obsidian_read_note", "obsidian_
 instructions = live_capture.READ_INSTRUCTIONS
 if live_capture.enabled():
     instructions += "\n\n" + live_capture.instructions()
-SERVER_VERSION = "1.32.0"
+SERVER_VERSION = "1.32.1"
 mcp = FastMCP("CM1B", instructions=None if READ_ONLY else instructions)
 # FastMCP 1.x would otherwise advertise the SDK version during initialize.
 mcp._mcp_server.version = SERVER_VERSION

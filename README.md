@@ -12,11 +12,20 @@
 
 <h1 align="center">Cross Memory One Brain (CM1B)</h1>
 
-CM1B is a shared **second brain** for project decisions and the plans, routines, and commitments of everyday life. Hermes, Codex, Google Antigravity, Claude Code, Claude Desktop, OpenCode, DeepSeek Harness, and OpenClaw connect to one Obsidian vault. Save a note in one client, find it in another, and edit the same Markdown file in Obsidian.
+CM1B gives your AI assistants a shared memory in **one local Obsidian vault**. Save a decision in Hermes, ask Codex why you made it next week, then open the original Markdown note in Obsidian. You choose which assistants can read or change your notes.
 
-**Fast, accurate recall and governed, cohesive graph writing are central to CM1B.** On the read path, its pure-stdlib multilingual retrieval engine combines incremental BM25F indexing (titles, aliases, incoming `[[wikilink]]` anchors, and body), Turkish/English/CJK morphology, typo recovery, atomic micro-block proximity, and optional **TM2C2 aligned-chunk hybrid fusion** across local or API embedding models. On the write path, CM1B combines `obsidian_prepare_write`, `obsidian_project_context`, `obsidian_vault_triage`, and the incremental review-first **Wiki Gardener** to route updates into existing canonical notes, protect external Kanban/task boards, resolve self-confirmed project acronyms and custom active lifecycle statuses, enforce write-time cycle/supersession/concurrency guards (`expected_rev` + `expected_replacements`), and back every batch edit with byte-exact physical undo. Each result points directly to the source note so agents can verify what they retrieve.
+[Benchmarks](#benchmarks) · [Desktop downloads](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Desktop tour](#desktop-tour) · [Quick start](#quick-start) · [Connect a client](#connect-a-client) · [Troubleshooting](#troubleshooting)
 
-[Desktop downloads](#desktop-setup) · [Install with an agent](#install-with-an-agent) · [Everyday workflows](#everyday-workflows) · [Benchmarks](#benchmarks) · [Quick start](#quick-start) · [Platform support](#platform-support) · [Connect a client](#connect-a-client) · [Verify the handoff](#verify-the-handoff) · [Troubleshooting](#troubleshooting) · [Data and backups](#data-and-backups)
+## What you can do
+
+- **Pick up where you left off.** Connect Hermes, Codex, Claude Code, Claude Desktop, Google Antigravity, OpenCode, DeepSeek Harness or OpenClaw. Check each connection in the desktop app and opt in to [connection updates](docs/upgrading.md#automatic-connection-updates).
+- **Find the original note.** Search across languages, aliases and links. Follow the result back to its source. You can add local or hosted embeddings for searches by meaning.
+- **Choose what gets saved.** Set a client to read-only, save on request or [capture decisions as you work](docs/live-capture.md). With review-first capture, changes wait in **Pending Notes**.
+- **Review a change before it lands.** Preview the exact text, ask your maintenance model for a second opinion, or approve, reject and revisit drafts yourself.
+- **Keep the vault organized.** Use **Wiki Gardener** to find broken links and disconnected notes. Review suggested links before applying them and undo the last batch if needed.
+- **Schedule [maintenance and backups](#daily-maintenance).** Choose which chat archives to review, verify local ZIP backups and optionally send backups to Google Drive.
+
+Your files stay in the vault. Connected assistants and hosted AI services may receive note content when you use them. [Data and backups](#data-and-backups) · [Platform support](#platform-support) · [Verify the handoff](#verify-the-handoff)
 
 ## Install with an agent
 
@@ -39,6 +48,15 @@ Each client launches CM1B as a local subprocess with the same vault path. The se
 [![Brain-shaped network of linked sample notes about setup, handoffs, decisions, vault maintenance, releases, and recovery.](docs/assets/obsidian-graph-example.svg)](docs/assets/obsidian-graph-example.svg)
 
 Each dot represents a fictional note. Wikilinks connect setup guides, client handoffs, decisions, vault maintenance, release checks, and recovery notes.
+
+<details>
+<summary>How CM1B searches and protects notes</summary>
+
+Search updates its index as notes change. It ranks titles, aliases, incoming link text and note contents with BM25F. It also accounts for spelling variations and nearby terms. Optional TM2C2 hybrid search combines these matches with embedding results.
+
+Before writing, an assistant can check project context and look for an existing note to update. CM1B checks revisions to avoid overwriting newer edits and protects externally managed boards. [Note protection and graph health](#note-protection-and-graph-health)
+
+</details>
 
 ## Everyday workflows
 
@@ -92,9 +110,33 @@ The [method and results](docs/integration-benchmarks.md) cover Windows tests of 
 
 [See the full tables, metric definitions, and evaluation setup](docs/benchmarks.md).
 
+## Desktop tour
+
+See how a draft becomes part of the Atlas sync policy. Review the highlighted change, select **Approve**, then choose **Save** to update the Markdown file.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/desktop/from-draft-to-note.png">
+    <img src="docs/assets/desktop/from-draft-to-note.gif" width="896" alt="In Pending Notes, a reviewer previews the offline editing rule in green, approves it and saves it to Atlas/Sync policy.md. CM1B verifies the update.">
+  </picture>
+</p>
+
+[Full-size GIF (14 seconds)](docs/assets/desktop/from-draft-to-note.gif) · Recorded in CM1B with a fictional project and a sample vault.
+
+<details>
+<summary>Explore four desktop screenshots</summary>
+
+| Review a draft before saving | Revisit a rejected draft |
+| --- | --- |
+| [![Pending Notes showing an offline sync decision](docs/assets/desktop/pending.png)](docs/assets/desktop/pending.png) | [![Rejected drafts with a preview and actions to reopen or archive](docs/assets/desktop/rejected.png)](docs/assets/desktop/rejected.png) |
+| **Check links with Wiki Gardener** | **Choose which notifications to receive** |
+| [![Vault triage with isolated notes](docs/assets/desktop/garden.png)](docs/assets/desktop/garden.png) | [![Desktop settings for language, startup and alerts](docs/assets/desktop/settings.png)](docs/assets/desktop/settings.png) |
+
+</details>
+
 ## Quick start
 
-Install uv and a 64-bit build of Python 3.10 or later. Get the Windows ZIP below or clone the repository. Run the commands from the project root, where you will find `CM1B.cmd`, `setup.py`, `verify.py`, and `uv.lock`. The commands work in PowerShell, Bash, and zsh. Keep CM1B in a stable location because client settings point to it. Store vaults, client profiles, and backups separately. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Download Obsidian](https://obsidian.md/download)
+Choose a [desktop package](#desktop-setup) for a bundled installation. For a [source installation](#command-line-setup), install uv and 64-bit Python 3.10 or later, then run the commands from the source root containing `setup.py` and `uv.lock`. Keep the installation path stable and store vaults, client profiles and backups separately. Select the folder containing `.obsidian` when using an existing vault. [Install uv](https://docs.astral.sh/uv/getting-started/installation/) · [Download Obsidian](https://obsidian.md/download)
 
 ### Desktop setup
 
@@ -140,7 +182,7 @@ Both command-line routes use `../CM1B Example Vault` as a new vault beside the s
 Preview the resolved vault path and the folders the installer would create. The command first syncs the project's Python environment from `uv.lock`. [uv locking and syncing](https://docs.astral.sh/uv/concepts/projects/sync/#automatic-lock-and-sync)
 
 ```text
-uv run --locked python -B setup.py --quick-start --vault "../CM1B Example Vault"
+uv run --locked python -B setup.py --quick-start --vault "../CM1B Example Vault" --dry-run
 ```
 
 Apply after reviewing the preview.
@@ -231,7 +273,7 @@ Initialize a Hermes profile. Close that profile's sessions and gateway before ap
 The profile path selects Hermes setup in the automatic flow. Run the first command to review the vault and profile paths, then run the second to install and verify the integration.
 
 ```text
-uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH"
+uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --dry-run
 uv run --locked python -B setup.py --quick-start --vault "VAULT_PATH" --hermes-home "PROFILE_PATH" --apply
 ```
 
@@ -245,6 +287,12 @@ uv run --no-sync python -B setup.py --vault "VAULT_PATH" --hermes-home "PROFILE_
 ```
 
 Both flows install the integration files, register the `obsidian` server in `config.yaml`, and add a managed block to `SOUL.md`. The installer can adopt an existing desktop app connection to the same vault. It backs up changed profile files and verifies the installed integration. Add `--skip-soul` to both commands to skip the block. Add `--with-cron` to both commands to schedule maintenance and backups with a compatible Hermes CLI. If the preview reports missing cron options, upgrade Hermes or apply the core integration without `--with-cron`. Open a new session after applying. [Hermes MCP](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp) · [Hermes scheduled tasks](https://hermes-agent.nousresearch.com/docs/user-guide/features/cron)
+
+To verify a Hermes installation separately, pass the same profile and prompt options you used during setup. For example, when you opted out of the managed prompt, run
+
+~~~text
+uv run --locked python -B verify.py --vault "VAULT_PATH" --hermes "PROFILE_PATH" --skip-soul
+~~~
 
 #### Direct tool loading
 
@@ -276,6 +324,8 @@ For CLI-driven index builds or supplemental loopback indexes, use `uv run --lock
 For a specific claim, request a focused excerpt with `"passage": {"person": "Riley", "event": "pilot review", "time": "2026-06-12"}`. Include at least one literal anchor from the question or a source. The tool looks for them in one sentence on a source line and returns the intact paragraph when it fits. A returned `passage` gives verbatim text and a character range `[start, end)` in the revision `rev`, using the same offsets as `obsidian_read_note`. Read the surrounding note if the quote is missing or leaves attribution, event status, or timing unclear.
 
 Open **Integrations** to connect **Codex**, **Claude Code**, **Claude Desktop**, **Hermes**, **Antigravity**, **OpenCode** (v2), **DeepSeek Harness** (desktop profile), or **OpenClaw**, choose whether to allow confirmed takeaways, then restart that client. [Platform setup and rollback](docs/platform-support.md#opencode-deepseek-harness-and-openclaw)
+
+For later releases, you can enable **Updates → Keep existing MCP connections up to date**. CM1B waits for detected clients and gateways to close, backs up changes and checks the updated connection. [Automatic upgrades and exceptions](docs/upgrading.md#automatic-connection-updates)
 
 In **Integrations**, select a connected client and open **Chat capture**. Choose **Automatic** to let the agent save confirmed takeaways, **Decisions and projects only** for a narrower scope, **Review first** to queue takeaways, or **Manual** to pause it. CM1B also manages a matching marker-bounded English live-capture rule block in each supported client's local instruction file (`AGENTS.md`, `CLAUDE.md`, `SOUL.md`, or `GEMINI.md`) and removes only that block when capture is paused or disabled. Restart the client. Ambiguous matches appear in **Pending Notes**. [Live capture and corrections](docs/live-capture.md).
 

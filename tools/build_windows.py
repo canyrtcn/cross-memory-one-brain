@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from .release_manifest import ROOT, export, project_data
+from .verify_update import verify_portable
 
 
 def copy_runtime(source: Path, target: Path) -> None:
@@ -30,6 +31,30 @@ def copy_runtime(source: Path, target: Path) -> None:
         shutil.copyfile(source / name, target / name)
     for path in source.glob("*.dll"):
         shutil.copyfile(path, target / path.name)
+
+
+def cache_desktop_imports(python: Path, app: Path) -> None:
+    """Precompile only the startup runtime modules, with portable source names.
+
+    The release's app/ must stay byte-for-byte identical to the source export.
+    The updater fingerprints runtime/ including these checked-hash caches.
+    """
+    subprocess.run([str(python), "-IB", "-Xutf8", "-c", """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from cm1b_install.desktop import (app, background, gardener_panel, history_panel,
+                                  review_panel, settings_panel, updates_panel)
+import py_compile
+lib = Path(sys.prefix).resolve() / 'Lib'
+for module in tuple(sys.modules.values()):
+    name = getattr(module, '__file__', None)
+    if name and name.endswith('.py'):
+        path = Path(name).resolve()
+        if path.is_relative_to(lib):
+            py_compile.compile(str(path), dfile=path.relative_to(lib.parent).as_posix(),
+                               doraise=True, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+""", str(app)], cwd=app, check=True)
 
 
 def compile_launcher(target: Path, staging: Path, version: str, python: Path) -> None:
@@ -53,7 +78,7 @@ def compile_launcher(target: Path, staging: Path, version: str, python: Path) ->
                                  1, 32, len(png), 22) + png)
     metadata = staging / "Version.cs"
     metadata.write_text(
-        'using System.Reflection;\n[assembly: AssemblyTitle("Cross Memory One Brain")]\n'
+        'using System.Reflection;\n[assembly: AssemblyTitle("CM1B")]\n'
         '[assembly: AssemblyDescription("Cross Memory One Brain — Local Obsidian second brain for AI agents")]\n'
         '[assembly: AssemblyCompany("canyrtcn")]\n'
         '[assembly: AssemblyProduct("CM1B")]\n'
@@ -62,7 +87,26 @@ def compile_launcher(target: Path, staging: Path, version: str, python: Path) ->
         f'[assembly: AssemblyFileVersion("{version}.0")]\n'
         f'[assembly: AssemblyInformationalVersion("{version}")]\n', encoding="utf-8",
     )
+    # Layered child windows require a compatibility-aware host on Windows.
+    manifest = staging / "launcher.manifest"
+    manifest.write_text("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security><requestedPrivileges>
+      <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+    </requestedPrivileges></security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
+""", encoding="utf-8")
     subprocess.run([str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
+                    f"/win32manifest:{manifest}",
                     f"/win32icon:{icon}", f"/out:{target}", "/r:System.Windows.Forms.dll",
                     str(ROOT / "tools/windows_launcher.cs"), str(metadata)], check=True)
 
@@ -138,6 +182,7 @@ def build(output: Path, python_home: Path, uv: str, *, with_installer: bool = Fa
                         "import struct, tkinter, mcp, ruamel.yaml, tomlkit, googleapiclient; "
                         "assert struct.calcsize('P') == 8; tkinter.Tcl()"], cwd=staging, env=env, check=True)
         shutil.copyfile(ROOT / "docs/windows-exe.md", package / "START-HERE.md")
+        cache_desktop_imports(python, app)
         compile_launcher(package / "CM1B.exe", staging, version, python)
 
         staged_archive = staging / archive.name
@@ -152,6 +197,7 @@ def build(output: Path, python_home: Path, uv: str, *, with_installer: bool = Fa
             zip_hash = sha256()
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 zip_hash.update(block)
+        verify_portable(staged_archive, staging / "updated", version)
         package.rename(folder)
         staged_archive.rename(archive)
         checksum.write_text(f"{zip_hash.hexdigest()}  {archive.name}\n", encoding="ascii")
