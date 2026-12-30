@@ -341,7 +341,7 @@ class ReviewPanel(tk.Frame):
                                 spacing1=px(5), spacing3=px(5))
 
         tk.Frame(self.reader, height=1, bg=DARK_LINE).grid(row=4, column=0, sticky="ew")
-        destination = tk.Frame(self.reader, background=OBSIDIAN, pady=px(7))
+        self.destination_row = destination = tk.Frame(self.reader, background=OBSIDIAN, pady=px(7))
         destination.grid(row=5, column=0, sticky="ew")
         destination.columnconfigure(1, weight=1)
         self.destination_label = destination_label = app.label(destination, variable=self.destination_hint, size=9, bold=True,
@@ -484,10 +484,14 @@ class ReviewPanel(tk.Frame):
     def fit_preview(self):
         px = self.app.px
         short = self.reader.winfo_height() < px(375)
+        # Leave room for the addition when the translated destination hint wraps.
+        # Only change spacing inside the fixed reader, never the outer viewport.
+        self.display_title.grid_configure(pady=(0, px(4 if short else 7)))
+        self.destination_row.configure(pady=px(4 if short else 7))
         if short and self.banner.winfo_manager():
             self.banner_path.grid_remove()
             self.banner_summary.grid_remove()
-            self.banner_action.grid_configure(pady=px(5))
+            self.banner_action.grid_configure(pady=px(3))
             self.short_path.grid(row=0, column=2, sticky="ew", padx=(0, px(6)))
             self.destination_label.configure(textvariable="", text=self.banner_summary.cget("text"))
         else:

@@ -58,7 +58,7 @@
     "cm1b_install/desktop/native_profiles.py": "4393b53fad3258ee349013f63084ac84ee5f582895fe3baaa558460d959f8751",
     "cm1b_install/desktop/profile_json.py": "b46f6e95887bca478d04d25380ca3b34244cdaf1d44a978f094677bd64a299ce",
     "cm1b_install/desktop/review_cards.py": "b98791f5f865632b3cfce864776f58f6bdfa18b6af4990d6f7dd65222f220a4a",
-    "cm1b_install/desktop/review_panel.py": "e1f98af8ade2af531657f90bcfb71ad1975c560c9d904ca0af93a2ddcf6a8f79",
+    "cm1b_install/desktop/review_panel.py": "b6f1cdae0ef0faac4fa5a8f5c9982ccbf5ee26460e765292d1cfcd9dfa73a693",
     "cm1b_install/desktop/settings_panel.py": "bb819b65fc9f68fa73d5ead548b23afffadb52fda6c85472db5013ca15a898ab",
     "cm1b_install/desktop/tray_host.py": "4e0f274eba9cf594079ebc080e42ea61854ceac58f5f4d72562d674edc47d8d1",
     "cm1b_install/desktop/typography.py": "3cca4a15ef795bee882b94883ba64f94f34f7ac1b769d9c371cdb293a4bb6825",
