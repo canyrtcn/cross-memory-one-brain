@@ -22,7 +22,7 @@ from .appearance import composite_surface, set_visible, set_widget_state
 from .embedding_panel import EmbeddingPanel
 from .localization import LANGUAGES
 from .maintenance_model_panel import FREQUENCY_LABELS, MaintenanceModelPanel, format_cadence
-from .window import CARD, INK, MUTED, PAPER, RULE
+from .window import CARD, CLAY, INK, MUTED, PAPER, RULE
 
 
 class DriveBackupPanel:
@@ -117,7 +117,7 @@ class DriveBackupPanel:
         self.day_picker.grid(row=1, column=1, sticky="w", padx=(0, px(6)))
 
         app.label(sched, "Time (HH:MM)", size=9, bold=True).grid(row=0, column=2, sticky="w", padx=(0, px(6)), pady=(0, px(3)))
-        self.time_entry = ttk.Entry(sched, textvariable=self.time, width=8, style="Backup.TEntry", font=(app.family, 10))
+        self.time_entry = ttk.Entry(sched, textvariable=self.time, width=8, style="Backup.TEntry", font=app.face(10))
         self.time_entry.grid(row=1, column=2, sticky="w", padx=(0, px(6)))
 
         btns = tk.Frame(frame, background=CARD)
@@ -518,13 +518,13 @@ class ProjectBindingsPanel:
         self.track_docs = tk.BooleanVar(value=False)
         self.workspace_var.trace_add("write", lambda *_: self.track_docs.set(False))
         self.track_docs_button = app.caption(
-            ttk.Checkbutton(btns, variable=self.track_docs),
+            ttk.Checkbutton(btns, variable=self.track_docs, style="Card.TCheckbutton"),
             "Report Markdown changes since binding (metadata only)")
         self.track_docs_button.grid(row=1, column=0, columnspan=4, sticky="w", pady=(px(4), 0))
 
-        self.list_box = tk.Listbox(frame, height=4, font=(app.family, 10), exportselection=False,
+        self.list_box = tk.Listbox(frame, height=4, font=app.face(10), exportselection=False,
                                    background=PAPER, foreground=INK, relief="flat", highlightthickness=1,
-                                   selectmode="browse")
+                                   highlightbackground=RULE, highlightcolor=CLAY, selectmode="browse")
         self.list_box.grid(row=4, column=0, columnspan=2, sticky="ew")
         self.list_box.bind("<<ListboxSelect>>", self._on_binding_selected)
         status_lbl = app.label(frame, variable=self.status_var, size=9, color=MUTED)
@@ -670,12 +670,12 @@ class ProjectBindingsPanel:
             self.app.t("Map preview for {project}: {count} linked notes.", project=Path(proj).stem, count=res.get("children", 0)),
             size=11, bold=True, background=PAPER,
         ).grid(row=0, column=0, sticky="w", pady=(0, px(8)))
-        txt = tk.Text(win, wrap="word", font=(self.app.family, 10), background=CARD, foreground=INK,
+        txt = tk.Text(win, wrap="word", font=self.app.face(10), background=CARD, foreground=INK,
                       relief="flat", padx=px(10), pady=px(8))
         txt.grid(row=1, column=0, sticky="nsew")
         txt.insert("1.0", res.get("diff_preview") or res.get("map_block") or "")
         txt.configure(state="disabled")
-        scr = ttk.Scrollbar(win, orient="vertical", command=txt.yview)
+        scr = ttk.Scrollbar(win, orient="vertical", style="Apps.Vertical.TScrollbar", command=txt.yview)
         scr.grid(row=1, column=1, sticky="ns")
         txt.configure(yscrollcommand=scr.set)
         ttk.Button(win, text=self.app.t("Close"), command=win.destroy, style="Quiet.TButton").grid(
@@ -908,7 +908,7 @@ class SettingsPanel(tk.Frame):
 
         app.label(actions, "Time (HH:MM)", size=9, bold=True).grid(row=0, column=2, sticky="w", pady=(0, px(4)))
         self.time_entry = ttk.Entry(actions, textvariable=self.time, width=8, style="Backup.TEntry",
-                                    font=(app.family, 10))
+                                    font=app.face(10))
         self.time_entry.grid(row=1, column=2, sticky="w")
         self.time_entry.bind("<Return>", lambda _: self.change_schedule("set"))
         self.save_button = ttk.Button(actions, command=lambda: self.change_schedule("set"), style="Update.TButton")

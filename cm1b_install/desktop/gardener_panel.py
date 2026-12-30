@@ -165,9 +165,9 @@ class GardenerPanel(tk.Frame):
         )):
             cell = tk.Frame(metrics_row, background=CARD)
             cell.grid(row=0, column=col, sticky="w", padx=(0 if col == 0 else px(10), 0))
-            dot = tk.Label(cell, text="●", foreground=MUTED, background=CARD, font=(app.family, 8), padx=0, pady=0)
+            dot = tk.Label(cell, text="●", foreground=MUTED, background=CARD, font=app.face(8), padx=0, pady=0)
             dot.grid(row=0, column=0, padx=(0, px(5)))
-            lbl = tk.Label(cell, text=f"0 {app.t(mlabel)}", foreground=INK, background=CARD, font=(app.family, 9), padx=0, pady=0)
+            lbl = tk.Label(cell, text=f"0 {app.t(mlabel)}", foreground=INK, background=CARD, font=app.face(9), padx=0, pady=0)
             lbl.grid(row=0, column=1)
             self._metric_pills[mkey] = (dot, lbl)
 
@@ -197,7 +197,7 @@ class GardenerPanel(tk.Frame):
         rec_inner.columnconfigure(0, weight=1)
         self.recovery_label = tk.Label(
             rec_inner, textvariable=self.recovery_msg_var, foreground=STATUS_WARN_FG, background=RECOVERY_BG,
-            font=(app.family, 9, "bold"), anchor="w", justify="left", padx=0, pady=0,
+            font=app.face(9, bold=True), anchor="w", justify="left", padx=0, pady=0,
         )
         self.recovery_label.grid(row=0, column=0, sticky="ew")
         self.recovery_label.bind("<Configure>", lambda e: app.wrap(self.recovery_label, e.width))
@@ -235,7 +235,7 @@ class GardenerPanel(tk.Frame):
         app.label(list_hdr, "Link proposals", size=11, bold=True, color=INK, background=CARD).grid(row=0, column=0, sticky="w")
         self.list_badge = tk.Label(
             list_hdr, textvariable=self.list_count_var, foreground=CLAY_DEEP, background=SELECTED,
-            font=(app.family, 8, "bold"), padx=px(8), pady=px(2),
+            font=app.face(8, bold=True), padx=px(8), pady=px(2),
         )
         self.list_badge.grid(row=0, column=1, sticky="e")
         tk.Frame(list_surface, height=1, background=LINE).grid(row=1, column=0, columnspan=2, sticky="ew")
@@ -273,12 +273,12 @@ class GardenerPanel(tk.Frame):
         meta_top.columnconfigure(1, weight=1)
         self.detail_badge = tk.Label(
             meta_top, textvariable=self.detail_badge_var, foreground=COPPER, background=DARK_WELL,
-            font=(app.family, 8, "bold"), padx=px(8), pady=px(2),
+            font=app.face(8, bold=True), padx=px(8), pady=px(2),
         )
         self.detail_badge.grid(row=0, column=0, sticky="w")
         self.detail_plan_lbl = tk.Label(
             meta_top, textvariable=self.detail_plan_var, foreground=ASH, background=OBSIDIAN,
-            font=(app.family, 8), anchor="e", padx=0, pady=0,
+            font=app.face(8), anchor="e", padx=0, pady=0,
         )
         self.detail_plan_lbl.grid(row=0, column=1, sticky="e")
 
@@ -306,13 +306,13 @@ class GardenerPanel(tk.Frame):
         ev_inner.columnconfigure(0, weight=1)
         self.evidence_lbl = tk.Label(
             ev_inner, textvariable=self.evidence_var, foreground=BRIGHT, background=GRAPHITE,
-            font=(app.family, 10), anchor="w", justify="left", padx=0, pady=0,
+            font=app.face(10), anchor="w", justify="left", padx=0, pady=0,
         )
         self.evidence_lbl.grid(row=0, column=0, sticky="ew")
         self.evidence_lbl.bind("<Configure>", lambda e: app.wrap(self.evidence_lbl, e.width))
         self.rationale_lbl = tk.Label(
             ev_inner, textvariable=self.rationale_var, foreground=ASH, background=GRAPHITE,
-            font=(app.family, 9), anchor="w", justify="left", padx=0, pady=0,
+            font=app.face(9), anchor="w", justify="left", padx=0, pady=0,
         )
         self.rationale_lbl.grid(row=1, column=0, sticky="ew", pady=(px(4), 0))
         self.rationale_lbl.bind("<Configure>", lambda e: app.wrap(self.rationale_lbl, e.width))
@@ -338,7 +338,7 @@ class GardenerPanel(tk.Frame):
             viewer_wrap, wrap="word", width=1, height=4, padx=px(12), pady=px(10), undo=False,
             background=GRAPHITE, foreground=BRIGHT, relief="flat", borderwidth=0, takefocus=True,
             highlightbackground=GRAPHITE, highlightcolor=COPPER, highlightthickness=1,
-            font=(app.family, 10), spacing1=px(1), spacing3=px(2),
+            font=app.face(10), spacing1=px(1), spacing3=px(2),
             selectbackground=DARK_LINE, selectforeground=BRIGHT, state="disabled",
         )
         self.diff_view.grid(row=0, column=0, sticky="nsew")
@@ -349,15 +349,15 @@ class GardenerPanel(tk.Frame):
         self.diff_view.configure(yscrollcommand=lambda start, end: app.show_scrollbar(diff_scroll, start, end))
         self.diff_view.bind("<Control-Tab>", app.switch_view)
         self.diff_view.bind("<Control-Shift-Tab>", app.switch_view)
-        self.diff_view.tag_configure("heading", font=(app.display_family, 13), foreground=BRIGHT, spacing3=px(4))
-        self.diff_view.tag_configure("section", font=(app.family, 10, "bold"), foreground=COPPER, spacing1=px(8), spacing3=px(2))
+        self.diff_view.tag_configure("heading", font=app.face(13, display=True), foreground=BRIGHT, spacing3=px(4))
+        self.diff_view.tag_configure("section", font=app.face(10, bold=True), foreground=COPPER, spacing1=px(8), spacing3=px(2))
         self.diff_view.tag_configure("muted", foreground=ASH)
         self.diff_view.tag_configure("ok", foreground=DARK_OK)
         self.diff_view.tag_configure("warn", foreground=DARK_WARN)
         self.diff_view.tag_configure("err", foreground=DARK_ERR)
         self.diff_view.tag_configure("diff_add", foreground=DARK_OK, background=DIFF_ADD_BG)
         self.diff_view.tag_configure("diff_del", foreground=DARK_ERR, background=DIFF_DEL_BG)
-        self.diff_view.tag_configure("diff_hunk", foreground=COPPER, font=(app.family, 9, "bold"), spacing1=px(4))
+        self.diff_view.tag_configure("diff_hunk", foreground=COPPER, font=app.face(9, bold=True), spacing1=px(4))
 
         # Inspector Bottom Action Bar (dark-styled controls on OBSIDIAN)
         self.action_divider = tk.Frame(self.detail, height=1, background=DARK_LINE)
@@ -400,7 +400,7 @@ class GardenerPanel(tk.Frame):
         small = self._inspector_mode == "triage" and self.detail.winfo_height() < px(325)
         set_visible(self.meta_top, not small)
         set_visible(self.detail_meta, not small)
-        self.detail_title.configure(font=(self.app.display_family, 14 if small else 18))
+        self.detail_title.configure(font=self.app.face(14 if small else 18, display=True))
         self.detail.configure(padx=px(11 if small else 20), pady=px(9 if small else 16))
 
     def _layout_panes(self, _event=None) -> None:
@@ -636,25 +636,25 @@ class GardenerPanel(tk.Frame):
         top.columnconfigure(1, weight=1)
         pill = tk.Label(
             top, text=t(badge_text), foreground=badge_fg, background=badge_bg,
-            font=(self.app.family, 8, "bold"), padx=px(7), pady=px(1), cursor="hand2",
+            font=self.app.face(8, bold=True), padx=px(7), pady=px(1), cursor="hand2",
         )
         pill.grid(row=0, column=0, sticky="w")
         verb_lbl = tk.Label(
             top, text=verb, foreground=MUTED, background=CARD,
-            font=(self.app.family, 8), anchor="e", padx=0, pady=0, cursor="hand2",
+            font=self.app.face(8), anchor="e", padx=0, pady=0, cursor="hand2",
         )
         verb_lbl.grid(row=0, column=1, sticky="e", padx=(px(6), 0))
 
         src_lbl = tk.Label(
             content, text=src_title, foreground=INK, background=CARD,
-            font=(self.app.family, 10, "bold"), anchor="w", justify="left", wraplength=wrap_w,
+            font=self.app.face(10, bold=True), anchor="w", justify="left", wraplength=wrap_w,
             padx=0, pady=0, cursor="hand2",
         )
         src_lbl.grid(row=1, column=0, sticky="ew", pady=(px(5), px(2)))
 
         tgt_lbl = tk.Label(
             content, text=f"→ {tgt_title}", foreground=MUTED, background=CARD,
-            font=(self.app.family, 9), anchor="w", justify="left", wraplength=wrap_w,
+            font=self.app.face(9), anchor="w", justify="left", wraplength=wrap_w,
             padx=0, pady=0, cursor="hand2",
         )
         tgt_lbl.grid(row=2, column=0, sticky="ew")
@@ -683,18 +683,19 @@ class GardenerPanel(tk.Frame):
 
     def _render_empty_list(self, heading: str, body: str) -> None:
         px = self.app.px
-        box = tk.Frame(self._list_inner, background=CARD, padx=px(18), pady=px(28))
+        # The shared card wrap calculation reserves 32 logical pixels in total.
+        box = tk.Frame(self._list_inner, background=CARD, padx=px(14), pady=px(28))
         box.grid(row=0, column=0, sticky="ew")
         box.columnconfigure(0, weight=1)
         h_lbl = tk.Label(
             box, text=heading, foreground=INK, background=CARD,
-            font=(self.app.family, 11, "bold"), anchor="center", justify="center",
+            font=self.app.face(11, bold=True), anchor="center", justify="center", padx=0, bd=0,
             wraplength=self._card_wrap_width(),
         )
         h_lbl.grid(row=0, column=0, sticky="ew")
         b_lbl = tk.Label(
             box, text=body, foreground=MUTED, background=CARD,
-            font=(self.app.family, 9), anchor="center", justify="center",
+            font=self.app.face(9), anchor="center", justify="center", padx=0, bd=0,
             wraplength=self._card_wrap_width(),
         )
         b_lbl.grid(row=1, column=0, sticky="ew", pady=(px(6), 0))

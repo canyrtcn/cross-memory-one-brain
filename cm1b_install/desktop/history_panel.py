@@ -189,7 +189,7 @@ class HistoryPanel(tk.Frame):
             relief="flat",
             borderwidth=0,
             highlightthickness=0,
-            font=(app.family, 10),
+            font=app.face(10),
             padx=px(4),
             pady=px(2),
             state="disabled",
@@ -200,14 +200,14 @@ class HistoryPanel(tk.Frame):
                                       style="Apps.Vertical.TScrollbar")
         detail_scroll.grid(row=0, column=1, sticky="ns", padx=(px(6), 0))
         self.detail.configure(yscrollcommand=detail_scroll.set)
-        self.detail.tag_configure("title", font=(app.display_family, 18), foreground=INK, spacing3=px(6))
-        self.detail.tag_configure("section", font=(app.family, 9, "bold"), foreground=MUTED, spacing1=px(6), spacing3=px(3))
-        self.detail.tag_configure("label", font=(app.family, 10, "bold"), foreground=INK)
-        self.detail.tag_configure("normal", font=(app.family, 10), foreground=INK)
-        self.detail.tag_configure("muted", font=(app.family, 10), foreground=MUTED)
-        self.detail.tag_configure("ok", font=(app.family, 10, "bold"), foreground="#2B6A45")
-        self.detail.tag_configure("warn", font=(app.family, 10, "bold"), foreground="#9A5D16")
-        self.detail.tag_configure("err", font=(app.family, 10, "bold"), foreground="#A63228")
+        self.detail.tag_configure("title", font=app.face(18, display=True), foreground=INK, spacing3=px(6))
+        self.detail.tag_configure("section", font=app.face(9, bold=True), foreground=MUTED, spacing1=px(6), spacing3=px(3))
+        self.detail.tag_configure("label", font=app.face(10, bold=True), foreground=INK)
+        self.detail.tag_configure("normal", font=app.face(10), foreground=INK)
+        self.detail.tag_configure("muted", font=app.face(10), foreground=MUTED)
+        self.detail.tag_configure("ok", font=app.face(10, bold=True), foreground="#2B6A45")
+        self.detail.tag_configure("warn", font=app.face(10, bold=True), foreground="#9A5D16")
+        self.detail.tag_configure("err", font=app.face(10, bold=True), foreground="#A63228")
 
         self.filter_var.set(app.t(FILTER_LABELS["all"]))
         self.relabel()
@@ -493,19 +493,19 @@ class HistoryPanel(tk.Frame):
 
         dot = tk.Label(
             top, text="●", foreground=status_fg, background=CARD,
-            font=(self.app.family, 8), padx=0, pady=0, cursor="hand2",
+            font=self.app.face(8), padx=0, pady=0, cursor="hand2",
         )
         dot.grid(row=0, column=0, sticky="w", padx=(0, px(6)))
 
         title_lbl = tk.Label(
             top, text=t(KIND_TITLES.get(kind, kind)), foreground=INK, background=CARD,
-            font=(self.app.family, 10, "bold"), anchor="w", padx=0, pady=0, cursor="hand2",
+            font=self.app.face(10, bold=True), anchor="w", padx=0, pady=0, cursor="hand2",
         )
         title_lbl.grid(row=0, column=1, sticky="ew")
 
         time_lbl = tk.Label(
             top, text=self._format_row_time(entry.get("finished_at") or entry.get("started_at")),
-            foreground=MUTED, background=CARD, font=(self.app.family, 9), anchor="e",
+            foreground=MUTED, background=CARD, font=self.app.face(9), anchor="e",
             padx=0, pady=0, cursor="hand2",
         )
         time_lbl.grid(row=0, column=2, sticky="e", padx=(px(8), 0))
@@ -518,21 +518,21 @@ class HistoryPanel(tk.Frame):
         status_text = t(STATUS_SHORT.get(status_raw, status_raw or "—"))
         status_pill = tk.Label(
             meta, text=status_text, foreground=status_fg, background=status_bg,
-            font=(self.app.family, 8, "bold"), padx=px(7), pady=px(1), cursor="hand2",
+            font=self.app.face(8, bold=True), padx=px(7), pady=px(1), cursor="hand2",
         )
         status_pill.grid(row=0, column=0, sticky="w", padx=(0, px(6)))
 
         trig_text = t("Manual" if trig_key == "manual" else "Scheduled")
         trig_pill = tk.Label(
             meta, text=trig_text, foreground=trig_fg, background=trig_bg,
-            font=(self.app.family, 8, "bold"), padx=px(7), pady=px(1), cursor="hand2",
+            font=self.app.face(8, bold=True), padx=px(7), pady=px(1), cursor="hand2",
         )
         trig_pill.grid(row=0, column=1, sticky="w")
 
         dur_text = _compact_duration(entry.get("duration_seconds"), self.app.language)
         dur_lbl = tk.Label(
             meta, text=dur_text, foreground=MUTED, background=CARD,
-            font=(self.app.family, 8), anchor="e", padx=0, pady=0, cursor="hand2",
+            font=self.app.face(8), anchor="e", padx=0, pady=0, cursor="hand2",
         )
         dur_lbl.grid(row=0, column=2, sticky="e", padx=(px(8), 0))
 
@@ -543,7 +543,7 @@ class HistoryPanel(tk.Frame):
             text=summary_text,
             foreground=MUTED if cat == "ok" else INK,
             background=CARD,
-            font=(self.app.family, 9),
+            font=self.app.face(9),
             anchor="w",
             justify="left",
             wraplength=self._card_wrap_width(),
@@ -654,7 +654,7 @@ class HistoryPanel(tk.Frame):
             )
             empty_lbl = tk.Label(
                 self._list_inner, text=empty_msg, foreground=MUTED, background=CARD,
-                font=(self.app.family, 10), anchor="w", justify="left",
+                font=self.app.face(10), anchor="w", justify="left",
                 wraplength=self._card_wrap_width(), padx=self.app.px(14), pady=self.app.px(18),
             )
             empty_lbl.grid(row=0, column=0, sticky="ew")

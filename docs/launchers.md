@@ -13,6 +13,8 @@ These packages open the same Integrations, Pending Notes, Settings, and Updates 
 
 The source ZIP is available for other architectures and custom installations. Use [the platform guide](platform-support.md) to install a Tk-enabled Python and uv. The in-app updater can prepare the verified source package on Linux and macOS. Download the standalone bundles above for a portable copy with its own runtime.
 
+On Linux, the desktop package includes Tk with Xft support for the bundled fonts. For a source checkout on Ubuntu, install `python3-tk` and run `uv run --locked --python /usr/bin/python3 python -B -m cm1b_install.desktop` with Python 3.10 or later. If letters disappear or every label looks like fixed-width text, check that the selected Python uses Xft-enabled Tk.
+
 ## Sign-in and system tray
 
 Open **Settings → Application → Startup and tray**. On first launch, CM1B opens its window and sets up tray startup at sign-in, close to tray and connection notifications. You can turn each off here. Existing saved choices are preserved. Start at sign-in uses the Windows user Run key, a macOS LaunchAgent, or a Linux XDG autostart entry. Start in the tray applies only at sign-in. Launching CM1B manually brings its existing window forward. Open a moved installation once to refresh the managed startup path.

@@ -109,6 +109,26 @@ class DesktopWindowTests(unittest.TestCase):
         self.wait()
         return panel
 
+    def test_desktop_theme_and_empty_gardener_fit_narrow_turkish_layout(self):
+        from tkinter import ttk
+        from cm1b_install.desktop.window import CARD, CLAY, PAPER
+        app = self.app
+        style = ttk.Style(self.window)
+        self.assertEqual(style.theme_use(), "clam")
+        self.assertEqual(style.lookup("Card.TCheckbutton", "background"), CARD)
+        self.assertEqual(style.lookup("Backup.TEntry", "fieldbackground"), PAPER)
+        self.assertEqual(style.lookup("Backup.TEntry", "selectbackground"), CLAY)
+        self.window.geometry(f"{app.px(720)}x{app.px(620)}")
+        self.window.deiconify()
+        app.open_view(app.gardener)
+        self.wait()
+        app.change_language("tr")
+        self.wait()
+        self.assertEqual(len(app.gardener._wrap_labels), 2)
+        for label in app.gardener._wrap_labels:
+            self.assertTrue(label.winfo_ismapped())
+            self.assertLessEqual(label.winfo_reqwidth(), label.winfo_width(), label.cget("text"))
+
     def test_gardener_scan_consent_inline_and_cancel(self):
         from cm1b_install.maintenance_providers import ProviderSelection
         app = self.app

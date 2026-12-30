@@ -24,7 +24,7 @@ import setup
 from payload.scripts import vault_backup as backup
 from payload.scripts import vault_drive_backup as drive
 from tests.filesystem import TemporaryDirectory
-from tools.privacy_check import PNG_SIGNATURE, RULES, scan
+from tools.privacy_check import PNG_SIGNATURE, REVIEWED_FONTS, RULES, scan
 from tools.release_manifest import check_manifest, expected_manifest, export
 
 
@@ -35,16 +35,32 @@ class ReleaseMetadataLayout(unittest.TestCase):
         hostname = ".".join(("fixture-host", "internal"))
         self.assertIsNotNone(machine_name.search(f"SSH host {hostname}."))
 
+    def test_only_the_reviewed_desktop_fonts_can_ship(self):
+        self.assertTrue(REVIEWED_FONTS)
+        self.assertEqual(set(REVIEWED_FONTS), {
+            name for name in check_manifest(setup.PKG)["files"] if name.endswith(".ttf")
+        })
+        for name in REVIEWED_FONTS:
+            data = (setup.PKG / name).read_bytes()
+            self._check_binary_exports((
+                (name, data, {}),
+                (name, data + b"extra", {"unreviewed_font": 1}),
+                ("other.ttf", data, {"unreviewed_font": 1}),
+            ))
+
     def test_only_the_reviewed_desktop_gif_can_ship(self):
         path = "docs/assets/desktop/from-draft-to-note.gif"
         original = (setup.PKG / path).read_bytes()
-        for name, data, expected in (
+        self._check_binary_exports((
             (path, original, {}),
             (path, original + b"extra", {"unreviewed_gif": 1}),
             (path, original[:-1] + b"\x21\xfe\x03abc\x00\x3b", {"unreviewed_gif": 1}),
             ("other.gif", original, {"unreviewed_gif": 1}),
-        ):
-            with self.subTest(name=name, size=len(data)), TemporaryDirectory(prefix="cm1b-gif-") as tmp:
+        ))
+
+    def _check_binary_exports(self, cases):
+        for name, data, expected in cases:
+            with self.subTest(name=name, size=len(data)), TemporaryDirectory(prefix="cm1b-media-") as tmp:
                 root = Path(tmp).resolve()
                 (root / "distribution").mkdir()
                 for file in ("pyproject.toml", "uv.lock"):

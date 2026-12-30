@@ -22,6 +22,11 @@ cm1b_install/desktop/ai_panel.py
 cm1b_install/desktop/app.py
 cm1b_install/desktop/appearance.py
 cm1b_install/desktop/assets/cm1b-app-icon.png.b64
+cm1b_install/desktop/assets/fonts/CM1BMono-Regular.ttf
+cm1b_install/desktop/assets/fonts/CM1BSans-Bold.ttf
+cm1b_install/desktop/assets/fonts/CM1BSans-Regular.ttf
+cm1b_install/desktop/assets/fonts/CM1BSerif-Regular.ttf
+cm1b_install/desktop/assets/fonts/README.md
 cm1b_install/desktop/assets/github-mark.LICENSE
 cm1b_install/desktop/assets/github-mark.png.b64
 cm1b_install/desktop/assets/providers/SOURCES.md
@@ -52,6 +57,7 @@ cm1b_install/desktop/review_cards.py
 cm1b_install/desktop/review_panel.py
 cm1b_install/desktop/settings_panel.py
 cm1b_install/desktop/tray_host.py
+cm1b_install/desktop/typography.py
 cm1b_install/desktop/updates.py
 cm1b_install/desktop/updates_panel.py
 cm1b_install/desktop/window.py
@@ -103,6 +109,9 @@ docs/project-memory.md
 docs/upgrading.md
 docs/windows-exe.md
 licenses/devicon.MIT.txt
+licenses/fonts/Cousine-OFL.txt
+licenses/fonts/Gelasio-OFL.txt
+licenses/fonts/Selawik-OFL.txt
 licenses/obsidian-second-brain.MIT.txt
 licenses/windows/SOURCES.md
 licenses/windows/bzip2.txt
@@ -150,6 +159,7 @@ tests/test_archive_maintenance.py
 tests/test_auto_connections.py
 tests/test_cron_compatibility.py
 tests/test_desktop_integrations.py
+tests/test_desktop_typography.py
 tests/test_desktop_window.py
 tests/test_drive_maintenance.py
 tests/test_gateway_restart.py

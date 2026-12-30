@@ -51,26 +51,39 @@ class UpdateHandoff:
     def wait(self):
         import tkinter as tk
         from tkinter import ttk
+        from .appearance import button_style
         from .localization import read_language, translate
+        from .typography import Typography
         from .updates import ROOT, project_data
-        from .window import INK, PAPER
+        from .window import CARD, CLAY, INK, PAPER, RAIL, SELECTED
 
         if self.frame is None:
             language = read_language(self.desktop.state_dir)
+            typography = Typography(self.root)
+
+            def px(value):
+                return round(value * typography.scale)
+
             def t(message, **values):
                 return translate(language, message, **values)
 
             self.resume = tk.BooleanVar(self.root)
-            self.frame = tk.Frame(self.root, bg=PAPER, padx=26, pady=22)
+            self.frame = tk.Frame(self.root, bg=PAPER, padx=px(26), pady=px(22))
             self.frame.pack(fill="both", expand=True)
             title = t("CM1B {version} is ready", version=project_data(ROOT)[1])
             self.root.title(title)
-            tk.Label(self.frame, bg=PAPER, fg=INK, text=title, font="TkHeadingFont").pack(anchor="w")
+            tk.Label(self.frame, bg=PAPER, fg=INK, text=title, font=typography.face(19, display=True)).pack(anchor="w")
             hint = t("Finish your work and quit the previous CM1B. If it stays in the tray, choose Quit CM1B there. "
                      "This window will continue automatically. Keep the previous folder until you check your connections.")
-            tk.Label(self.frame, bg=PAPER, fg=INK, text=hint, justify="left", wraplength=390).pack(anchor="w", pady=14)
+            tk.Label(self.frame, bg=PAPER, fg=INK, text=hint, justify="left",
+                     wraplength=px(390)).pack(anchor="w", pady=px(14))
             cancel = lambda: self.resume.set(False)
-            ttk.Button(self.frame, text=t("Cancel"), command=cancel).pack(anchor="e")
+            style = ttk.Style(self.root)
+            style.theme_use("clam")
+            surfaces = ((None, RAIL, RAIL, 0), ("focus", CARD, CLAY, 2), ("active", SELECTED, SELECTED, 0))
+            self.images = button_style(style, self.root, "Handoff", px(10), (px(13), px(8)),
+                                       typography.face(10, bold=True), INK, surfaces, outer=PAPER)
+            ttk.Button(self.frame, text=t("Cancel"), command=cancel, style="Handoff.TButton").pack(anchor="e")
             self.root.protocol("WM_DELETE_WINDOW", cancel)
             self.root.deiconify()
             self.root.lift()
@@ -95,11 +108,13 @@ def main() -> int:
     args = parser.parse_args()
     try:
         import tkinter as tk
+        from .typography import register_fonts
         from .window import IntegrationWindow
     except ImportError:
         print("Install Python with Tk support to open CM1B.", file=sys.stderr)
         return 1
     try:
+        register_fonts()
         root = tk.Tk(className="CM1B")
     except tk.TclError as error:
         print(f"CM1B could not open its window. Start it in a graphical session with working Tk support. {error}",

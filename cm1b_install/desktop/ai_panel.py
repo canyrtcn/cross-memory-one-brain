@@ -34,7 +34,7 @@ class ReviewAssistant(tk.Frame):
         top.grid(row=0, column=0, sticky="ew", pady=(0, px(6)))
         top.columnconfigure(0, weight=1)
         self.title = self.label(top, self.t("AI review", "AI ile incele"), size=16, bold=True)
-        self.title.configure(font=(app.display_family, 21))
+        self.title.configure(font=app.face(21, display=True))
         self.title.grid(row=0, column=0, sticky="w")
         self.history = self.button(top, self.t("History", "Geçmiş"), self.show_history)
         self.history.grid(row=0, column=1)
@@ -53,11 +53,11 @@ class ReviewAssistant(tk.Frame):
                                        lambda: self.open_row(self.list.focus()))
         self.undo_button = self.button(bar, self.t("Undo batch", "Toplu geri al"), self.confirm_undo)
         style = ttk.Style(self)
-        style.configure("Decisions.Treeview", font=(app.family, 10), background=CARD, fieldbackground=CARD,
+        style.configure("Decisions.Treeview", font=app.face(10), background=CARD, fieldbackground=CARD,
                         foreground=INK, borderwidth=0, rowheight=px(45), indent=px(6))
         style.map("Decisions.Treeview", background=[("selected", SELECTED)], foreground=[("selected", INK)])
         style.configure("Decisions.Treeview.Heading", background="#F1E8DE", foreground=CLAY_DEEP,
-                        font=(app.family, 9, "bold"), relief="flat", padding=(px(9),px(7)))
+                        font=app.face(9, bold=True), relief="flat", padding=(px(9),px(7)))
         self.icons = [self.checkbox(False), self.checkbox(True)]
         self.body = tk.Frame(self, bg=PAPER)
         self.body.grid(row=3, column=0, sticky="nsew")
@@ -74,7 +74,7 @@ class ReviewAssistant(tk.Frame):
         scroll = ttk.Scrollbar(table, orient="vertical", command=view.yview, style="Apps.Vertical.TScrollbar")
         view.configure(yscrollcommand=lambda a,b: app.show_scrollbar(scroll,a,b))
         view.tag_configure("stripe", background="#FAF5EF")
-        view.tag_configure("ready", foreground=CLAY_DEEP, font=(app.family,10,"bold"))
+        view.tag_configure("ready", foreground=CLAY_DEEP, font=app.face(10, bold=True))
         view.tag_configure("saved", foreground="#226843")
         view.tag_configure("hold", foreground=MUTED)
         view.grid(row=0, column=0, sticky="nsew")
@@ -119,7 +119,7 @@ class ReviewAssistant(tk.Frame):
 
     def label(self, parent, text, *, color=INK, bold=False, size=10):
         return tk.Label(parent, text=text, anchor="w", justify="left", background=PAPER, foreground=color,
-                        font=(self.app.family, size, "bold" if bold else "normal"), width=1 if not text else 0)
+                        font=self.app.face(size, bold=bold), width=1 if not text else 0)
 
     def button(self, parent, text, action, style="Quiet.TButton"):
         return ttk.Button(parent, text=text, command=action, style=style)
@@ -513,14 +513,14 @@ class ReviewAssistant(tk.Frame):
         self.reader.columnconfigure(0, weight=1)
         self.reader.rowconfigure(1, weight=1)
         round_panel(self.reader, px(14), PAPER)
-        self.badge = tk.Label(self.reader, bg=OBSIDIAN, fg=COPPER, font=(self.app.family, 9, "bold"),
+        self.badge = tk.Label(self.reader, bg=OBSIDIAN, fg=COPPER, font=self.app.face(9, bold=True),
                               anchor="w", width=1)
         self.badge.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, px(10)))
-        self.reader_text = text = tk.Text(self.reader, bg=OBSIDIAN, fg=BRIGHT, font=(self.app.family, 10),
+        self.reader_text = text = tk.Text(self.reader, bg=OBSIDIAN, fg=BRIGHT, font=self.app.face(10),
                                          wrap="word", height=2, width=1, spacing2=px(3), borderwidth=0,
                                          highlightthickness=0, cursor="arrow", state="disabled")
         text.grid(row=1, column=0, sticky="nsew")
-        text.tag_configure("title", font=(self.app.display_family, 18), spacing3=px(9))
+        text.tag_configure("title", font=self.app.face(18, display=True), spacing3=px(9))
         text.tag_configure("empty", foreground=ASH)
         bar = ttk.Scrollbar(self.reader, orient="vertical", command=text.yview, style="Ink.Vertical.TScrollbar")
         bar.grid(row=1, column=1, sticky="ns")

@@ -52,10 +52,15 @@ PUBLIC_NOTICE_DIGESTS = {
     "licenses/windows/bzip2.txt": "1f38bbc7caacafd65169276d759c0d88c991b753b643ce35d0e45ea1971dd441",
     "licenses/windows/zlib.txt": "818922b2620f12801a12bf78e399644a30990e66824abd8ca8ec24d451d6f92c",
 }
-# Only the reviewed sample-vault recording may ship. A re-exported manifest alone
-# must never authorize a different recording, comments or trailing data.
+# Regenerating the manifest cannot authorize a different recording or font.
 REVIEWED_GIFS = {
     "docs/assets/desktop/from-draft-to-note.gif": "88c39cb66eb37351d2d76a436668c6a977e465d5770dbd541bfc3185b02db800",
+}
+REVIEWED_FONTS = {
+    "cm1b_install/desktop/assets/fonts/CM1BMono-Regular.ttf": "93caeda70a4ef57cad7e0339ce923cfd37c00f5e7593b78d0d869e99fbb724bd",
+    "cm1b_install/desktop/assets/fonts/CM1BSans-Bold.ttf": "8a1fafb20149c77d63da563adcdb538658b636273dfd4f9d1938638cb263064b",
+    "cm1b_install/desktop/assets/fonts/CM1BSans-Regular.ttf": "1351c9415f451806b41ac2f2ae05956303f59e6b6357cced8109524a703d9c32",
+    "cm1b_install/desktop/assets/fonts/CM1BSerif-Regular.ttf": "ca650c742114c57d4bac78129e102fde6a43426ff927a241162bd95d5ee8f119",
 }
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_FORMATS = {0: (1, {1, 2, 4, 8, 16}), 2: (3, {8, 16}), 3: (1, {1, 2, 4, 8}),
@@ -186,9 +191,11 @@ def scan(root: Path, terms: dict[str, list[str]]) -> dict:
             actual.add(rel)
             raw = part.read_bytes()
             size += len(raw)
-            if part.suffix.lower() == ".gif":
-                if hashlib.sha256(raw).hexdigest() != REVIEWED_GIFS.get(rel):
-                    forbidden["unreviewed_gif"] += 1
+            if part.suffix.lower() in (".gif", ".ttf"):
+                is_font = part.suffix.lower() == ".ttf"
+                reviewed = REVIEWED_FONTS if is_font else REVIEWED_GIFS
+                if hashlib.sha256(raw).hexdigest() != reviewed.get(rel):
+                    forbidden["unreviewed_font" if is_font else "unreviewed_gif"] += 1
                     continue
                 content = ""
             elif part.suffix.lower() == ".png":

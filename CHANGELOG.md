@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.32.3 (2026-12-30)
+
+- Use bundled fonts for desktop text, headings and fixed-width text on Windows, macOS and Linux. Align control styling and text sizing across display scales.
+- Render Turkish characters and scalable text in the Linux packages using Xft. Check the bundled fonts after relocating the app.
+- Store duplicate Linux dependency files as separate copies so the updater can unpack the archive with its existing safety checks.
+
 ## 1.32.2 (2026-12-30)
 
 - Review eligible Wiki Gardener matches in small groups without a ten-group cutoff. Confirm the model inside the app and stop further requests without losing completed suggestions.

@@ -61,8 +61,8 @@ class CardList(tk.Frame):
         self.inner.place(x=0, y=0, relwidth=1)
         self.scroll = ttk.Scrollbar(parent, command=self.yview, orient="vertical",
                                     style=("Ink" if self.dark else "Apps") + ".Vertical.TScrollbar")
-        self.title_font = font.Font(root=self, family=app.family, size=10, weight="bold")
-        self.small = font.Font(root=self, family=app.family, size=8, weight="bold")
+        self.title_font = font.Font(root=self, family=app.family, size=app.font_size(10), weight="bold")
+        self.small = font.Font(root=self, family=app.family, size=app.font_size(8), weight="bold")
         self.keys = ()
         self.selected = self.hovered = None
         self.cards = {}
@@ -85,7 +85,7 @@ class CardList(tk.Frame):
         self._bind_pointer(self)
         self.empty = tk.Frame(self, background=self.base)
         self.empty_title = tk.Label(self.empty, bg=self.base, fg=BRIGHT if self.dark else INK,
-                                    font=(app.family, 11, "bold"))
+                                    font=app.face(11, bold=True))
         self.empty_title.pack()
         self.empty_text = tk.Label(self.empty, bg=self.base, fg=ASH if self.dark else MUTED,
                                    font=app.path_font, justify="center")
@@ -275,7 +275,7 @@ class CardList(tk.Frame):
         card.accent = tk.Frame(card, width=px(3))
         card.accent.grid(row=0, column=0, rowspan=4, sticky="ns")
         card.pill = tk.Label(card, font=self.small, padx=px(7), pady=px(1), bd=0)
-        card.origin = tk.Label(card, font=(self.app.family, 8), fg=MUTED, padx=0, pady=0, bd=0)
+        card.origin = tk.Label(card, font=self.app.face(8), fg=MUTED, padx=0, pady=0, bd=0)
         card.title = tk.Label(card, font=self.title_font, anchor="w", justify="left", bd=0, padx=0, pady=0)
         card.subtitle = tk.Label(card, font=self.app.path_font, anchor="w", bd=0, padx=0, pady=0)
         pad = px(11)

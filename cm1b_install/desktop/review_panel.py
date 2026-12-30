@@ -73,7 +73,7 @@ class NoteBrowser(tk.Frame):
             row=1, column=0, sticky="w", pady=(px(10), px(4)))
         search = tk.Frame(self, background=GRAPHITE, highlightbackground=DARK_LINE, highlightthickness=1)
         search.grid(row=2, column=0, sticky="ew", pady=(0, px(10)))
-        self.entry = tk.Entry(search, textvariable=self.query, font=(app.family, 11), width=1, bd=0,
+        self.entry = tk.Entry(search, textvariable=self.query, font=app.face(11), width=1, bd=0,
                               highlightthickness=0, bg=GRAPHITE, fg=BRIGHT, insertbackground=COPPER,
                               selectbackground=DARK_LINE, selectforeground=BRIGHT)
         self.entry.pack(fill="x", padx=px(10), pady=px(8))
@@ -252,7 +252,7 @@ class ReviewPanel(tk.Frame):
         header.columnconfigure(0, weight=1)
         app.label(header, "Drafts", size=11, bold=True).grid(row=0, column=0, sticky="w")
         self.list_badge = tk.Label(header, text="0", fg=CLAY_DEEP, bg=SELECTED,
-                                   font=(app.family, 8, "bold"), padx=px(8), pady=px(2))
+                                   font=app.face(8, bold=True), padx=px(8), pady=px(2))
         self.list_badge.grid(row=0, column=1, sticky="e")
         self.ai = None
         self.ai_button = app.caption(ttk.Button(header, command=self.open_ai, style="CardQuiet.TButton"), "AI review")
@@ -275,7 +275,7 @@ class ReviewPanel(tk.Frame):
         self.reader.grid(row=0, column=0, sticky="nsew")
         self.reader.columnconfigure(0, weight=1)
         self.reader.rowconfigure(3, weight=1)
-        self.title_font = font.Font(root=self, family=app.display_family, size=19)
+        self.title_font = font.Font(root=self, family=app.display_family, size=app.font_size(19))
         self.display_title = tk.Label(self.reader, font=self.title_font, fg=BRIGHT, bg=OBSIDIAN,
                                       anchor="w", justify="left", padx=0, pady=0)
         self.display_title.grid(row=1, column=0, sticky="ew", pady=(0, px(7)))
@@ -297,7 +297,7 @@ class ReviewPanel(tk.Frame):
         self.banner.grid(row=2, column=0, sticky="ew", pady=(0, px(5)))
         self.banner.columnconfigure(2, weight=1)
         tk.Frame(self.banner, width=px(3), bg=COPPER).grid(row=0, column=0, rowspan=2, sticky="ns")
-        self.banner_action = tk.Label(self.banner, fg=COPPER, bg="#49352E", font=(app.family, 8, "bold"),
+        self.banner_action = tk.Label(self.banner, fg=COPPER, bg="#49352E", font=app.face(8, bold=True),
                                       padx=px(6), pady=px(1))
         self.banner_action.grid(row=0, column=1, sticky="w", padx=px(10), pady=(px(7), 0))
         self.banner_summary = app.label(self.banner, size=9, color=ASH, background=GRAPHITE)
@@ -308,7 +308,7 @@ class ReviewPanel(tk.Frame):
         self.banner_path.bind("<Configure>", lambda event: app.wrap(self.banner_path, event.width))
         # On short displays keep the full path selectable and horizontally scrollable.
         self.short_path = tk.Entry(self.banner, textvariable=self.path, state="readonly", width=1,
-                                   readonlybackground=GRAPHITE, fg=BRIGHT, font=(app.family, 9, "bold"),
+                                   readonlybackground=GRAPHITE, fg=BRIGHT, font=app.face(9, bold=True),
                                    bd=0, highlightthickness=0, selectbackground=DARK_LINE, selectforeground=BRIGHT)
 
         body = tk.Frame(self.reader, background=GRAPHITE)
@@ -319,7 +319,7 @@ class ReviewPanel(tk.Frame):
         self.body = tk.Text(body, wrap="word", width=1, height=2, padx=px(14), pady=px(10), undo=False,
                             background=GRAPHITE, foreground=BRIGHT, relief="flat", borderwidth=0, takefocus=True,
                             highlightbackground=GRAPHITE, highlightcolor=COPPER, highlightthickness=1,
-                            font=(app.family, 11), spacing1=px(2), spacing3=px(3),
+                            font=app.face(11), spacing1=px(2), spacing3=px(3),
                             selectbackground=DARK_LINE, selectforeground=BRIGHT)
         self.body.grid(row=0, column=0, sticky="nsew")
         preview_scroll = ttk.Scrollbar(body, orient="vertical", command=self.body.yview,
@@ -330,14 +330,14 @@ class ReviewPanel(tk.Frame):
         self.body.bind("<Control-Tab>", app.switch_view)
         self.body.bind("<Control-Shift-Tab>", app.switch_view)
         self.body.bind("<Configure>", self.scroll_to_addition)
-        self.body.tag_configure("heading", font=(app.display_family, 14), foreground=COPPER)
+        self.body.tag_configure("heading", font=app.face(14, display=True), foreground=COPPER)
         self.body.tag_configure("markup", elide=True)
-        self.body.tag_configure("section", font=(app.family, 10, "bold"), foreground=COPPER, spacing1=px(9))
+        self.body.tag_configure("section", font=app.face(10, bold=True), foreground=COPPER, spacing1=px(9))
         self.body.tag_configure("context", foreground=ASH, spacing3=0)
         self.body.tag_configure("addition", background="#1B2E26", foreground="#8CD9A3",
                                 lmargin1=px(10), lmargin2=px(10), rmargin=px(6), spacing1=px(3), spacing3=px(3))
         self.body.tag_configure("raw", font="TkFixedFont")
-        self.body.tag_configure("new", font=(app.family, 10, "bold"), foreground="#8CD9A3",
+        self.body.tag_configure("new", font=app.face(10, bold=True), foreground="#8CD9A3",
                                 spacing1=px(5), spacing3=px(5))
 
         tk.Frame(self.reader, height=1, bg=DARK_LINE).grid(row=4, column=0, sticky="ew")
@@ -471,7 +471,7 @@ class ReviewPanel(tk.Frame):
         px = self.app.px
         width, height = self.reader.winfo_width(), self.reader.winfo_height()
         compact = height < px(375) or width < px(430)
-        size = 15 if compact else 19
+        size = self.app.font_size(15 if compact else 19)
         if self.title_font.cget("size") != size:
             self.title_font.configure(size=size)
         title = wrapped_title(self.title.get(), self.title_font, max(width - px(4), px(180)),

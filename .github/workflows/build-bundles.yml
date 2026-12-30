@@ -31,14 +31,16 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y xvfb xauth libx11-6 libxft2 libxext6 libfontconfig1 desktop-file-utils
+          sudo apt-get install --no-install-recommends -y xvfb xauth libx11-dev libxft-dev libxext-dev libxrender-dev libfontconfig1-dev zlib1g-dev pkg-config desktop-file-utils
       - name: Build the bundle, native installer, and verify a relocated GUI launch
         shell: bash
         env:
           PACKAGE_NAME: ${{ matrix.asset }}
         run: |
-          uv python install 3.14
-          python_bin="$(uv python find --managed-python 3.14)"
+          version=3.14
+          if [[ "$RUNNER_OS" == Linux ]]; then version=3.14.7; fi
+          uv python install "$version"
+          python_bin="$(uv python find --managed-python "$version")"
           python_home="$("$python_bin" -IB -c 'import sys; print(sys.base_prefix)')"
           output="$RUNNER_TEMP/cm1b-app-bundle"
           if [[ "$RUNNER_OS" == Linux ]]; then

@@ -46,17 +46,23 @@ jobs:
           version: "0.12.17"
           python-version: "${{ matrix.python }}"
           enable-cache: false
-      - name: Use the Tk-enabled managed Python on Linux and macOS
-        if: runner.os == 'Linux' || runner.os == 'macOS'
+      - name: Use Xft-enabled system Tk for Linux source tests
+        if: runner.os == 'Linux'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "${{ matrix.python }}"
+      - name: Select the Linux source interpreter
+        if: runner.os == 'Linux'
+        run: echo "UV_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+      - name: Use the Tk-enabled managed Python on macOS
+        if: runner.os == 'macOS'
         shell: bash
         env:
           MATRIX_PYTHON: "${{ matrix.python }}"
         run: |
           uv python install "$MATRIX_PYTHON"
           python_bin="$(uv python find --managed-python "$MATRIX_PYTHON")"
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            "$python_bin" -B -c 'import tkinter; root = tkinter.Tk(); assert root.tk.call("tk", "windowingsystem") == "aqua"; root.destroy()'
-          fi
+          "$python_bin" -B -c 'import tkinter; root = tkinter.Tk(); assert root.tk.call("tk", "windowingsystem") == "aqua"; root.destroy()'
           printf 'UV_PYTHON=%s\n' "$python_bin" >> "$GITHUB_ENV"
       - name: Build the locked cryptography dependency on Intel macOS
         if: matrix.os == 'macos-15-intel'

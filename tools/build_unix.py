@@ -16,6 +16,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import time
+from urllib.request import urlopen
 from zipfile import ZipFile
 
 from .release_manifest import ROOT, export, project_data
@@ -42,6 +43,45 @@ def digest(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             fingerprint.update(block)
     return fingerprint.hexdigest()
+
+
+def _linux_tk(runtime: Path, stage: Path) -> None:
+    """Build Xft into the staged Tk only. Keep the interpreter and its matching Tcl intact."""
+    library = runtime / "lib/libtcl9tk9.0.so"
+    if not library.is_file() or b"libXft.so" in library.read_bytes():
+        return  # Other runtimes still have to pass the relocated font tests.
+    patch = subprocess.check_output([str(runtime / "bin/python3"), "-IB", "-c",
+                                     "import tkinter; print(tkinter.Tcl().eval('info patchlevel'))"],
+                                    text=True).strip()
+    if patch != "9.0.4":
+        raise ValueError(f"Review the pinned Tk sources for Tcl {patch} before packaging.")
+
+    # The managed X11 build uses bitmap fonts, even when libXft is installed.
+    # Build just the Tcl stub archive and the matching shared Tk library.
+    sources = {
+        "tcl": "fa2eb37e131e52bc8421d069f6ba755c81955b6bb8c42a2576369f0100c75c10",
+        "tk": "ab9bd89fcff2e1248b7a9c097035f817fa0725285028c95686fdb92db65bc148",
+    }
+    with TemporaryDirectory(prefix="cm1b-tk-") as scratch:
+        work = Path(scratch)
+        for name, expected in sources.items():
+            archive = stage / f"{name}.tar.gz"
+            url = f"https://codeload.github.com/tcltk/{name}/tar.gz/refs/tags/core-9-0-4"
+            with urlopen(url, timeout=60) as response, archive.open("xb") as output:
+                shutil.copyfileobj(response, output)
+            if digest(archive) != expected:
+                raise ValueError(f"Unexpected {name} source digest.")
+            src = work / name
+            src.mkdir()
+            subprocess.run(["tar", "-xzf", str(archive), "--strip-components=1", "--no-same-owner"],
+                           cwd=src, check=True)
+            flags = ["./configure", "--disable-zipfs", "--disable-rpath"]
+            if name == "tk":
+                flags.extend(("--enable-xft", f"--with-tcl={work}/tcl/unix"))
+            subprocess.run(flags, cwd=src / "unix", check=True)
+            target = "libtclstub.a" if name == "tcl" else library.name
+            subprocess.run(["make", "-s", "-j2", target], cwd=src / "unix", check=True)
+        shutil.copy2(work / "tk/unix" / library.name, library)
 
 
 def _sign_macos_bundle(bundle: Path) -> None:
@@ -253,6 +293,8 @@ def build(output: Path, python_home: Path, uv: str, *, with_installer: bool = Fa
         for link in runtime.rglob("*"):
             if link.is_symlink() and not link.resolve(strict=True).is_relative_to(runtime):
                 raise ValueError("The bundled Python has an external link.")
+        if not mac:
+            _linux_tk(runtime, stage)
         env = {**os.environ, "UV_NO_CACHE": "1", "TMPDIR": str(stage), "PYTHONDONTWRITEBYTECODE": "1"}
         requirements = stage / "requirements.txt"
         subprocess.run([uv, "--no-config", "export", "--locked", "--no-dev", "--no-emit-project", "--extra", "drive",
@@ -264,6 +306,9 @@ def build(output: Path, python_home: Path, uv: str, *, with_installer: bool = Fa
             raise ValueError("Python dependencies would be installed outside the bundle.")
         cmd = [uv, "--no-config", "pip", "sync", "--require-hashes", "--strict", "--python", str(python),
                "--target", str(packages), str(requirements)]
+        if not mac:
+            # Identical wheel files can share an inode. The updater rejects tar hard links.
+            cmd.extend(("--link-mode", "copy"))
         if mac and arch == "x64":
             # Intel macOS may need the locked cryptography source distribution.
             # Link OpenSSL statically so the shipped runtime does not need Homebrew.
@@ -348,6 +393,11 @@ def build(output: Path, python_home: Path, uv: str, *, with_installer: bool = Fa
             subprocess.run(["codesign", "--verify", "--deep", "--strict", str(extracted / bundle.name)], check=True)
         subprocess.run([str(extracted / bundle.name / launcher.relative_to(bundle)), "--sandbox-smoke"],
                        cwd=extracted, env=env, timeout=45, check=True)
+        if not mac:
+            relocated = extracted / bundle.name
+            subprocess.run([str(relocated / "runtime/bin/python3"), "-B", "-m", "unittest",
+                            "tests.test_desktop_typography"], cwd=relocated / "app", env=env,
+                           timeout=45, check=True)
         installer_info: dict = {}
         if with_installer:
             if mac:

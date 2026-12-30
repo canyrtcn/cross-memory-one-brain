@@ -46,6 +46,26 @@ class ReleaseUpdates(unittest.TestCase):
         self.running = self.root / "old"
         source(self.running, "1.8.0")
 
+    def test_linux_tk_keeps_xft_and_rejects_unverified_build_inputs(self):
+        from tools.build_unix import _linux_tk
+        library = self.root / "runtime/lib/libtcl9tk9.0.so"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"libXft.so.2")
+        with patch("tools.build_unix.urlopen") as download, patch("tools.build_unix.subprocess.run") as run:
+            _linux_tk(self.root / "runtime", self.root)
+            download.assert_not_called()
+            library.write_bytes(b"original")
+            with patch("tools.build_unix.subprocess.check_output", return_value="9.1.0"):
+                with self.assertRaisesRegex(ValueError, "pinned Tk"):
+                    _linux_tk(self.root / "runtime", self.root)
+            download.assert_not_called()
+            download.return_value = BytesIO(b"invalid archive")
+            with patch("tools.build_unix.subprocess.check_output", return_value="9.0.4"):
+                with self.assertRaisesRegex(ValueError, "source digest"):
+                    _linux_tk(self.root / "runtime", self.root)
+            run.assert_not_called()
+        self.assertEqual(library.read_bytes(), b"original")
+
     def test_linux_build_filters_only_bundled_terminal_aliases(self):
         from tools.build_unix import copy_runtime
         import tarfile

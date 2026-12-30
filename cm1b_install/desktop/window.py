@@ -15,6 +15,7 @@ from .appearance import button_style, combobox_style, composite_surface, glyph, 
 from .clients import Client, Desktop, find_clients
 from .connections import Status, change_integration, client_status, validate_vault
 from .localization import read_language, read_startup_view, save_language, save_startup_view, translate
+from .typography import Typography
 
 # The paper and clay of the README system map, and the obsidian and copper of its hero.
 PAPER = "#F8F4ED"
@@ -205,7 +206,7 @@ class InlinePrompt(tk.Frame):
             field.grid(row=0, column=1, sticky="ew")
         if names:
             self.names = line(3, "  ·  ".join(names))
-            self.names.configure(foreground=COPPER, font=(app.family, 10, "bold"))
+            self.names.configure(foreground=COPPER, font=app.face(10, bold=True))
 
         tk.Frame(card, background=DARK_LINE, height=1).grid(
             row=4, column=0, sticky="ew", pady=(px(18), px(14)))
@@ -263,16 +264,11 @@ class IntegrationWindow:
         self.rows: dict[str, tuple[Client, Status]] = {}
         self.route_labels = {}
         self.saved_routes = set()
-        available = {name.casefold(): name for name in font.families(root)}
-        faces = ("Inter", "Segoe UI Variable Text", "Helvetica Neue", "Segoe UI", "Cantarell", "Noto Sans", "Liberation Sans")
-        self.family = next((available[name.casefold()] for name in faces if name.casefold() in available),
-                           font.nametofont("TkDefaultFont", root=root).actual("family"))
-        display = ("Instrument Serif", "Georgia", "Noto Serif", "DejaVu Serif", "Liberation Serif")
-        self.display_family = next((available[name.casefold()] for name in display if name.casefold() in available), self.family)
-        self.path_font = font.Font(root=root, family=self.family, size=9)
-        self.list_font = font.Font(root=root, family=self.family, size=10)
-        # Keep the row and icon proportions when Tk is running on a high-DPI display.
-        self.scale = float(root.tk.call("tk", "scaling")) * 0.75
+        typography = Typography(root)
+        self.family, self.display_family = typography.family, typography.display_family
+        self.face, self.font_size, self.scale = typography.face, typography.size, typography.scale
+        self.path_font = font.Font(root=root, family=self.family, size=self.font_size(9))
+        self.list_font = font.Font(root=root, family=self.family, size=self.font_size(10))
         self.window_title()
         width = min(self.px(1180), round(root.winfo_screenwidth() * 0.94))
         height = min(self.px(768), round(root.winfo_screenheight() * 0.90))
@@ -463,34 +459,40 @@ class IntegrationWindow:
 
     def label(self, parent, text="", *, variable=None, size=10, bold=False, display=False, color=INK, background=CARD):
         label = tk.Label(parent, textvariable=variable, anchor="w", justify="left",
-                         font=(self.display_family if display else self.family, size, "bold" if bold else "normal"),
+                         font=self.face(size, bold=bold, display=display),
                          foreground=color, background=background, padx=0, pady=0)
         return self.caption(label, text) if text and variable is None else label
 
     def styles(self) -> None:
         style = ttk.Style(self.root)
         style.theme_use("clam")
+        style.configure(".", font=self.face(10), foreground=INK, background=CARD,
+                        selectbackground=CLAY, selectforeground=BRIGHT)
+        style.map(".", selectbackground=[("!focus", CLAY)], selectforeground=[("!focus", BRIGHT)])
+        self.root.option_add("*Text.selectBackground", CLAY)
+        self.root.option_add("*Text.selectForeground", BRIGHT)
+        self.root.option_add("*Text.inactiveSelectBackground", CLAY_DEEP)
+        self.root.option_add("*Listbox.selectBackground", CLAY)
+        self.root.option_add("*Listbox.selectForeground", CARD)
+        self.root.option_add("*Listbox.selectBorderWidth", 0)
         style.configure("TFrame", background=CARD)
         for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             try:
                 self.root.unbind_class("TCombobox", seq)
             except tk.TclError:
                 pass
-        style.configure("Updates.TCheckbutton", background=PAPER, foreground=INK, font=(self.family, 10),
-                        indicatorcolor=CARD, indicatorrelief="flat")
-        style.map("Updates.TCheckbutton",
-                  background=[("active", PAPER), ("disabled", PAPER), ("!disabled", PAPER)],
-                  foreground=[("disabled", MUTED), ("!disabled", INK)],
-                  indicatorcolor=[("selected", CLAY), ("pressed", CLAY_DEEP), ("!selected", CARD)])
-        style.configure("Card.TCheckbutton", background=CARD, foreground=INK, font=(self.family, 10),
-                        indicatorcolor=PAPER, indicatorrelief="flat")
-        style.map("Card.TCheckbutton",
-                  background=[("active", CARD), ("disabled", CARD), ("!disabled", CARD)],
-                  foreground=[("disabled", MUTED), ("!disabled", INK)],
-                  indicatorcolor=[("selected", CLAY), ("pressed", CLAY_DEEP), ("!selected", PAPER)])
-        style.configure("Backup.TEntry", padding=self.px(6), fieldbackground=PAPER, foreground=INK,
+        for name, ground, fill in (("Updates.TCheckbutton", PAPER, CARD), ("Card.TCheckbutton", CARD, PAPER)):
+            style.configure(name, background=ground, foreground=INK, font=self.face(10),
+                            indicatorsize=self.px(13), indicatormargin=(1, 1, self.px(4), 1),
+                            indicatorforeground=BRIGHT, upperbordercolor=OUTLINE, lowerbordercolor=OUTLINE)
+            style.map(name, background=[("disabled", ground), ("!disabled", ground)],
+                      foreground=[("disabled", MUTED), ("!disabled", INK)],
+                      indicatorbackground=[("disabled", "selected", MUTED), ("disabled", RULE),
+                                           ("pressed", CLAY_DEEP), ("selected", CLAY), ("!selected", fill)])
+        style.configure("Backup.TEntry", padding=self.px(6), fieldbackground=PAPER, foreground=INK, insertcolor=INK,
                         bordercolor=RULE, lightcolor=RULE, darkcolor=RULE)
-        style.map("Backup.TEntry", bordercolor=[("focus", CLAY)])
+        style.map("Backup.TEntry", bordercolor=[("focus", CLAY)], lightcolor=[("focus", CLAY)],
+                  darkcolor=[("focus", CLAY)])
         small = (self.px(9), self.px(5))
         route_padding = (self.px(4), self.px(5))
         regular = (self.px(13), self.px(8))
@@ -523,7 +525,7 @@ class IntegrationWindow:
                                                 ("active", PAPER, PAPER, 0)), (("selected", INK),), RAIL),
         ):
             self.style_images.extend(button_style(style, self.root, name, max(4, self.px(10)), padding,
-                                                   (self.family, size, "bold"), color, surfaces, changes, outer=outer))
+                                                   self.face(size, bold=True), color, surfaces, changes, outer=outer))
         for name, ground in (("Primary", OBSIDIAN), ("PaperPrimary", PAPER), ("Update", CARD), ("Reader", OBSIDIAN),
                              ("Quiet", PAPER), ("CardQuiet", CARD), ("Navigation", RAIL), ("Profile", PAPER),
                              ("Route", PAPER), ("RouteSelected", SELECTED)):
@@ -533,16 +535,14 @@ class IntegrationWindow:
                               ("Card", (CARD, CARD, INK, CLAY, RAIL)),
                               ("Reader", (OBSIDIAN, DARK_WELL, BRIGHT, COPPER, DARK_WELL))):
             self.style_images.extend(combobox_style(style, self.root, name, max(4, self.px(9)),
-                                                     (self.family, 10), (self.px(9), self.px(6)), palette))
+                                                     self.face(10), (self.px(9), self.px(6)), palette))
         style.configure("ComboboxPopdownFrame", bordercolor=OUTLINE)
-        self.root.option_add("*TCombobox*Listbox.font", (self.family, 10))
+        self.root.option_add("*TCombobox*Listbox.font", self.face(10))
         self.root.option_add("*TCombobox*Listbox.background", CARD)
         self.root.option_add("*TCombobox*Listbox.foreground", INK)
-        self.root.option_add("*TCombobox*Listbox.selectBackground", CLAY)
-        self.root.option_add("*TCombobox*Listbox.selectForeground", CARD)
         for name, height in (("Apps.Treeview", 56), ("Review.Treeview", 51)):
             style.layout(name, [("Treeview.treearea", {"sticky": "nswe"})])
-            style.configure(name, font=(self.family, 10), rowheight=self.px(height), background=PAPER,
+            style.configure(name, font=self.face(10), rowheight=self.px(height), background=PAPER,
                             fieldbackground=PAPER, foreground=INK, borderwidth=0, relief="flat")
             style.map(name, background=[("selected", SELECTED)], foreground=[("selected", CLAY_DEEP)])
             style.layout(f"{name}.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
@@ -734,7 +734,7 @@ class IntegrationWindow:
             return
         self.compact = compact
         for title in self.page_titles:
-            title.configure(font=(self.display_family, 25 if compact else 30))
+            title.configure(font=self.face(25 if compact else 30, display=True))
         self.root.columnconfigure(0, weight=int(compact), minsize=0 if compact else self.px(205))
         self.root.columnconfigure(1, weight=int(not compact))
         self.root.rowconfigure(0, weight=int(not compact))
@@ -866,7 +866,7 @@ class IntegrationWindow:
             row=0, column=1, sticky="w", padx=(0, self.px(12)))
 
         self.vault_picker = ttk.Combobox(panel, state="readonly", width=1, style="Vault.TCombobox",
-                                         font=(self.family, 10))
+                                         font=self.face(10))
         self.vault_picker.grid(row=0, column=2, sticky="ew")
         self.vault_picker.bind("<<ComboboxSelected>>", self.select_vault)
         self.browse_button = self.caption(ttk.Button(panel, command=self.browse, style="Quiet.TButton"), "Choose folder…")
@@ -899,7 +899,7 @@ class IntegrationWindow:
                                  selectmode="browse", height=4, style="Apps.Treeview")
         self.apps.grid(row=0, column=0, sticky="nsew")
         # Reserve space for both languages, including a wider platform font.
-        face = font.Font(root=self.root, family=self.family, size=9, weight="bold")
+        face = font.Font(root=self.root, family=self.family, size=self.font_size(9), weight="bold")
         longest = max(face.measure(translate(language, label)) for language in ("en", "tr")
                       for label in ("Connect", "Update", "Repair", "Restart…"))
         self.route_width = max(self.px(112), longest + self.px(34))

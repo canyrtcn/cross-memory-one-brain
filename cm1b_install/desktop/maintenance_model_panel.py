@@ -240,7 +240,7 @@ class MaintenanceModelPanel:
 
         app.label(controls, "Time (HH:MM)", size=9, bold=True).grid(row=0, column=2, sticky="w", padx=(0, px(6)), pady=(0, px(3)))
         self.sched_time_entry = ttk.Entry(controls, textvariable=self.sched_time, width=8,
-                                          style="Backup.TEntry", font=(app.family, 10))
+                                          style="Backup.TEntry", font=app.face(10))
         self.sched_time_entry.grid(row=1, column=2, sticky="w", padx=(0, px(6)))
         self.sched_time_entry.bind("<Return>", lambda _: self.change_archive_schedule("set"))
 
