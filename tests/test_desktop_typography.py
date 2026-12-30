@@ -52,7 +52,21 @@ class DesktopTypographyTests(unittest.TestCase):
                 typography.aqua = system == "aqua"
                 self.assertEqual(typography.scale, scale)
                 pixels = {1: 13, 1.25: 17, 1.5: 20, 2: 27}[scale]
-                self.assertEqual(typography.face(10)[1], pixels if system == "aqua" else -pixels)
+                for version in (8.6, 9.0):
+                    with patch("cm1b_install.desktop.typography.TkVersion", version):
+                        expected = (10 if version >= 9 else pixels) if system == "aqua" else -pixels
+                        self.assertEqual(typography.face(10)[1], expected)
+
+    def test_aqua_renders_body_text_at_the_windows_logical_size(self):
+        root = self.root()
+        typography = Typography(root)
+        if not typography.aqua:
+            self.skipTest("Aqua font metrics")
+        sample = "MMMMMMMMMM"
+        reference = ImageFont.truetype(str(FONTS / "CM1BSans-Regular.ttf"), 13)
+        actual = root.tk.call("font", "measure", typography.face(10), sample)
+        # Allow one logical pixel of glyph rounding, but not a second 4/3 conversion.
+        self.assertAlmostEqual(int(actual), reference.getlength(sample), delta=len(sample))
 
     def root(self):
         try:

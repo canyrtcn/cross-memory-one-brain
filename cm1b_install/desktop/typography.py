@@ -6,7 +6,7 @@ from functools import cache
 import os
 from pathlib import Path
 import sys
-from tkinter import font
+from tkinter import TkVersion, font
 
 FONTS = Path(__file__).resolve().with_name("assets") / "fonts"
 FACES = ("CM1BSans-Regular.ttf", "CM1BSans-Bold.ttf", "CM1BSerif-Regular.ttf", "CM1BMono-Regular.ttf")
@@ -94,8 +94,11 @@ class Typography:
         root.option_add("*TCombobox.font", self.face(10))
 
     def size(self, points: int) -> int:
-        # Match Windows rounding once at the target DPI. Cocoa uses logical point
-        # sizes directly. On Win32 and X11 negative Tk sizes request pixels.
+        # Tk 9 on Aqua already converts a positive point size to Cocoa units
+        # (tkMacOSXFont.c divides by 0.75). Converting here too enlarges it twice.
+        if self.aqua and TkVersion >= 9:
+            return points
+        # Tk 8.6 on Aqua takes logical units. Win32 and X11 take negative pixels.
         pixels = max(1, int(points * 96 / 72 * self.scale + 0.5))
         return pixels if self.aqua else -pixels
 
