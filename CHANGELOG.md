@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.32.4 (2026-12-31)
+
+- Detect sessions using another installation of the same release. Offer to restart Codex Desktop now or later and keep current CLI connections running.
+- Show a centered, branded switch prompt when an older desktop is running. Separate saved settings from active sessions and put Hermes restart and client settings refresh directly on the connection card.
+- Give unassigned workspaces a read-only recovery path without treating a filename as a project binding. Existing context fields and session hooks retain their meaning.
+- Restore missing discovery IDs on connection refresh and keep older active MCP sessions visible when another session connects. Preserve capture preferences and disabled registrations.
+- Recognize the 1.32.2 and 1.32.3 server files during migration. Detect an older CM1B desktop still running in the tray and guard against a stale package moving connections back.
+- Build the Linux desktop and its Xft-enabled Tk on Ubuntu 22.04 so Integrations can open on systems with glibc 2.35.
+
 ## 1.32.3 (2026-12-30)
 
 - Use bundled fonts for desktop text, headings and fixed-width text on Windows, macOS and Linux. Align control styling and text sizing across display scales.

@@ -138,24 +138,48 @@ def save(desktop, prefs):
         raise
 
 
+def newer_than_owner(desktop, version):
+    """Only called while the profile is locked. Pre-1.32.4 apps left just the update policy."""
+    from .updates import version_key
+    directory = desktop.state_dir / "desktop"
+    try:
+        receipt = read_private(directory / "instance-version")
+        if receipt is not None:
+            previous = receipt.decode("ascii")
+        else:
+            policy = json.loads(read_private(directory / "connection-updates.json") or b"{}")
+            previous = policy.get("version") if isinstance(policy, dict) else None
+        return isinstance(previous, str) and version_key(previous) < version_key(version)
+    except (OSError, ReviewError, ValueError, RuntimeError):
+        return False
+
+
 @contextmanager
 def instance(desktop, login, *, wait_for_exit=None):
     directory = private_directory(desktop.state_dir / "desktop")
-    signal = not login
     while True:
         lock = file_lock(filesafe(directory / "instance.lock"), timeout=0)
         try:
             lock.__enter__()
             break
         except TimeoutError:
-            if signal:
+            # Only a normal second launch raises the previous window. Showing
+            # the old Integrations page behind a pending upgrade is misleading.
+            waiting = wait_for_exit() if wait_for_exit is not None else None
+            if waiting:
+                continue
+            if not login and waiting is None:
                 replace_private(directory / "show", uuid4().hex.encode("ascii"))
-                signal = False
-            if wait_for_exit is None or not wait_for_exit():
-                yield False
-                return
+            yield False
+            return
     try:
-        yield True
+        from .updates import ROOT, project_data
+        owner = directory / "instance-version"
+        replace_private(owner, project_data(ROOT)[1].encode("ascii"))
+        try:
+            yield True
+        finally:
+            filesafe(owner).unlink(missing_ok=True)
     finally:
         lock.__exit__(None, None, None)
 

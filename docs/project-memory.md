@@ -60,6 +60,10 @@ For a bound checkout and an explicitly enabled connection, add `--capture-events
 
 `obsidian_project_context` defaults to a 1,500-character brief. It accepts `max_chars` from 400 to 4,000. The plain-text session hook defaults to 1,200 characters including its routing reminder. These are character limits on local context. The client controls model generation.
 
+When MCP returns `bound: false` and `resolution_source: unassigned`, the workspace has no confirmed project. This can happen even when the vault has relevant notes. If you need prior context, check `recovery.unverified_paths` with `obsidian_read_note` or call `obsidian_search` once with distinctive project terms. Confirm the project and status before using a note. Ask if multiple projects fit. Repeating the same lookup cannot establish a binding.
+
+These optional hints use at most three filenames from bounded listings of `wiki/projects`, `Projects` and `Inbox/automatic-notes`. They never assign a project, load its decisions or modify the vault. Session hooks stay silent on unbound workspaces. Older clients can ignore the extra field.
+
 The brief reserves room for one entry each from active decisions, captured decisions, pending project facts and preferences before adding more entries. Warnings stay ahead of these groups. Read `context_brief` even when a structured list is empty, since the JSON size limit can remove duplicate details. If `brief_truncated` is true and relevant detail is missing, request a larger brief or read the specific note. A brief is a selection, even when it fits.
 
 ## Optional Markdown change counts

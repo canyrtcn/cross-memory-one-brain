@@ -239,10 +239,12 @@ def _initial(manifest):
 
 def configure(desktop, enable):
     with _lock(desktop):
+        policy = _load(desktop)
         if not enable:
-            _save(desktop, {"enabled": False})
+            _save(desktop, {**policy, "enabled": False})
             return
         manifest = check_manifest(c.setup.PKG)
+        _check_version(policy, manifest["version"])
         _save(desktop, _initial(manifest))
 
 
@@ -277,6 +279,16 @@ def _active_rebuild(policy, version):
 def _signature(route):
     parts = (route.name, route.entry["command"], str(route.script))
     return sha256("\0".join(parts).encode()).hexdigest()
+
+
+def _check_version(policy, version):
+    """A stale desktop must not move a profile back, even on a manual refresh."""
+    if "version" not in policy:
+        return
+    current, previous = version_key(version), version_key(policy["version"])
+    if (current < previous or (current == previous and policy.get("target") != _target()
+                              and not _active_rebuild(policy, version))):
+        raise ValueError("Review package location or version")
 
 
 def _known(path, data, approved):
@@ -332,7 +344,8 @@ def _plan(client, config, route, approved, *, rename=False, link_only=False):
     _, index, _ = c.setup.stdio_target(route.entry)
     args = list(route.entry["args"])
     args[index] = str(server)
-    entry = {**route.entry, "command": str(c.integration_python()), "args": args}
+    env = {**route.entry.get("env", {}), "CM1B_CONNECTION_ID": c.connection_id(client, route.vault)}
+    entry = {**route.entry, "command": str(c.integration_python()), "args": args, "env": env}
     if rename or entry != route.entry:
         after = config.codex_display_name(entry) if rename else config.edit(route.name, entry)
         if after != config.before:
@@ -387,7 +400,11 @@ def _update(desktop, client, vault, approved, policy, probe):
                     raise ValueError("Unrecognized server")
             policy["routes"][key] = _signature(route)
         rename = _plain_codex_key(client, config, route)
-        if not rename and not c.needs_upgrade(client, route):
+        # Older upgrades changed the path but omitted the profile-scoped discovery ID.
+        # Never edit a protected legacy Codex registration merely to add diagnostics.
+        if (not rename and not c.needs_upgrade(client, route)
+                and (route.entry.get("env", {}).get("CM1B_CONNECTION_ID") == key
+                     or (client.kind == "codex" and route.name == "cm1b"))):
             return False
         changes, expected = _plan(client, config, route, approved, rename=rename)
         expected_name = "CM1B" if rename else route.name
@@ -473,6 +490,8 @@ def refresh_one(desktop, client, status, *, probe=None):
         if name in manifest["files"]:
             approved[name].append(manifest["files"][name])
     with _lock(desktop), c.integration_locks(desktop, client, vault):
+        policy = _load(desktop)
+        _check_version(policy, manifest["version"])
         config, route = _current(client)
         _guard(client, route, vault)
         if (status != c.client_status(desktop, client) or route.name != status.server_name
@@ -490,6 +509,12 @@ def refresh_one(desktop, client, status, *, probe=None):
                     or actual.entry != expected or actual.vault != vault or not actual.enabled
                     or c.needs_upgrade(client, actual)):
                 raise RuntimeError("Connection verification failed")
+            # Persist the verified route before committing the profile. A failed policy
+            # write must roll the client back, not leave an unrecognized registration.
+            if policy.get("enabled") is True:
+                policy.update(version=manifest["version"], target=_target())
+                policy["routes"][c.connection_id(client, vault)] = _signature(actual)
+                _save(desktop, policy)
 
         _guard(client, route, vault)
         if c.setup.read_existing(client.config) != config.before:
@@ -513,10 +538,10 @@ def reconcile(desktop, entries):
         version = version_key(manifest["version"])
         previous = version_key(policy["version"])
         moved = version == previous and policy["target"] != _target()
-        if (version < previous or (moved and not _active_rebuild(policy, manifest["version"]))
-                or install_kind(c.setup.PKG, desktop.platform) in ("mounted_dmg", "translocated")):
+        _check_version(policy, manifest["version"])
+        if install_kind(c.setup.PKG, desktop.platform) in ("mounted_dmg", "translocated"):
             raise ValueError("Review package location or version")
-        # Git release payloads up to v1.32.1, plus this and the last verified
+        # Git release payloads up to v1.32.3, plus this and the last verified
         # package. A local modification is not a trusted migration source.
         approved = json.loads(Path(__file__).with_name("managed_releases.json").read_bytes())
         runtime = {name: digest for name, digest in manifest["files"].items() if name in approved}

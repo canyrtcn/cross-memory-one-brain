@@ -109,10 +109,22 @@ class DesktopIntegrations(unittest.TestCase):
         previous["server_start"] -= 1  # Reused PID.
         review_queue.replace_private(receipt, review_queue.encode(previous))
         self.assertFalse(client_status(self.desktop, client).last_other_version)
+        self.assertFalse(client_status(self.desktop, client).active_version)
         previous["server_start"] = live.create_time()
         from tools.release_manifest import project_data
         previous["version"] = project_data(Path(__file__).resolve().parents[1])[1]
         review_queue.replace_private(receipt, review_queue.encode(previous))
+        self.assertFalse(client_status(self.desktop, client).last_other_version)
+        self.assertEqual(client_status(self.desktop, client).active_version, previous["version"])
+        # A short-lived current probe cannot hide an older session which is still running.
+        review_queue.replace_private(receipt, review_queue.encode(dict(previous, version="1.32.2", secret="omit")))
+        review_queue.record_discovery(receipt, dict(previous, server_pid=0))
+        self.assertNotIn(b"secret", receipt.read_bytes())
+        self.assertEqual(client_status(self.desktop, client).last_other_version, "1.32.2")
+        self.assertEqual(last_discovery(self.desktop, client, self.vault)[1], previous["version"])
+        stale = json.loads(receipt.read_bytes())
+        stale["peers"][0]["server_start"] -= 1
+        review_queue.replace_private(receipt, review_queue.encode(stale))
         self.assertFalse(client_status(self.desktop, client).last_other_version)
         review_queue.replace_private(receipt, b"[]")
         self.assertIsNone(last_discovery(self.desktop, client, self.vault))

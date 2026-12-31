@@ -51,11 +51,11 @@ class UpdateHandoff:
     def wait(self):
         import tkinter as tk
         from tkinter import ttk
-        from .appearance import button_style
+        from .appearance import button_style, center_window
         from .localization import read_language, translate
         from .typography import Typography
         from .updates import ROOT, project_data
-        from .window import CARD, CLAY, INK, PAPER, RAIL, SELECTED
+        from .window import CARD, CLAY, INK, MUTED, PAPER, RAIL, RULE, SELECTED, brand_window
 
         if self.frame is None:
             language = read_language(self.desktop.state_dir)
@@ -67,26 +67,67 @@ class UpdateHandoff:
             def t(message, **values):
                 return translate(language, message, **values)
 
-            self.resume = tk.BooleanVar(self.root)
-            self.frame = tk.Frame(self.root, bg=PAPER, padx=px(26), pady=px(22))
+            root = self.root
+            self.resume = tk.BooleanVar(root)
+            self.logo = brand_window(root, px(42))
+            root.configure(bg=PAPER)
+            self.frame = tk.Frame(root, bg=PAPER, padx=px(24), pady=px(20))
             self.frame.pack(fill="both", expand=True)
-            title = t("CM1B {version} is ready", version=project_data(ROOT)[1])
-            self.root.title(title)
-            tk.Label(self.frame, bg=PAPER, fg=INK, text=title, font=typography.face(19, display=True)).pack(anchor="w")
-            hint = t("Finish your work and quit the previous CM1B. If it stays in the tray, choose Quit CM1B there. "
-                     "This window will continue automatically. Keep the previous folder until you check your connections.")
-            tk.Label(self.frame, bg=PAPER, fg=INK, text=hint, justify="left",
-                     wraplength=px(390)).pack(anchor="w", pady=px(14))
+            title = t("Switch to CM1B {version}", version=project_data(ROOT)[1])
+            root.title(title)
+            width = min(px(430), max(px(240), root.winfo_screenwidth() - px(100)))
+
+            def line(parent, text, size, color=INK, *, bold=False, inset=0):
+                return tk.Label(parent, bg=parent["bg"], fg=color, text=text, anchor="w",
+                                font=typography.face(size, bold=bold), padx=0, pady=0,
+                                wraplength=width - px(inset), justify="left")
+
+            header = tk.Frame(self.frame, bg=PAPER)
+            header.pack(fill="x")
+            tk.Label(header, image=self.logo, bg=PAPER, borderwidth=0).pack(side="left", padx=(0, px(13)))
+            line(header, title, 15, bold=True, inset=60).pack(fill="x")
+            line(header, t("The previous version is still open."), 10, CLAY, inset=60).pack(fill="x")
+            steps = tk.Frame(self.frame, bg=CARD, padx=px(14), pady=px(12),
+                             highlightbackground=RULE, highlightthickness=1)
+            steps.pack(fill="x", pady=(px(18), px(12)))
+            steps.columnconfigure(1, weight=1)
+            if sys.platform == "win32":
+                first = t("Right-click the CM1B icon by the clock. If it is hidden, open the ^ menu.")
+            elif sys.platform == "darwin":
+                first = t("Click the CM1B icon in the menu bar at the top of your screen.")
+            else:
+                first = t("Open the CM1B menu in the system tray.")
+            for i, message in enumerate((first, t("Choose Quit CM1B. If there is no tray icon, close the previous CM1B window."))):
+                pad = (px(10) if i else 0, 0)
+                line(steps, str(i + 1), 11, CLAY, bold=True).grid(row=i, column=0, sticky="nw", padx=(0, px(12)), pady=pad)
+                line(steps, message, 11, inset=56).grid(row=i, column=1, sticky="ew", pady=pad)
+            line(self.frame, t("Keep this window open. The new version will start automatically. "
+                               "Codex and Hermes can stay open."), 10, MUTED).pack(fill="x")
             cancel = lambda: self.resume.set(False)
             style = ttk.Style(self.root)
             style.theme_use("clam")
             surfaces = ((None, RAIL, RAIL, 0), ("focus", CARD, CLAY, 2), ("active", SELECTED, SELECTED, 0))
             self.images = button_style(style, self.root, "Handoff", px(10), (px(13), px(8)),
                                        typography.face(10, bold=True), INK, surfaces, outer=PAPER)
-            ttk.Button(self.frame, text=t("Cancel"), command=cancel, style="Handoff.TButton").pack(anchor="e")
-            self.root.protocol("WM_DELETE_WINDOW", cancel)
-            self.root.deiconify()
-            self.root.lift()
+            self.defer = ttk.Button(self.frame, text=t("Not now"), command=cancel, style="Handoff.TButton")
+            self.defer.pack(anchor="e", pady=(px(14), 0))
+            root.protocol("WM_DELETE_WINDOW", cancel)
+            root.bind("<Escape>", lambda event: cancel())
+            root.update_idletasks()
+            w, h = root.winfo_reqwidth(), root.winfo_reqheight()
+            x, y = (root.winfo_screenwidth() - w) // 2, (root.winfo_screenheight() - h) // 2
+            root.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
+            root.minsize(w, h)
+            if sys.platform == "win32":
+                root.attributes("-alpha", 0)
+            root.deiconify()
+            root.update_idletasks()
+            if sys.platform == "win32":
+                try:
+                    center_window(root)
+                finally:
+                    root.attributes("-alpha", 1)
+            root.lift()
         timer = self.root.after(700, self.resume.set, True)
         try:
             self.root.wait_variable(self.resume)
@@ -97,6 +138,7 @@ class UpdateHandoff:
     def finish(self):
         if self.frame is not None:
             self.root.withdraw()
+            self.root.unbind("<Escape>")
             self.frame.destroy()
 
 
@@ -146,15 +188,22 @@ def main() -> int:
                 root.after(200, window.close)
             root.mainloop()
     else:
-        from .background import instance, options
+        from .background import instance, newer_than_owner, options
         desktop = Desktop.current()
         if args.login and not options(desktop)["login"]:
             root.destroy()
             return 0
-        from .updates import launched_by_updater
+        from .updates import ROOT, launched_by_updater, project_data
         handoff = UpdateHandoff(root, desktop)
-        updating = not args.login and launched_by_updater(desktop.state_dir, desktop.env)
-        with instance(desktop, args.login, wait_for_exit=handoff.wait if updating else None) as first:
+
+        def on_conflict():
+            # A manual start of a newer package must not silently reopen the old tray app.
+            if (handoff.frame is not None or launched_by_updater(desktop.state_dir, desktop.env)
+                    or newer_than_owner(desktop, project_data(ROOT)[1])):
+                return handoff.wait()
+            return None
+
+        with instance(desktop, args.login, wait_for_exit=None if args.login else on_conflict) as first:
             if not first:
                 root.destroy()
                 return 0

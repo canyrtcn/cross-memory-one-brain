@@ -41,6 +41,7 @@ cm1b_install/desktop/assets/providers/opencode.png.b64
 cm1b_install/desktop/auto_connections.py
 cm1b_install/desktop/background.py
 cm1b_install/desktop/clients.py
+cm1b_install/desktop/codex_restart.py
 cm1b_install/desktop/connections.py
 cm1b_install/desktop/diagnostics.py
 cm1b_install/desktop/embedding_panel.py
@@ -55,6 +56,7 @@ cm1b_install/desktop/native_profiles.py
 cm1b_install/desktop/profile_json.py
 cm1b_install/desktop/review_cards.py
 cm1b_install/desktop/review_panel.py
+cm1b_install/desktop/runtime_status.py
 cm1b_install/desktop/settings_panel.py
 cm1b_install/desktop/tray_host.py
 cm1b_install/desktop/typography.py

@@ -10,15 +10,28 @@ jobs:
   package:
     name: Build and open ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
+    # Compile the Linux launcher and Xft Tk against the oldest tested libc.
+    # macOS jobs run directly on their hosts.
+    container: ${{ matrix.image }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, asset: CM1B-Linux-x64}
+          - {os: ubuntu-latest, asset: CM1B-Linux-x64, image: 'ubuntu:22.04'}
           - {os: macos-15, asset: CM1B-macOS-arm64}
           - {os: macos-15-intel, asset: CM1B-macOS-x64}
     steps:
+      - name: Prepare the Linux build and display environment
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -eu
+          apt-get update
+          apt-get install --no-install-recommends -y ca-certificates curl git build-essential xz-utils unzip xvfb xauth fonts-dejavu-core libx11-dev libxft-dev libxext-dev libxrender-dev libfontconfig1-dev zlib1g-dev pkg-config desktop-file-utils
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.35"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -27,11 +40,6 @@ jobs:
           version: "0.12.17"
           python-version: "3.14"
           enable-cache: false
-      - name: Install the Linux display server and desktop validation tools
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y xvfb xauth libx11-dev libxft-dev libxext-dev libxrender-dev libfontconfig1-dev zlib1g-dev pkg-config desktop-file-utils
       - name: Build the bundle, native installer, and verify a relocated GUI launch
         shell: bash
         env:
@@ -50,9 +58,9 @@ jobs:
             test -f "$output/$PACKAGE_NAME.deb"
             test -f "$output/$PACKAGE_NAME.deb.sha256"
             # End-to-end Debian package install, launch through /usr/bin/cm1b, and clean uninstall
-            sudo apt-get install -y "$output/$PACKAGE_NAME.deb"
+            apt-get install -y "$output/$PACKAGE_NAME.deb"
             xvfb-run -a cm1b --sandbox-smoke
-            sudo apt-get remove -y cm1b
+            apt-get remove -y cm1b
             test ! -e /opt/cm1b
           else
             if [[ "$(uname -m)" == x86_64 ]]; then

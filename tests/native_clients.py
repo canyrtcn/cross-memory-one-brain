@@ -284,6 +284,11 @@ def register_from_desktop(clients: dict, desktop: Desktop) -> None:
 
 async def handoff(entries: dict, project: Path, vault: Path, desktop=False) -> dict[str, set[str]]:
     inventories = {}
+    workspace = project / "RiverAtlas"
+    workspace.mkdir()
+    hint = "Inbox/automatic-notes/RiverAtlas and Bay Portal.md"
+    (vault / hint).parent.mkdir(parents=True, exist_ok=True)
+    (vault / hint).write_text("Synthetic context for verification.", encoding="utf-8")
     with anyio.fail_after(105):
         for index, (kind, entry) in enumerate(entries.items()):
             env = {**os.environ, **entry.get("env", {})}
@@ -299,6 +304,12 @@ async def handoff(entries: dict, project: Path, vault: Path, desktop=False) -> d
                 assert response.nextCursor is None, f"{kind} tool list unexpectedly needs pagination"
                 inventories[kind] = {tool.name for tool in response.tools}
                 assert EXPECTED_TOOLS <= inventories[kind], (kind, EXPECTED_TOOLS - inventories[kind])
+                context = await call_tool(client, "obsidian_project_context", {"workspace": str(workspace)})
+                assert not context["bound"] and not context["active_decisions"], kind
+                assert context["recovery"]["unverified_paths"] == [hint], kind
+                assert "Synthetic context" not in json.dumps(context), kind
+                confirmed = await call_tool(client, "obsidian_read_note", {"path": hint})
+                assert "Synthetic context" in confirmed["content"], kind
                 if index:
                     old = f"Inbox/example-{index - 1}.md"
                     read = await call_tool(client, "obsidian_read_note", {"path": old})

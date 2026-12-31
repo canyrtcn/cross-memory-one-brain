@@ -126,6 +126,57 @@ class VaultTriageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pb.record_note_feedback(self.vault, "../escape.md", "wrong")
 
+    def test_unassigned_mcp_offers_bounded_verified_by_user_filenames_only(self):
+        work = self.root / "RiverAtlas"
+        work.mkdir()
+        candidate = "Inbox/automatic-notes/RiverAtlas and Bay Portal.md"
+        self.note(candidate, "PRIVATE BODY")
+        self.note("wiki/projects/RiverAtlasExtra.md", "unrelated")
+        self.note("wiki/projects/OtherRiverAtlas.md", "unrelated")
+        self.note("wiki/projects/.RiverAtlas.md", "private")
+        self.note("wiki/projects/RiverAtlas.md", "not an approved binding")
+        self.note("Private/RiverAtlas.md", "private")
+        before = self.snapshot()
+        with patch.object(ops, "build_entity_index", side_effect=AssertionError), \
+                patch.object(pb, "_detect_git_repo_info", side_effect=AssertionError), \
+                patch.object(pb, "pending_drafts", side_effect=AssertionError):
+            raw = server.obsidian_project_context(workspace=str(work), max_chars=400)
+            result = json.loads(raw)
+            recovery = result.pop("recovery")
+            self.assertEqual(result, pb.build_project_context(self.vault, workspace=str(work)))
+            self.assertFalse(result["bound"])
+            self.assertEqual(recovery["unverified_paths"], ["wiki/projects/RiverAtlas.md", candidate])
+            self.assertIn("obsidian_search", recovery["next_step"])
+            self.assertNotIn("PRIVATE BODY", raw)
+            self.assertNotIn(str(work), raw)
+            self.assertEqual(pb.format_session_orientation(self.vault, work), "")
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse(pb.list_bindings(self.vault))
+        self.assertFalse(pb._usage_path(self.vault, self.state).exists())
+        (self.root / "repo").mkdir()
+        self.note("Projects/repo.md", "generic")
+        for workspace in ("", "relative", str(work / "missing"), str(self.vault), str(self.root / "repo")):
+            self.assertFalse(json.loads(server.obsidian_project_context(workspace=workspace))["recovery"]["unverified_paths"])
+        for i in range(10):
+            self.note(f"wiki/projects/RiverAtlas-{i}.md", "ambiguous")
+        self.assertEqual(len(pb.unbound_candidates(self.vault, str(work), 1200)), 3)
+
+    def test_unassigned_mcp_skips_linked_parents_and_files(self):
+        work = self.root / "RiverAtlas"
+        work.mkdir()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "projects").mkdir()
+        (outside / "projects/RiverAtlas.md").write_bytes(b"outside")
+        target = outside / "RiverAtlas.md"
+        target.write_bytes(b"outside")
+        try:
+            (self.vault / "wiki").symlink_to(outside, target_is_directory=True)
+            (self.vault / "Projects/RiverAtlas.md").symlink_to(target)
+        except OSError:
+            self.skipTest("Creating symbolic links is unavailable.")
+        self.assertEqual(pb.unbound_candidates(self.vault, str(work), 1500), [])
+
     def test_no_unbound_work_and_no_count_for_elided_children(self):
         with patch.object(ops, "build_entity_index", side_effect=AssertionError), \
                 patch.object(pb, "_detect_git_repo_info", side_effect=AssertionError), \

@@ -321,7 +321,9 @@ class BackgroundTests(unittest.TestCase):
             with bg.instance(self.desktop, False, wait_for_exit=cancel) as obtained:
                 self.assertFalse(obtained)
             cancel.assert_called_once()
+            self.assertFalse((self.desktop.state_dir / "desktop/show").exists())
             def finish():
+                self.assertFalse((self.desktop.state_dir / "desktop/show").exists())
                 old.close()
                 return True
             with bg.instance(self.desktop, False, wait_for_exit=finish) as obtained:
@@ -403,6 +405,21 @@ class BackgroundTests(unittest.TestCase):
         for invalid in ("drafts:0", "drafts:-2", "drafts:private", "test\nquit"):
             with self.assertRaises(ValueError):
                 notice_text(invalid, True)
+
+    def test_new_package_detects_stale_tray_owner_and_legacy_profile(self):
+        from tools.release_manifest import ROOT, project_data
+        version = project_data(ROOT)[1]
+        directory = self.desktop.state_dir / "desktop"
+        directory.mkdir(mode=0o700, exist_ok=True, parents=True)
+        (directory / "connection-updates.json").write_bytes(b'{"enabled":true,"version":"1.32.2"}')
+        self.assertTrue(bg.newer_than_owner(self.desktop, version))
+        with bg.instance(self.desktop, False):
+            self.assertFalse(bg.newer_than_owner(self.desktop, version))
+            self.assertTrue(bg.newer_than_owner(self.desktop, "999.0.0"))
+            self.assertFalse(bg.newer_than_owner(self.desktop, "1.30.0"))
+        self.assertFalse((directory / "instance-version").exists())
+        (directory / "connection-updates.json").write_bytes(b'{"version":"broken"}')
+        self.assertFalse(bg.newer_than_owner(self.desktop, version))
 
     def test_single_instance_signals_for_manual_launch(self):
         with bg.instance(self.desktop, False) as primary:

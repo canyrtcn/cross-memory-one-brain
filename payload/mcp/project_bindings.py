@@ -1031,6 +1031,55 @@ def _append_project_highlights(lines: list[str], children: dict, max_chars: int)
     return omitted
 
 
+def unbound_candidates(vault: Path, workspace: str, max_chars: int) -> list[str]:
+    """MCP-only hints. Inspect bounded directory listings, never note bodies or the index."""
+    try:
+        ws = _normalize_workspace_dir(workspace)
+        name = ws.name.casefold()
+        if (not 4 <= len(name) <= 80 or not any(c.isalpha() for c in name)
+                or name in {"home", "users", "temp", "test", "tests", "repo", "main", "master",
+                            "work", "workspace", "workspaces", "code", "project", "projects",
+                            "downloads", "documents", "desktop", "source", "build", "default"}
+                or ws == Path.home() or ws == vault or ws.is_relative_to(vault)):
+            return []
+    except (OSError, ValueError, RuntimeError):
+        return []
+    pattern = re.compile(r"(?<![^\W_])" + re.escape(name) + r"(?![^\W_])")
+    matches = []
+    for priority, folder in enumerate(("wiki/projects", "Projects", "Inbox/automatic-notes")):
+        try:
+            directory = vault
+            for component in folder.split("/"):
+                directory = directory / component
+                info = directory.lstat()
+                if vault_ops._linked(info) or not stat.S_ISDIR(info.st_mode):
+                    break
+            else:
+                with os.scandir(directory) as entries:
+                    for i, entry in enumerate(entries):
+                        if i >= 1024:
+                            break
+                        rel = Path(folder, entry.name)
+                        if (rel.suffix.lower() != ".md" or vault_ops._excluded_note(rel)
+                                or not entry.name.isprintable() or entry.name.startswith(".")
+                                or not pattern.search(rel.stem.casefold())):
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                        if not vault_ops._linked(info) and stat.S_ISREG(info.st_mode):
+                            matches.append((rel.stem.casefold() != name, priority, rel.as_posix()))
+        except OSError:
+            continue
+    budget = max(400, min(int(max_chars), 4000)) // 2
+    paths = []
+    for _, _, path in sorted(matches):
+        if len(path) <= min(220, budget):
+            paths.append(path)
+            budget -= len(path)
+            if len(paths) == 3:
+                break
+    return paths
+
+
 def build_project_context(
     vault: Path,
     *,

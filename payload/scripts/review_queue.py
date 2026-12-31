@@ -145,6 +145,43 @@ def private_directory(path: Path) -> Path:
     return path
 
 
+def discovery_alive(data):
+    """Match both PID and process creation time. A historical receipt is not a live session."""
+    pid = data.get("server_pid")
+    if type(pid) is not int or not 0 < pid < 2**32:
+        return False
+    try:
+        import psutil
+    except ImportError:
+        return False
+    try:
+        proc = psutil.Process(pid)
+        return (proc.create_time() == data.get("server_start") and proc.is_running()
+                and proc.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD))
+    except (psutil.Error, OSError, RuntimeError, ValueError, OverflowError):
+        return False
+
+
+def record_discovery(path: Path, receipt: dict):
+    """Keep the latest discovery backward compatible, plus bounded still-live peers."""
+    private_directory(path.parent)
+    with file_lock(filesafe(path.with_suffix(".lock")), timeout=0.25):
+        try:
+            last = json.loads(read_private(path) or b"{}")
+        except (ValueError, RecursionError):
+            last = {}
+        peers = []
+        if isinstance(last, dict):
+            earlier = last.get("peers")
+            for row in [last, *(earlier[:31] if isinstance(earlier, list) else [])]:
+                if (isinstance(row, dict) and row.get("server_pid") != receipt.get("server_pid")
+                        and isinstance(row.get("version"), str)
+                        and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", row["version"])
+                        and discovery_alive(row)):
+                    peers.append({k: row[k] for k in ("server_pid", "server_start", "version")})
+        replace_private(path, encode({**receipt, **({"peers": peers} if peers else {})}))
+
+
 def read_private(path: Path) -> bytes | None:
     try:
         with filesafe(path).open("rb") as stream:

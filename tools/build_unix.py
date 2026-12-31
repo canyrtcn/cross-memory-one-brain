@@ -248,7 +248,7 @@ def _build_linux_deb(bundle: Path, output: Path, version: str, arch: str, stage:
         f"Architecture: {deb_arch}\n"
         f"Maintainer: {maintainer}\n"
         f"Homepage: https://github.com/canyrtcn/cross-memory-one-brain\n"
-        f"Depends: libc6 (>= 2.17), libx11-6, libxft2, libxext6, libfontconfig1\n"
+        f"Depends: libc6 (>= 2.35), libx11-6, libxft2, libxext6, libfontconfig1\n"
         f"Installed-Size: {installed_kb}\n"
         f"Description: Cross Memory One Brain (CM1B)\n"
         f" Local-first Obsidian second brain and MCP server for AI agents.\n"

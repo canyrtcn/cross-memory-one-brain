@@ -156,11 +156,15 @@ class UpdatesPanel(tk.Frame):
             result = auto_connections.reconcile(app.desktop, entries)
             # The user may have repaired a connection while we waited for a client to exit.
             refreshed = [(client, client_status(app.desktop, client)) for client, _ in entries]
-            return result, refreshed
+            from .runtime_status import observe
+            return result, observe(app.desktop, refreshed)
 
         def done(data):
             self.result, rows = data
-            if rows and rows != entries:
+            if rows and (rows != entries or any(
+                    (s.sessions, s.previous_package, s.codex_hosts, s.active_version, s.profile_updates, s.profile_issues) !=
+                    (old.sessions, old.previous_package, old.codex_hosts, old.active_version, old.profile_updates, old.profile_issues)
+                    for (_, s), (_, old) in zip(rows, entries))):
                 app.set_rows(rows)
             self.describe_connections()
             if self.result.waiting:
@@ -180,7 +184,8 @@ class UpdatesPanel(tk.Frame):
         return [item for item, (client, status) in self.app.rows.items()
                 if client.installed and (
                     status.state in ("Needs repair", "Check settings") or
-                    ((status.upgrade_available or status.name_update or status.last_other_version) and status.vault in self.app.vaults))]
+                    ((status.upgrade_available or status.name_update or status.needs_switch
+                      or status.profile_updates or status.profile_issues) and status.vault in self.app.vaults))]
 
     def announce_connections(self):
         # Give the automatic pass a chance to fix a stale route before notifying.

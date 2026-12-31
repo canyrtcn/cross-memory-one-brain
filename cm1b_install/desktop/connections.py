@@ -5,7 +5,7 @@ import codecs
 from datetime import datetime
 from functools import lru_cache
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import io
 import json
@@ -60,6 +60,31 @@ class Status:
     name_update: bool = False
     # A discovery receipt is historical evidence, never proof a process is running.
     last_other_version: str = ""
+    # Display evidence, never part of the configuration change guard.
+    active_version: str = field(default="", compare=False)
+    # Observations only. Never use a process snapshot as authorization to write.
+    sessions: tuple[tuple[str, str], ...] = field(default=(), compare=False)
+    # Labels whose live MCP route differs even though the release number matches.
+    previous_package: tuple[str, ...] = field(default=(), compare=False)
+    codex_hosts: tuple = field(default=(), compare=False)
+    profile_updates: tuple = field(default=(), compare=False)
+    profile_issues: tuple[str, ...] = field(default=(), compare=False)
+
+    @property
+    def other_version(self):
+        return self.last_other_version or next(
+            (v for _, v in self.sessions if v != _package_version(setup.PKG)),
+            _package_version(setup.PKG) if self.previous_package else "")
+
+    def labels_for(self, version):
+        """Keep a current CLI (or another profile) out of a stale build's caption."""
+        if self.previous_package and version == _package_version(setup.PKG):
+            return set(self.previous_package)
+        return {key for key, value in self.sessions if value == version}
+
+    @property
+    def needs_switch(self):
+        return bool(self.other_version)
 
 
 @dataclass(frozen=True)
@@ -182,7 +207,13 @@ class Configuration:
             # Keep unchanged fields and their comments inside an existing entry.
             for key, value in entry.items():
                 if self.servers[name].get(key) != value or key not in self.servers[name]:
-                    servers[name][key] = value
+                    if (key == "env" and self.format in ("toml", "yaml") and isinstance(value, dict)
+                            and isinstance(servers[name].get(key), dict) and set(servers[name][key]) <= set(value)):
+                        for var, item in value.items():
+                            if var not in servers[name][key] or servers[name][key][var] != item:
+                                servers[name][key][var] = item
+                    else:
+                        servers[name][key] = value
         else:
             servers[name] = entry
 
@@ -220,6 +251,24 @@ class Configuration:
         return (codecs.BOM_UTF8 if self.before.startswith(codecs.BOM_UTF8) else b"") + updated.encode("utf-8")
 
 
+def shared_hermes_script(client, script):
+    """Older named profiles can explicitly point at the parent Hermes skill."""
+    if client.kind != "hermes" or client.config.parent.parent.name != "profiles":
+        return False
+    root = client.config.parent.parent.parent
+    if script != setup.payload_mapping(root)[0][1]:
+        return False
+    try:
+        if script.resolve(strict=True) != script or client.config.resolve(strict=True) != client.config:
+            return False
+        data = setup.read_existing(script)
+        known = json.loads(Path(__file__).with_name("managed_releases.json").read_bytes())
+        return bool(data and (data == SERVER.read_bytes() or sha256(data).hexdigest()
+                              in known.get("payload/mcp/server.py", ())))
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
 def existing_connection(client: Client, name: str, entry) -> Connection | None:
     if client.kind == "opencode":
         entry = opencode_server(entry)
@@ -235,7 +284,7 @@ def existing_connection(client: Client, name: str, entry) -> Connection | None:
         and not script.is_file() and (parts[-4:-3] == ("cross-memory-one-brain",) or name.casefold() == "cm1b")
     )
     from_profile = client.kind == "hermes" and script == setup.payload_mapping(client.config.parent)[0][1]
-    if not (from_checkout or from_profile):
+    if not (from_checkout or from_profile or (name == "obsidian" and shared_hermes_script(client, script))):
         return None
     key, value = DISABLE_FLAGS.get(client.kind, (None, None))
     enabled = key is None or entry.get(key) is not value
@@ -255,21 +304,7 @@ def connection_id(client: Client, vault: Path) -> str:
     return sha256(scope.encode("utf-8")).hexdigest()[:24]
 
 
-def _server_alive(data):
-    """A historical receipt cannot by itself justify a restart suggestion."""
-    pid = data.get("server_pid")
-    if type(pid) is not int or not 0 < pid < 2**32:
-        return False
-    try:
-        import psutil
-    except ImportError:
-        return False
-    try:
-        proc = psutil.Process(pid)
-        return (proc.create_time() == data.get("server_start") and proc.is_running()
-                and proc.status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD))
-    except (psutil.Error, OSError, RuntimeError, ValueError, OverflowError):
-        return False
+_server_alive = review_queue.discovery_alive
 
 
 def last_discovery(desktop, client, vault, *, active_only=False):
@@ -298,16 +333,33 @@ def _package_version(root):
     return project_data(root)[1]
 
 
-def _other_version(desktop, client, connection):
-    if connection.entry.get("env", {}).get("CM1B_CONNECTION_ID") != connection_id(client, connection.vault):
-        return ""
-    seen = last_discovery(desktop, client, connection.vault, active_only=True)
-    if not seen or not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", seen[1]):
+def _active_version(desktop, client, connection):
+    """Prefer a live mismatch over a newer discovery for the same profile."""
+    key = connection_id(client, connection.vault)
+    if connection.entry.get("env", {}).get("CM1B_CONNECTION_ID") != key:
         return ""
     try:
-        return seen[1] if seen[1] != _package_version(setup.PKG) else ""
-    except (OSError, ValueError, IndexError, TypeError):
-        return ""
+        path = desktop.state_dir / "connections" / (key + ".json")
+        if path.resolve().is_relative_to(connection.vault.resolve()):
+            return ""
+        data = json.loads(review_queue.read_private(path) or b"{}")
+        if not isinstance(data, dict):
+            return ""
+        peers = data.get("peers")
+        current = _package_version(setup.PKG)
+        seen = ""
+        for row in [data, *(peers[:32] if isinstance(peers, list) else [])]:
+            version = row.get("version") if isinstance(row, dict) else None
+            if (isinstance(version, str) and version != seen
+                    and re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version)
+                    and _server_alive(row)):
+                if version != current:
+                    return version
+                seen = version
+        return seen
+    except (OSError, ValueError, IndexError, TypeError, RuntimeError, review_queue.ReviewError):
+        pass
+    return ""
 
 
 def launcher_available(desktop: Desktop, connection: Connection) -> bool:
@@ -397,6 +449,12 @@ def guarded_profile(client: Client) -> bool:
     return client.kind == "hermes" and (client.config.parent / GuardedReview.MANIFEST).is_file()
 
 
+def _missing_tracking(client, connection):
+    return (connection.enabled and not managed_hermes(client, connection)
+            and not (client.kind == "codex" and connection.name == "cm1b")
+            and connection.entry.get("env", {}).get("CM1B_CONNECTION_ID") != connection_id(client, connection.vault))
+
+
 def client_status(desktop: Desktop, client: Client) -> Status:
     try:
         config = Configuration(client)
@@ -412,10 +470,14 @@ def client_status(desktop: Desktop, client: Client) -> Status:
                               upgrade_available=update, guarded_upgrade=guarded, profile_update=profile_update)
             mode = connection.entry.get("env", {}).get("OBSIDIAN_LIVE_CAPTURE", "profile")
             state = "Connected" if has_vault and launcher_available(desktop, connection) else "Needs repair"
+            if state == "Connected" and not update and _missing_tracking(client, connection):
+                update, guarded = True, guarded_profile(client)
+            active = _active_version(desktop, client, connection) if state == "Connected" else ""
             return Status(state, connection.vault, backup_vault=backup, capture=mode,
                           read_only=connection.entry.get("env", {}).get("OBSIDIAN_READ_ONLY") == "1",
                           server_name=connection.name, profile_update=profile_update,
-                          last_other_version=_other_version(desktop, client, connection) if state == "Connected" else "",
+                          active_version=active,
+                          last_other_version=active if active and active != _package_version(setup.PKG) else "",
                           name_update=client.kind == "codex" and state == "Connected" and connection.name == "cm1b",
                           upgrade_available=update, guarded_upgrade=guarded)
         if not client.installed:
@@ -549,6 +611,9 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
             raise ValueError("Choose a vault folder outside the app settings.")
         folders = [vault / name for name in setup.VAULT_DIRS]
     with integration_locks(desktop, client, vault, rule):
+        if action in ("upgrade", "connect", "install", "enable"):
+            from .auto_connections import _check_version, _load
+            _check_version(_load(desktop), _package_version(setup.PKG))
         setup.check_vault_folders(folders)
         config = Configuration(client)
         if client.kind == "hermes" and config.before is None:
@@ -619,7 +684,7 @@ def change_integration(desktop: Desktop, client: Client, action: str, vault: Pat
         if action == "upgrade":
             if connection is None or connection.vault != vault:
                 raise ValueError("Refresh apps and choose the connection's current vault.")
-            if not needs_upgrade(client, connection):
+            if not needs_upgrade(client, connection) and not _missing_tracking(client, connection):
                 return client_status(desktop, client)
             if guarded_profile(client):
                 raise ValueError("Complete the verified archive upgrade before changing this Hermes connection.")

@@ -509,8 +509,13 @@ class LiveCapture(unittest.TestCase):
                     receipt = json.loads((state / "connections" / ("ab" * 12 + ".json")).read_bytes())
                     # Keep the local receipt limited to discovery metadata, never tool arguments.
                     self.assertEqual(set(receipt), {
-                        "at", "version", "count", "capture", "read_only", "server_pid", "server_start",
+                        "at", "version", "count", "capture", "read_only", "server_pid", "server_start", "peers",
                     })
+                    self.assertEqual(len(receipt["peers"]), 1)
+                    peer = receipt["peers"][0]
+                    self.assertEqual(set(peer), {"server_pid", "server_start", "version"})
+                    self.assertNotEqual(peer["server_pid"], receipt["server_pid"])
+                    self.assertTrue(_server_alive(peer))
                     self.assertTrue(_server_alive(receipt))
                     self.assertFalse(_server_alive(dict(receipt, server_start=receipt["server_start"] - 1)))
                     self.assertEqual((receipt["count"], receipt["version"], receipt["capture"]),

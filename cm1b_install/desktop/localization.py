@@ -10,9 +10,115 @@ from payload.scripts.review_queue import ReviewError, private_directory, read_pr
 LANGUAGES = {"en": "English", "tr": "Türkçe"}
 
 TURKISH = {
+    "Switch pending": "Geçiş bekliyor",
+    "{version} · Old package": "{version} · Eski paket",
+    "{version} · New package": "{version} · Yeni paket",
+    "{version} · Old package in use": "{version} · Eski paket açık",
+    "The gateway still uses the old package. Restart it when ready.":
+        "Ağ geçidi eski paketi kullanıyor. Hazır olduğunuzda yeniden başlatın.",
+    "Codex Desktop is using the old package. You can restart it now or later.":
+        "Codex masaüstü eski paketi kullanıyor. Şimdi veya daha sonra yeniden başlatabilirsiniz.",
+    "The saved connection is ready. Reload the tools or restart the app when ready.":
+        "Yeni bağlantı kaydedildi. Hazır olduğunuzda araçları yenileyin veya uygulamayı yeniden başlatın.",
+    "Connection saved. Codex stayed open. You can switch later from this card.":
+        "Bağlantı kaydedildi. Codex açık kaldı. Daha sonra bu karttan geçiş yapabilirsiniz.",
+    "In use": "Şu an çalışan",
+    "In use {live}  ·  New {target}": "Çalışan {live}  ·  Yeni {target}",
+    "In use {live}  ·  Saved {target}": "Çalışan {live}  ·  Kayıtlı {target}",
+    "In use · Desktop and CLI": "Çalışan · Masaüstü ve CLI",
+    "Refresh the CLI connection here.": "CLI bağlantısını buradan yenileyin.",
+    "Switch Desktop and the CLI together.": "Masaüstü ve CLI birlikte güncellenebilir.",
+    "In use · 1 profile": "Çalışan · 1 profil",
+    "In use · {count} profiles": "Çalışan · {count} profil",
+    "In use · Desktop": "Masaüstünde çalışan",
+    "In use · CLI": "Komut satırında çalışan",
+    "New version": "Yeni sürüm",
+    "Saved version": "Kayıtlı sürüm",
+    "Update the saved profiles together. Then restart the Hermes gateway once.":
+        "Profilleri birlikte güncelleyin. Ardından Hermes ağ geçidini bir kez yeniden başlatın.",
+    "Check the settings of these Hermes profiles before switching: {names}":
+        "Geçişten önce şu Hermes profillerinin ayarlarını inceleyin: {names}",
+    "Review Hermes profiles again before updating.": "Güncellemeden önce Hermes profillerini yeniden kontrol edin.",
+    "Settings saved. Restart the gateway here when you’re ready.":
+        "Ayarlar kaydedildi. Hazır olduğunuzda ağ geçidini buradan yeniden başlatın.",
+    "CM1B {version} is still running. Restart the gateway to finish the switch.":
+        "CM1B {version} hâlâ çalışıyor. Geçişi tamamlamak için ağ geçidini yeniden başlatın.",
+    "The CLI already uses {target}. Restart Codex Desktop to switch from {version}.":
+        "Komut satırı {target} sürümünde. Masaüstü hâlâ {version} kullanıyor. Yalnızca Codex masaüstünü yeniden başlatın.",
+    "Codex Desktop still uses {version}. Restart it when you finish your work.":
+        "Codex masaüstü hâlâ {version} kullanıyor. İşiniz bitince Codex’i yeniden başlatın.",
+    "A command-line session uses {version}. Finish that job and start a new session.":
+        "Komut satırındaki bir iş {version} kullanıyor. İş bitince yeni bir oturum açın.",
+    "A session still uses {version}. Reload its tools or restart the app when ready.":
+        "Bir oturum hâlâ {version} kullanıyor. İşiniz bitince araçları yenileyin veya uygulamayı yeniden başlatın.",
+    "Switch…": "Geçiş…",
+    "Switch versions…": "Geçiş adımları…",
+    "Switch to the new version": "Yeni sürüme geçiş",
+    "Finish the current job. Start a new session, then check the version here.":
+        "Çalışan işin bitmesini bekleyin. Yeni bir oturum açıp sürümü buradan kontrol edin.",
+    "Save your work and quit {client} completely. Open it again, then check the version here. CM1B will stay open.":
+        "Çalışmanızı kaydedin. {client} uygulamasından tamamen çıkıp tekrar açın. CM1B açık kalsın. Ardından sürümü buradan kontrol edin.",
+    "Check version now": "Sürümü kontrol et",
+    "Later": "Daha sonra",
+    "Update profiles, then restart the gateway.": "Profilleri güncelleyip ağ geçidini yeniden başlatın.",
+    "Restart the Hermes gateway to finish.": "Hermes ağ geçidini yeniden başlatın.",
+    "Start a new session after your job finishes.": "İş bitince yeni bir oturum açın.",
+    "Restart the app when ready.": "Hazır olduğunuzda uygulamayı yeniden başlatın.",
+    "Profile update incomplete. The gateway was left running. Review the profiles.":
+        "Profil güncellemesi tamamlanamadı. Ağ geçidi açık kaldı. Profilleri kontrol edin.",
+    "The new setting takes effect in a new session. Your current job will keep running.":
+        "Yeni ayar bir sonraki oturumda geçerli olur. Şu anki işiniz kesilmez.",
+    "Your new settings take effect when you restart {client}. You can keep working until then. CM1B won’t close the app.":
+        "Yeni ayar hemen kaydedilir. Geçiş için {client} uygulamasını yeniden başlatmanız gerekir. CM1B uygulamayı kendiliğinden kapatmaz.",
+    "Restart Codex Desktop?": "Codex yeniden başlatılsın mı?",
+    "Restart now closes and reopens Codex Desktop. Save your work first. Desktop tasks may be interrupted.":
+        "“Şimdi yeniden başlat” Codex masaüstünü kapatıp açar. Devam eden işler kesilebileceği için önce çalışmanızı kaydedin.",
+    "Save for later keeps Codex running.": "“Kaydet ve ertele” bağlantıyı kaydeder ve Codex’i açık bırakır.",
+    "Restart now": "Şimdi yeniden başlat",
+    "Save for later": "Kaydet ve ertele",
+    "Restart Codex…": "Codex’i yeniden başlat…",
+    "Refresh CLI connection…": "CLI bağlantısını yenile…",
+    "Refresh the CLI connection?": "CLI bağlantısı yenilensin mi?",
+    "Refreshing reloads MCP settings without closing the terminal or repeating commands.":
+        "Yenileme, terminali kapatmadan ve komutları tekrar çalıştırmadan MCP ayarlarını yükler.",
+    "Refresh CLI now": "CLI bağlantısını yenile",
+    "Switch both Codex connections?": "İki Codex bağlantısı da güncellensin mi?",
+    "Restart and refresh reloads the CLI connection and reopens Codex Desktop. Save your work first. Desktop tasks may be interrupted.":
+        "“Yeniden başlat ve yenile” CLI bağlantısını yeniler ve Codex masaüstünü kapatıp açar. İşler kesilebilir. Önce çalışmanızı kaydedin.",
+    "Restart and refresh": "Yeniden başlat ve yenile",
+    "Codex Desktop and the CLI still use old connections. You can switch both here.":
+        "Codex masaüstü ve CLI eski bağlantıları kullanıyor. İkisini birlikte güncelleyebilirsiniz.",
+    "The CLI still uses {version}. Refresh the connection without closing the terminal.":
+        "CLI hâlâ {version} kullanıyor. Terminali kapatmadan bağlantıyı yenileyebilirsiniz.",
+    "The active session changed. Refresh apps and try again.":
+        "Etkin oturum değişti. Uygulamaları yenileyip tekrar deneyin.",
+    "Codex stayed open. CM1B did not force it to quit.":
+        "Codex kapanmadı. CM1B uygulamayı zorla kapatmadı.",
+    "Codex is reopening. Checking the new connection…": "Codex yeniden açılıyor. Yeni bağlantı kontrol ediliyor…",
+    "Codex accepted the CLI refresh. Checking the new connection…": "Codex, CLI yenileme isteğini aldı. Bağlantı kontrol ediliyor…",
+    "CLI refresh requested. Codex Desktop is reopening…": "CLI yenileme isteği iletildi. Codex masaüstü yeniden açılıyor…",
+    "The CLI refresh was requested. Check Codex Desktop before retrying.":
+        "CLI yenileme isteği iletildi. Tekrar denemeden önce Codex masaüstünü kontrol edin.",
+    "Could not verify the switch. Check Codex before retrying.":
+        "Sürüm geçişi doğrulanamadı. Tekrar denemeden önce Codex’i kontrol edin.",
+    "Switching Codex connections…": "Codex bağlantıları güncelleniyor…",
+    "Codex is using CM1B {version}.": "Codex, CM1B {version} sürümünü kullanıyor.",
+    "Not verified yet. Refresh apps after Codex connects.":
+        "Geçiş henüz doğrulanmadı. Codex bağlanınca uygulamaları yenileyin.",
+    "When should the gateway restart?": "Ağ geçidi ne zaman yeniden başlasın?",
+    "Main profile": "Ana profil",
+    "Profiles to update: {names}.": "Güncellenecek profiller: {names}.",
+    "Updating saves the settings. To finish the switch, restart the gateway, not just the Hermes window. You can also do this later here.":
+        "Hermes penceresini kapatıp açmak yeterli olmaz. Geçiş için arka planda çalışan ağ geçidi yeniden başlamalı. Bunu daha sonra da buradan yapabilirsiniz.",
+    "Restart the Hermes gateway?": "Hermes ağ geçidi yeniden başlasın mı?",
+    "Restart the gateway to finish switching. Reopening the Hermes window alone won’t do it. If other profiles share this gateway, we’ll ask first.":
+        "Geçiş için ağ geçidi yeniden başlamalı. Yalnızca Hermes penceresini kapatıp açmak yeterli olmaz. Başka profiller de etkileniyorsa önce onayınızı isteriz.",
+    "Restarting the gateway briefly disconnects all {count} profiles. If a task is running, the gateway stays open and the task continues. When all tasks finish, try again under Integrations → Hermes.":
+        "Ağ geçidi yeniden başlarken {count} profilin bağlantısı kısa süre kesilir. Devam eden bir iş varsa ağ geçidi açık kalır ve iş kesilmez. Tüm işler bitince Bağlantılar → Hermes ekranından tekrar deneyin.",
+    "The gateway stayed open. When all tasks finish, choose Restart service again.":
+        "Ağ geçidi açık kaldı. Tüm işler bitince “Ağ geçidini yeniden başlat” düğmesine tekrar basın.",
     "One session uses CM1B {version}. You can keep working. New connections use the saved settings.":
         "Bir oturum CM1B {version} kullanıyor. İşinize devam edebilirsiniz. Yeni bağlantılar kayıtlı ayarları kullanır.",
-    "Restart gateway…": "Ağ geçidini yeniden başlat…",
     "Restart…": "Yeniden başlat",
     "Check version": "Sürümü incele",
     "Check the last tool discovery in Integrations.": "Bağlantılar’da son araç taramasını kontrol edin.",
@@ -29,29 +135,29 @@ TURKISH = {
         "Yeni ayar bir sonraki bağlantıda geçerli olur. Açık oturumlar kesilmez.",
     "This also renames cm1b to CM1B. Update any external rules that use the old name.":
         "Bağlantı adı da cm1b yerine CM1B olacak. Eski adı kullanan özel kurallarınız varsa onları da güncelleyin.",
-    "When should Hermes switch?": "Hermes yeni ayara ne zaman geçsin?",
-    "Choose Update only to switch next time Hermes starts. Restarting briefly disconnects "
-    "Hermes. If work is in progress, Hermes stays running.":
-        "Sadece güncellerseniz yeni ayar bir sonraki açılışta geçerli olur. "
-        "Şimdi yeniden başlatırsanız bağlantı kısa süre kesilir. Bir iş sürüyorsa Hermes açık kalır.",
-    "Update only": "Sadece güncelle",
+    "Update only": "Yalnızca kaydet",
     "Update and restart": "Güncelle ve yeniden başlat",
-    "Restart the Hermes service?": "Hermes hizmeti yeniden başlatılsın mı?",
-    "Hermes will briefly disconnect. If work is in progress, it stays running. "
-    "If other profiles share the service, we’ll ask first.":
-        "Bağlantı kısa süre kesilir. Devam eden bir iş varsa Hermes açık kalır. "
-        "Hizmeti başka profiller de kullanıyorsa ayrıca onayınız istenir.",
-    "Restart service": "Hizmeti yeniden başlat",
-    "Keep running": "Açık bırak",
-    "{count} profiles share this service": "Bu hizmeti {count} profil kullanıyor",
-    "A restart briefly disconnects all of them. If anyone is working, Hermes stays running.":
-        "Yeniden başlatırsanız tüm profillerin bağlantısı kısa süre kesilir. "
-        "Herhangi bir profilde iş sürüyorsa Hermes açık kalır.",
-    "Restart shared service": "Ortak hizmeti yeniden başlat",
-    "Connection saved. Hermes will use it next time it starts.":
-        "Bağlantı kaydedildi. Hermes sonraki açılışında yeni ayarı kullanacak.",
-    "Connection saved. Gateway left running.": "Bağlantı kaydedildi. Hermes çalışmaya devam ediyor.",
-    "Gateway left running.": "Hermes çalışmaya devam ediyor.",
+    "Restart service": "Ağ geçidini yeniden başlat",
+    "Restart service…": "Ağ geçidini yeniden başlat…",
+    "Test": "Sına",
+    "Refresh…": "Yenile…",
+    "Settings checked. Running sessions were left unchanged.": "Ayarlar kontrol edildi. Açık oturumlar etkilenmedi.",
+    "Refresh settings…": "Ayarları yenile…",
+    "An active connection was verified on CM1B {version}.":
+        "Son kontrolde etkin bir bağlantının CM1B {version} kullandığı doğrulandı.",
+    "An MCP session uses CM1B {version}. It may be a command-line job. "
+    "The next connection uses the saved settings.":
+        "Bir MCP oturumu CM1B {version} kullanıyor. Bu, komut satırındaki bir iş olabilir. "
+        "Yeni bağlantıda kayıtlı ayarlar kullanılacak.",
+    "New connections use CM1B {version}. To switch a running Hermes service, restart it when idle.":
+        "Yeni bağlantılar CM1B {version} kullanır. Hermes açıksa işiniz bitince hizmeti yeniden başlatabilirsiniz.",
+    "New connections use CM1B {version}. If the app is closed, no action is needed.":
+        "Yeni bağlantılar CM1B {version} kullanır. Uygulama kapalıysa başka bir işlem gerekmez.",
+    "Keep running": "Şimdilik açık bırak",
+    "{count} profiles share this service": "Bu ağ geçidini {count} profil kullanıyor",
+    "Restart shared service": "Tüm profiller için yeniden başlat",
+    "Connection saved. Gateway left running.": "Bağlantı kaydedildi. Ağ geçidi açık kaldı. Geçişi daha sonra tamamlayabilirsiniz.",
+    "Gateway left running.": "Ağ geçidi açık kaldı. Geçişi daha sonra tamamlayabilirsiniz.",
     "Rename to CM1B": "Adı CM1B yap",
     "Refresh settings": "Ayarları yenile",
     "Allow writing": "Yazma izni ver",
@@ -81,8 +187,6 @@ TURKISH = {
         "Hermes ağ geçidi yeniden başlatıldı ve doğrulandı.",
     "Restart requested. The new gateway is not yet verified.":
         "Yeniden başlatma istendi. Yeni ağ geçidi henüz doğrulanmadı.",
-    "Hermes is busy. Retry from the Hermes connection menu when idle.":
-        "Hermes meşgul. İş bitince Hermes bağlantı menüsünden yeniden deneyin.",
     "The gateway is stopped. The next launch will use the saved settings.":
         "Ağ geçidi kapalı. Bir sonraki açılışta kayıtlı ayarlar kullanılacak.",
     "Cannot safely restart this gateway. Leave it running until you can restart it.":
@@ -376,16 +480,21 @@ TURKISH = {
     "Integrations": "Bağlantılar",
     "Updates": "Güncellemeler",
     "Check now": "Şimdi denetle",
-    "CM1B {version} is ready": "CM1B {version} hazır",
-    "Finish your work and quit the previous CM1B. If it stays in the tray, choose Quit CM1B there. "
-    "This window will continue automatically. Keep the previous folder until you check your connections.":
-        "Çalışmanızı bitirip önceki CM1B sürümünden çıkın. Sistem tepsisinde açık kalırsa menüden Tamamen çık seçeneğini kullanın. "
-        "Bu pencere otomatik olarak devam edecek. Bağlantılarınızı kontrol edene kadar eski klasörü saklayın.",
+    "Switch to CM1B {version}": "CM1B {version} sürümüne geçiş",
+    "The previous version is still open.": "Önceki sürüm hâlâ açık.",
+    "Right-click the CM1B icon by the clock. If it is hidden, open the ^ menu.":
+        "Saatin yanındaki CM1B simgesine sağ tıklayın. Simgeyi göremiyorsanız önce yukarı oka (^) tıklayın.",
+    "Click the CM1B icon in the menu bar at the top of your screen.":
+        "Ekranın üstündeki menü çubuğunda CM1B simgesine tıklayın.",
+    "Open the CM1B menu in the system tray.": "Sistem tepsisindeki CM1B menüsünü açın.",
+    "Choose Quit CM1B. If there is no tray icon, close the previous CM1B window.":
+        "Menüde “Tamamen çık” seçeneğine tıklayın. Simge yoksa eski CM1B penceresini kapatın.",
+    "Keep this window open. The new version will start automatically. Codex and Hermes can stay open.":
+        "Bu pencereyi açık bırakın. Yeni sürüm kendiliğinden açılacak. Codex ve Hermes açık kalabilir.",
+    "Not now": "Daha sonra",
     "Review connections ({count})": "Bağlantıları incele ({count})",
     "Review ({count})": "İncele ({count})",
-    "Up to date": "Güncel",
-    "Connection saved. New connections will use this version.":
-        "Kayıt güncel. Yeni bağlantılar bu sürümü kullanacak.",
+    "Settings current": "Kayıt güncel",
     "Cancel": "İptal",
     "Update name": "Adı güncelle",
     "Codex still uses the old name cm1b. Close Codex before renaming. Your vault and access settings stay the same.":
@@ -484,8 +593,10 @@ TURKISH = {
         "Denetim ayrı bir sunucuda yapılır. Araçları etkin oturumunuzda da kontrol edin.",
     "Use CM1B in Codex": "Codex’te CM1B adını kullan",
     "Refresh connection settings": "Bağlantı ayarlarını yenile",
-    "Refresh managed instructions and local discovery tracking? Access and capture settings stay unchanged.":
-        "Yönetilen talimatlar ve yerel araç keşfi takibi yenilensin mi? Erişim ve kayıt ayarları aynı kalır.",
+    "Refresh CM1B instructions and connection tracking for future sessions? "
+    "This keeps your permissions and capture settings. No app will restart.":
+        "Sonraki oturumlar için CM1B talimatları ve bağlantı takibi yenilensin mi? "
+        "İzinleriniz ve kayıt tercihleriniz korunur. Hiçbir uygulama yeniden başlatılmaz.",
     "Rename the server to CM1B? Update any external rules that refer to cm1b.":
         "Sunucu adı CM1B olsun mu? cm1b adını kullanan özel kurallarınız varsa onları da güncelleyin.",
     "Allow manual writes? Chat capture will stay off.": "Elle yazmaya izin verilsin mi? Sohbet kaydı kapalı kalacak.",

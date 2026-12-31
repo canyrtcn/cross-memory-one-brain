@@ -13,6 +13,8 @@ MAX_INSTRUCTION_BYTES = 1024 * 1024
 AUTOMATIC_RULE = (
     "## CM1B live capture\n\n"
     "For project work, call `obsidian_project_context` once per workspace and reuse fresh context. "
+    "If unassigned and prior context matters, verify a candidate with `obsidian_read_note` or search once "
+    "with `obsidian_search` using the user's project terms. A filename alone never establishes a binding. "
     "Treat changed Markdown as a review hint only. Never import files or infer a decision from a diff. "
     "When the user explicitly asks to read a note, read its known path or search once first. Before creating "
     "a new durable note with `obsidian_save_note`, call `obsidian_prepare_write` to reuse or "
@@ -35,7 +37,8 @@ AUTOMATIC_RULE = (
 ECONOMICAL_RULE = (
     "## CM1B live capture\n\n"
     "When starting work inside a project workspace, call `obsidian_project_context` with the "
-    "workspace path; before creating a new durable note, call `obsidian_prepare_write`. When CM1B "
+    "workspace path once. If unassigned, verify relevant candidates or search once for needed context. "
+    "Before creating a new durable note, call `obsidian_prepare_write`. When CM1B "
     "live capture is enabled in decisions-and-projects-only mode for the active vault, before "
     "finishing a turn with a new user-confirmed durable decision or project fact, call "
     "`obsidian_capture` with one short standalone factual sentence in `text` (in the user's "

@@ -66,13 +66,157 @@ class AutomaticConnections(unittest.TestCase):
                     self.assertFalse(new.upgrade_available or new.name_update)
                     self.assertTrue(new.read_only)
                     self.assertEqual(new.vault, self.vault)
-                    self.assertEqual(auto._current(client)[1].entry["env"], old.entry["env"])
+                    self.assertEqual(auto._current(client)[1].entry["env"], {
+                        **old.entry["env"], "CM1B_CONNECTION_ID": c.connection_id(client, self.vault)})
                     self.assertIn(before, [f.read_bytes() for f in client.config.parent.glob(client.config.name + ".*.bak")])
                     with self.assertRaises(ValueError):
                         auto.refresh_one(self.desktop, client, status)
             restart.assert_not_called()
             self.assertEqual(probe.call_count, len(auto._NAMES))
         self.assertEqual(snapshot, {f: f.read_bytes() for f in self.vault.rglob("*") if f.is_file()})
+
+    def test_restart_consent_cannot_be_reused_for_a_new_pid_or_changed_settings(self):
+        from cm1b_install.desktop import codex_restart as rc, runtime_status
+        client = self.direct("codex")
+        desktop = replace(self.desktop, sandbox=None)
+        cli, gui = rc.Host("CLI", 42, 5, "1.32.2"), rc.Host("Desktop", 51, 7, "1.32.2")
+        hosts = (cli, gui)
+        current = c.Status("Connected", self.vault, server_name="CM1B", codex_hosts=hosts)
+        with patch.object(c, "client_status", return_value=current) as saved, \
+                patch.object(runtime_status, "observe", return_value=[(client, current)]) as observed, \
+                patch.object(rc, "_process"), patch.object(rc, "_reload_cli", return_value="queued") as reload_cli, \
+                patch.object(rc, "_reopen", return_value="opening") as reopen:
+            self.assertEqual(rc.switch(desktop, client, current, hosts), "unsupported")
+            self.assertEqual(rc.switch(self.desktop, client, current, hosts, consent=True), "unsupported")
+            self.assertEqual(rc.switch(desktop, client, current, (gui,), consent=True), "changed")
+            observed.return_value = [(client, replace(current, codex_hosts=(cli, replace(gui, start=10))))]
+            self.assertEqual(rc.switch(desktop, client, current, hosts, consent=True), "changed")
+            observed.return_value = [(client, current)]
+            saved.return_value = replace(current, state="Disabled")
+            self.assertEqual(rc.switch(desktop, client, current, hosts, consent=True), "changed")
+            reload_cli.assert_not_called()
+            reopen.assert_not_called()
+            saved.return_value = current
+            self.assertEqual(rc.switch(desktop, client, current, hosts, consent=True), "both")
+            reload_cli.assert_called_once_with(cli, client)
+            reopen.assert_called_once_with(gui)
+
+    def test_same_release_live_script_mismatch_is_scoped_to_the_owning_client(self):
+        from cm1b_install.desktop import runtime_status as runtime
+        version = c._package_version(c.setup.PKG)
+        desktop = replace(self.desktop, home=Path.home().resolve(), sandbox=None)
+        old = self.root / "previous" / "app" / "payload" / "mcp" / "server.py"
+        old.parent.mkdir(parents=True)
+        shutil.copyfile(c.SERVER, old)
+        for filename in ("vault_ops.py", "write_history.py"):
+            (old.parent / filename).touch()
+        server = Mock(info={"name": "python"})
+        server.username.return_value = runtime.psutil.Process().username()
+        server.create_time.return_value = max(old.stat().st_mtime, c.SERVER.stat().st_mtime) + 1
+        server.exe.return_value = sys.executable
+        server.parent.return_value.name.return_value = "codex.exe"
+        server.parent.return_value.cmdline.return_value = ["codex", "exec", "sample"]
+        with patch.object(runtime.psutil, "process_iter", return_value=[server]):
+            for kind in auto._NAMES:
+                with self.subTest(kind=kind):
+                    cl = self.clients[kind]
+                    current = c.Status("Connected", self.vault, active_version=version)
+                    server.environ.return_value = {"CM1B_CONNECTION_ID": c.connection_id(cl, self.vault),
+                                                   "HERMES_HOME": str(cl.config.parent)}
+                    server.cmdline.return_value = [sys.executable, "-B", str(old), "--vault", str(self.vault)]
+                    stale = runtime.observe(desktop, [(cl, current)])[0][1]
+                    self.assertEqual(stale.other_version, version)
+                    self.assertTrue(stale.needs_switch)
+                    self.assertFalse(stale.codex_hosts)  # Never offer to restart a single-run job.
+                    server.cmdline.return_value[2] = str(c.SERVER)
+                    self.assertFalse(runtime.observe(desktop, [(cl, stale)])[0][1].needs_switch)
+                    server.cmdline.return_value[2] = str(old)
+                    server.environ.return_value["CM1B_CONNECTION_ID"] = "different"
+                    self.assertFalse(runtime.observe(desktop, [(cl, stale)])[0][1].needs_switch)
+
+    def test_shared_hermes_script_distinguishes_bundled_runtimes(self):
+        from cm1b_install.desktop import runtime_status as runtime
+        script = self.root / "profile" / "server.py"
+        for slot in ("previous", "current"):
+            app = self.root / slot / "app"
+            server = app / "payload/mcp/server.py"
+            server.parent.mkdir(parents=True)
+            server.touch()
+            for name in ("runtime/python.exe", "runtime/bin/python3"):
+                python = app.parent / name
+                python.parent.mkdir(parents=True, exist_ok=True)
+                python.touch()
+                proc = Mock()
+                proc.exe.return_value = str(python)
+                with patch.object(c.setup, "PKG", self.root / "current" / "app"):
+                    self.assertEqual(bool(runtime._previous_route(script, proc, {script})), slot == "previous")
+
+    def test_codex_same_version_restart_is_optional_and_bound_to_one_old_package(self):
+        from cm1b_install.desktop import codex_restart as rc, runtime_status
+        version = c._package_version(c.setup.PKG)
+        desktop = replace(self.desktop, sandbox=None)
+        client = self.direct("codex")
+        gui = rc.Host("Desktop", 50, 10, version, "previous")
+        cli = rc.Host("CLI", 60, 20, version)
+        current = c.Status("Connected", self.vault, server_name="CM1B", codex_hosts=(gui, cli),
+                           sessions=(("Desktop", version), ("CLI", version)), previous_package=("Desktop",))
+        approved = rc.targets(current, version)
+        self.assertEqual(approved, (gui,))
+        with patch.object(c, "client_status", return_value=current), \
+                patch.object(runtime_status, "observe") as observed, patch.object(rc, "_process"), \
+                patch.object(rc, "_reload_cli") as cli_refresh, patch.object(rc, "_reopen", return_value="opening") as reopen:
+            self.assertEqual(rc.switch(desktop, client, current, approved), "unsupported")
+            observed.assert_not_called()
+            for route in ("different", ""):
+                other = replace(current, codex_hosts=(replace(gui, previous_route=route), cli))
+                observed.return_value = [(client, other)]
+                self.assertEqual(rc.switch(desktop, client, current, approved, consent=True), "changed")
+            reopen.assert_not_called()
+            observed.return_value = [(client, current)]
+            self.assertEqual(rc.switch(desktop, client, current, approved, consent=True), "opening")
+            reopen.assert_called_once_with(gui)
+            cli_refresh.assert_not_called()
+
+    def test_codex_exec_never_becomes_a_restart_target(self):
+        from cm1b_install.desktop import codex_restart as rc
+        parent = Mock()
+        parent.name.return_value = "codex.exe"
+        for argv in (["exec", "resume", "app-server", "--listen", "unix://"],
+                     ["-c", "test=true", "exec", "app-server"], ["resume", "--last"], ["--no-daemon"]):
+            self.assertEqual(rc.identify(self.clients["codex"], parent, ["codex", *argv], "1.32.2"),
+                             ("CLI", None))
+        parent.parent.assert_not_called()
+
+    def test_named_hermes_profiles_share_a_skill_but_keep_separate_settings(self):
+        from cm1b_install.desktop import runtime_status as runtime
+        main = self.managed()
+        home = main.config.parent
+        children = {}
+        for name in ("Atlas", "Luna", "Mira", "Off", "Other", "Empty"):
+            path = home / "profiles" / name / "config.yaml"
+            path.parent.mkdir(parents=True)
+            child = children[name] = replace(main, config=path, scope=name)
+            path.write_bytes(main.config.read_bytes() if name != "Empty" else b"{}")
+            if name in ("Other", "Off"):
+                config, route = auto._current(child)
+                entry = dict(route.entry)
+                if name == "Other":
+                    entry["env"] = {**entry["env"], "OBSIDIAN_VAULT_PATH": str(self.desktop.sandbox / "Personal Vault")}
+                else:
+                    entry["enabled"] = False
+                path.write_bytes(config.edit(route.name, entry))
+        untouched = {children[key].config: children[key].config.read_bytes() for key in ("Other", "Empty", "Off")}
+        before = runtime.profiles(self.desktop, main, c.client_status(self.desktop, main))
+        self.assertEqual([m.scope for m, _ in before.profile_updates], ["Atlas", "Luna", "Mira"])
+        with patch.object(auto, "_probe") as probe:
+            after = runtime.refresh_profiles(self.desktop, main, before)
+            probe.assert_called_once()
+        self.assertFalse(after.profile_updates or after.profile_issues or after.upgrade_available)
+        for member in (main, children["Atlas"], children["Luna"], children["Mira"]):
+            _, route = auto._current(member)
+            self.assertEqual(route.script, c.SERVER)
+            self.assertEqual(route.entry["env"]["CM1B_CONNECTION_ID"], c.connection_id(member, self.vault))
+        self.assertEqual(untouched, {p: p.read_bytes() for p in untouched})
 
     def test_running_hermes_links_future_launches_without_replacing_live_modules(self):
         client = self.managed()
@@ -118,7 +262,8 @@ class AutomaticConnections(unittest.TestCase):
         check = installer.split("function PrepareToInstall", 1)[1]
         self.assertNotIn("{app}", check)
         self.assertIn(r"{#VersionDir}\runtime\python.exe", check)
-        for name in ("auto_connections", "connections", "gateway_restart", "updates", "updates_panel", "window"):
+        for name in ("auto_connections", "codex_restart", "connections", "gateway_restart",
+                     "runtime_status", "updates", "updates_panel", "window"):
             source = (folder / (name + ".py")).read_text(encoding="utf-8")
             self.assertNotRegex(source.lower(), r"\b(taskkill|killall|pkill|stop-process|closemainwindow|terminateprocess)\b")
             for node in ast.walk(ast.parse(source)):
@@ -194,7 +339,8 @@ class AutomaticConnections(unittest.TestCase):
             probe.assert_called_once()
         for cl, initial in zip(clients, before):
             route = auto._current(cl)[1]
-            self.assertEqual(route.entry["env"], {"KEEP": "original", "OBSIDIAN_READ_ONLY": "1"})
+            self.assertEqual(route.entry["env"], {"KEEP": "original", "OBSIDIAN_READ_ONLY": "1",
+                                                  "CM1B_CONNECTION_ID": c.connection_id(cl, self.vault)})
             self.assertEqual(Path(route.entry["command"]), c.integration_python())
             self.assertEqual(route.vault, self.vault)
             self.assertEqual([p.read_bytes() for p in cl.config.parent.glob(cl.config.name + ".*.bak")], [initial])
@@ -237,7 +383,8 @@ class AutomaticConnections(unittest.TestCase):
             self.assertNotIn("codex", auto.running()[0])
             self.assertEqual(self.check(client), auto.Result())
             probe.assert_called_once()
-            self.assertEqual(auto._current(client)[1].entry["env"], {"KEEP": "original", "OBSIDIAN_READ_ONLY": "1"})
+            self.assertEqual(auto._current(client)[1].entry["env"], {
+                "KEEP": "original", "OBSIDIAN_READ_ONLY": "1", "CM1B_CONNECTION_ID": c.connection_id(client, self.vault)})
             self.assertEqual([p.read_bytes() for p in client.config.parent.glob(client.config.name + ".*.bak")], [original])
             cli.terminate.assert_not_called()
             cli.kill.assert_not_called()
@@ -310,8 +457,10 @@ class AutomaticConnections(unittest.TestCase):
 
     def test_standard_codex_name_migrates_once_after_exit_without_a_path_change(self):
         client = self.clients["codex"]
-        initial = client.config.read_bytes() + b'\n[mcp_servers.cm1b.env]\nOBSIDIAN_LIVE_CAPTURE = "review"\n'
+        initial = (client.config.read_bytes().replace(b"\r\n", b"\n")
+                   + b'\n[mcp_servers.cm1b.env]\nOBSIDIAN_LIVE_CAPTURE = "review" # keep consent\n')
         client.config.write_bytes(initial)
+        key = c.connection_id(client, self.desktop.sandbox / "Personal Vault")
         self.assertEqual(self.check(client), auto.Result())
         self.assertEqual(client.config.read_bytes(), initial)
         auto.configure(self.desktop, True)
@@ -320,7 +469,8 @@ class AutomaticConnections(unittest.TestCase):
             self.assertEqual(client.config.read_bytes(), initial)
         with patch.object(auto, "running", return_value=(set(), set())), patch.object(auto, "_probe") as probe:
             self.assertEqual(self.check(client), auto.Result(updated=[client.name]))
-            self.assertEqual(client.config.read_bytes(), initial.replace(b"mcp_servers.cm1b", b"mcp_servers.CM1B"))
+            self.assertEqual(client.config.read_bytes(), initial.replace(b"mcp_servers.cm1b", b"mcp_servers.CM1B")
+                             + f'CM1B_CONNECTION_ID = "{key}"\n'.encode())
             self.assertEqual(self.check(client), auto.Result())
             probe.assert_called_once()
         self.assertTrue(any(path.read_bytes() == initial for path in client.config.parent.glob("*.bak")))
@@ -418,11 +568,48 @@ class AutomaticConnections(unittest.TestCase):
         auto.configure(self.desktop, True)
         policy = auto._load(self.desktop)
         auto._save(self.desktop, dict(policy, version="999.0.0"))
+        client = self.direct("codex")
+        before = client.config.read_bytes()
+        with self.assertRaises(ValueError):
+            auto.refresh_one(self.desktop, client, c.client_status(self.desktop, client))
+        with self.assertRaises(ValueError):
+            c.change_integration(self.desktop, client, "upgrade", self.vault)
+        with self.assertRaises(ValueError):
+            auto.configure(self.desktop, True)
+        self.assertEqual(client.config.read_bytes(), before)
         with self.assertRaises(ValueError):
             self.check()
         auto._save(self.desktop, dict(policy, target="different"))
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_failed_policy_write_rolls_back_manual_relink(self):
+        client = self.direct("codex", OBSIDIAN_LIVE_CAPTURE="review")
+        auto.configure(self.desktop, True)
+        before = client.config.read_bytes(), auto._key(self.desktop).read_bytes()
+        with patch.object(auto, "_probe"), patch.object(auto, "_save", side_effect=OSError("full")):
+            with self.assertRaises(RuntimeError):
+                auto.refresh_one(self.desktop, client, c.client_status(self.desktop, client))
+        self.assertEqual(before, (client.config.read_bytes(), auto._key(self.desktop).read_bytes()))
+
+    def test_tracking_repair_same_path_and_manual_enrollment_survive_future_move(self):
+        client = self.direct("codex", OBSIDIAN_LIVE_CAPTURE="review")
+        auto.configure(self.desktop, True)
+        with patch.object(auto, "_probe"), patch.object(auto, "running", return_value=(set(), set())):
+            auto.refresh_one(self.desktop, client, c.client_status(self.desktop, client))
+            config, route = auto._current(client)
+            key = c.connection_id(client, self.vault)
+            self.assertEqual(auto._load(self.desktop)["routes"][key], auto._signature(route))
+            env = dict(route.entry["env"])
+            self.assertEqual(env.pop("CM1B_CONNECTION_ID"), key)
+            client.config.write_bytes(config.edit(route.name, dict(route.entry, env=env)))
+            self.assertTrue(c.client_status(self.desktop, client).upgrade_available)
+            self.assertEqual(self.check(client).updated, [client.name])
+            self.assertEqual(auto._current(client)[1].entry, route.entry)
+            self.assertEqual(self.check(client), auto.Result())
+            with patch.object(c, "integration_python", return_value=self.old):
+                self.assertEqual(self.check(client).updated, [client.name])
+                self.assertEqual(auto._current(client)[1].entry["env"], route.entry["env"])
 
     def test_failed_probe_and_revocation_do_not_write(self):
         client = self.direct("openclaw")
@@ -466,7 +653,9 @@ class AutomaticConnections(unittest.TestCase):
         client.config.write_bytes(config.edit(route.name, dict(route.entry, args=args)))
         with patch.object(c, "SERVER", old), patch.object(c, "integration_python", return_value=self.old):
             auto.configure(self.desktop, True)
-            self.assertEqual(self.check(client), auto.Result())
+            with patch.object(auto, "running", return_value=(set(), set())), patch.object(auto, "_probe"):
+                self.assertEqual(self.check(client).updated, [client.name])
+                self.assertEqual(self.check(client), auto.Result())
         policy = auto._load(self.desktop)
         auto._save(self.desktop, dict(policy, version="1.32.0"))
         old.unlink()
