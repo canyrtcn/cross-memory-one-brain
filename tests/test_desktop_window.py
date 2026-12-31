@@ -1689,6 +1689,10 @@ class DesktopWindowTests(unittest.TestCase):
                 panel = app.actions.master
                 self.assertLessEqual(app.capture_button.winfo_rooty() + app.capture_button.winfo_height(),
                                      panel.winfo_rooty() + panel.winfo_height())
+                self.assertTrue(app._config_entry.winfo_ismapped())
+                self.assertGreater(app._config_entry.winfo_width(), app.px(100))
+                self.assertLessEqual(app.config.winfo_rooty() + app.config.winfo_height(),
+                                     app.actions.winfo_rooty())
                 if kind == "hermes":
                     app.rows[item] = client, replace(current, last_other_version="1.32.2")
                     app.render_controls()
@@ -1708,6 +1712,9 @@ class DesktopWindowTests(unittest.TestCase):
                     app.render_controls()
                     self.assertIn("1.32.2", app.hint.get())
                     self.assertFalse(app.has_gateway_action)
+                self.window.update()
+                self.assertLessEqual(app.capture_button.winfo_rooty() + app.capture_button.winfo_height(),
+                                     panel.winfo_rooty() + panel.winfo_height())
 
     def test_codex_cli_does_not_mask_an_old_desktop_session(self):
         from cm1b_install.desktop.codex_restart import Host

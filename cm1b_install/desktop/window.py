@@ -1159,14 +1159,16 @@ class IntegrationWindow:
         linked_path.pack(fill="x")
         self.config = tk.Frame(panel, background=OBSIDIAN)
         self.config.grid(row=4, column=0, sticky="ew")
-        self.label(self.config, "Settings file", size=9, bold=True, color=BRIGHT, background=OBSIDIAN).pack(fill="x")
-        self.config_path, config_path = self.path_field(self.config, dark=True)
-        config_path.pack(fill="x")
+        self.config.columnconfigure(1, weight=1)
+        self.label(self.config, "Settings file", size=9, bold=True, color=BRIGHT,
+                   background=OBSIDIAN).grid(row=0, column=0, sticky="w", padx=(0, self.px(8)))
+        self.config_path, self._config_entry = self.path_field(self.config, dark=True)
+        self._config_entry.grid(row=1, column=0, columnspan=2, sticky="ew")
 
         self.actions = tk.Frame(panel, background=OBSIDIAN)
         self.actions.grid(row=6, column=0, sticky="ew", pady=(self.px(8), 0))
-        tk.Frame(self.actions, height=1, background=DARK_LINE).grid(
-            row=0, column=0, columnspan=3, sticky="ew", pady=(0, self.px(12)))
+        self._action_rule = tk.Frame(self.actions, height=1, background=DARK_LINE)
+        self._action_rule.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, self.px(12)))
         self.actions.columnconfigure(1, weight=1)
         self.primary = ttk.Button(self.actions, style="Primary.TButton")
         self.primary.grid(row=1, column=0, sticky="w", padx=(0, self.px(8)))
@@ -1229,13 +1231,17 @@ class IntegrationWindow:
         if small == getattr(self, "_short_inspector", None):
             return
         self._short_inspector = small
-        if getattr(self, "_show_versions", False):
-            self.render_inspector()
+        # Native control heights vary, especially on Aqua. Reclaim a whole row
+        # for the actions while keeping the settings path selectable.
+        self._config_entry.grid_configure(row=0 if small else 1, column=1 if small else 0,
+                                          columnspan=1 if small else 2)
+        self._action_rule.grid_configure(pady=(0, self.px(5 if small else 12)))
         event.widget.configure(pady=self.px(8 if small else 18))
         self._inspector_hint.grid_configure(pady=self.px(5) if small else (self.px(15), self.px(14)))
         self._inspector_state.grid_configure(pady=(self.px(2 if small else 7), 0))
         if self.actions.winfo_manager():
             self.actions.grid_configure(pady=(self.px(2 if small else 8), 0))
+        self.render_inspector()
 
     def capture_selected(self, _event=None):
         index = self.capture_button.current()
@@ -1474,7 +1480,11 @@ class IntegrationWindow:
         if status.profile_updates and action and action.operation == "upgrade":
             guide = self.t("Update the saved profiles together. Then restart the Hermes gateway once.")
         elif current_route and not status.needs_switch:
-            if status.active_version:
+            if compact_versions and not (status.active_version or status.sessions):
+                guide = self.t("New connections use CM1B {version}.", version=self.package_version)
+                if client.kind == "hermes":
+                    guide += "\n" + self.t("Restart a running gateway when idle.")
+            elif status.active_version:
                 guide = self.t("An active connection was verified on CM1B {version}.", version=status.active_version)
             elif status.sessions:
                 guide = self.t("An active connection was verified on CM1B {version}.", version=self.package_version)

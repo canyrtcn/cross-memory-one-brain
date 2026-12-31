@@ -151,6 +151,8 @@ TURKISH = {
         "Yeni bağlantıda kayıtlı ayarlar kullanılacak.",
     "New connections use CM1B {version}. To switch a running Hermes service, restart it when idle.":
         "Yeni bağlantılar CM1B {version} kullanır. Hermes açıksa işiniz bitince hizmeti yeniden başlatabilirsiniz.",
+    "New connections use CM1B {version}.": "Yeni bağlantılar CM1B {version} kullanır.",
+    "Restart a running gateway when idle.": "Ağ geçidi açıksa iş bitince yeniden başlatın.",
     "New connections use CM1B {version}. If the app is closed, no action is needed.":
         "Yeni bağlantılar CM1B {version} kullanır. Uygulama kapalıysa başka bir işlem gerekmez.",
     "Keep running": "Şimdilik açık bırak",
