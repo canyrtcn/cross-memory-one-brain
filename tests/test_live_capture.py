@@ -178,6 +178,52 @@ class LiveCapture(unittest.TestCase):
         self.assertFalse(context()["recent_project_facts"])
         self.assertNotIn("markdown_changes", context())
 
+    def test_direct_capture_requires_unambiguous_project_identity(self):
+        for stem, title in (("Delta", "Delta"), ("Lab", "Delta"), ("West/Orbit", "Orbit"),
+                            ("East/Orbit", "Orbit"), ("Kuzey", "Kuzey")):
+            path = self.vault / f"{stem}.md"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(f"---\ntitle: {title}\ntype: project\nstatus: active\n---\n\nTravel.\n",
+                            encoding="utf8")
+
+        def submit(target):
+            return json.loads(server.obsidian_capture(FACT, live_type="decision", project_ref=target))
+
+        before = self.snapshot()
+        for target in ("Kuzey projesi", "Orbit", "Delta"):
+            with self.subTest(target=target):
+                self.assertEqual(submit(target).get("reason"), "unresolved_project")
+                self.assertEqual(self.snapshot(), before)
+        result = submit("Lab.md")
+        self.assertEqual(result["status"], "saved", result)
+        self.assertIn("[[Lab]]", self.snapshot()[result["saved"]].decode("utf8"))
+
+    def test_workspace_capture_follows_binding_only_for_this_call(self):
+        pb = server.project_bindings
+        work = self.root / "studio"
+        work.mkdir()
+        for title in ("Rota", "Liman"):
+            (self.vault / f"{title}.md").write_text(
+                f"---\ntitle: {title}\ntype: project\nstatus: active\n---\n\nTravel by rail.", encoding="utf8")
+        pb.add_binding(self.vault, work, "Rota")
+        def save(workspace, **extra):
+            return json.loads(server.obsidian_capture("A monthly ticket includes ferry travel.",
+                              live_type="decision", workspace=str(workspace), **extra))
+        before = self.snapshot()
+        self.assertEqual(save(work, project_ref="Liman")["reason"], "project_conflict")
+        self.assertEqual(save(self.root)["reason"], "unresolved_project")
+        self.assertEqual(save(".")["reason"], "unresolved_project")
+        self.assertEqual(self.snapshot(), before)
+        result = save(work)
+        self.assertEqual(result["status"], "saved", result)
+        self.assertEqual(save(work, project_ref="Rota")["status"], "already_recorded")
+        self.assertNotIn(str(work), (self.vault / result["saved"]).read_text("utf8"))
+        self.assertIn("ferry travel", server.obsidian_project_context(project="Rota"))
+        self.assertNotIn("ferry travel", server.obsidian_project_context(project="Liman"))
+        pb.add_binding(self.vault, work, "Liman")
+        self.assertEqual(save(work)["reason"], "project_conflict")
+        self.assertNotIn("ferry travel", server.obsidian_project_context(workspace=str(work)))
+
     def test_crowded_brief_keeps_decision_and_fact_within_existing_budgets(self):
         pb = server.project_bindings
         work = self.root / "studio"
@@ -491,6 +537,8 @@ class LiveCapture(unittest.TestCase):
         from cm1b_install.desktop.connections import _server_alive
 
         self.env["CM1B_CONNECTION_ID"] = "ab" * 12
+        from payload.mcp import activity
+        activity.configure(self.vault, self.env["CM1B_CONNECTION_ID"], True)
         async def scenario():
             params = StdioServerParameters(command=sys.executable, args=["-B", str(Path(server.__file__).resolve())],
                                            env=self.env, cwd=self.root)
@@ -533,6 +581,9 @@ class LiveCapture(unittest.TestCase):
                     self.assertEqual(sorted(row["status"] for row in results.values()), ["already_recorded", "saved"])
                     writer_index = next(index for index, row in results.items() if row["status"] == "saved")
                     written = results[writer_index]
+                    rows = activity.read(self.vault, self.env["CM1B_CONNECTION_ID"])
+                    self.assertIn("written", [row["status"] for row in rows])
+                    self.assertNotIn(FACT, json.dumps(rows))
                     client = clients[1 - writer_index]
                     existing = await call_tool(client, "obsidian_read_note", {"path": written["saved"]})
                     self.assertIn(FACT, existing["content"])
@@ -563,6 +614,10 @@ class LiveCapture(unittest.TestCase):
                                              "obsidian_backlinks", "obsidian_vault_health", "obsidian_list_skills",
                                              "obsidian_get_skill", "obsidian_prepare_write",
                                              "obsidian_project_context"})
+                    recipes = await call_tool(client, "obsidian_list_skills", {})
+                    self.assertIn("cm1b-handoff", [row["name"] for row in recipes["skills"]])
+                    handoff = await call_tool(client, "obsidian_get_skill", {"name": "cm1b-handoff"})
+                    self.assertIn("obsidian_project_context", handoff["instructions"])
                     reply = await call_tool(client, "obsidian_read_note", {"path": note.name})
                     self.assertIn(statement, reply["content"])
                     hits = await call_tool(client, "obsidian_search", {

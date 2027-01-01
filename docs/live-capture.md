@@ -2,6 +2,14 @@
 
 CM1B can save a short takeaway before a response finishes. The connected agent selects a confirmed decision, work preference, project fact, or useful nonsensitive fact about the user's own tools or devices. It calls the existing Obsidian capture tool during that turn. Scheduled maintenance continues to handle its own archive.
 
+## Link a project decision
+
+For a decision or project fact, pass the verified project path as `project_ref` to `obsidian_capture`. If the tool lists `workspace`, you can instead pass the absolute directory already bound to that project. When both are supplied, they must agree. If the workspace cannot be resolved, check the binding before retrying. No earlier call or working directory selects a project implicitly.
+
+If the user explicitly names the target project, you can pass its exact name as `project_ref` in a single capture call. For “the Atlas project” use `Atlas`. CM1B checks the target before saving. If names collide, verify the full vault-relative path before continuing. Never drop the project to force a write. Corrections to measurements still require the prior note and its current revision.
+
+Older clients can keep using `project_ref`. A mention in the text may suggest a link but cannot assign ownership. Review older unassigned captures in [Memory](memory.md).
+
 ## Choose a mode
 
 All connections sharing the local review queue for a vault honor pending and approved review-first drafts and rejected automatic takeaways. Matching ignores case, extra spaces, the classification and terminal periods or exclamation marks. A rejected sentence stays blocked even after switching clients. A deliberate manual note is still possible. A paraphrase or a client on a different machine with separate review storage can escape that match. If the queue cannot be verified, automatic capture stops.

@@ -2814,12 +2814,14 @@ def update_note(
     project: Optional[str] = None,
     relations: Optional[List[Dict[str, str]]] = None,
     protect_external: bool = True,
+    _field_change: Optional[tuple[str, str]] = None,
 ) -> Dict[str, Any]:
     """Guarded edit of an EXISTING vault note.
 
     Deliberately conservative: it appends a section and/or merges scalar
-    frontmatter fields, preserving the rest of the note verbatim. It never
-    creates a note (use save_note), never rewrites the body, never touches list
+    frontmatter fields, preserving the rest of the note verbatim. The internal
+    archive writer may also refresh one revision-pinned field in that same
+    tracked transaction. It never creates a note (use save_note) or touches list
     frontmatter (e.g. `tags:` blocks), and refuses paths outside the vault or in
     protected dirs. Every update stamps `updated: <today>` for provenance.
     """
@@ -2886,6 +2888,14 @@ def update_note(
             fm_lines = rest + ["aliases:", *("  - " + json.dumps(a, ensure_ascii=False) for a in merged)]
 
     norm_body = body.replace("\r\n", "\n").replace("\r", "\n")
+    if _field_change is not None:
+        old, new = _field_change
+        lines = norm_body.split("\n")
+        if (not _normalize_rev(expected_rev) or not append or not heading or lines.count(old) != 1
+                or not new or len(new.splitlines()) != 1 or "\n" in new or "\r" in new):
+            return {"error": "cannot verify current field", "written": False}
+        lines[lines.index(old)] = new
+        norm_body = "\n".join(lines)
     new_body = norm_body
     append_present = False
     section_action: Optional[str] = None

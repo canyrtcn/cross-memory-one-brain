@@ -2,6 +2,9 @@ name: Platform tests
 
 on:
   push:
+    # Release tags point at a tested commit. Keep branch pushes and manual checks.
+    branches:
+      - '**'
     paths-ignore:
       - "docs/**"
       - "README.md"
@@ -25,7 +28,8 @@ permissions:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # Intel macOS builds cryptography from source before running the full suite.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 45 || 25 }}
     strategy:
       fail-fast: false
       matrix:

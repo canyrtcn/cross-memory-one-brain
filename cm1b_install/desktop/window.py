@@ -582,7 +582,7 @@ class IntegrationWindow:
         self.root.option_add("*TCombobox*Listbox.font", self.face(10))
         self.root.option_add("*TCombobox*Listbox.background", CARD)
         self.root.option_add("*TCombobox*Listbox.foreground", INK)
-        for name, height in (("Apps.Treeview", 56), ("Review.Treeview", 51)):
+        for name, height in (("Apps.Treeview", 56), ("Review.Treeview", 51), ("Memory.Treeview", 38)):
             style.layout(name, [("Treeview.treearea", {"sticky": "nswe"})])
             style.configure(name, font=self.face(10), rowheight=self.px(height), background=PAPER,
                             fieldbackground=PAPER, foreground=INK, borderwidth=0, relief="flat")
@@ -603,7 +603,8 @@ class IntegrationWindow:
     def make_images(self) -> dict[tuple[str, bool], tk.PhotoImage]:
         images = {(name, False): glyph(self.root, name, self.px(size), CLAY if name != "expand" else INK,
                                        background=PAPER if name == "vault" else None)
-                  for name, size in (("vault", 21), ("notes", 18), ("garden", 18), ("link", 18), ("expand", 15))}
+                  for name, size in (("vault", 21), ("notes", 18), ("garden", 18), ("link", 18),
+                                     ("memory", 18), ("history", 18), ("expand", 15))}
         note = images["notes", False]
         note_row = tk.PhotoImage(master=self.root, width=self.px(36), height=note.height())
         self.root.tk.call(note_row, "copy", note, "-to", self.px(8), 0)
@@ -657,6 +658,14 @@ class IntegrationWindow:
         integrations.rowconfigure(1, weight=1)
 
         self.integrations_heading = heading = self.page_heading(integrations, "Integrations")
+        self.memory_panel = None
+        self.memory = tk.Frame(views, background=PAPER)
+        self.memory.columnconfigure(0, weight=1)
+        self.memory.rowconfigure(0, weight=1)
+        self.memory_hint = self.caption(self.label(self.memory, background=PAPER, color=MUTED),
+                                        "Choose a vault above to see its projects.")
+        self.memory_hint.grid(row=0, column=0)
+        self.memory_project = None
         self.refresh_button = self.caption(ttk.Button(heading, command=self.refresh, style="Quiet.TButton"), "Refresh apps")
         self.review_connections = ttk.Button(heading, command=lambda: self.updates.review_paths(),
                                              style="PaperPrimary.TButton")
@@ -666,10 +675,10 @@ class IntegrationWindow:
                                                   style="PaperPrimary.TButton"), "Update all")
         self.update_all.grid(row=0, column=2, sticky="e", padx=(0, self.px(8)))
         self.update_all.grid_remove()
-        self.refresh_button.grid(row=0, column=3, sticky="e")
+        self.refresh_button.grid(row=0, column=4, sticky="e")
         guide = self.label(heading, "Choose your vault above, then select an app to connect or manage.",
                            size=11, color=MUTED, background=PAPER)
-        guide.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(self.px(5), 0))
+        guide.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(self.px(5), 0))
         guide.bind("<Configure>", lambda event: self.wrap(guide, event.width))
 
         workspace = tk.Frame(integrations, background=PAPER)
@@ -742,13 +751,14 @@ class IntegrationWindow:
         self.brand_subtitle.configure(justify="left")
         self.brand_subtitle.grid(row=1, column=1, sticky="nw", padx=(self.px(10), 0))
         self.pages = {"integrations": self.integrations, "pending-notes": self.review,
-                      "gardener": self.gardener, "history": self.history,
+                      "gardener": self.gardener, "memory": self.memory, "history": self.history,
                       "updates": self.updates, "settings": self.settings}
         self.navigation = {}
         for page, title, icon in ((self.review, "Pending Notes", "notes"),
                                   (self.gardener, "Wiki Gardener", "garden"),
                                   (self.integrations, "Integrations", "link"),
-                                  (self.history, "Maintenance History", None),
+                                  (self.memory, "Memory", "memory"),
+                                  (self.history, "Maintenance History", "history"),
                                   (self.updates, "Updates", None), (self.settings, "Settings", None)):
             options = {"image": self.images[icon, False], "compound": "left"} if icon else {}
             self.navigation[page] = NavigationButton(self, title, command=lambda page=page: self.open_view(page), **options)
@@ -808,6 +818,21 @@ class IntegrationWindow:
             return original
         return str(self.root.tk.call(*self.root.tk.splitlist(original), widget))
 
+    def open_memory(self):
+        if self.active_view is not self.memory or self.memory_panel or self.busy or not self.vault:
+            return
+        from .memory_panel import MemoryPanel
+        self.memory_hint.grid_remove()
+        self.memory_panel = MemoryPanel(self)
+        self.memory_panel.grid(row=0, column=0, sticky="nsew")
+        self.memory_panel.select_tab(0)
+
+    def close_memory(self):
+        if self.memory_panel:
+            self.memory_panel.destroy()
+            self.memory_panel = None
+            self.memory_hint.grid()
+
     def open_view(self, selected: tk.Frame) -> None:
         self.dismiss_connection()
         previous = self.active_view
@@ -833,6 +858,8 @@ class IntegrationWindow:
             composite_surface(selected)
         selected.place(x=0, y=0, relwidth=1, relheight=1)
         selected.lift()
+        if previous is self.memory and not stage:
+            self.close_memory()
         if previous is self.review:
             self.review.cancel_read()
         if focus is not None and (focus is previous or str(focus).startswith(str(previous) + ".")):
@@ -842,7 +869,7 @@ class IntegrationWindow:
         if not self.busy:
             self.notice_text({
                 self.review: "Select a draft to see its content and suggested destination.",
-                self.gardener: "Review proposed note links, resolve ownership conflicts, and inspect vault health.",
+                self.gardener: "Wiki Gardener reviews existing notes. You choose which changes to apply.",
                 self.updates: "Check for a new release or open the release notes.",
             }.get(selected, ""))
         if selected is self.review:
@@ -851,6 +878,8 @@ class IntegrationWindow:
             # arrived. Refresh the list on entry; the archive signature still
             # allows reuse of the last successful provider check.
             self.review.refresh(force=self.review.vault != self.vault)
+        elif selected is self.memory:
+            self.open_memory()
         elif selected is self.gardener:
             self.gardener.set_vault(self.vault)
             self.gardener.sync(force=True)
@@ -890,6 +919,8 @@ class IntegrationWindow:
         composite_surface(self.active_view)
         self._shown_page.place_forget()
         self._shown_page = self.active_view
+        if self.active_view is not self.memory:
+            self.close_memory()
         self._set_swapping(False)
 
     def show_pending_count(self, count: int) -> None:
@@ -945,7 +976,7 @@ class IntegrationWindow:
         longest = max(face.measure(translate(language, label)) for language in ("en", "tr")
                       for label in ("Connect", "Update", "Repair", "Restart…"))
         self.route_width = max(self.px(112), longest + self.px(34))
-        self.apps.column("#0", anchor="w", width=self.px(210), minwidth=self.px(90))
+        self.apps.column("#0", anchor="w", width=self.px(210), minwidth=self.px(90), stretch=False)
         self.apps.column("status", anchor="center", stretch=False, width=self.route_width, minwidth=self.route_width)
         self.apps.bind("<<TreeviewSelect>>", self.select_connection)
         self.apps.bind("<Button-1>", self.keep_columns, add="+")
@@ -974,6 +1005,7 @@ class IntegrationWindow:
         return action if action and action.operation in ("install", "upgrade", "codex_name", "connect", "restart_gateway") else None
 
     def size_routes(self, event):
+        self.apps.column("#0", width=max(self.px(90), event.width - self.route_width))
         self.fit_app_names(event.width)
         self.position_routes()
 
@@ -1688,6 +1720,7 @@ class IntegrationWindow:
                 self.close()
                 return
             self.render_controls()
+            self.open_memory()
             if self.active_view is self.review and not self.review.polling:
                 self.review.read_archive()
 
@@ -1700,10 +1733,13 @@ class IntegrationWindow:
     def refresh(self) -> None:
         if self.connection_prompt is not None:
             return
+        self.close_memory()
         previous = self.vault
 
         def show(snapshot) -> None:
             entries, self.vaults, self.vault = snapshot
+            if self.vault != previous:
+                self.memory_project = None
             self.set_rows(entries)
             self.updates.schedule_connections()
             self.notice_text("Choose a target vault to install or switch a connection." if self.vault is None else "")
@@ -1737,8 +1773,11 @@ class IntegrationWindow:
             self.browse()
 
     def set_vault(self, vault: Path) -> None:
+        self.close_memory()
         self.dismiss_connection()
         self.vault = vault
+        self.memory_project = None
+        self.open_memory()
         self.gardener.set_vault(vault)
         if self.active_view is self.review:
             self.review.refresh(force=True)

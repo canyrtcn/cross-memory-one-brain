@@ -302,6 +302,9 @@ class VaultTriageTests(unittest.TestCase):
     def test_smart_review_keeps_each_sources_own_matches_and_requires_two_quotes(self):
         for i in range(9):
             self.note(f"Inbox/Case {i}.md", f"Case {i} testing an offline recorder.\n")
+            # Every approved candidate needs a readable, non-private source.
+            self.note(f"Topics/Case {i}.md",
+                      '---\ntype: note\nproject: "[[Atlas]]"\n---\n\nOffline recorder test results.\n')
         self.note("Inbox/review/Draft.md", "Not approved for publication.\n")
 
         def prepare(*args, exclude_path, **kwargs):
@@ -311,6 +314,7 @@ class VaultTriageTests(unittest.TestCase):
                 {"path": f"Topics/{label}.md", "title": label, "role": "note",
                  "can_be_parent": False, "excerpt": "Offline recorder test results."},
                 {"path": "Inbox/review/Draft.md", "title": "Draft", "can_be_parent": False},
+                {"path": "Topics/Deleted.md", "title": "Deleted", "can_be_parent": False},
             ]}
 
         seen = []
@@ -320,6 +324,7 @@ class VaultTriageTests(unittest.TestCase):
             targets = {h["id"]: h["title"] for h in data["canonical_homes"]}
             self.assertLessEqual(len(targets), 6)
             self.assertNotIn("Draft", targets.values())
+            self.assertNotIn("Deleted", targets.values())
             for src in data["sources"]:
                 seen.append(src["title"])
                 self.assertEqual([targets[t] for t in src["candidate_refs"]], [src["title"]])
@@ -383,12 +388,19 @@ class VaultTriageTests(unittest.TestCase):
             first = run(stop_ai=stop)
             self.assertEqual(first["model_disclosure"]["pause_reason"], "user")
             self.assertEqual(first["model_disclosure"]["deferred"], 6)
+            def receipt():
+                return garden.read_gardener_preferences(self.vault, state_root=self.state)["last_scan"]
+            self.assertEqual(receipt()["deferred"], 6)
             second = run()
             self.assertEqual(second["model_disclosure"]["unchanged"], 11)
             self.assertEqual(len(sent), 17)
             self.assertTrue(all(1 <= len(group) <= 8 for group in sent))
             self.assertEqual(len({p for group in sent for p in group}), 129)
             self.assertEqual(run()["model_disclosure"]["packets_sent"], 0)
+            before_preview = receipt()
+            self.assertEqual(before_preview, dict(at=before_preview["at"], mode="semantic", suggestions=0,
+                                                 requests=0, unchanged=17, warnings=0, deferred=0, filtered=0))
+            self.assertFalse(garden.list_garden_plans(self.vault, state_root=self.state))
             self.assertEqual(run(force_rescan=True, max_packets=3, max_model_packets=1,
                                  dry_run=True)["model_disclosure"]["packets_sent"], 1)
             model.side_effect = garden.QuotaExhaustedError("quota")
@@ -396,6 +408,10 @@ class VaultTriageTests(unittest.TestCase):
             self.assertEqual(quota["model_disclosure"]["packets_sent"], 1)
             self.assertEqual(quota["model_disclosure"]["deferred"], 16)
             self.assertTrue(quota["errors"][0]["quota_exhausted"])
+            self.assertEqual(receipt(), before_preview)
+            run(force_rescan=True)
+            self.assertEqual(receipt()["warnings"], 1)
+            self.assertEqual(receipt()["deferred"], 16)
         self.assertEqual(before, self.snapshot())
 
     def test_consent_route_and_preview(self):

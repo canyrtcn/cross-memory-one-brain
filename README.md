@@ -18,6 +18,8 @@ CM1B gives your AI assistants a shared memory in **one local Obsidian vault**. S
 
 ## What you can do
 
+- **Check your sources.** Open **Memory** to read project notes and decisions together, compare conflicting values and find the lines that match your search. Only you approve corrections in Wiki Gardener. Six optional shortcuts help you resume work, check a proposal or correct a note. [English guide](docs/memory.md) · [Türkçe rehber](docs/memory.md#turkce)
+
 - **Pick up where you left off.** Connect Hermes, Codex, Claude Code, Claude Desktop, Google Antigravity, OpenCode, DeepSeek Harness or OpenClaw. Check each connection in the desktop app. [Automatic connection updates](docs/upgrading.md#automatic-connection-updates) are on by default.
 - **Find the original note.** Search across languages, aliases and links. Follow the result back to its source. You can add local or hosted embeddings for searches by meaning.
 - **Choose what gets saved.** Set a client to read-only, save on request or [capture decisions as you work](docs/live-capture.md). With review-first capture, changes wait in **Pending Notes**.
@@ -66,49 +68,55 @@ Before writing, an assistant can check project context and look for an existing 
 
 ## Benchmarks
 
-All **CM1B v1.30.0** results below are measured live over MCP stdio (retrieval only — no answer-generation LLM) across three configurations: with the local **Qwen3-Embedding-0.6B** embedding model, with the local **BGE-small-en-v1.5** embedding model, and with **no embedding model** (pure stdlib lexical search). Every scorecard explicitly discloses each system's embedding mode and model, including systems with **no embedding support**.
+**CM1B v1.33.0** · 1 January 2027 · [Retrieval](#locomo-1533-questions--10-conversations) · [Writing](#writing-governance--scale) · [Maintenance](#maintenance-and-memory) · [MCP integrations](#mcp-integrations-and-tool-use)
+
+The three retrieval tests ask whether CM1B can find the evidence an assistant needs. **All@5** counts a question as solved only when the first five results contain every required source. We queried CM1B over MCP without generating answers. Comparison scores come from earlier runs on the same inputs.
 
 ### LoCoMo (1,533 questions · 10 conversations)
 
-CM1B v1.30.0 sweeps the top five ranks on LoCoMo — reaching **84.21% All@5 / 77.82% Hit@1 / 42.30% Multi-source All@5** with the **Qwen3-Embedding-0.6B** embedding model, **82.39% All@5 / 75.47% Hit@1** with the **BGE-small** embedding model, and **81.21% All@5 / 74.95% Hit@1** at **16.8 ms** median latency with **no embedding model at all**.
+CM1B reached **84.21% All@5** with Qwen3-Embedding-0.6B, **82.39%** with BGE-small and **81.21%** with keyword search alone. Keyword search took **18.4 ms** at the median.
 
-[![LoCoMo retrieval results for CM1B v1.30.0 (Qwen3-0.6B embedding model, BGE-small embedding model, and pure lexical with no embedding model) vs comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.30.0/locomo.png)](docs/assets/benchmarks/v1.30.0/locomo.png)
+[![LoCoMo · CM1B v1.33.0 finds all required sources in the first five results for 84.21% of questions with Qwen3](docs/assets/benchmarks/v1.33.0/locomo.png)](docs/assets/benchmarks/v1.33.0/locomo.png)
 
 ### MemoryAgentBench (275 questions · Conflict Resolution & 197K Accurate Retrieval)
 
-CM1B v1.30.0 leads every configuration at **98.55% All@5** and **81.82%–87.27% Hit@1** (up to **88.02% Hit@1 / 99.48% All@5** on Conflict Resolution and **87.95% Hit@1 / 97.59% All@5** on 197K Accurate Retrieval), both with embedding models and with pure lexical search.
+All three configurations reached **98.55% All@5**. Keyword search found all required sources for **99.48%** of questions about conflicting facts.
 
-[![MemoryAgentBench retrieval results for CM1B v1.30.0 (no embedding model, Qwen3-0.6B embedding model, and BGE-small embedding model) vs comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.30.0/memoryagentbench.png)](docs/assets/benchmarks/v1.30.0/memoryagentbench.png)
+[![MemoryAgentBench · CM1B v1.33.0 scores 98.55% All@5 with each of the three search configurations](docs/assets/benchmarks/v1.33.0/memoryagentbench.png)](docs/assets/benchmarks/v1.33.0/memoryagentbench.png)
 
 ### LongMemEval-S (30 questions · 6 memory categories)
 
-CM1B v1.30.0 reaches **100.00% All@5** (**30/30**) with both the **BGE-small** (**93.33% Hit@1**) and **Qwen3-Embedding-0.6B** (**90.00% Hit@1**) embedding models, and **96.67% All@5 / 90.00% Hit@1 / 100.00% All@10** at **21.8 ms** median latency with **no embedding model**.
+Both embedding models retrieved every required source for **30/30** questions in this sample. Keyword search did so for **29/30**.
 
-[![LongMemEval-S retrieval results for CM1B v1.30.0 (BGE-small embedding model, Qwen3-0.6B embedding model, and pure lexical with no embedding model) vs comparison profiles, ranked by All@5.](docs/assets/benchmarks/v1.30.0/longmemeval-s.png)](docs/assets/benchmarks/v1.30.0/longmemeval-s.png)
+[![LongMemEval-S · CM1B v1.33.0 retrieves all sources for 30 of 30 questions with either embedding model](docs/assets/benchmarks/v1.33.0/longmemeval-s.png)](docs/assets/benchmarks/v1.33.0/longmemeval-s.png)
 
-### Writing, Governance & Scale (v1.31.0 · 16 live dimensions · 6 multilingual vaults)
+### Writing, Governance & Scale
 
-Evaluated live across six independent multilingual vaults (**EN** wiki, **DE** PARA, **FR** flat, **JA** Zettelkasten, **ES** Kanban, **RU** Cyrillic) with zero invalid runs and strict payload equivalence at 100 and 1,000 notes. **CM1B v1.31.0** passes **16/16** write-safety, curation, and governance dimensions while running 1,000-note MCP stdio search at **94.5 ms** p50, prewarmed triage at **75.2 ms** (`36×` faster than cold), and unbound session-hook orientation at **1.9 ms** (`O(1)`). Missing features outside a competitor's tool surface are explicitly labeled `N/A · absent` rather than `FAIL`.
+CM1B passed **16/16** checks across six multilingual vaults, including stale edits, project isolation and recovery. The charts distinguish missing capabilities from failed checks.
 
-[![Writing & Governance live benchmark comparing CM1B v1.31.0 (16/16 PASS) against AvenoxBeyin V3, Basic Memory, and MCPVault across 16 write-safety, curation, and multi-vault dimensions.](docs/assets/benchmarks/v1.31.0/writing-governance-v1.31.0.png)](docs/assets/benchmarks/v1.31.0/writing-governance-v1.31.0.png)
+[![CM1B v1.33.0 passes 16 of 16 writing and governance checks in six test vaults](docs/assets/benchmarks/v1.33.0/writing-governance-v1.33.0.png)](docs/assets/benchmarks/v1.33.0/writing-governance-v1.33.0.png)
 
-[![Scale & Latency live benchmark comparing CM1B v1.31.0 against MCPVault, Basic Memory, and AvenoxBeyin V3 at 100 and 1,000 notes with strict transport separation.](docs/assets/benchmarks/v1.31.0/writing-latency-scale-v1.31.0.png)](docs/assets/benchmarks/v1.31.0/writing-latency-scale-v1.31.0.png)
+At 1,000 notes, median MCP search took **74.9 ms**. With the inventory already loaded, vault triage took **55.9 ms** in process.
+
+[![CM1B v1.33.0 search, write preparation and triage latency for 100 and 1,000 notes](docs/assets/benchmarks/v1.33.0/writing-latency-scale-v1.33.0.png)](docs/assets/benchmarks/v1.33.0/writing-latency-scale-v1.33.0.png)
+
+### Maintenance and memory
+
+CM1B passed **24/24** targeted checks, up from **12/24** in v1.32.4. These include keeping one-time requests out of standing rules and distinguishing an installation request from a completed installation.
+
+[![Maintenance and memory · CM1B passes 24 of 24 targeted checks, up from 12 of 24](docs/assets/benchmarks/v1.33.0/maintenance-memory-v1.33.0.png)](docs/assets/benchmarks/v1.33.0/maintenance-memory-v1.33.0.png)
 
 ### MCP integrations and tool use
 
-CM1B passed **12 of 13 tasks on the first attempt** and **13 of 13 across attempts**. The first pass allowed four model requests per task and 800 output tokens per response for every product. Only budget-limited attempts got one retry with up to eight requests and 2,000 output tokens per response. CM1B's retry completed the retraction task without calling a tool.
+With Muse Ember 1.1, CM1B completed **12/13** tasks on the first attempt and **13/13** after one budget-limited task was retried. The same retry rules applied to all four products.
 
-[![Tool choices, first-pass results, retries and model usage for CM1B, Basic Memory, MCPVault and AvenoxBeyin](docs/assets/benchmarks/v1.31.5/integration-tasks-v1.31.5.png)](docs/assets/benchmarks/v1.31.5/integration-tasks-v1.31.5.png)
+[![CM1B v1.33.0 completes 12 of 13 tasks on the first attempt and 13 of 13 across attempts](docs/assets/benchmarks/v1.33.0/integration-tasks-v1.33.0.png)](docs/assets/benchmarks/v1.33.0/integration-tasks-v1.33.0.png)
 
-CM1B's integration checks improved from **11/17 to 17/17**. All four products found the expected note on **60/60** literal lookups per snapshot. MCPVault had the fastest median MCP lookup at 10.49 ms, followed by CM1B at 12.97 ms. The CLI figures include process startup.
+CM1B passed **17/17** integration checks and **10/10** additional multilingual checks. All four products located **60/60** literal markers in the separate lookup test.
 
-[![CM1B regression checks and Windows lookup latency across two snapshots](docs/assets/benchmarks/v1.31.5/integration-latency-v1.31.5.png)](docs/assets/benchmarks/v1.31.5/integration-latency-v1.31.5.png)
+[![CM1B v1.33.0 passes 17 integration checks and finds 60 of 60 literal markers](docs/assets/benchmarks/v1.33.0/integration-latency-v1.33.0.png)](docs/assets/benchmarks/v1.33.0/integration-latency-v1.33.0.png)
 
-The [method and results](docs/integration-benchmarks.md) cover Windows tests of the **1.31.5 development build** with Muse Ember 1.1 and a separate timing comparison against 1.31.0. These measurements predate the 1.32.0 desktop changes.
-
-*Development is ongoing. Results may change as the software and evaluation methods improve.*
-
-[See the full tables, metric definitions, and evaluation setup](docs/benchmarks.md).
+[Full tables and test methods](docs/benchmarks.md) · [Integration results, model usage and limits](docs/integration-benchmarks.md)
 
 ## Desktop tour
 

@@ -86,7 +86,8 @@ class DesktopWindowTests(unittest.TestCase):
         deadline = time.monotonic() + 45
         while self.app.busy or (self.app.active_view is self.app.review
                                 and (self.app.review.polling or self.app.review.read_cancel is not None)) \
-                or (self.app.active_view is self.app.gardener and self.app.gardener._loading):
+                or (self.app.active_view is self.app.gardener and self.app.gardener._loading) \
+                or (self.app.active_view is self.app.history and self.app.history._preview is not None):
             self.window.update()
             self.assertLess(time.monotonic(), deadline, self.app.feedback.get())
             time.sleep(0.01)
@@ -124,6 +125,80 @@ class DesktopWindowTests(unittest.TestCase):
         self.wait()
         if choice:
             self.choose_connection(choice)
+
+    def test_memory_reads_project_full_text_and_search_snippets(self):
+        app = self.app
+        app.open_view(app.integrations)
+        self.select_vault(self.personal)
+        project = self.personal / "wiki/projects/Atlas.md"
+        project.parent.mkdir(exist_ok=True, parents=True)
+        project.write_text("---\ntitle: Atlas\ntype: project\nstatus: active\n---\n\nOrchid launch", encoding="utf8")
+        app.navigation[app.memory].invoke()
+        self.wait()
+        p = app.memory_panel
+        self.assertIn("Orchid launch", p.reader.get("1.0", "end"), app.feedback.get())
+        self.assertEqual(str(p.reader.cget("state")), "disabled")
+        p.tabs[2].invoke()
+        self.wait()
+        p.question.insert(0, "Orchid")
+        p.find.invoke()
+        self.wait()
+        self.assertIn("Orchid launch", p.listing.get("1.0", "end"))
+        self.assertIn("Orchid launch", p.reader.get("1.0", "end"))
+        self.assertTrue(p.reader.tag_ranges("match"))
+        self.assertFalse(hasattr(p, "link"))
+
+    def test_memory_workspace_tracks_only_selected_vault_and_resets(self):
+        from cm1b_install.desktop import memory
+        app = self.app
+        app.open_view(app.integrations)
+        self.select_vault(self.personal)
+        self.select_app("codex")
+        self.window.geometry("920x640")
+        self.window.deiconify()
+        self.wait()
+        for lang in ("tr", "en"):
+            app.change_language(lang)
+            self.wait()
+            app.navigation[app.memory].invoke()
+            self.wait()
+            panel = app.memory_panel
+            self.assertIs(app.active_view, app.memory)
+            self.assertEqual(panel.tab, 0)
+            panel.tabs[1].invoke()
+            self.wait()
+            self.assertEqual(panel.picker.get(), "Codex", app.feedback.get())
+            self.assertFalse(panel.enabled)
+            panel.toggle.invoke()
+            self.wait()
+            self.assertTrue(panel.enabled, app.feedback.get())
+            panel.toggle.invoke()
+            self.assertTrue(panel.confirm)
+            panel.cancel.invoke()
+            self.wait()
+            self.assertTrue(panel.enabled)
+            panel.toggle.invoke()
+            panel.toggle.invoke()
+            self.wait()
+            self.assertFalse(panel.enabled)
+            panel.tabs[3].invoke()
+            self.wait()
+            self.assertEqual(len(panel.buttons), 6)
+            panel.tabs[2].invoke()
+            self.wait()
+            for widget in [app.navigation[app.memory], *panel.tabs, panel.find]:
+                self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth() - 1)
+            panel.question.insert(0, "raven")
+            panel.find.invoke()
+            self.wait()
+            self.assertFalse(panel.entries)
+            self.select_vault(self.project)
+            self.wait()
+            self.assertIsNot(panel, app.memory_panel)
+            self.assertEqual(app.memory_panel.vault, self.project)
+            app.open_view(app.integrations)
+            self.select_vault(self.personal)
+            self.wait()
 
     def test_navigation_captions_follow_width_and_preserve_counts(self):
         from types import SimpleNamespace
@@ -242,6 +317,13 @@ class DesktopWindowTests(unittest.TestCase):
         from cm1b_install.desktop.gardener_panel import GardenerPanel
         panel = self.app.gardener
         self.invoke(self.app.navigation[panel], "Wiki Gardener")
+        scan = {"mode": "ambiguous", "at": "2027-01-01T15:09:00+00:00", "suggestions": 0,
+                "requests": 2, "unchanged": 1, "filtered": 0, "warnings": 1, "deferred": 3}
+        panel._render_snapshot(([], [], "", [], {}, "ambiguous", scan))
+        status = panel._wrap_labels[-1].cget("text")
+        self.assertIn("New suggestions · 0", status)
+        self.assertIn("Groups left for next scan · 3", status)
+        self.assertIn("Scan warnings · 1", status)
         # Seed synthetic pending proposal + cached batch for vault A.
         fake_op = {
             "op_id": "op-1", "status": "pending", "action": "set_parent", "verb": "part_of",
@@ -250,7 +332,7 @@ class DesktopWindowTests(unittest.TestCase):
             "diff_preview": "+project: \"[[ProjA]]\"",
         }
         panel._render_snapshot(
-            ([{"plan_id": "plan-1", "operations": [fake_op]}], [{"batch_id": "batch-old", "status": "applied"}], "", [], {}, "quick"),
+            ([{"plan_id": "plan-1", "operations": [fake_op]}], [{"batch_id": "batch-old", "status": "applied"}], "", [], {}, "quick", scan),
             update_mode=False,
         )
         self.assertEqual(len(panel._cards), 1)
@@ -273,7 +355,7 @@ class DesktopWindowTests(unittest.TestCase):
 
         # Lock-protected resume_recovery MUST refuse if another client already finished the batch!
         panel._render_snapshot(
-            ([], [], "", [{"batch_id": "batch-newer", "status": "reconcile_required"}], {}, "quick"),
+            ([], [], "", [{"batch_id": "batch-newer", "status": "reconcile_required"}], {}, "quick", scan),
             update_mode=False,
         )
         panel.resume_recovery()
@@ -282,13 +364,14 @@ class DesktopWindowTests(unittest.TestCase):
 
         # Switching vault when the new snapshot fails MUST NOT retain the previous vault's cards/details!
         panel._render_snapshot(
-            ([{"plan_id": "plan-1", "operations": [fake_op]}], [], "", [], {}, "quick"),
+            ([{"plan_id": "plan-1", "operations": [fake_op]}], [], "", [], {}, "quick", scan),
             update_mode=False,
         )
         with patch.object(GardenerPanel, "_load_snapshot", side_effect=OSError("disk error")):
             panel.set_vault(self.project)
             self.wait()
         self.assertEqual(panel._cards, {})
+        self.assertFalse(panel.last_scan)
         self.assertEqual(panel.list_count_var.get(), "0")
         self.assertIsNone(panel.selected_key)
 
@@ -917,6 +1000,34 @@ class DesktopWindowTests(unittest.TestCase):
         self.wait()
         self.assertIsNone(panel.note_picker)
 
+    def test_history_shows_only_verified_additions_under_the_selected_file(self):
+        from cm1b_install.maintenance_history import track_additions
+        from payload.mcp import vault_ops
+        self.select_vault(self.personal)
+        hist = self.app.history
+        self.app.open_view(hist)
+        self.wait()
+        entry = hist.rows[hist.row_order[0]]
+        rel = entry["updated_notes"][0]
+        path = self.personal / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        before = "Previous workspace details.\n"
+        text = before + "- Keep local backups for 30 days.\n"
+        path.write_text(text, encoding="utf-8")
+        track_additions(entry, self.personal, "updated", rel, before, vault_ops._text_rev(text))
+        hist.files_button.invoke()
+        self.wait()
+        shown = hist.detail.get("1.0", "end")
+        self.assertIn("+  Keep local backups for 30 days.", shown)
+        self.assertNotIn("Previous workspace details", shown)
+        self.assertTrue(hist.detail.tag_ranges("addition"))
+        hist.report_button.invoke()
+        self.assertNotIn("Keep local backups", hist.detail.get("1.0", "end"))
+        hist.files_button.invoke()
+        hist.select_row(hist.row_order[1])
+        self.wait()
+        self.assertNotIn("Keep local backups", hist.detail.get("1.0", "end"))
+
     def test_maintenance_model_controls_and_new_client_icons(self):
         self.app.open_view(self.app.settings)
         self.wait()
@@ -997,13 +1108,32 @@ class DesktopWindowTests(unittest.TestCase):
         self.invoke(hist.run_now_button, "Şimdi bakım çalıştır")
         self.assertIn("Manual Run Preview.md", hist.detail.get("1.0", "end"))
         self.assertIn("Manuel çalıştırma", hist.detail.get("1.0", "end"))
+        self.invoke(hist.files_button, "Değişen dosyalar")
+        self.assertIn("Dosyalar ve taslaklar", hist.detail.get("1.0", "end"))
+        self.assertIn("Manual Run Preview.md", hist.detail.get("1.0", "end"))
+        hist.select_row(hist.row_order[1])
+        self.assertIn("wiki/projects/CM1B.md", hist.detail.get("1.0", "end"))
+        self.assertNotIn("Manual Run Preview.md", hist.detail.get("1.0", "end"))
+        self.invoke(hist.report_button, "Bakım raporu")
+        self.assertIn("NELER DEĞİŞTİ", hist.detail.get("1.0", "end"))
         # Filter picker narrows visible cards cleanly.
         hist.filter_var.set("Yerel yedekler")
         hist.render_rows()
         self.assertEqual(len(hist.row_order), 1)
         self.assertEqual(hist.rows[hist.row_order[0]]["kind"], "local_backup")
+        self.assertFalse(hist.tabs.winfo_manager())
         hist.filter_var.set("Tüm koşular")
         hist.render_rows()
+        self.assertTrue(self.app.images["history", False].width())
+        self.window.geometry("760x620")
+        self.window.deiconify()
+        self.wait()
+        self.invoke(hist.settings_button, "Bakım ayarları")
+        self.assertIs(self.app.active_view, self.app.settings)
+        self.assertGreater(self.app.settings._scroll_y, 0)
+        canvas = self.app.settings.canvas
+        top = panel.refresh_button.winfo_rooty() - canvas.winfo_rooty()
+        self.assertTrue(0 <= top < canvas.winfo_height() / 2, top)
         # Updates panel also localizes in Turkish.
         self.assertIn("Kurulu sürüm", self.app.updates.installed_var.get())
 

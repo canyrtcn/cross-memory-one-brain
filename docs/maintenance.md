@@ -55,6 +55,8 @@ Hermes has an additional opt-in agent job that reviews its own conversation arch
 
 ### Choose the archive model, conversation sources, and schedule
 
+On Windows, automatic connection updates can move an existing archive task to the active package in the same installation. CM1B verifies both packages and the task owner, keeps the schedule and waits for running jobs to finish. It leaves disabled tasks, custom commands and other installations alone. If Settings shows an older package, check the selected vault and save the schedule from the active package.
+
 In the desktop application, open **Settings → Maintenance model** for the selected vault. Choose any detected local command-line client — **Antigravity CLI (`agy`)**, **Codex CLI**, **OpenCode CLI**, or **Ollama** — or configure **OpenCode Go API** or an **OpenAI-compatible API**, then select a model, reasoning effort, any combination of **Conversations included in maintenance** (`Hermes`, `OpenClaw`, `Codex`, `Claude Code`, `Antigravity`, `OpenCode` — with live detection/profile badges and a **Select detected** shortcut), **Lookback window** (`7`, `14`, `30`, `60`, `90`, `180`, `365` days, custom day count, or `All history`), and (when Hermes is selected) the **Hermes report profile** (`Default profile` or any named profile under `profiles/`, such as `brain`). Both **Hermes** (`default` + `profiles/*`) and **OpenClaw** (`~/.openclaw`, `~/.openclaw-*`, `$OPENCLAW_STATE_DIR` / `$OPENCLAW_HOME`, across all `agents/*/sessions/*.jsonl` and optional `openclaw-agent.sqlite`) automatically scan **all profiles**. Expanding the lookback window only considers older unprocessed messages; already-processed sessions and message watermarks are never reprocessed. Use the **Archive maintenance schedule** controls in the same card to set its own cadence (`Daily`, `Twice daily`, `Weekly`, `Monthly`) and local time (for example `22:30`), completely independent from the local vault backup schedule. Every run also saves a readable local summary (`last-report.md`) accessible via **View report**.
 
 Terminal / agent CLI for the dedicated archive maintenance schedule:
@@ -95,6 +97,49 @@ hermes cron list
 Use the archive job's ID from the list. The Hermes dashboard shows the saved model, provider and reasoning effort. A CM1B setup preview with `--with-cron` also displays these settings for an existing job. To follow Hermes defaults again on a compatible CLI, use `hermes cron edit JOB_ID --unpin --reasoning-effort=`. Refer to the [Hermes scheduled tasks guide](https://hermesagent.com/docs/user-guide/features/cron) for provider, model and reasoning option availability. After any model change, check the next run in Hermes. The same Hermes archive job can be used when the vault is connected through the CM1B desktop application.
 
 Codex, Claude Code and Antigravity can use the local daily backup schedule and opt-in [in-turn live capture](live-capture.md). Their historical conversation archives have their own storage and lifecycle. The portable backup schedule leaves them untouched.
+
+## What happens to a missed decision?
+
+Live capture depends on the connected assistant calling the save tool. Archive maintenance can recover a missed decision from supported conversation histories within the selected window. Open **Maintenance History** to see what was processed, then use **Maintenance settings** to choose sources and timing. A run can leave conversations for later. Only records still available within the window can be retried.
+
+CM1B filters recognized automated review inputs and quoted conversation packets before extraction. A privacy request such as `[no-save]` after a packet still applies to the conversation. Later messages in that conversation also stay excluded while the exclusion marker is retained.
+
+To confirm a suggestion, reply directly with a clear acknowledgement such as “Yes, go ahead.” If you want a different outcome, state the decision in your own words. Maintenance evaluates that statement separately. A brief “OK” after an intervening automated task does not confirm an earlier suggestion.
+
+New notes can start in `Inbox/automatic-notes`. Check **Pending Notes** for drafts. Outside Hermes, a saved draft no longer blocks the next conversation. Hermes keeps the source available for verification.
+
+In **Maintenance History**, select an archive run, then **Changed files**. Lines marked **+** show what that run added to each new or updated file. A source app is shown when the run recorded it. Drafts stayed out of the vault during that run. **Run report** shows the selected run's results.
+
+History stores fingerprints of added lines locally. The desktop app checks them against the selected vault when you open **Changed files**. Later additions stay separate, even for two runs on the same day. If a line has changed, the note is private or the file is gone, the app marks the text as unavailable. Older runs without fingerprints show file details only. Reports sent to Hermes do not include these previews.
+
+Use **Wiki Gardener** to review proposed links, moves and corrections to existing notes. Preview the changes before applying them. Scanning alone leaves your notes unchanged. When the suggestion list is empty, check the last scan time, warnings and groups left for a later scan. These counts are available for new scans only.
+
+## Checking current values
+
+Archive maintenance checks for repeated labels such as an existing app name or CLI command. A one-time request presented as a standing preference or a possible cause presented as a fact may require manual confirmation in Pending Notes. An AI review cannot approve these drafts automatically.
+
+For an existing note with a verified revision and a unique matching title, maintenance can separate one explicitly dated observation from a bundled explanation that needs confirmation. The observation goes through the usual update checks. The explanation stays pending. This does not split sensitive drafts, new notes, relationship changes or review-only runs.
+
+When a related project note mentions a newer release, Review can also point to the same older version in the project introduction and the latest release label. Keep dated history. Verify what is installed separately from what has been published.
+
+In automatic mode, a direct observation can refresh one dated field in the opening summary. For example, “Atlas v2.0.0 was installed.” can update an existing dated “Atlas installed version” field. The project name must resolve uniquely, the date must be newer and the note must still match the revision seen during extraction. The same reversible edit records the previous value under Updates. A published release is tracked separately. Review mode leaves the original untouched.
+
+Once the per-source model budget is used, local filtering can still skip automated logs and opt-outs. Remaining conversations stay eligible within the selected time window. In Maintenance History, **Refresh** checks pending Hermes delivery receipts locally without sending the report again.
+
+A scheduled archive run checks active notes locally, even when there are no new conversations. The report includes the number of notes worth checking. In **Memory → Projects → Review** compare the original text with the evidence. The scan covers recognized English and Turkish fields such as installed version, backup time, notifications, port and retention. It cannot validate every sentence.
+
+For example, a note might contain the following lines.
+
+```markdown
+Atlas backup time: 22:30 (2025-03-01)
+
+## Updates
+- Atlas backup time: 21:30 (2025-03-03)
+```
+
+Wiki Gardener can suggest changing just the first line. The label, units and scope must match and the dates must establish the order. The latest confirmed value can even be a rollback. Ambiguous evidence, a newer version in another note or an undated setting does not authorize a replacement. Uncertain cases need manual verification. Dates on legacy notes may reflect when they were recorded. Always check the original source.
+
+Review the exact change and apply it individually. The recorded updates stay intact. A changed note invalidates the preview, and undo refuses to overwrite a later edit. This edits a note only. It does not change your actual backup schedule, software or preferences. A note marked `private: true` in its frontmatter is excluded from this scan, the archive routing catalog and Gardener suggestions. That marker is not a general access control for the vault or a redaction rule for other notes.
 
 ## Review a vault locally
 

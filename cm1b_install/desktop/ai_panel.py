@@ -221,8 +221,8 @@ class ReviewAssistant(tk.Frame):
                 from urllib.parse import urlsplit
                 head += " · " + str(urlsplit(self.model.endpoint).hostname)
             self.info.configure(text=head + "   ·   " + self.t(
-                "Sends selected text, matching note excerpts and decision counts to the provider. Guarded drafts stay manual.",
-                "Seçili metinler, ilgili notlardan kesitler ve karar sayıları sağlayıcıya gider. Korumalı taslaklar elle incelenir."))
+                "Selected text, note excerpts and decision counts go to the model. Sensitive drafts stay local. You confirm uncertain claims.",
+                "Seçtiğiniz metinler, not kesitleri ve karar sayıları modele gider. Hassas taslaklar yerel kalır. Belirsiz bilgiyi siz onaylarsınız."))
             self.message.configure(text=self.t("Can create or append. Never deletes or rejects.", "Oluşturabilir veya ekleyebilir. Silmez, reddetmez.")
                                    if self.auto.get() else self.t("Suggestions only. No vault changes.", "Yalnızca öneri. Kasaya yazılmaz."))
         else:
@@ -286,6 +286,19 @@ class ReviewAssistant(tk.Frame):
             if self.screen == "result":
                 record = self.job["results"].get(key, {})
                 text = " · ".join(filter(None, [record.get("path", ""), text]))
+                hint = {
+                    "scope": ("Keep only rules that should apply next time too.",
+                              "Yalnızca sonraki seferlerde de geçerli olmasını istediğiniz kuralları saklayın."),
+                    "cause": ("If the cause is unconfirmed, keep only the symptom and the observed result.",
+                              "Nedenden emin değilseniz yalnızca gördüğünüz hatayı ve sonucu saklayın."),
+                    "approval": ("Check which actions require your permission before saving the rule.",
+                                 "Kuralı kaydetmeden önce hangi işlemler için onayınızın gerektiğini kontrol edin."),
+                    "sensitive": ("Check private details before saving. Leave pending if unsure.",
+                                  "Kaydetmeden önce özel bilgileri kontrol edin. Emin değilseniz bekletin."),
+                }.get(record.get("reason"))
+                if hint:
+                    self.detail.configure(text=self.t(*hint))
+                    return
             if len(row["title"]) > 30:
                 text = row["title"] + " · " + text
             self.detail.configure(text=text[:155] + ("…" if len(text) > 155 else ""))

@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
 if ($request.id -cnotmatch '^cm1b-(vault|drive|archive)-[0-9a-f]{24}$' -or
-    $request.operation -cnotin @('status', 'set', 'remove')) {
+    $request.operation -cnotin @('status', 'set', 'remove', 'refresh')) {
     throw 'Unexpected CM1B scheduler request'
 }
 
@@ -165,6 +165,27 @@ try {
     if ($request.operation -ne 'status' -and $task.State -eq 'Running') {
         throw 'The scheduled job is running. Try again when it finishes'
     }
+    if ($request.operation -eq 'refresh') {
+        if ($name -notlike 'cm1b-archive-*' -or -not $task -or $task.State -ne 'Ready' -or
+            -not $task.Settings.Enabled -or $request.before.owner -cne $request.after.owner -or
+            -not (Match-Triggers @($task.Triggers) $request.after)) {
+            throw 'Archive schedule is not ready for a package change'
+        }
+        # Preserve trigger boundaries, principal, settings and disabled state.
+        $original = $task.Actions
+        $action = New-ScheduledTaskAction -Execute $request.after.argv[0] -Argument $request.after.arguments
+        Set-ScheduledTask -TaskName $name -TaskPath '\' -Action $action | Out-Null
+        $task = Get-ScheduledTask -TaskName $name -TaskPath '\'
+        if (-not (Match-Task $task $request.after)) {
+            if ($task.State -eq 'Ready' -and $task.Actions.Count -eq 1 -and
+                $task.Actions[0].Execute -ceq $request.after.argv[0] -and
+                $task.Actions[0].Arguments -ceq $request.after.arguments -and
+                $task.Description -ceq (Plan-Description $request.before)) {
+                Set-ScheduledTask -TaskName $name -TaskPath '\' -Action $original | Out-Null
+            }
+            throw 'Could not verify the archive scheduler runtime'
+        }
+    }
     if ($request.operation -eq 'set' -and (
         -not (Match-Task $task $request.after) -or -not $task.Settings.Enabled)) {
         $plan = $request.after
@@ -219,6 +240,7 @@ try {
     }
     [ordered]@{
         registered = [bool]$task
+        running = [bool]($task -and $task.State -in @('Running', 'Queued'))
         active = $active
         next_run = $next
         last_run = $last

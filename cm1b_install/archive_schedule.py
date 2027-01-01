@@ -119,6 +119,79 @@ def report_path(vault: Path, *, state_root: Path | None = None) -> Path:
     return root / "last-report.md"
 
 
+def _runtime() -> tuple[Path, Path]:
+    executable = Path(sys.executable).absolute()
+    if sys.platform == "win32" and executable.with_name("pythonw.exe").is_file():
+        executable = executable.with_name("pythonw.exe")
+    return executable, Path(__file__).resolve()
+
+
+def _route(plan: dict) -> tuple[Path, Path]:
+    return Path(plan["argv"][0]), Path(plan["argv"][3])
+
+
+def refresh_runtime(vault: Path, *, state_root: Path | None = None) -> bool:
+    """Retarget only the active Windows install's own enabled archive job."""
+    if sys.platform != "win32":
+        return False
+    vault, job_id, root = _scope(vault, state_root)
+    config = root / "schedule.json"
+    if not config.is_file() or not vault.is_dir():
+        return False
+    runtime = _runtime()
+    with file_lock(root / "schedule.lock", timeout=0.25):
+        previous = _read_plan(config, vault)
+        if _transition(config, vault):
+            previous, _ = _observed(config, vault, job_id, recover=True)
+        if not previous or _route(previous) == runtime:
+            return False
+        if not _same_install_upgrade(_route(previous), runtime):
+            return False
+        status = scheduler("status", previous, None, job_id)
+        if not (status.get("registered") and status.get("active")):
+            return False
+        if status.get("running"):
+            raise TimeoutError("Archive maintenance is in progress")
+        updated = {**previous, "argv": list(previous["argv"])}
+        updated["argv"][0], updated["argv"][3] = map(str, runtime)
+        write_bytes(_receipt_path(config), _json({"before": previous, "after": updated}))
+        try:
+            scheduler("refresh", previous, updated, job_id)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            _observed(config, vault, job_id, recover=True)
+            raise
+        _commit(config, updated)
+        return True
+
+
+def _same_install_upgrade(old, new):
+    from hashlib import sha256
+    from cm1b_install.desktop.updates import version_key
+    from tools.release_manifest import check_manifest
+
+    slot = new[1].parents[2]
+    versions = slot.parent
+    base = versions.parent
+    prior = old[1].parents[2] if len(old[1].parents) >= 3 else None
+    if versions.name != "versions" or not prior or (prior != base and prior.parent != versions):
+        return False
+    for folder, route in ((prior, old), (slot, new)):
+        if route != (folder / "runtime/pythonw.exe", folder / "app/cm1b_install/archive_schedule.py"):
+            return False
+        if any(path.resolve(strict=True) != path for path in route):
+            return False
+    launcher = owned_bytes(base / "CM1B.exe")
+    if not launcher or launcher != owned_bytes(slot / "CM1B.exe"):
+        return False
+    current = check_manifest(slot / "app")
+    previous = check_manifest(prior / "app")
+    if current["name"] != previous["name"] or version_key(current["version"]) < version_key(previous["version"]):
+        return False
+    if prior != base and not re.fullmatch(re.escape(previous["version"]) + "-[0-9a-f]{16}", prior.name):
+        return False
+    return slot.name == current["version"] + "-" + sha256(launcher).hexdigest()[:16]
+
+
 def _status(previous: dict | None, root: Path, platform_state: dict) -> dict:
     try:
         receipt = owned_bytes(root / "last-run.json")
@@ -128,6 +201,7 @@ def _status(previous: dict | None, root: Path, platform_state: dict) -> dict:
     report_file = root / "last-report.md"
     return {
         **platform_state,
+        "different_runtime": bool(previous and platform_state.get("registered") and _route(previous) != _runtime()),
         "time": previous["time"] if previous else None,
         "frequency": (previous.get("frequency") or "daily") if previous else "daily",
         "weekday": (previous.get("weekday") or "Sun") if previous else "Sun",
@@ -170,16 +244,14 @@ def manage(
         updated = None
         if operation == "set":
             owner = previous["owner"] if previous else uuid4().hex
-            executable = Path(sys.executable).absolute()
-            if sys.platform == "win32" and executable.with_name("pythonw.exe").is_file():
-                executable = executable.with_name("pythonw.exe")
+            executable, script = _runtime()
             updated = {
                 "vault": str(vault),
                 "time": time,
                 "owner": owner,
                 "frequency": freq,
                 "description": DESCRIPTION_PREFIX,
-                "argv": [str(executable), "-IB", "-Xutf8", str(Path(__file__).resolve()),
+                "argv": [str(executable), "-IB", "-Xutf8", str(script),
                          "--execute", str(config), owner],
             }
             if freq == "weekly":

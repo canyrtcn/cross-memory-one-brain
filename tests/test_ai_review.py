@@ -46,6 +46,36 @@ class AIReviewTests(unittest.TestCase):
     def snapshot(self):
         return {p.relative_to(self.vault): p.read_bytes() for p in self.vault.rglob("*.md")}
 
+    def test_second_opinion_cannot_approve_or_reject_a_scope_hold(self):
+        key, _ = self.queue.add_with_status("Server incident", "The deployment caused a delay in the queue.",
+            {"kind": "archive", "session": "example"}, reason="confirm_scope")
+        hidden, _ = self.queue.add_with_status("Do not share", "Check the workstation identifiers.",
+            {"kind": "archive", "session": "two"}, reason="sensitive_content")
+        before = self.snapshot()
+        for reply, expected in [(answer("keep", "cause"), "cause"), (answer(), "confirm_scope"),
+                                (answer("reject", "temporary"), "confirm_scope")]:
+            self.predict.return_value = reply
+            job = self.review(key, hidden, auto=True)
+            self.assertEqual(job["status"], "done")
+            self.assertEqual(job["results"][key]["reason"], expected)
+            self.assertNotIn("workstation", str(self.predict.call_args))
+            self.assertFalse(ai.applicable(self.queue.read(), job))
+            self.assertEqual(self.queue.read()["drafts"][key]["status"], "pending")
+            self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.predict.call_count, 3)
+
+    def test_private_owner_blocks_scope_advice_even_when_only_target_is_named(self):
+        (self.vault / "Parent.md").write_text(
+            "---\ntype: project\nprivate: true\n---\nPrivate project", encoding="utf8")
+        (self.vault / "Child.md").write_text(
+            '---\ntype: decision\nproject: "[[Parent]]"\n---\nRevision policy', encoding="utf8")
+        key, _ = self.queue.add_with_status("Storage choice", "The queue always prefers disk storage.",
+            {"kind": "archive", "session": "example", "routing": {"target": "Child.md"}},
+            reason="confirm_scope")
+        job = self.review(key)
+        self.assertEqual(job["results"][key]["reason"], "sensitive")
+        self.predict.assert_not_called()
+
     def test_scope_privacy_duplicate_guarded_and_rejection(self):
         before = self.snapshot()
         key = self.submit()

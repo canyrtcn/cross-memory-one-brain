@@ -828,7 +828,10 @@ class MaintenanceModelPanel:
         elif self.sched_status is None:
             self.sched_text.set(t("Reading archive schedule…"))
         else:
-            self.sched_text.set(format_cadence(t, self.sched_status))
+            cadence = format_cadence(t, self.sched_status)
+            if self.sched_status.get("different_runtime") and self.sched_status.get("active", True):
+                cadence += "\n" + t("This schedule uses a different copy. Save it again to use this one.")
+            self.sched_text.set(cadence)
         self.sched_last.set(self._last_archive_text())
         registered = bool(self.sched_status and self.sched_status.get("registered"))
         editable = idle and self.sched_status is not None

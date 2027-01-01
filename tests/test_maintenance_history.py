@@ -99,6 +99,56 @@ class MaintenanceHistoryTests(unittest.TestCase):
         err_text = "".join(seg for seg, _ in mh.detail_segments(all_rows[0], "tr"))
         self.assertIn("Token expired", err_text)
 
+    def test_files_are_bound_to_the_run_not_the_shared_report(self):
+        legacy = self.state_root / f"cm1b-archive-{vault_backup.vault_id(self.vault)[:24]}"
+        legacy.mkdir(parents=True)
+        shared = legacy / "last-report.md"
+        shared.write_text("UNRELATED_REPORT_CONTENT", encoding="utf-8")
+        for i in (1, 2):
+            raw = dict(started_at=f"2026-05-0{i}T11:00:00Z", finished_at=f"2026-05-0{i}T11:01:00Z",
+                       status="completed", report_path=str(shared), source_client="all",
+                       created=1, created_notes=[f"Inbox/Fresh {i}.md"],
+                       updated=1, updated_notes=[f"wiki/projects/Plan {i}.md"],
+                       staged=1, staged_notes=[f"Draft {i}"])
+            mh.record_run(self.vault, "archive", raw, state_root=self.state_root)
+        raw["runs"] = [dict(source_client="hermes", updated_notes=raw["updated_notes"], profile="PRIVATE_PROFILE"),
+                       dict(source_client="codex", created_notes=raw["created_notes"], chats=["PRIVATE_TEXT"])]
+        (legacy / "last-run.json").write_text(json.dumps(raw), encoding="utf-8")
+        latest, previous = mh.read_history(self.vault, state_root=self.state_root)
+        for lang in ("tr", "en"):
+            def display(item):
+                return "".join(s for s, _ in mh.detail_segments(item, lang, files_only=True))
+            old, new = display(previous), display(latest)
+            self.assertIn("wiki/projects/Plan 1.md", old)
+            self.assertNotIn("Plan 2", old)
+            self.assertNotIn("Codex", old)
+            for piece in ("Draft 2", "Codex", "Inbox/Fresh 2.md", "Hermes", "wiki/projects/Plan 2.md"):
+                self.assertIn(piece, new)
+            self.assertNotIn("Draft 1", new)
+            self.assertNotIn("UNRELATED_REPORT_CONTENT", old + new)
+        entry = mh.record_run(self.vault, "archive", raw, state_root=self.state_root)
+        self.assertEqual(entry["file_sources"], latest["file_sources"])
+        self.assertNotIn("PRIVATE_", json.dumps(entry))
+
+    def test_missing_file_details_and_previews_are_explicit(self):
+        partial = dict(kind="archive", updated=5, updated_notes=["one.md"], dry_run=True)
+        text = "".join(s for s, _ in mh.file_segments(partial))
+        self.assertIn("Preview", text)
+        self.assertIn("4 entries", text)
+        self.assertIn("one.md", text)
+        self.assertIn("kaydedilmedi", mh.file_segments({}, "tr")[0][0])
+
+    def test_only_a_known_client_can_label_a_profile_run(self):
+        paths = ["wiki/Plan.md"]
+        raw = dict(source_client="hermes", runs=[dict(updated_notes=paths)], updated_notes=paths)
+        entry = mh.normalize_entry("archive", raw)
+        self.assertEqual(entry["file_sources"], {paths[0]: ["hermes"]})
+        self.assertNotIn("file_sources", mh.normalize_entry("archive", dict(raw, source_client="all")))
+        for extra in ([], {paths[0]: None}, {paths[0]: [{}]}):
+            text = "".join(s for s, _ in mh.file_segments(dict(entry, file_sources=extra)))
+            self.assertIn(paths[0], text)
+            self.assertNotIn("Hermes", text)
+
     def test_archive_run_records_exact_changed_notes_and_kaydetme_opt_out(self):
         self.assertTrue(am.explicit_opt_out([{"role": "user", "content": "[kaydetme] Özel not"}]))
 
@@ -130,6 +180,69 @@ class MaintenanceHistoryTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["trigger"], "manual")
         self.assertEqual(rows[0]["created_notes"], ["Inbox/automatic-notes/Cluster Platform.md"])
+        body = "Deployment cluster runs Kubernetes 1.32 on Hetzner"
+        additions = mh.read_additions(self.vault, rows[0])
+        rendered = "".join(t for t, _ in mh.detail_segments(rows[0], files_only=True, additions=additions))
+        self.assertIn("+  " + body, rendered)
+        self.assertNotIn(body, json.dumps(res))
+        self.assertNotIn(body, mh.history_path(self.vault, state_root=self.state_root).read_text("utf8"))
+        self.assertNotIn(body, am.format_maintenance_report(res))
+
+    def test_changed_lines_match_only_the_selected_write_and_survive_future_appends(self):
+        rel = "wiki/projects/River.md"
+        path = self.vault / rel
+        initial = "---\ntype: project\ntitle: River\n---\n## Updates\n- Old context\n"
+        path.write_text(initial, encoding="utf-8")
+        receipts = []
+        with V.bind_vault(self.vault):
+            for i, line in enumerate(("River now supports offline reading", "River supports local exports")):
+                run = {}
+                result = am._apply_client_proposal(
+                    self.vault, am.Queue(self.vault), str(i),
+                    dict(title="River", type="project", target="C1", action="update", facts=[line]),
+                    "2027-01-01", "auto", id_to_path={"C1": rel}, receipt=run)
+                self.assertEqual(result, ("updated", rel))
+                # Simulate the nested per-profile receipts in a multi-client run.
+                receipts.append(mh.normalize_entry("archive", dict(updated_notes=[rel],
+                    runs=[dict(source_client="hermes", runs=[run])])))
+
+        def display(entry, language="en"):
+            return "".join(t for t, _ in mh.detail_segments(entry, language, files_only=True,
+                           additions=mh.read_additions(self.vault, entry)))
+
+        first = display(receipts[0])
+        self.assertIn("+  River now supports offline reading", first)
+        self.assertNotIn("Old context", first)
+        self.assertNotIn("local exports", first)
+        self.assertNotIn("offline reading", display(receipts[1]))
+        self.assertIn("local exports", display(receipts[1]))
+        self.assertNotIn("offline reading", json.dumps(receipts))
+        latest = path.read_text("utf-8")
+        path.write_text(latest.replace("offline reading", "unrelated text"), encoding="utf-8")
+        self.assertIn("artık okunamıyor", display(receipts[0], "tr"))
+        self.assertNotIn("unrelated text", display(receipts[0]))
+        path.write_text(latest.replace("type:", "private: true\ntype:"), encoding="utf-8")
+        self.assertNotIn("local exports", display(receipts[1]))
+        path.unlink()
+        self.assertIn("no longer available", display(receipts[1]))
+
+    def test_history_does_not_guess_at_old_edits_or_follow_outside_paths(self):
+        rel = "wiki/projects/Atlas.md"
+        body = "---\nupdated: 2027-01-01\n---\n## Updates\n- Only the new line\n"
+        (self.vault / rel).write_text(body, encoding="utf-8")
+        receipt = {"updated_notes": [rel]}
+        mh.track_additions(receipt, self.vault, "updated", rel, "", "wrong-revision")
+        self.assertNotIn("line_ids", receipt)
+        self.assertIn("No added text", "".join(t for t, _ in mh.file_segments(receipt, additions={})))
+        mh.track_additions(receipt, self.vault, "updated", rel, "", V._text_rev(body))
+        self.assertEqual(mh.read_additions(self.vault, receipt), {("updated", rel): ["- Only the new line"]})
+        self.assertEqual(mh.read_additions(self.vault, dict(receipt, dry_run=True)), {})
+        self.assertEqual(mh.read_additions(self.vault, dict(receipt, updated_notes=[])), {})
+        outside = "../sibling.md"
+        (self.root / "sibling.md").write_text(body, encoding="utf-8")
+        receipt = dict(updated_notes=[outside], line_ids={"updated": {
+            outside: [mh._line_id(outside, "- Only the new line")]}})
+        self.assertEqual(mh.read_additions(self.vault, receipt), {("updated", outside): [None]})
 
     def test_backlinks_and_vault_health_always_return_posix_paths(self):
         a = self.vault / "wiki/projects/Alpha.md"

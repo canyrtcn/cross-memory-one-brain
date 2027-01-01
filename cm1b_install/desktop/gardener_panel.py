@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 from threading import Event
@@ -23,6 +24,7 @@ ACTION_BADGES: dict[str, tuple[str, str, str]] = {
     "supersede": ("Supersede", "#8F560F", "#FDF1DC"),
     "promote_note": ("Promote", "#2E5377", "#E7F0F8"),
     "repair_conflict": ("Fix conflict", "#9E2F29", "#FCE8E6"),
+    "refresh_state": ("Check current value", "#813F1C", "#F6E2D5"),
 }
 
 # Accent colors for dark inspector badges & diff lines.
@@ -76,6 +78,7 @@ class GardenerPanel(tk.Frame):
         self.latest_batch_blocked: str = ""
         self.recovery_batches: list[dict] = []
         self.digest: dict = {}
+        self.last_scan: dict = {}
         self.op_index: dict[str, tuple[str, dict]] = {}
         self._ordered_keys: list[str] = []
         self.selected_key: str | None = None
@@ -681,6 +684,29 @@ class GardenerPanel(tk.Frame):
         self._pending_scroll_y = None
         self._list_inner.place_configure(y=0)
 
+    def _render_no_suggestions(self) -> None:
+        t = self.app.t
+        scan = self.last_scan
+        try:
+            stamp = datetime.fromisoformat(scan["at"]).astimezone()
+            when = stamp.strftime("%d.%m.%Y %H:%M" if self.app.language == "tr" else "%Y-%m-%d %H:%M")
+            mode = self._mode_labels[self._mode_ids.index(scan["mode"])]
+            lines = [t("Last scan · {time}", time=when), mode,
+                     t("New suggestions · {count}", count=int(scan["suggestions"]))]
+            for key, label in (
+                ("requests", "AI requests · {count}"), ("unchanged", "Unchanged groups · {count}"),
+                ("filtered", "Filtered suggestions · {count}"), ("warnings", "Scan warnings · {count}"),
+                ("deferred", "Groups left for next scan · {count}"),
+            ):
+                if int(scan[key]):
+                    lines.append(t(label, count=int(scan[key])))
+            if scan["warnings"] or scan["deferred"]:
+                lines.append(t("Scan again to retry unfinished groups."))
+            text = "\n".join(lines)
+        except (KeyError, TypeError, ValueError, OSError, OverflowError):
+            text = t("Select Scan vault to look for useful links.")
+        self._render_empty_list(t("No pending link suggestions"), text)
+
     def _render_empty_list(self, heading: str, body: str) -> None:
         px = self.app.px
         # The shared card wrap calculation reserves 32 logical pixels in total.
@@ -769,10 +795,12 @@ class GardenerPanel(tk.Frame):
             digest = {}
 
         initial_mode = "quick"
+        last_scan = {}
         try:
             from cm1b_install import maintenance
             sel = None if sandbox else maintenance.read_archive_model(vault)
             prefs = wiki_gardener.read_gardener_preferences(vault, selection=sel, state_root=state_root)
+            last_scan = prefs.get("last_scan", {})
             explicit = prefs.get("explicit_mode")
             if explicit in ("ambiguous", "quick", "semantic"):
                 initial_mode = explicit if (explicit == "quick" or sel is not None) else "quick"
@@ -781,7 +809,7 @@ class GardenerPanel(tk.Frame):
         except Exception:
             initial_mode = "quick"
 
-        return plans, undoable, latest_blocked, recovery, digest, initial_mode
+        return plans, undoable, latest_blocked, recovery, digest, initial_mode, last_scan
 
     def _cancel_inflight_load(self) -> None:
         self._load_seq += 1
@@ -800,6 +828,7 @@ class GardenerPanel(tk.Frame):
         self._inspector_mode = "empty"
         self._conflict_payload = None
         self.plans, self.batches, self.recovery_batches, self.digest = [], [], [], {}
+        self.last_scan = {}
         self.latest_batch_blocked = ""
         self.op_index.clear()
         self._ordered_keys.clear()
@@ -951,7 +980,7 @@ class GardenerPanel(tk.Frame):
     def _render_snapshot(self, snapshot, *, update_mode: bool = True) -> None:
         if not self.winfo_exists():
             return
-        plans, batches, blocked, recovery, digest, initial_mode = snapshot
+        plans, batches, blocked, recovery, digest, initial_mode, self.last_scan = snapshot
         self.plans = plans
         self.batches = batches
         self.latest_batch_blocked = blocked
@@ -1003,12 +1032,8 @@ class GardenerPanel(tk.Frame):
             next_key = prev_selected if prev_selected in self.op_index else keys[0]
             self.select_operation(next_key, ensure_visible=False)
         else:
-            t = self.app.t
             self.selected_key = None
-            self._render_empty_list(
-                t("No pending link suggestions"),
-                t("Select Scan vault to look for useful links."),
-            )
+            self._render_no_suggestions()
             if self.digest:
                 self.show_triage()
             else:
@@ -1026,7 +1051,7 @@ class GardenerPanel(tk.Frame):
         self.detail_badge_var.set(t("WIKI GARDENER"))
         self.detail_plan_var.set("")
         self.detail_title_var.set(t("Wiki Gardener"))
-        self.detail_meta_var.set(t("Review proposed note links, resolve ownership conflicts, and inspect vault health."))
+        self.detail_meta_var.set(t("Wiki Gardener reviews existing notes. You choose which changes to apply."))
         set_visible(self.evidence_box, False)
         self._write_styled_lines([
             (t("No pending Wiki Gardener proposals. Select Scan vault to inspect disconnected notes.") + "\n", "muted"),
@@ -1066,18 +1091,22 @@ class GardenerPanel(tk.Frame):
         self.detail_plan_var.set(f"{t('Plan')} · {pid}")
         src_title = str(op.get("source_title") or op.get("source_path") or "")
         tgt_title = str(op.get("target_title") or op.get("target_path") or "")
-        self.detail_title_var.set(f"{src_title} → {tgt_title}")
+        self.detail_title_var.set(src_title if action == "refresh_state" else f"{src_title} → {tgt_title}")
         role = str(op.get("source_role") or "")
         verb = str(op.get("verb") or "")
         meta_parts = [f"{op.get('source_path') or ''}" + (f" ({role})" if role else "")]
         if verb:
             meta_parts.append(verb)
-        if op.get("target_path"):
+        if op.get("target_path") and action != "refresh_state":
             meta_parts.append(str(op["target_path"]))
         self.detail_meta_var.set("  ·  ".join(meta_parts))
 
         ev = str(op.get("evidence") or "").strip()
         rat = str(op.get("rationale") or "").strip()
+        if op.get("packet_id") == "pkt-capture-home":
+            rat = t("Link only if this belongs to the project. It will appear as a recent capture, not an approved rule.")
+        if action == "refresh_state":
+            rat = t("Check the dated entry. Apply this change separately. History stays intact.")
         if action == "promote_note" and op.get("target_path"):
             rat = t("This note already has an owner. Move it to {folder}.",
                     folder=str(op["target_path"]).rsplit("/", 1)[0])
@@ -1381,7 +1410,7 @@ class GardenerPanel(tk.Frame):
             op["op_id"]
             for key in self._ordered_keys
             for pid, op in (self.op_index[key],)
-            if pid == target_plan_id and op.get("op_id")
+            if pid == target_plan_id and op.get("op_id") and op.get("action") != "refresh_state"
         ]
         if not visible_op_ids:
             return
@@ -1540,7 +1569,10 @@ class GardenerPanel(tk.Frame):
         set_widget_state(self.reason_picker, "readonly" if (has_sel and not busy and not self.sandbox) else "disabled")
         set_widget_state(self.dismiss_btn, "normal" if (has_sel and not busy and not self.sandbox) else "disabled")
         set_widget_state(self.apply_one_btn, "normal" if (has_sel and can_write) else "disabled")
-        set_widget_state(self.apply_all_btn, "normal" if (has_sel and can_write and bool(self._ordered_keys)) else "disabled")
+        pid, _ = self._selected_entry()
+        requires_review = any(p == pid and op.get("action") == "refresh_state"
+                              for p, op in self.op_index.values())
+        set_widget_state(self.apply_all_btn, "normal" if has_sel and can_write and not requires_review else "disabled")
 
     def relabel(self) -> None:
         t = self.app.t
@@ -1568,10 +1600,7 @@ class GardenerPanel(tk.Frame):
                 self._apply_card_style(self.selected_key)
         else:
             self._clear_cards()
-            self._render_empty_list(
-                t("All clear"),
-                t("No pending Wiki Gardener proposals. Select Scan vault to inspect disconnected notes."),
-            )
+            self._render_no_suggestions()
         if self._inspector_mode == "proposal" and self.selected_key:
             self._render_selected_proposal()
         elif self._inspector_mode == "triage" and self.digest:

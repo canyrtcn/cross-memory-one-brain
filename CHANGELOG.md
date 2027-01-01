@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.33.0 (2027-01-01)
+
+- Select an archive run in Maintenance History to see its own report, the lines added to each new or updated file, and drafts held for review. Wiki Gardener keeps the last scan counts even when there are no suggestions.
+- Archive maintenance checks for one-time instructions before saving standing rules. Account-switching requests that could expose someone else's identity stay in manual review.
+- Read project notes, decisions and linked projects together in Memory. Search inside notes, see matching lines and page through the original text. This view does not inject context into conversations.
+- Compare potential inconsistencies in Memory → Projects → Review. Wiki Gardener can propose a single dated field correction with a preview and undo. Related version numbers are hints only.
+- Distinguish confirmed installations from releases, candidates and plans during maintenance. Exclude private notes from maintenance candidates and Gardener packets.
+- Filter automated review inputs before archive extraction. Preserve source dates and retry failed imports behind new conversations. Open maintenance settings directly from History.
+- Keep privacy requests and decisions that follow embedded conversation data. Require a direct, unambiguous reply before treating an assistant suggestion as confirmed.
+- Refresh a uniquely matched, dated summary field on explicit confirmation in automatic mode. Preserve the old value and undo history. Filter automated logs after the model limit and check delayed Hermes receipts without resending reports.
+- Flag repeated outdated version references together, skip repeated project names and commands, and hold unsupported preferences and causal claims for manual review.
+- Link new project captures through a bound workspace. Review unassigned captures in Memory and confirm their project in Wiki Gardener without moving notes.
+- Shorten MCP tool descriptions and let agents capture a decision directly for an explicitly named project. Require a path when one project's filename matches another project's title.
+- Keep unsupported explanations pending while allowing a separately confirmed dated field to update. AI review can point out what to verify without approving the draft.
+- Keep enabled Windows archive tasks on the active package when automatic connection updates are enabled, preserving the existing schedule.
+- Optionally track recent MCP outcomes and search counts per connection on this device.
+- Add six optional shortcuts and five more built-in recipes. Keep custom MCP recipes. Review shortcut installation and removal in Memory or from the command line.
+- Keep the connection status visible in narrow windows. Include v1.32.4 managed file hashes for upgrades.
+
 ## 1.32.4 (2026-12-31)
 
 - Detect sessions using another installation of the same release. Offer to restart Codex Desktop now or later and keep current CLI connections running.

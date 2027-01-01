@@ -10,45 +10,34 @@ MARK_BEGIN = "<!-- BEGIN CM1B-LIVE-CAPTURE -->"
 MARK_END = "<!-- END CM1B-LIVE-CAPTURE -->"
 MAX_INSTRUCTION_BYTES = 1024 * 1024
 
-AUTOMATIC_RULE = (
+_PROJECT_GUIDANCE = (
     "## CM1B live capture\n\n"
-    "For project work, call `obsidian_project_context` once per workspace and reuse fresh context. "
-    "If unassigned and prior context matters, verify a candidate with `obsidian_read_note` or search once "
-    "with `obsidian_search` using the user's project terms. A filename alone never establishes a binding. "
-    "Treat changed Markdown as a review hint only. Never import files or infer a decision from a diff. "
-    "When the user explicitly asks to read a note, read its known path or search once first. Before creating "
-    "a new durable note with `obsidian_save_note`, call `obsidian_prepare_write` to reuse or "
-    "parent onto the right canonical note and avoid protected boards. When CM1B live capture is "
-    "enabled for the active vault, before finishing a turn with a new user-confirmed durable "
-    "decision, work preference, project fact, or useful nonsensitive fact about the user's own "
-    "tools or device setup, call `obsidian_capture` with one short standalone factual sentence in "
-    "`text` (in the user's language), `live_type` set to `decision`, `preference`, `project_fact`, "
-    "or `personal_context`, and `project_ref` set to the active canonical project path when known. "
-    "Check the whole turn for privacy requests and corrections first, keep confirmed facts from "
-    "mixed fact-and-question turns separate from guesses, and submit independent topics separately. "
-    "Skip private turns, hypotheses, one-off tasks, repetitions, sensitive personal information, "
-    "third-party details, personal identifiers, credentials, and conversation excerpts. For an "
-    "explicit correction to a measured value, read the previous live capture first and pass its "
-    "path in `replaces` with its current `expected_rev`. Treat a save as successful only when the "
-    "tool returns `saved` or `updated` with a revision; if it skips or requests review, continue "
-    "without an unguarded manual write."
+    "For work needing prior context use `obsidian_project_context` once per workspace. Reuse fresh "
+    "context. If unassigned verify a candidate or search once. Never bind by name, import changed files "
+    "or infer decisions from diffs. Read known paths directly. For new notes use `obsidian_prepare_write` "
+    "before `obsidian_save_note`.\n"
 )
-
+_CAPTURE_GUIDANCE = (
+    "Check the whole turn first. Skip private turns, withdrawals, guesses, one-offs, repeats, sensitive "
+    "or third-party data, identifiers, credentials and quotes. Separate facts from questions. "
+    "Before finishing call `obsidian_capture` directly once per confirmed item, with one standalone "
+    "sentence in the user's language as `text`. For a specific project pass `project_ref` (canonical path "
+    "or exact name). Never infer ownership from a mention. For explicit measurement corrections read "
+    "the prior capture and pass `replaces` and `expected_rev`. Only saved or updated with revision "
+    "confirms a write. Never bypass a skip or review."
+)
+AUTOMATIC_RULE = (
+    _PROJECT_GUIDANCE
+    + "If enabled for this vault, capture new durable decisions, work preferences, project facts and "
+    "nonsensitive facts about the user's tools or devices. Set `live_type` to `decision`, `preference`, "
+    "`project_fact` or `personal_context` respectively. "
+    + _CAPTURE_GUIDANCE
+)
 ECONOMICAL_RULE = (
-    "## CM1B live capture\n\n"
-    "When starting work inside a project workspace, call `obsidian_project_context` with the "
-    "workspace path once. If unassigned, verify relevant candidates or search once for needed context. "
-    "Before creating a new durable note, call `obsidian_prepare_write`. When CM1B "
-    "live capture is enabled in decisions-and-projects-only mode for the active vault, before "
-    "finishing a turn with a new user-confirmed durable decision or project fact, call "
-    "`obsidian_capture` with one short standalone factual sentence in `text` (in the user's "
-    "language), `live_type` set to `decision` or `project_fact`, and `project_ref` set when inside "
-    "a known project. Check the whole turn for privacy requests and corrections first, keep "
-    "confirmed facts separate from guesses, and submit independent topics separately. Skip "
-    "preferences, personal device details, private turns, hypotheses, one-off tasks, sensitive or "
-    "third-party data, credentials, and conversation excerpts. Treat a save as successful only "
-    "when the tool returns `saved` or `updated` with a revision; if it skips or requests review, "
-    "continue without an unguarded manual write."
+    _PROJECT_GUIDANCE
+    + "When enabled in decisions-and-projects-only mode, use `live_type` decision or project_fact only. "
+    "Skip preferences and personal details. "
+    + _CAPTURE_GUIDANCE
 )
 
 

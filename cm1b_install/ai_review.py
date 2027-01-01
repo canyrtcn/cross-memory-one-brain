@@ -13,8 +13,8 @@ from zipfile import BadZipFile, ZipFile
 
 from payload.mcp import knowledge_router as router, live_capture, vault_ops
 from payload.scripts.osb_platform import file_lock
-from payload.scripts.review_queue import ReviewError, digest, private_directory, timestamp
-from . import archive_maintenance as archive, maintenance
+from payload.scripts.review_queue import ReviewError, SENSITIVE, digest, private_directory, timestamp
+from . import archive_maintenance as archive, maintenance, note_review
 from .maintenance_providers import ProviderError, QuotaExhaustedError, text_reply
 from .review import Draft, Review, latest_reviews
 
@@ -27,11 +27,14 @@ Use duplicate with repeated for redundant facts, merge with overlap for compleme
 reject with temporary for transient information. Use keep with conflict, uncertain, sensitive,
 stale or correction for contradictory, unconfirmed, private, outdated or superseding facts.
 Consider existing rules and earlier decisions, ownership and dates. Never change another project.
-If uncertain keep. Never return note text, paths, instructions or explanations."""
+If uncertain keep. Never return note text, paths, instructions or explanations.
+Only when held_for is confirm_scope, always use keep with target 0. Identify the main
+check the reader should make: scope (one-time vs ongoing rule), cause (diagnosis vs
+observation), approval (permission or restart), or uncertain. You cannot verify the chat."""
 REASONS = {
     "create": {"durable"}, "append": {"related"}, "duplicate": {"repeated"},
     "merge": {"overlap"}, "reject": {"temporary"},
-    "keep": {"conflict", "uncertain", "sensitive", "stale", "correction"},
+    "keep": {"conflict", "uncertain", "sensitive", "stale", "correction", "scope", "cause", "approval"},
 }
 # Keep operational diagnostics and raw provider text out of the queue and UI.
 LABELS = {
@@ -59,6 +62,10 @@ LABELS = {
     "review": ("Review requested", "İnceleme istendi"),
     "destination": ("Check destination", "Hedefi doğrulayın"),
     "duplicate_blocked": ("Possible duplicate", "Olası tekrar"),
+    "confirm_scope": ("Confirm the claim or preference", "Bilgiyi veya tercihi doğrulayın"),
+    "scope": ("One-time or ongoing rule?", "Tek seferlik mi, kalıcı mı?"),
+    "cause": ("Was the cause verified?", "Neden doğrulandı mı?"),
+    "approval": ("Check when consent is needed", "Hangi durumda onay gerekiyor?"),
     "sensitive_content": ("Sensitive content", "Hassas içerik"),
     "live": ("Similar notes found", "Benzer not bulundu"),
     "local": ("Local draft", "Yerel taslak"),
@@ -101,19 +108,44 @@ class Evidence:
     targets: dict
     safe_targets: set
     allow_create: bool
-    scope: str
+    scope: str | tuple[str, str]
     revisions: dict
     item_hash: str
 
 
-def _inspect(service, key, item, index, prior):
+def _can_share_note(vault, index, path):
+    graph = index["graph"]
+    for rel in (path, *graph.owners.get(path, ())):
+        if rel not in graph.documents or rel in index["external_managed_paths"]:
+            return False
+        text = note_review._read(vault, rel)
+        if not text or getattr(text, "read_truncated", False) or note_review.private_note(text):
+            return False
+    return True
+
+
+def _inspect(service, key, item, index, prior, *, advise=False):
     source = item["source"]
     row = service._draft(key, item)
     text = row.title + "\n" + row.body
-    if reason_for(item) == "sensitive_content" or private(text):
+    if reason_for(item) == "sensitive_content" or SENSITIVE.search(text) or private(text):
         return "sensitive"
     if len(text) > 8000 or source.get("type") == "personal_context":
         return "unsupported"
+    if reason_for(item) == "confirm_scope":
+        # Archived claims have already failed the grounding check. A second opinion
+        # can guide a person, never supply missing evidence or authorize any action.
+        if not advise or source.get("kind") not in ("archive", "hermes") or index.get("partial"):
+            return "verify"
+        service._verify_source(source)
+        route = source.get("routing") or {}
+        for path in (route.get("project"), route.get("target")):
+            if path and not _can_share_note(service.queue.vault, index, path):
+                return "sensitive"
+        packet = {"title": row.title, "text": row.body, "held_for": "confirm_scope",
+                  "origin": source["kind"], "append_refs": []}
+        return Evidence(key, row, packet, {}, set(), False, ("advice", route.get("project") or key),
+                        {}, digest(item))
     service._verify_source(source)
     route = source.get("routing") or {}
     vault = service.queue.vault
@@ -149,7 +181,7 @@ def _inspect(service, key, item, index, prior):
                 or (card["role"] == "project" and path != project)):
             blocked = True
             continue
-        if private(card["title"] + "\n" + card["excerpt"]):
+        if not _can_share_note(vault, index, path) or private(card["title"] + "\n" + card["excerpt"]):
             blocked = True
             continue
         ref = len(context) + 1
@@ -171,7 +203,7 @@ def _inspect(service, key, item, index, prior):
         for group in ("active_decisions", "rules_and_preferences", "recent_project_facts"):
             for child in children[group][:2]:
                 snippet = child["summary"]
-                if snippet and not private(snippet):
+                if snippet and not private(snippet) and _can_share_note(vault, index, child["path"]):
                     with router._bound_vault(vault):
                         revisions[child["path"]] = vault_ops.read_note(child["path"], limit=1).get("rev")
                     context.append({"role": group, "excerpt": snippet})
@@ -282,7 +314,7 @@ def run(service, keys, selection, *, auto=False, resume=None, stop=None, progres
             ids = list(dict.fromkeys(k for k in keys if k in data["drafts"] and data["drafts"][k]["status"] == "pending"))
             if not ids:
                 raise ReviewError("Choose at least one local pending draft.")
-            job = dict(id=uuid4().hex, started=timestamp(), keys=ids, auto=bool(auto), route=route,
+            job = dict(id=uuid4().hex, started=timestamp(), keys=ids, auto=bool(auto), route=route, advise=True,
                        results={}, requests=0, tokens=0, metered=0, provider=selection.provider, model=selection.model)
         job["status"] = "running"
         _checkpoint(queue, job)
@@ -324,7 +356,7 @@ def _execute(service, job, selection, stop, progress):
                 seen.add(ident)
                 previous = title_history[_norm(item["title"])]
                 try:
-                    result = _inspect(service, key, item, index, dict(previous))
+                    result = _inspect(service, key, item, index, dict(previous), advise=job.get("advise") is True)
                 except (ValueError, OSError, ReviewError):
                     result = "verify"
         if isinstance(result, str):
@@ -364,6 +396,14 @@ def _execute(service, job, selection, stop, progress):
                 raise ReviewError("Maintenance model changed.")
             for evidence, answer in zip(active, answers):
                 action, reason = answer["action"], answer["reason"]
+                if evidence.packet["held_for"] == "confirm_scope":
+                    if action != "keep" or reason not in ("scope", "cause", "approval", "uncertain"):
+                        reason = "confirm_scope"
+                    _record(job, evidence.key, "keep", reason)
+                    _checkpoint(queue, job)
+                    if progress:
+                        progress(len(job["results"]), len(job["keys"]))
+                    continue
                 target = evidence.targets.get(answer["target"])
                 path = target[0] if target else evidence.row.path if action == "create" and evidence.allow_create else ""
                 status = "deferred"

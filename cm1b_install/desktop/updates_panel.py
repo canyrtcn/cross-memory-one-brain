@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from subprocess import SubprocessError
 import tkinter as tk
 from tkinter import messagebox, ttk
 import webbrowser
@@ -113,6 +114,8 @@ class UpdatesPanel(tk.Frame):
                 if names:
                     parts.append(t(template, names=", ".join(names)))
             message = "  •  ".join(parts) or t("No automatic changes needed.")
+        if self.app.desktop.platform == "win32":
+            message += " " + t("This option also keeps the archive schedule on the active Windows package.")
         self.connection_text.set(message)
 
     def toggle_connections(self):
@@ -150,10 +153,22 @@ class UpdatesPanel(tk.Frame):
             self.schedule_connections(30000, retry=True)
             return
         entries = list(app.rows.values())
+        vault = app.vault
+        schedule = app.t("Archive schedule")
 
         def work():
             from .connections import client_status
             result = auto_connections.reconcile(app.desktop, entries)
+            if vault and app.desktop.platform == "win32" and auto_connections.enabled(app.desktop):
+                from ..archive_schedule import refresh_runtime
+                try:
+                    if refresh_runtime(vault):
+                        result.updated.append(schedule)
+                except TimeoutError:
+                    result.waiting.append(schedule)
+                    result.blockers.append(())
+                except (OSError, ValueError, RuntimeError, SubprocessError, ImportError, TypeError, KeyError):
+                    result.review.append(schedule)
             # The user may have repaired a connection while we waited for a client to exit.
             refreshed = [(client, client_status(app.desktop, client)) for client, _ in entries]
             from .runtime_status import observe

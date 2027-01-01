@@ -1109,6 +1109,12 @@ class SettingsPanel(tk.Frame):
         self._queue_scroll(base + direction * step)
         return "break"
 
+    def show_maintenance(self):
+        if self.app.active_view is self:
+            self.update_idletasks()
+            if self.app.active_view is self and self.canvas.winfo_ismapped():
+                self._set_scroll(self.system_title.winfo_y())
+
     def show_backup(self):
         if self.app.active_view is self and self.canvas.winfo_ismapped():
             self.update_idletasks()

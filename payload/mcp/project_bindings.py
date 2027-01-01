@@ -844,7 +844,7 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
             proj_out_targets.add(next(iter(cands)))
 
     decisions: List[Dict[str, str]] = []
-    recent_captured_decisions: List[Dict[str, str]] = []
+    recent_captured_decisions: list[tuple[date, dict]] = []
     recent_facts = []
     preferences: List[Dict[str, str]] = []
     related: List[Dict[str, str]] = []
@@ -929,8 +929,15 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
 
         # M6: Live-captured decisions stay distinguishable from promoted canonical active decisions.
         if is_live_capture and fm_type == "decision" and status in ("captured", "active"):
-            if belongs_for_decision_or_rule:
-                recent_captured_decisions.append({**entry, "origin": "live-capture", "status": raw_status or "captured"})
+            if belongs_for_decision_or_rule and not other_owners:
+                # Assignment may update the file today. Rank the original observation, not the edit.
+                day = fm.get("date", "")
+                try:
+                    observed = date.fromisoformat(day)
+                except ValueError:
+                    observed = date.min
+                recent_captured_decisions.append((observed if observed.isoformat() <= today else date.min,
+                    {**entry, "origin": "live-capture", "status": raw_status or "captured"}))
             continue
 
         # Keep unreviewed facts out of active decisions, preferences and generated maps.
@@ -961,7 +968,8 @@ def _collect_project_children(vault: Path, project_rel: str, eidx: Dict[str, Any
 
     result_bundle = {
         "active_decisions": decisions,
-        "recent_captured_decisions": recent_captured_decisions,
+        "recent_captured_decisions": [item for _, item in sorted(
+            recent_captured_decisions, key=lambda row: row[0], reverse=True)],
         "recent_project_facts": [row[2] for row in sorted(recent_facts, reverse=True)],
         "rules_and_preferences": preferences,
         "related_notes": related,
@@ -1006,7 +1014,8 @@ def _append_project_highlights(lines: list[str], children: dict, max_chars: int)
     sections = [
         ("Active decisions:", [row(d) for d in children["active_decisions"][:6]]),
         ("Recently captured decisions (awaiting consolidation):",
-         [row(d) for d in children["recent_captured_decisions"][:4]]),
+         [f"- {d['summary']} ({d['path']})" if d["summary"].startswith(d["title"].rstrip("…"))
+          else row(d) for d in children["recent_captured_decisions"][:4]]),
         ("Recent project facts (pending review):",
          [f"- {f['summary']} ({f['path']})" for f in children["recent_project_facts"][:3]]),
         ("Preferences & rules:", [row(p) for p in children["rules_and_preferences"][:5]]),
@@ -1237,6 +1246,7 @@ def build_project_context(
             available = max_chars - len(_routing_cue(resolved_rel)) - 1
             if available >= 200:
                 brief_limit = available
+        header_lines = lines.copy()
         brief_truncated = _append_project_highlights(lines, children, brief_limit)
         if children["related_notes"]:
             lines.append("Related notes:")
@@ -1331,6 +1341,35 @@ def build_project_context(
                         else:
                             hi = mid - 1
                     result_payload["context_brief"] = brief[:lo] + "…" if lo else ""
+            # Some clients read only the structured lists. Keep a complete recent
+            # decision when one row per section fits, preserving the trust header,
+            # quality warnings and the first active decision. Never grow the budget.
+            recent = children["recent_captured_decisions"]
+            if recent and not result_payload["recent_captured_decisions"] and result_payload["project"]["path"]:
+                candidate = dict(result_payload, recent_captured_decisions=recent[:1])
+                # A full-length brief may fit while duplicate structured rows
+                # still crowd out the newest capture. Trade only extra rows
+                # already visible in the brief, on a copy, before shortening it.
+                active = candidate["active_decisions"]
+                while (len(active) > 1 and len(json.dumps(candidate)) > envelope_budget
+                       and f"({active[-1]['path']})" in candidate["context_brief"]):
+                    active = active[:-1]
+                    candidate["active_decisions"] = active
+                if len(json.dumps(candidate)) > envelope_budget:
+                    candidate["active_decisions"] = result_payload["active_decisions"]
+                    highlights = header_lines.copy()
+                    _append_project_highlights(highlights, children, 0)
+                    shorter = "\n".join(highlights)
+                    if len(shorter) < len(result_payload["context_brief"]):
+                        candidate["context_brief"] = shorter
+                        candidate["brief_truncated"] = True
+                        if (len(json.dumps(candidate)) > envelope_budget and summary
+                                and f"Summary: {summary}" in shorter):
+                            candidate["project"] = dict(candidate["project"], summary="")
+                        while len(candidate["active_decisions"]) > 1 and len(json.dumps(candidate)) > envelope_budget:
+                            candidate["active_decisions"] = candidate["active_decisions"][:-1]
+                if len(json.dumps(candidate)) <= envelope_budget:
+                    result_payload = candidate
         delivered = {result_payload["project"]["path"]}
         delivered.update(item["path"] for group in groups for item in result_payload[group])
         delivered.update(item["note_path"] for item in result_payload["flagged_notes"])

@@ -904,6 +904,7 @@ def build_routing_evidence_pack(
     include_top_hubs: int = 12,
     eidx: Optional[Dict[str, Any]] = None,
     state_root: Optional[Path] = None,
+    allow_candidate=None,
 ) -> Tuple[str, Dict[str, Dict[str, Any]]]:
     """Build a compact retrieval-driven candidate evidence pack for LLM routing in maintenance & gardener."""
     vault = vault.expanduser().resolve()
@@ -943,6 +944,8 @@ def build_routing_evidence_pack(
         candidate_map: Dict[str, Dict[str, Any]] = {}
         lines: List[str] = []
         for i, card in enumerate(candidates, start=1):
+            if allow_candidate is not None and not allow_candidate(card):
+                continue
             cid = f"C{i}"
             card["ref"] = cid
             candidate_map[cid] = card
@@ -959,6 +962,8 @@ def build_routing_evidence_pack(
             lines.append(f"{cid} | {card['title']} | role={card['role']}{flag_s}{sections}{excerpt}")
 
         for j, prot in enumerate(prep.get("protected_targets") or (), start=1):
+            if allow_candidate is not None and not allow_candidate(prot):
+                continue
             pid = f"X{j}"
             candidate_map[pid] = prot
             lines.append(

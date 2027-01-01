@@ -2,6 +2,8 @@
 
 ## Optional AI review
 
+If an archive draft needs confirmation, the model can suggest what to check, such as whether a cause was verified or when permission is required. These suggestions cannot authorize saving or rejection, even with automatic changes enabled. Sensitive drafts stay local. If you cannot confirm the claim, leave it pending.
+
 Choose **AI review** in Pending Notes. The current pending draft starts selected. Click rows or press Space to change the selection, or use **Select all**. The selection is a snapshot of local pending drafts in one vault. Guarded archive entries, approvals, saved notes and rejections stay outside this flow.
 
 **Get suggestions** is the default. It records decisions in local review history without changing vault notes. Before starting, check the provider and model shown above the list. AI review uses the portable maintenance model in Settings. An installation with only a legacy Hermes provider must first configure a supported maintenance model. The sandbox never sends requests.

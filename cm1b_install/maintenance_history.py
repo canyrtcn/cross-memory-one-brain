@@ -1,17 +1,147 @@
 """Persistent vault-scoped maintenance history across archive runs, local backups, and Drive backups."""
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
+from hashlib import sha256
 import json
+import re
 from pathlib import Path
 from uuid import uuid4
 
 from payload.scripts import vault_backup
-from payload.scripts.osb_platform import file_lock
+from payload.scripts.osb_platform import file_lock, hermes_home
 from payload.scripts.review_queue import ReviewError, filesafe, private_directory, read_private, replace_private
 
 MAX_HISTORY = 250
 KINDS = ("archive", "local_backup", "drive_backup")
+_CLIENT_NAMES = {
+    "hermes": "Hermes", "codex": "Codex", "antigravity": "Antigravity",
+    "claude-code": "Claude Code", "opencode": "OpenCode", "openclaw": "OpenClaw",
+}
+
+
+def _content_lines(text: str):
+    """Exclude generated headings, timestamps and bookkeeping, keep verified relationships."""
+    from payload.mcp.knowledge_schema import split_frontmatter
+    fields, body, _ = split_frontmatter(text)
+    for field in fields:
+        if re.match(r"^(?:project|parent):\s*\S", field):
+            yield field.strip()
+    for raw in body.splitlines():
+        line = raw.strip()
+        if line and not line.startswith(("# ", "## ", "<!--")):
+            yield line
+
+
+def _read_public_note(vault: Path, path: str) -> str | None:
+    from payload.mcp import vault_ops
+    from .note_review import private_note
+    try:
+        target = vault_ops._resolve_in_vault(vault, path)
+        if target is None or not target.is_file() or target.stat().st_size > 16_000_000:
+            return None
+        text = vault_ops._read_safe(target)
+        if text and not text.read_truncated and not private_note(text):
+            return text
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _line_id(path: str, line: str) -> str:
+    return sha256((path + "\0" + line).encode("utf-8")).hexdigest()
+
+
+def track_additions(receipt: dict | None, vault: Path, kind: str, path: str, before: str, rev: str) -> None:
+    """After a verified write, remember line fingerprints only. Never affect the write result."""
+    if receipt is None:
+        return
+    from payload.mcp import vault_ops
+    try:
+        text = _read_public_note(vault, path)
+        if text is None or vault_ops._text_rev(text) != rev:
+            return
+        old = Counter(_content_lines(before))
+        ids = []
+        for line in _content_lines(text):
+            if old[line]:
+                old[line] -= 1
+            else:
+                ids.append(_line_id(path, line))
+        if ids:
+            receipt.setdefault("line_ids", {}).setdefault(kind, {}).setdefault(path, []).extend(ids)
+    except Exception:
+        # A preview failure after a successful write must never cause a retry.
+        return
+
+
+def _line_ids(receipt: dict, entry: dict) -> dict:
+    """Collect per-client and nested Hermes profile receipts for this run only."""
+    if entry.get("dry_run") or entry.get("status") == "dry_run":
+        return {}
+    result = {}
+    def collect(run, depth):
+        if not isinstance(run, dict) or run.get("dry_run"):
+            return
+        references = run.get("line_ids")
+        if isinstance(references, dict):
+            for key in ("created", "updated"):
+                paths = references.get(key)
+                if not isinstance(paths, dict):
+                    continue
+                for path, ids in paths.items():
+                    if path not in entry.get(key + "_notes", []) or not isinstance(ids, list):
+                        continue
+                    valid = [i for i in ids if isinstance(i, str) and re.fullmatch("[a-f0-9]{64}", i)]
+                    if valid:
+                        result.setdefault(key, {}).setdefault(path, []).extend(valid)
+        if depth and isinstance(run.get("runs"), list):
+            for child in run["runs"]:
+                collect(child, depth - 1)
+    collect(receipt, 2)
+    return result
+
+
+def read_additions(vault: Path, entry: dict) -> dict:
+    """Resolve only matching lines in this vault, without caching text in history."""
+    result = {}
+    for key, paths in _line_ids(entry, entry).items():
+        for path, ids in paths.items():
+            text = _read_public_note(vault, path)
+            wanted = set(ids)
+            matches = {}
+            if text:
+                for line in _content_lines(text):
+                    token = _line_id(path, line)
+                    if token in wanted:
+                        matches[token] = line
+            result[key, path] = [matches.get(token) for token in dict.fromkeys(ids)]
+    return result
+
+
+def _file_sources(receipt: dict, entry: dict) -> dict[str, list[str]]:
+    """Keep source labels for recorded paths, never chat data, profile paths or drafts."""
+    sources: dict[str, list[str]] = {}
+    runs = receipt.get("runs")
+    if not isinstance(runs, list) or not runs:
+        runs = [receipt]
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        client = str(run.get("source_client") or receipt.get("source_client") or "")
+        if client not in _CLIENT_NAMES:
+            continue
+        for field in ("created_notes", "updated_notes"):
+            paths = run.get(field)
+            if not isinstance(paths, list):
+                continue
+            for path in paths[:100]:
+                if isinstance(path, str) and path in entry.get(field, []):
+                    labels = sources.setdefault(path, [])
+                    if client not in labels:
+                        labels.append(client)
+    return sources
 
 
 def _vault_key(vault: Path) -> str:
@@ -88,7 +218,7 @@ def normalize_entry(kind: str, raw: dict, *, trigger: str | None = None) -> dict
             if key in raw:
                 entry[key] = bool(raw[key])
         for key in (
-            "eligible_count", "scanned", "created", "updated", "staged",
+            "eligible_count", "scanned", "created", "updated", "staged", "deferred", "ignored_inputs",
             "opted_out", "noop", "redactions", "rejected_proposals",
         ):
             if isinstance(raw.get(key), int):
@@ -100,6 +230,12 @@ def normalize_entry(kind: str, raw: dict, *, trigger: str | None = None) -> dict
             val = raw.get(key)
             if isinstance(val, list):
                 entry[key] = [str(v) for v in val[:100] if v]
+        sources = _file_sources(raw, entry)
+        if sources:
+            entry["file_sources"] = sources
+        references = _line_ids(raw, entry)
+        if references:
+            entry["line_ids"] = references
         if isinstance(raw.get("rejection_counts"), dict):
             from .archive_maintenance import REJECTION_LABELS
             counts = raw["rejection_counts"]
@@ -108,9 +244,13 @@ def normalize_entry(kind: str, raw: dict, *, trigger: str | None = None) -> dict
         entry["errors"] = _clean_errors(raw.get("errors"))
         if raw.get("error") and not entry["errors"]:
             entry["errors"].append({"error": str(raw["error"])[:200], "detail": str(raw.get("detail") or "")[:300]})
+        review = raw.get("note_review")
+        if isinstance(review, dict) and (type(review.get("count")) is int or review.get("partial")):
+            entry["note_review"] = {"count": review.get("count", 0), "partial": bool(review.get("partial"))}
         if isinstance(raw.get("report_delivery"), dict):
             entry["report_delivery"] = {
-                k: str(v)[:200] for k, v in raw["report_delivery"].items() if k in ("status", "target", "detail", "reason")
+                k: str(v)[:200] for k, v in raw["report_delivery"].items()
+                if k in ("status", "target", "detail", "reason", "delivery_id")
             }
     elif kind == "local_backup":
         for key in ("archive", "error", "detail"):
@@ -199,6 +339,44 @@ def _legacy_receipt_entries(vault: Path, state_root: Path | None) -> list[dict]:
     return out
 
 
+def resolve_delivery(delivery, home):
+    """Read only the matching Bot Chat receipt. Never retry, import Hermes or wait on the UI."""
+    if not isinstance(delivery, dict) or delivery.get("status") not in ("queued", "claimed", "queued_or_unverified"):
+        return delivery
+    target = re.fullmatch(r"bot-chat:([\w-]{1,64})", str(delivery.get("target", "")))
+    if not target:
+        return delivery
+    key = delivery.get("delivery_id")
+    if not key:
+        # Compatibility with receipts written before the delivery ID was stored separately.
+        old = re.search(r"\(receipt ([a-f0-9]{32,64})\)", str(delivery.get("detail", "")))
+        key = old and old[1]
+    if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32,64}", key):
+        return delivery
+    try:
+        base = Path(home).resolve(strict=True)
+        profile = base if target[1] == "default" else base / "profiles" / target[1]
+        ticket = profile / "runtime" / "bot_live_delivery" / (key + ".json")
+        if ticket.resolve(strict=True) != ticket or not ticket.is_file():
+            return delivery
+        with ticket.open("rb") as f:
+            raw = f.read(262145)
+        if len(raw) > 262144:
+            return delivery
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or data.get("delivery_id") != key
+                or (data.get("profile_home") and Path(data["profile_home"]) != profile)):
+            return delivery
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return delivery
+    status = data.get("status")
+    if status == "settled":
+        return dict(delivery, status="delivered", detail="settled", delivery_id=key)
+    if status in ("claimed", "queued", "failed", "ambiguous"):
+        return dict(delivery, status=status, detail="", delivery_id=key)
+    return delivery
+
+
 def read_history(
     vault: Path,
     *,
@@ -225,21 +403,27 @@ def read_history(
     except (OSError, ValueError, ReviewError):
         pass
 
-    seen_keys = {
-        (e.get("kind"), e.get("finished_at") or e.get("started_at"))
-        for e in entries
-    }
+    seen = {(e.get("kind"), e.get("finished_at") or e.get("started_at")): e for e in entries}
     for legacy in _legacy_receipt_entries(vault, state_root):
         sig = (legacy.get("kind"), legacy.get("finished_at") or legacy.get("started_at"))
-        if sig not in seen_keys:
-            seen_keys.add(sig)
+        if sig not in seen:
+            seen[sig] = legacy
             entries.append(legacy)
+        elif legacy.get("file_sources"):
+            # Only enrich the matching receipt in memory. last-run.json is overwritten each run.
+            original = seen[sig]
+            if all(original.get(k) == legacy.get(k) for k in ("started_at", "created_notes", "updated_notes")):
+                original.setdefault("file_sources", legacy["file_sources"])
 
     if kind and kind in KINDS:
         entries = [e for e in entries if e.get("kind") == kind]
 
     entries.sort(key=lambda e: str(e.get("finished_at") or e.get("started_at") or ""), reverse=True)
-    return entries[:max(1, limit)]
+    visible = entries[:max(1, limit)]
+    for entry in visible:
+        if entry.get("report_delivery"):
+            entry["report_delivery"] = resolve_delivery(entry["report_delivery"], hermes_home())
+    return visible
 
 
 def _fmt_time(iso: str | None, language: str) -> str:
@@ -337,7 +521,72 @@ def short_summary(entry: dict, language: str = "en") -> str:
     return status
 
 
-def detail_segments(entry: dict, language: str = "en") -> list[tuple[str, str]]:
+def file_segments(entry: dict, language: str = "en", *, additions: dict | None = None) -> list[tuple[str, str]]:
+    """Render only the selected run's receipt. Never infer a historical change from a live file."""
+    tr = language == "tr"
+    out: list[tuple[str, str]] = []
+    dry = entry.get("dry_run") or entry.get("status") == "dry_run"
+    sources = entry.get("file_sources")
+    if not isinstance(sources, dict):
+        sources = {}
+    if dry:
+        out.append(("Önizleme · Kasaya yazılmadı\n" if tr else "Preview · No vault writes\n", "warn"))
+    for key, title in (
+        ("created", "Yeni dosyalar" if tr else "New files"),
+        ("updated", "Güncellenen dosyalar" if tr else "Updated files"),
+        ("staged", "İncelemeye ayrılan taslaklar" if tr else "Drafts sent for review"),
+    ):
+        raw = entry.get(key + "_notes") or []
+        names = [p for p in raw if isinstance(p, str) and p.strip()]
+        missing = max(0, int(entry.get(key) or 0) - len(names))
+        if key != "staged":
+            names = list(dict.fromkeys(names))
+        total = len(names) + missing
+        if not total:
+            continue
+        draft = key == "staged"
+        out.append((f"{title} · {total}\n", "warn" if draft else "ok"))
+        if draft:
+            out.append(("Bu taslaklar bakım sırasında kasaya yazılmadı.\n" if tr
+                        else "These drafts were not written to the vault during this run.\n", "muted"))
+        for path in names:
+            if draft:
+                out.append((f"• {path}\n", "label"))
+                continue
+            out.append((path.replace("\\", "/").rsplit("/", 1)[-1] + "\n", "label"))
+            clients = sources.get(path)
+            if not isinstance(clients, list):
+                clients = []
+            labels = [_CLIENT_NAMES[k] for k in clients if isinstance(k, str) and k in _CLIENT_NAMES]
+            if labels:
+                out.append((" · ".join(labels) + "  ·  ", "source"))
+            out.append((path + "\n", "muted"))
+            if additions is None or dry:
+                continue
+            lines = additions.get((key, path), [])
+            if not lines:
+                out.append(("Bu kayıt için eklenen metin bilgisi yok.\n" if tr else
+                            "No added text was recorded for this file.\n", "muted"))
+            for line in lines:
+                if line:
+                    text = line.removeprefix("- ").removeprefix("* ")
+                    out.append((f"+  {text}\n", "addition"))
+            if None in lines:
+                out.append(("Bazı satırlar değişmiş veya artık okunamıyor.\n" if tr else
+                            "Some lines have changed or are no longer available.\n", "warn"))
+            out.append(("\n", "muted"))
+        if missing:
+            out.append((f"{missing} kayıt için ayrıntı saklanmamış.\n" if tr
+                        else f"Details were not retained for {missing} entries.\n", "muted"))
+        out.append(("\n", "normal"))
+    if not out:
+        out.append(("Bu bakımda dosya değişikliği veya yeni taslak kaydedilmedi." if tr
+                    else "No file changes or new drafts were recorded for this run.", "muted"))
+    return out
+
+
+def detail_segments(entry: dict, language: str = "en", *, files_only: bool = False,
+                    additions: dict | None = None) -> list[tuple[str, str]]:
     """Build structured (text, style_tag) segments explaining every detail of a maintenance run."""
     tr = language == "tr"
     kind = entry.get("kind", "archive")
@@ -364,6 +613,11 @@ def detail_segments(entry: dict, language: str = "en") -> list[tuple[str, str]]:
     }
 
     out: list[tuple[str, str]] = []
+    if files_only and kind == "archive":
+        out.append((("Dosyalar ve taslaklar\n" if tr else "Files and drafts\n"), "title"))
+        stamp = _fmt_time(entry.get("finished_at") or entry.get("started_at"), language)
+        out.append((f"{stamp} · {trig_text}\n\n", "muted"))
+        return out + file_segments(entry, language, additions=additions)
     out.append((f"{kind_labels.get(kind, kind)}\n", "title"))
     out.append(((f"Durum: " if tr else "Status: "), "label"))
     out.append((f"{status_labels.get(status, status)}\n", cat))
@@ -402,12 +656,7 @@ def detail_segments(entry: dict, language: str = "en") -> list[tuple[str, str]]:
             out.append((f"{', '.join(entry['openclaw_profiles_scanned'])}\n", "normal"))
 
         out.append((("\nNELER DEĞİŞTİ\n" if tr else "\nWHAT CHANGED\n"), "section"))
-        created_notes = entry.get("created_notes") or []
-        updated_notes = entry.get("updated_notes") or []
-        staged_notes = entry.get("staged_notes") or []
-        created_n = int(entry.get("created") or len(created_notes))
-        updated_n = int(entry.get("updated") or len(updated_notes))
-        staged_n = int(entry.get("staged") or len(staged_notes))
+        out.extend(file_segments(entry, language))
         counts = entry.get("rejection_counts")
         if isinstance(counts, dict) and counts:
             from .archive_maintenance import REJECTION_LABELS
@@ -415,26 +664,6 @@ def detail_segments(entry: dict, language: str = "en") -> list[tuple[str, str]]:
             for key, labels in REJECTION_LABELS.items():
                 if type(counts.get(key)) is int and counts[key] > 0:
                     out.append((f"    {labels[tr]} ({counts[key]})\n", "normal"))
-        if not (created_n or updated_n or staged_n):
-            out.append((("Bu bakımda kasada hiçbir not oluşturulmadı veya güncellenmedi.\n" if tr
-                         else "No vault notes were created, updated, or queued in this run.\n"), "muted"))
-        else:
-            if created_n:
-                out.append(((f"• Oluşturulan yeni notlar ({created_n}):\n" if tr
-                             else f"• Created notes ({created_n}):\n"), "ok"))
-                for p in created_notes:
-                    out.append((f"    - {p}\n", "normal"))
-            if updated_n:
-                out.append(((f"• Güncellenen notlar ({updated_n}):\n" if tr
-                             else f"• Updated notes ({updated_n}):\n"), "ok"))
-                for p in updated_notes:
-                    out.append((f"    - {p}\n", "normal"))
-            if staged_n:
-                out.append(((f"• Bekleyen Notlara (onaya) alınanlar ({staged_n}):\n" if tr
-                             else f"• Staged in Pending Notes ({staged_n}):\n"), "warn"))
-                for p in staged_notes:
-                    out.append((f"    - {p}\n", "normal"))
-
         out.append((("\nNELER DEĞİŞMEDİ / FİLTRELENDİ\n" if tr else "\nUNCHANGED / FILTERED\n"), "section"))
         out.append((
             (f"• Taranan / uygun oturum: {entry.get('scanned', 0)} / {entry.get('eligible_count', 0)}\n"
@@ -450,6 +679,22 @@ def detail_segments(entry: dict, language: str = "en") -> list[tuple[str, str]]:
              f"• Proposals filtered by grounding/echo gates: {entry.get('rejected_proposals', 0)}\n"),
             "normal",
         ))
+
+        if entry.get("ignored_inputs"):
+            n = entry["ignored_inputs"]
+            out.append(((f"• Kullanıcı sohbeti içermeyen kayıtlar atlandı ({n}).\n"
+                         if tr else f"• Skipped logs without a user conversation ({n}).\n"), "normal"))
+        if entry.get("deferred"):
+            n = entry["deferred"]
+            out.append(((f"• Bu turda {n} kayıt incelenmedi. Sonraki bakımda tarih aralığına girenler tekrar değerlendirilir.\n"
+                         if tr else f"• {n} logs remain unchecked. Later runs consider those still in the lookback window.\n"), "warn"))
+        check = entry.get("note_review")
+        if check and check.get("partial"):
+            out.append(("Güncellik kontrolü tamamlanamadı.\n" if tr else "The consistency check was incomplete.\n", "warn"))
+        elif check and check.get("count"):
+            count = check["count"]
+            out.append(((f"• {count} notu gözden geçirin. Hafıza → Projeler → İncele ile kaynakları karşılaştırın.\n"
+                         if tr else f"• Check {count} notes in Memory → Projects → Review to compare sources.\n"), "warn"))
 
         errs = entry.get("errors") or []
         out.append((("\nHATALAR VE NEDENLERİ\n" if tr else "\nERRORS & CAUSES\n"), "section"))
@@ -477,8 +722,15 @@ def detail_segments(entry: dict, language: str = "en") -> list[tuple[str, str]]:
         delivery = entry.get("report_delivery")
         if delivery:
             out.append((("\nRAPOR TESLİMİ\n" if tr else "\nREPORT DELIVERY\n"), "section"))
-            out.append((f"{delivery.get('target', '')}: {delivery.get('status', '')}"
-                        + (f" ({delivery['detail']})" if delivery.get("detail") else "") + "\n", "muted"))
+            pending = "Hermes teslimi henüz doğrulamadı. Durumu görmek için Yenile’ye basın." if tr else (
+                "Hermes has not confirmed delivery yet. Select Refresh to check again.")
+            label = {"delivered": "Teslim edildi" if tr else "Delivered",
+                     "queued": pending, "claimed": pending, "queued_or_unverified": pending,
+                     "unverified": "Teslim doğrulanamadı" if tr else "Delivery unconfirmed",
+                     "failed": "Teslim başarısız" if tr else "Delivery failed",
+                     "ambiguous": "Teslim doğrulanamadı" if tr else "Delivery unconfirmed",
+                     "skipped": "Gönderilmedi" if tr else "Not sent"}.get(delivery.get("status"), "")
+            out.append((f"{delivery.get('target', '')} · {label}\n", "muted"))
 
     elif kind == "local_backup":
         out.append((("\nYEDEK ÖZETİ\n" if tr else "\nBACKUP DETAILS\n"), "section"))

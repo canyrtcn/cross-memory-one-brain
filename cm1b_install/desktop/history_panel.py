@@ -2,17 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import os
 from pathlib import Path
-import subprocess
-import sys
 import tkinter as tk
 from tkinter import ttk
 
 from payload.scripts.osb_platform import hermes_home
 from .. import archive_maintenance, archive_schedule, maintenance
-from ..maintenance_history import detail_segments, read_history, record_run, short_summary, status_category
-from .appearance import set_widget_state
+from ..maintenance_history import detail_segments, read_additions, read_history, record_run, short_summary, status_category
+from .appearance import set_visible, set_widget_state
 from .window import CARD, CLAY, INK, MUTED, PAPER, RULE, SELECTED
 
 FILTER_KEYS = ("all", "archive", "local_backup", "drive_backup")
@@ -74,6 +71,9 @@ class HistoryPanel(tk.Frame):
         self.rows: dict[str, dict] = {}
         self.row_order: list[str] = []
         self.selected_iid: str | None = None
+        self.files_only = False
+        self._preview = None
+        self._preview_job = None
         self._hovered_iid: str | None = None
         self._cards: dict[str, dict] = {}
         self._outcome_labels: list[tk.Label] = []
@@ -94,7 +94,7 @@ class HistoryPanel(tk.Frame):
 
         self.heading = heading = app.page_heading(self, "Maintenance History")
         head_actions = tk.Frame(heading, background=PAPER)
-        head_actions.grid(row=0, column=1, rowspan=2, sticky="e")
+        head_actions.grid(row=0, column=1, sticky="e")
         self.run_now_button = app.caption(
             ttk.Button(head_actions, command=self.run_manual_maintenance, style="Update.TButton"),
             "Run maintenance now",
@@ -107,10 +107,10 @@ class HistoryPanel(tk.Frame):
         self.refresh_button.grid(row=0, column=1)
         self.subtitle = app.label(
             heading,
-            "Review every scheduled and manual archive run, backup result, changed note, and error.",
+            "Maintenance looks for lasting information in selected chats and updates notes. Wiki Gardener suggests how to organize existing notes.",
             size=11, color=MUTED, background=PAPER,
         )
-        self.subtitle.grid(row=1, column=0, sticky="w", pady=(px(4), 0))
+        self.subtitle.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(4), 0))
         self.subtitle.bind("<Configure>", lambda e: app.wrap(self.subtitle, e.width))
 
         toolbar = tk.Frame(self, background=PAPER)
@@ -137,11 +137,9 @@ class HistoryPanel(tk.Frame):
         app.label(toolbar, variable=self.count_var, size=9, color=MUTED, background=PAPER).grid(
             row=0, column=2, sticky="w", padx=(px(12), 0)
         )
-        self.report_button = app.caption(
-            ttk.Button(toolbar, command=self.open_selected_report, style="Quiet.TButton"),
-            "View report",
-        )
-        self.report_button.grid(row=0, column=3, sticky="e")
+        self.settings_button = app.caption(
+            ttk.Button(toolbar, command=self.open_settings, style="Quiet.TButton"), "Maintenance settings")
+        self.settings_button.grid(row=0, column=3, sticky="e")
 
         body = tk.Frame(self, background=PAPER)
         body.grid(row=2, column=0, sticky="nsew")
@@ -180,7 +178,15 @@ class HistoryPanel(tk.Frame):
                                highlightbackground=RULE, highlightthickness=1)
         detail_card.grid(row=0, column=1, sticky="nsew")
         detail_card.columnconfigure(0, weight=1)
-        detail_card.rowconfigure(0, weight=1)
+        detail_card.rowconfigure(1, weight=1)
+        self.tabs = tk.Frame(detail_card, background=CARD)
+        self.tabs.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, px(9)))
+        self.report_button = app.caption(
+            ttk.Button(self.tabs, command=lambda: self.select_tab(False)), "Run report")
+        self.report_button.grid(row=0, column=0)
+        self.files_button = app.caption(
+            ttk.Button(self.tabs, command=lambda: self.select_tab(True)), "Changed files")
+        self.files_button.grid(row=0, column=1, padx=(px(5), 0))
         self.detail = tk.Text(
             detail_card,
             wrap="word",
@@ -195,16 +201,19 @@ class HistoryPanel(tk.Frame):
             state="disabled",
             cursor="arrow",
         )
-        self.detail.grid(row=0, column=0, sticky="nsew")
+        self.detail.grid(row=1, column=0, sticky="nsew")
         detail_scroll = ttk.Scrollbar(detail_card, orient="vertical", command=self.detail.yview,
                                       style="Apps.Vertical.TScrollbar")
-        detail_scroll.grid(row=0, column=1, sticky="ns", padx=(px(6), 0))
+        detail_scroll.grid(row=1, column=1, sticky="ns", padx=(px(6), 0))
         self.detail.configure(yscrollcommand=detail_scroll.set)
         self.detail.tag_configure("title", font=app.face(18, display=True), foreground=INK, spacing3=px(6))
         self.detail.tag_configure("section", font=app.face(9, bold=True), foreground=MUTED, spacing1=px(6), spacing3=px(3))
         self.detail.tag_configure("label", font=app.face(10, bold=True), foreground=INK)
         self.detail.tag_configure("normal", font=app.face(10), foreground=INK)
         self.detail.tag_configure("muted", font=app.face(10), foreground=MUTED)
+        self.detail.tag_configure("source", font=app.face(9, bold=True), foreground=CLAY)
+        self.detail.tag_configure("addition", font=app.face(10), foreground="#205D42", background="#E5F1E8",
+                                  lmargin1=px(8), lmargin2=px(22), rmargin=px(8), spacing1=px(5), spacing3=px(5))
         self.detail.tag_configure("ok", font=app.face(10, bold=True), foreground="#2B6A45")
         self.detail.tag_configure("warn", font=app.face(10, bold=True), foreground="#9A5D16")
         self.detail.tag_configure("err", font=app.face(10, bold=True), foreground="#A63228")
@@ -586,6 +595,7 @@ class HistoryPanel(tk.Frame):
         changed = vault != self.vault
         if changed:
             self.cancel_run()
+            self.files_only = False
             self.vault = vault
             self.entries = []
         if vault is None:
@@ -688,49 +698,77 @@ class HistoryPanel(tk.Frame):
     def _selected_entry(self) -> dict | None:
         return self.rows.get(self.selected_iid) if self.selected_iid else None
 
+    def open_settings(self):
+        self.app.open_view(self.app.settings)
+        self.app.root.after(0, self.app.settings.show_maintenance)
+
     def render_controls(self) -> None:
         idle = not self.app.busy
+        set_widget_state(self.settings_button, "normal" if idle else "disabled")
         has_vault = self.app.vault is not None
         set_widget_state(self.refresh_button, "normal" if idle and has_vault else "disabled")
         set_widget_state(self.run_now_button, "normal" if idle and has_vault else "disabled")
         set_widget_state(self.filter_picker, "readonly" if idle else "disabled")
-        entry = self._selected_entry()
-        rep = entry.get("report_path") if entry else None
-        has_rep = bool(rep and Path(str(rep)).is_file())
-        set_widget_state(self.report_button, "normal" if idle and has_rep else "disabled")
+
+    def select_tab(self, files_only: bool) -> None:
+        self.files_only = files_only
+        self.render_detail()
+
+    def _cancel_preview(self) -> None:
+        if self._preview_job is not None:
+            self.after_cancel(self._preview_job)
+            self._preview_job = None
+        if self._preview is not None:
+            self._preview.cancel()
+            self._preview = None
 
     def render_detail(self) -> None:
         t = self.app.t
+        self._cancel_preview()
         entry = self._selected_entry()
+        archive = bool(entry and entry.get("kind") == "archive")
+        set_visible(self.tabs, archive)
+        for tab, active in ((self.report_button, not self.files_only), (self.files_button, self.files_only)):
+            tab.configure(style="Update.TButton" if active else "CardQuiet.TButton")
         self.detail.configure(state="normal")
         self.detail.delete("1.0", "end")
         if self.vault is None:
             self.detail.insert("end", t("Choose a vault to view its maintenance history."), "muted")
         elif entry is None:
             self.detail.insert("end", t("No maintenance runs recorded for this vault yet."), "muted")
+        elif self.files_only and archive and entry.get("line_ids"):
+            self.detail.insert("end", t("Checking added lines…"), "muted")
+            vault = self.vault
+            self._preview = future = self.app.worker.submit(read_additions, vault, entry)
+
+            def show():
+                if self._preview is not future:
+                    return
+                self._preview_job = None
+                if (self.vault != vault or self.app.vault != vault or entry is not self._selected_entry()
+                        or not self.files_only):
+                    self._cancel_preview()
+                    return
+                if not future.done():
+                    self._preview_job = self.after(40, show)
+                    return
+                self._preview = None
+                lines = {} if future.cancelled() or future.exception() else future.result()
+                self.detail.configure(state="normal")
+                self.detail.delete("1.0", "end")
+                for text, tag in detail_segments(entry, self.app.language, files_only=True, additions=lines):
+                    self.detail.insert("end", text, tag)
+                self.detail.yview_moveto(0)
+                self.detail.configure(state="disabled")
+
+            self._preview_job = self.after(15, show)
         else:
-            for text, tag in detail_segments(entry, self.app.language):
+            for text, tag in detail_segments(entry, self.app.language, files_only=self.files_only and archive,
+                                              additions={}):
                 self.detail.insert("end", text, tag)
+        self.detail.yview_moveto(0)
         self.detail.configure(state="disabled")
         self.render_controls()
-
-    def open_selected_report(self) -> None:
-        entry = self._selected_entry()
-        if not entry or self.app.busy:
-            return
-        rep = entry.get("report_path")
-        if not rep or not Path(str(rep)).is_file():
-            self.app.notice_text("No maintenance report saved yet.")
-            return
-        try:
-            if sys.platform == "win32":
-                os.startfile(str(rep))
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(rep)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            else:
-                subprocess.Popen(["xdg-open", str(rep)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            self.app.notice_text("Could not open the maintenance report.", error=True)
 
     def cancel_run(self):
         self.confirm_target = None
@@ -842,6 +880,7 @@ class HistoryPanel(tk.Frame):
         self.app.run(work, done, "Running archive maintenance…", "Manual archive maintenance failed.")
 
     def close(self) -> None:
+        self._cancel_preview()
         if self._scroll_job is not None:
             try:
                 self.after_cancel(self._scroll_job)
